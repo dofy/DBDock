@@ -140,7 +140,7 @@ document edit / insert / delete by `_id`, and indexes. The Shell tab runs
 
 ## MCP and AI SQL drafts
 
-In the connection editor, choose **MCP access** for each SQL connection you want to share. Existing and imported connections start with access off. Keep DBDock running and copy the stdio configuration from **Settings → MCP**. For an installation in `/Applications`, register it with Codex using this command.
+In the connection editor, choose **MCP access** for each SQL connection you want to share. Existing and imported connections start with access off. Keep DBDock running and select the installed Codex or Claude Code agent in **Settings → MCP** and copy its registration command, or choose JSON for other clients. For an installation in `/Applications`, register it with Codex using this command.
 
 ```sh
 codex mcp add dbdock -- /Applications/DBDock.app/Contents/MacOS/dbdock --mcp
@@ -150,7 +150,7 @@ The six tools are `list_connections`, `list_objects`, `describe_table`, `query_s
 
 Press ⌘, to open the settings window alongside your database workspace. In **Settings → AI service**, choose Ollama, OpenAI, DeepSeek, Gemini, Qwen, OpenRouter, Claude or Custom. Fetch models or enter a model ID. Save an optional API key in Keychain. **Test model** sends a small generation request to the configured provider. In a SQL workspace, press ⇧⌘A to open **AI draft**, enter your request, then press ⌘↵ to generate. For a simple row count, DBDock asks the model what to count and matches the answer to table or view names locally. For other queries, it can send the active schema’s table and view names and the column definitions of candidate tables. Select one table to share only its structure. If DBDock cannot verify the draft, the editor shows a SQL comment explaining why. Review the generated SQL in a new tab before running it.
 
-To inspect a draft, enable **Request log → Debug mode** in Settings or the AI draft dialog, then generate it again. Open the AI request to see the model, final system and user prompts, request JSON, and model reply. Local shortcuts appear as **Local draft** entries. The log stays in memory and clears when you turn debugging off or quit DBDock.
+To inspect a draft, choose **Debug → Debug Mode**, then generate it again. The separate console lists requests in time order and filters by category and status. Reopen it with **Debug → Open Debug Console**. Open the AI request to see the model, final system and user prompts, request JSON, and model reply. Local shortcuts appear as **Local draft** entries. The log stays in memory and clears when you turn debugging off or quit DBDock.
 
 ## Data
 

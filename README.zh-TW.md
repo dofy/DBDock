@@ -56,7 +56,7 @@ DBDock 是桌面資料庫用戶端，支援 **MySQL、PostgreSQL、SQLite、Redi
 
 ## MCP 與 AI 草稿
 
-編輯要分享的 SQL 連線，設定 **MCP 存取**。現有和匯入的連線預設關閉。保持 DBDock 執行，在 **設定 → MCP** 複製用戶端設定。安裝在 `/Applications` 時，可用以下指令連接 Codex。
+編輯要分享的 SQL 連線，設定 **MCP 存取**。現有和匯入的連線預設關閉。保持 DBDock 執行，在 **設定 → MCP** 選擇本機已安裝的 Codex 或 Claude Code 並複製註冊指令；其他用戶端可選擇 JSON。安裝在 `/Applications` 時，可用以下指令連接 Codex。
 
 ```sh
 codex mcp add dbdock -- /Applications/DBDock.app/Contents/MacOS/dbdock --mcp
@@ -66,7 +66,7 @@ codex mcp add dbdock -- /Applications/DBDock.app/Contents/MacOS/dbdock --mcp
 
 按 ⌘, 開啟獨立設定視窗，可與資料庫工作區並排使用。在 **設定 → AI 服務** 選擇 Ollama、OpenAI、DeepSeek、Gemini、Qwen、OpenRouter、Claude 或自訂服務。可取得模型或手動輸入模型 ID，金鑰儲存在鑰匙圈。「測試模型」會向服務發送一次生成請求。在 SQL 工作區按 ⇧⌘A 開啟 **AI 草稿**，輸入需求，再按 ⌘↵ 產生。統計單一資料表的總數時，模型先辨識統計對象，DBDock 在本機比對資料表或檢視表名稱。其他查詢視需要傳送目前結構描述的資料表與檢視表名稱，以及候選資料表的欄位定義。也可以指定一張資料表，只傳送它的結構。DBDock 在開啟草稿前驗證名稱。無法對應時，編輯器會用 SQL 註解說明原因。
 
-要檢查 AI 草稿，請在設定或 AI 草稿視窗展開 **請求日誌**，開啟 **偵錯模式**，再產生一次草稿。展開 AI 請求可查看模型、實際送出的系統與使用者提示詞、請求 JSON 和模型回覆。快捷指令產生的 SQL 會顯示在 **本機草稿** 紀錄中。日誌保存在記憶體中，關閉偵錯模式或結束 DBDock 時會清空。
+要檢查 AI 草稿，請選擇 **偵錯 → 偵錯模式**，再產生一次草稿。獨立主控台依時間逐筆顯示請求，可依類別與狀態篩選。關閉視窗後可透過 **偵錯 → 開啟偵錯主控台** 再次查看。展開 AI 請求可查看模型、實際送出的系統與使用者提示詞、請求 JSON 和模型回覆。快捷指令產生的 SQL 會顯示在 **本機草稿** 紀錄中。日誌保存在記憶體中，關閉偵錯模式或結束 DBDock 時會清空。
 
 ## 資料位置
 

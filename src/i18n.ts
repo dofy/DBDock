@@ -103,7 +103,6 @@ const messages: Record<string, readonly [string, string, string]> = {
   "Restart DBDock? Open connections will close and unsaved edits will be lost.": ["要重启 DBDock 吗？打开的连接将断开，未保存的编辑将丢失。", "要重新啟動 DBDock 嗎？開啟的連線將中斷，未儲存的編輯將遺失。", "DBDock を再起動しますか？開いている接続が閉じられ、保存されていない編集内容が失われます。"],
   "Wait for the commit to finish before restarting.": ["请等待提交完成后再重启。", "請等待提交完成後再重新啟動。", "コミットが完了してから再起動してください。"],
   "Vim mode": ["Vim 模式", "Vim 模式", "Vim モード"],
-  "SQL editor, Mongo shell, document editor and the SSH config editor. Esc, hjkl, :w saves (in the SQL editor and shell, :w runs).": ["适用于 SQL 编辑器、Mongo Shell、文档和 SSH 配置编辑器。Esc、hjkl 和 :w 均可使用；在 SQL 编辑器和 Shell 中 :w 执行查询。", "適用於 SQL 編輯器、Mongo Shell、文件和 SSH 設定編輯器。Esc、hjkl 和 :w 均可使用；在 SQL 編輯器和 Shell 中 :w 執行查詢。", "SQL、Mongo シェル、ドキュメント、SSH 設定の各エディターで使用できます。Esc、hjkl、:w に対応し、SQL とシェルでは :w で実行します。"],
   "About": ["关于", "關於", "このアプリについて"],
   "Close": ["关闭", "關閉", "閉じる"],
   "Help": ["帮助", "說明", "ヘルプ"],

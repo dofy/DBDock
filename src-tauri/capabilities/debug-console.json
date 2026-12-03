@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "debug-console",
+  "description": "Set the localized title of the debug console",
+  "windows": ["debug-console"],
+  "permissions": ["core:window:allow-set-title"]
+}

@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../invoke";
 import { useEffect, useRef, useState } from "react";
 import { cancellableBrowserRequest, errText, type SessionInfo, type TableInfo } from "../api";
 import { aiPresets, validServiceUrl, type AiProfile } from "../aiProfile";
@@ -6,7 +6,6 @@ import { t, tf } from "../i18n";
 import { updateSettings, useSettings } from "../settings";
 import { Cable, KeyRound, List, Network, SlidersHorizontal } from "lucide-react";
 import { PreferenceGroup, PreferenceRow } from "./PreferenceGroup";
-import { RequestLog } from "./RequestLog";
 
 export function AiSettings() {
   const profile = useSettings().ai;
@@ -152,7 +151,6 @@ export function AiDraftDialog({ session, schema, tables, onClose, onDraft }: Dra
       <p className="muted small">{table ? t("Sends this table’s name and column definitions.") : t("Shares table and view names and relevant columns when needed.")}</p>
       <p className="muted small">{ai.model ? `${ai.model} · ${ai.baseUrl}` : t("Choose a model in Settings → AI service.")}</p>
       {error && <p role="alert">{error}</p>}
-      <RequestLog />
       <div className="row"><button type="button" onClick={onClose}>{t("Cancel")}</button>
         <button ref={generateButton} type="submit" className="primary" aria-keyshortcuts="Meta+Enter" disabled={!canGenerate}>
           {busy ? t("Generating…") : t("Generate draft")}<kbd className="button-shortcut" aria-hidden="true">⌘↵</kbd>

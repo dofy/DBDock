@@ -1,6 +1,6 @@
 import { t, tf } from "../i18n";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../invoke";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useFeedbackDialog } from "./FeedbackDialog";
 import { FileCode, FolderOpen, Plus, RefreshCw, Save, Server, SquareTerminal, Trash2, X, Zap } from "lucide-react";

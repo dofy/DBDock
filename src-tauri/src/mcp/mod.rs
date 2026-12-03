@@ -1,3 +1,4 @@
+pub(crate) mod clients;
 mod query;
 mod transport;
 
@@ -29,13 +30,6 @@ use crate::{
 
 pub use transport::bridge;
 pub(crate) use transport::start;
-
-#[tauri::command]
-pub(crate) fn mcp_executable() -> crate::CmdResult<String> {
-    std::env::current_exe()
-        .map(|path| path.to_string_lossy().into_owned())
-        .map_err(|e| e.to_string())
-}
 
 #[derive(Default)]
 pub(crate) struct DraftRequests(Mutex<HashMap<String, oneshot::Sender<bool>>>);
@@ -150,7 +144,7 @@ impl Server {
         let ticket = state.as_ref().and_then(|s| s.log.begin("MCP", || (name.into(), sql.map(crate::debug_log::safe_text))));
         let result = bounded(future).await;
         if let Some(state) = state {
-            state.log.finish(ticket, result.is_ok(), None, || None);
+            state.log.finish(ticket, result.is_ok(), None, || result.as_ref().err().map(|e| crate::debug_log::safe_text(e)));
         }
         result
     }

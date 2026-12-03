@@ -107,19 +107,6 @@ select {
 .ai-draft select, #mcp-access { padding-inline-end: 28px; }
 .ai-draft textarea { min-width: 0; width: 100%; }
 .ai-draft textarea { resize: vertical; }
-.request-log-panel { margin: 12px 0; }
-.request-log-panel > summary { cursor: pointer; font-weight: 600; }
-.modal.small:has(.request-log-panel[open]) { width: min(740px, calc(100vw - 32px)); }
-.request-log { margin-top: 8px; }
-.request-log .setting-row { display: flex; align-items: center; gap: 8px; }
-.request-log-controls { display: flex; justify-content: space-between; gap: 8px; }
-.request-log-controls select { padding-inline-end: 28px; }
-.request-log-entries { margin-top: 6px; max-height: 38vh; overflow: auto; }
-.request-log-entry { padding: 4px 2px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
-.request-log-entry > button { width: 100%; text-align: start; white-space: normal; padding: 4px; }
-.request-log-entry small { color: var(--muted); margin-inline-start: 8px; }
-.request-log-detail { padding: 6px; user-select: text; }
-.request-log-detail pre { margin: 4px 0 8px; padding: 6px; max-height: 16rem; overflow: auto; background: var(--bg2); white-space: pre-wrap; overflow-wrap: anywhere; }
 .draft-shortcuts { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; border: 0; }
 .draft-shortcuts legend { margin-bottom: 4px; padding: 0; }
 .draft-shortcuts button { font-size: 12px; }

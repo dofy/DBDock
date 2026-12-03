@@ -1,8 +1,8 @@
 //! Native app menu. Items with an id are forwarded to the UI as a `menu` event
 //! carrying that id; a few (editing ~/.ssh/config) are handled here.
 
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 pub const GITHUB: &str = "https://github.com/dofy/DBDock";
 
@@ -89,6 +89,9 @@ fn label<'a>(language: &str, english: &'a str) -> &'a str {
         "Previous Session" => ["上一个会话", "上一個工作階段", "前のセッション"],
         "Window" => ["窗口", "視窗", "ウインドウ"],
         "Close Window" => ["关闭窗口", "關閉視窗", "ウインドウを閉じる"],
+        "Debug" => ["调试", "偵錯", "デバッグ"],
+        "Debug Mode" => ["调试模式", "偵錯模式", "デバッグモード"],
+        "Open Debug Console" => ["打开调试控制台", "開啟偵錯主控台", "デバッグコンソールを開く"],
         "Help" => ["帮助", "說明", "ヘルプ"],
         "DBDock Help" => ["DBDock 帮助", "DBDock 說明", "DBDock ヘルプ"],
         "DBDock on GitHub" => ["DBDock 的 GitHub 页面", "DBDock 的 GitHub 頁面", "GitHub の DBDock"],
@@ -187,17 +190,31 @@ pub fn build<R: Runtime>(app: &AppHandle<R>, language: &str) -> tauri::Result<Me
         true,
         &[&PredefinedMenuItem::minimize(app, Some(label(language, "Minimize")))?, &PredefinedMenuItem::maximize(app, Some(label(language, "Zoom")))?, &sep()?, &PredefinedMenuItem::close_window(app, Some(label(language, "Close Window")))?],
     )?;
+    let enabled = app.try_state::<crate::AppState>().is_some_and(|state| state.log.enabled());
+    let debug = Submenu::with_items(app, label(language, "Debug"), true, &[
+        &CheckMenuItem::with_id(app, "debug-mode", label(language, "Debug Mode"), true, enabled, None::<&str>)?,
+        &item(app, "debug-console", label(language, "Open Debug Console"), None)?,
+    ])?;
     let help = Submenu::with_items(
         app,
         label(language, "Help"),
         true,
         &[&item(app, "help", label(language, "DBDock Help"), Some("CmdOrCtrl+?"))?, &sep()?, &item(app, "github", label(language, "DBDock on GitHub"), None)?],
     )?;
-    Menu::with_items(app, &[&app_menu, &file, &edit, &view, &window, &help])
+    Menu::with_items(app, &[&app_menu, &file, &edit, &view, &window, &debug, &help])
 }
 
 pub fn handle<R: Runtime>(app: &AppHandle<R>, id: &str) {
     match id {
+        "debug-mode" => {
+            if let Some(state) = app.try_state::<crate::AppState>() {
+                let enabled = !state.log.enabled();
+                state.log.enable(enabled);
+                let _ = app.emit("debug-mode-changed", enabled);
+                if enabled { show_debug_console(app); }
+            }
+        }
+        "debug-console" => show_debug_console(app),
         "github" => open_github(),
         "help" => {
             let _ = open_help(app, None);
@@ -221,6 +238,24 @@ pub fn handle<R: Runtime>(app: &AppHandle<R>, id: &str) {
             let _ = app.emit("menu", id);
         }
     }
+}
+
+fn show_debug_console<R: Runtime>(app: &AppHandle<R>) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // Creating a webview can call back into the event loop. Serialize menu
+        // clicks off the main thread, including while a window is being built.
+        static OPEN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = OPEN.lock().await;
+        let result = if let Some(w) = app.get_webview_window("debug-console") {
+            w.unminimize().and_then(|_| w.show()).and_then(|_| w.set_focus())
+        } else {
+            tauri::WebviewWindowBuilder::new(&app, "debug-console", tauri::WebviewUrl::App("index.html".into()))
+                .title("DBDock · Debug Console").inner_size(900.0, 530.0).min_inner_size(620.0, 300.0)
+                .build().map(|_| ())
+        };
+        if let Err(error) = result { eprintln!("Could not open DBDock debug console: {error}"); }
+    });
 }
 
 pub fn open_github() {

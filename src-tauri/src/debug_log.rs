@@ -1,5 +1,4 @@
 use crate::AppState;
-use tauri::{Manager, Runtime, ipc::Invoke};
 
 use serde::Serialize;
 use std::{
@@ -7,20 +6,6 @@ use std::{
     sync::{LazyLock, Mutex},
     time::Instant,
 };
-
-pub(crate) fn trace_commands<R: Runtime>(
-    handle: impl Fn(Invoke<R>) -> bool + Send + Sync + 'static,
-) -> impl Fn(Invoke<R>) -> bool + Send + Sync {
-    move |invoke| {
-        let name = invoke.message.command();
-        if !name.starts_with("debug_log_") && !name.starts_with("plugin:") {
-            if let Some(state) = invoke.message.webview_ref().try_state::<AppState>() {
-                state.log.begin("IPC", || (name.to_owned(), None));
-            }
-        }
-        handle(invoke)
-    }
-}
 
 // This buffer belongs to the running app. Only summaries cross IPC until a request is opened.
 const MAX_ENTRIES: usize = 120;
@@ -65,8 +50,16 @@ pub(crate) struct Detail {
 }
 
 struct Entry {
+    started: Instant,
     summary: Summary,
     detail: Detail,
+}
+impl Entry {
+    fn complete(&mut self, ok: bool, http: Option<u16>) {
+        self.summary.status = if ok { "Succeeded" } else { "Failed" };
+        self.summary.http_status = http;
+        self.summary.elapsed_ms = Some(self.started.elapsed().as_millis() as u64);
+    }
 }
 #[derive(Default)]
 struct Buffer {
@@ -95,10 +88,6 @@ impl Buffer {
 
 #[derive(Default)]
 pub(crate) struct RequestLog(Mutex<Buffer>);
-pub(crate) struct Ticket {
-    id: u64,
-    start: Instant,
-}
 
 #[derive(Serialize)]
 pub(crate) struct Snapshot {
@@ -111,7 +100,7 @@ impl RequestLog {
         &self,
         kind: &'static str,
         fields: impl FnOnce() -> (String, Option<String>),
-    ) -> Option<Ticket> {
+    ) -> Option<u64> {
         let mut buffer = self.0.lock().unwrap();
         if !buffer.enabled {
             return None;
@@ -125,11 +114,12 @@ impl RequestLog {
             kind,
             title,
             has_detail: request.is_some(),
-            status: if kind == "IPC" { "Received" } else { "Pending" },
+            status: "Pending",
             http_status: None,
             elapsed_ms: None,
         };
         buffer.entries.push_front(Entry {
+            started: Instant::now(),
             summary,
             detail: Detail {
                 request,
@@ -137,31 +127,22 @@ impl RequestLog {
             },
         });
         buffer.trim();
-        Some(Ticket {
-            id,
-            start: Instant::now(),
-        })
+        Some(id)
     }
 
     pub(crate) fn finish(
         &self,
-        ticket: Option<Ticket>,
+        ticket: Option<u64>,
         ok: bool,
         http: Option<u16>,
         output: impl FnOnce() -> Option<String>,
     ) {
         let Some(ticket) = ticket else { return };
         let mut buffer = self.0.lock().unwrap();
-        let Some(entry) = buffer
-            .entries
-            .iter_mut()
-            .find(|e| e.summary.id == ticket.id)
-        else {
+        let Some(entry) = buffer.entries.iter_mut().find(|e| e.summary.id == ticket) else {
             return;
         };
-        entry.summary.status = if ok { "Succeeded" } else { "Failed" };
-        entry.summary.http_status = http;
-        entry.summary.elapsed_ms = Some(ticket.start.elapsed().as_millis() as u64);
+        entry.complete(ok, http);
         entry.detail.output = output();
         entry.summary.has_detail = entry.detail.request.is_some() || entry.detail.output.is_some();
         buffer.trim();
@@ -173,6 +154,10 @@ impl RequestLog {
             enabled: buffer.enabled,
             entries: buffer.entries.iter().map(|e| e.summary.clone()).collect(),
         }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.0.lock().unwrap().enabled
     }
 
     pub(crate) fn enable(&self, enabled: bool) {
@@ -199,10 +184,35 @@ pub(crate) fn debug_log_read(state: tauri::State<'_, AppState>) -> Snapshot {
     state.log.snapshot()
 }
 #[tauri::command]
-pub(crate) fn debug_log_enable(state: tauri::State<'_, AppState>, enabled: bool) -> Snapshot {
-    state.log.enable(enabled);
-    state.log.snapshot()
+pub(crate) fn debug_log_enabled(state: tauri::State<'_, AppState>) -> bool {
+    state.log.enabled()
 }
+
+// IPC entries contain only the command name and its outcome. No arguments or
+// response payloads from credential and database commands enter the log.
+#[tauri::command]
+pub(crate) fn debug_log_ipc_begin(
+    state: tauri::State<'_, AppState>,
+    command: String,
+) -> Option<u64> {
+    if command.len() > 100 || !command.bytes().all(|c| c.is_ascii_lowercase() || c == b'_') {
+        return None;
+    }
+    state.log.begin("IPC", || (command, None))
+}
+
+#[tauri::command]
+pub(crate) fn debug_log_ipc_finish(state: tauri::State<'_, AppState>, id: u64, ok: bool) {
+    let mut buffer = state.log.0.lock().unwrap();
+    if let Some(entry) = buffer
+        .entries
+        .iter_mut()
+        .find(|e| e.summary.id == id && e.summary.kind == "IPC")
+    {
+        entry.complete(ok, None);
+    }
+}
+
 #[tauri::command]
 pub(crate) fn debug_log_clear(state: tauri::State<'_, AppState>) -> Snapshot {
     state.log.0.lock().unwrap().entries.clear();

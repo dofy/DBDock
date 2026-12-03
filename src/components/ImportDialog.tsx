@@ -2,7 +2,7 @@ import { t } from "../i18n";
 import { useEffect, useState } from "react";
 import { inEditor } from "../settings";
 import { open } from "@tauri-apps/plugin-dialog";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../invoke";
 import { ClipboardPaste, Database, FileDown, FolderOpen, KeyRound, X } from "lucide-react";
 import { errText } from "../api";
 

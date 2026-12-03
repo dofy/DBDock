@@ -56,7 +56,7 @@ DBDock 是一款桌面数据库客户端，支持 **MySQL、PostgreSQL、SQLite�
 
 ## MCP 和 AI 草稿
 
-编辑要共享的 SQL 连接，设置 **MCP 访问**。已有连接和导入的连接默认关闭。保持 DBDock 运行，在 **设置 → MCP** 复制客户端配置。安装在 `/Applications` 时，可用以下命令接入 Codex。
+编辑要共享的 SQL 连接，设置 **MCP 访问**。已有连接和导入的连接默认关闭。保持 DBDock 运行，在 **设置 → MCP** 选择本机安装的 Codex 或 Claude Code 并复制注册命令；其他客户端可选择 JSON。安装在 `/Applications` 时，可用以下命令接入 Codex。
 
 ```sh
 codex mcp add dbdock -- /Applications/DBDock.app/Contents/MacOS/dbdock --mcp
@@ -66,7 +66,7 @@ codex mcp add dbdock -- /Applications/DBDock.app/Contents/MacOS/dbdock --mcp
 
 按 ⌘, 打开独立设置窗口，可与数据库工作区并排使用。在 **设置 → AI 服务** 选择 Ollama、OpenAI、DeepSeek、Gemini、Qwen、OpenRouter、Claude 或自定义服务。可以获取模型或手填模型 ID，密钥保存在钥匙串。点击“测试模型”会向服务发送一次生成请求。在 SQL 工作区按 ⇧⌘A 打开 **AI 草稿**，填写需求，再按 ⌘↵ 生成。统计单表总数时，模型先识别统计对象，DBDock 在本地匹配表名或视图名。其他查询按需发送当前 schema 的表与视图名称，以及候选表的字段定义。也可以指定一张表，只发送它的结构。DBDock 在打开草稿前校验名称。无法匹配时，编辑器会用 SQL 注释说明原因。
 
-要排查 AI 草稿，请在设置或 AI 草稿窗口展开 **请求日志**，开启 **调试模式**，再生成一次草稿。展开 AI 请求可以查看模型、最终发送的系统和用户提示词、请求 JSON 和模型回复。快捷指令生成的 SQL 显示在 **本地草稿** 记录中。日志保存在内存中，关闭调试模式或退出 DBDock 时清空。
+要排查 AI 草稿，请选择 **调试 → 调试模式**，再生成一次草稿。独立控制台按时间逐条显示请求，可按类别和状态筛选。关闭窗口后可通过 **调试 → 打开调试控制台** 重新查看。展开 AI 请求可以查看模型、最终发送的系统和用户提示词、请求 JSON 和模型回复。快捷指令生成的 SQL 显示在 **本地草稿** 记录中。日志保存在内存中，关闭调试模式或退出 DBDock 时清空。
 
 ## 数据位置
 

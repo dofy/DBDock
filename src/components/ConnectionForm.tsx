@@ -2,7 +2,7 @@ import { t, tf } from "../i18n";
 import { useEffect, useId, useState, type FormEvent } from "react";
 import { inEditor } from "../settings";
 import { open } from "@tauri-apps/plugin-dialog";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../invoke";
 import { useToast } from "./Toast";
 import { ArrowRight, BookUser, ClipboardPaste, Server } from "lucide-react";
 

@@ -9,6 +9,7 @@
   import { flushSync } from "react-dom";
   import { createRoot } from "react-dom/client";
   import App from "../../src/App";
+  import { invoke as appInvoke, observeDebugMode } from "../../src/invoke";
   import { beginHealthCheck, finishHealthCheck } from "../../src/healthHistory";
   import { updateSettings } from "../../src/settings";
   import { defaultAiProfile } from "../../src/aiProfile";
@@ -29,6 +30,13 @@
     hasMore: false, rowVersions: ["fixture-version"],
   });
 
+  const mcpCommand = "/Applications/DBDock.app/Contents/MacOS/dbdock";
+  const mcpClients = [
+    { name: "Codex", config: "codex mcp add dbdock -- " + mcpCommand + " --mcp" },
+    { name: "Claude Code", config: "claude mcp add --transport stdio --scope user dbdock -- " + mcpCommand + " --mcp" },
+    { name: "JSON", config: JSON.stringify({ mcpServers: { dbdock: { command: mcpCommand, args: ["--mcp"] } } }) },
+  ];
+  let detectedClients = mcpClients;
   const calls = [];
   const attempts = new Map();
   const reads = new Map();
@@ -41,6 +49,8 @@
     host: "sample.invalid", port: 6543, database: "new_db", user: "reader" };
   const debugState = { enabled: false, entries: [] };
   let debugBody;
+  let nextLogId = 0;
+  let finishProbe;
   let savedConnection;
   let finishGroupReload;
   let finishCommit;
@@ -68,7 +78,7 @@
       return id;
     },
     invoke(command, args) {
-      calls.push({ command, ...args });
+      calls.push({ ...args, command });
       switch (command) {
         case "plugin:event|listen":
           nativeListeners.set(args.event, args.handler);
@@ -83,7 +93,7 @@
           document.body.append(frame);
           return Promise.resolve();
         }
-        case "mcp_executable": return Promise.resolve("/Applications/DBDock.app/Contents/MacOS/dbdock");
+        case "mcp_client_configurations": return Promise.resolve(detectedClients);
         case "plugin:window|set_title":
         case "plugin:window|set_focus":
         case "set_menu_language":
@@ -116,10 +126,19 @@
         case "mcp_draft_pending": return Promise.resolve(true);
         case "finish_mcp_draft": return Promise.resolve();
         case "debug_log_read": return Promise.resolve(structuredClone(debugState));
-        case "debug_log_enable":
-          debugState.enabled = args.enabled;
-          if (!args.enabled) debugState.entries = [];
-          return Promise.resolve(structuredClone(debugState));
+        case "debug_log_enabled": return Promise.resolve(debugState.enabled);
+        case "debug_log_ipc_begin": {
+          if (!debugState.enabled) return Promise.resolve(null);
+          const id = ++nextLogId;
+          debugState.entries.unshift({ id, time: Date.now(), kind: "IPC", title: args.command, status: "Pending", httpStatus: null, elapsedMs: null, hasDetail: false });
+          return Promise.resolve(id);
+        }
+        case "debug_log_ipc_finish": {
+          const entry = debugState.entries.find(e => e.id === args.id);
+          if (entry) Object.assign(entry, { status: args.ok ? "Succeeded" : "Failed", elapsedMs: 4 });
+          return Promise.resolve();
+        }
+        case "fixture_probe": return new Promise((_, reject) => { finishProbe = () => reject("fixture error"); });
         case "debug_log_clear":
           debugState.entries = [];
           return Promise.resolve(structuredClone(debugState));
@@ -131,7 +150,7 @@
             debugBody = { model: "fixture", system: "Generate a SQL draft.", messages: [
               { role: "user", content: JSON.stringify({ dialect: args.dialect, task: args.prompt, schema: args.schema }) },
             ] };
-            debugState.entries.unshift({ id: 1, time: Date.now(), kind: "AI", title: "POST https://example.invalid/v1/messages",
+            debugState.entries.unshift({ id: ++nextLogId, time: Date.now(), kind: "AI", title: "POST https://example.invalid/v1/messages",
               status: "Succeeded", httpStatus: 200, elapsedMs: 42, hasDetail: true });
           }
           return Promise.resolve("SELECT 42");
@@ -464,27 +483,41 @@
     const go = async label => { click(buttonWithText(nav, label)); await changed(() => page() === label, "Page did not open: " + label); };
     const back = prefs.querySelector('button[aria-label="Back"]');
     const forward = prefs.querySelector('button[aria-label="Forward"]');
-    assert(nav.querySelectorAll("button").length === 7 && page() === "General" && back.disabled && forward.disabled, "Initial sidebar or history is incorrect");
-    await go("Appearance");
+    assert(nav.querySelectorAll("button").length === 4 && page() === "General" && back.disabled && forward.disabled, "Initial sidebar or history is incorrect");
+    assert(!buttonWithText(nav, "Appearance") && !buttonWithText(nav, "Editor"), "Sparse settings pages remain");
     const themes = [...prefs.querySelectorAll("input[name=theme]")];
     click(themes[2]);
     await changed(() => doc.documentElement.dataset.theme === "dark" && document.documentElement.dataset.theme === "dark", "Appearance did not sync to both windows");
     click(themes[1]);
     await changed(() => doc.documentElement.dataset.theme === "light" && document.documentElement.dataset.theme === "light", "Light appearance did not sync");
-    await go("Editor");
     click(prefs.querySelector('input[aria-label="Vim mode"]'));
     await changed(() => before.dom.querySelector(".cm-vim-panel") || find(".vim-badge.static"), "Editor preferences did not reach the workspace");
-    assert(prefs.textContent.includes("⌘I"), "Editor shortcuts missing");
-    click(back);
-    await changed(() => page() === "Appearance", "Back skipped a page");
-    click(forward);
-    await changed(() => page() === "Editor", "Forward skipped a page");
-    click(back); await changed(() => page() === "Appearance", "Back did not return to Appearance"); await go("AI service");
-    assert(forward.disabled && prefs.querySelector('input[aria-label="API key"]').type === "password", "Branch history or AI credential field is incorrect");
+    assert(!prefs.querySelector("kbd") && !prefs.textContent.includes("⌘I"), "General still lists static shortcuts");
     await go("MCP");
-    await changed(() => prefs.querySelector(".mcp-config")?.value.includes("--mcp"), "MCP client config did not load");
-    await go("Request log");
-    await changed(() => prefs.querySelector(".request-log input:not(:disabled)"), "Debug mode did not load");
+    const agent = await changed(() => prefs.querySelector('select[aria-label="Agent"] option')?.parentElement, "Missing MCP agents");
+    const preview = () => prefs.querySelector(".mcp-config")?.value;
+    const chooseAgent = name => {
+      agent.value = name;
+      agent.dispatchEvent(new doc.defaultView.Event("change", { bubbles: true }));
+    };
+    assert([...agent.options].map(o => o.value).join(",") === "Codex,Claude Code,JSON" && preview() === mcpClients[0].config, "Incorrect detected agents or initial command");
+    chooseAgent("Claude Code");
+    await changed(() => preview() === mcpClients[1].config, "Claude registration command did not update");
+    let copied;
+    Object.defineProperty(doc.defaultView.navigator, "clipboard", { configurable: true, value: { writeText: async value => { copied = value; } } });
+    click(buttonWithText(prefs, "Copy"));
+    await changed(() => copied === preview() && buttonWithText(prefs, "Copied"), "Copied a different command than the preview");
+    click(back); await changed(() => page() === "General", "Back skipped General");
+    click(forward); await changed(() => page() === "MCP" && preview() === mcpClients[1].config, "Forward lost the chosen agent");
+    detectedClients = [mcpClients[2]];
+    prefs.querySelector('select[aria-label="Agent"]').dispatchEvent(new doc.defaultView.Event("pointerdown", { bubbles: true }));
+    await changed(() => preview() === mcpClients[2].config && prefs.querySelector('select[aria-label="Agent"]').options.length === 1, "Removing a CLI did not fall back to JSON");
+    assert(JSON.parse(preview()).mcpServers.dbdock.command === mcpCommand && !buttonWithText(prefs, "Copied"), "Stale clipboard feedback or invalid JSON");
+    detectedClients = mcpClients;
+    click(back); await changed(() => page() === "General", "Back did not return to General");
+    await go("AI service");
+    assert(forward.disabled && prefs.querySelector('input[aria-label="API key"]').type === "password", "Branch history or AI credential field is incorrect");
+    assert(!buttonWithText(nav, "Request log"), "Debug console is still embedded in settings");
     await go("About");
     assert(prefs.querySelector(".preference-brand")?.textContent.includes("1.1.1"), "About did not display the actual version");
     await go("General");
@@ -600,14 +633,20 @@
   async function requestLog() {
     await openWorkspace();
     menuAction("ai-draft");
-    const openPanel = async () => {
-      click(await waitFor(() => find(".request-log-panel > summary"), "Request log panel missing"));
-      return waitFor(() => find(".request-log input:not(:disabled)"), "Debug mode unavailable");
+    assert(find(".ai-draft") && !find(".ai-draft .request-log-panel"), "The AI dialog contains the debug console");
+    await observeDebugMode();
+    const changeMode = enabled => {
+      debugState.enabled = enabled;
+      if (!enabled) debugState.entries = [];
+      callbacks.get(nativeListeners.get("debug-mode-changed"))({ event: "debug-mode-changed", payload: enabled });
     };
-    const toggle = await openPanel();
-    assert(!toggle.checked, "Debug mode must start off");
-    click(toggle);
-    await waitFor(() => find(".request-log select"), "Debug mode did not turn on");
+    const frame = document.createElement("iframe");
+    frame.srcdoc = '<!doctype html><div id="root"></div><script>window.isTauri=true;window.__TAURI_INTERNALS__={...parent.__TAURI_INTERNALS__,metadata:{currentWindow:{label:"debug-console"},currentWebview:{label:"debug-console"}}};<\/script><script type="module" src="/src/main.tsx"><\/script>';
+    document.body.append(frame);
+    const log = await waitFor(() => frame.contentDocument.querySelector(".debug-console .console-empty")?.closest("main"), "Console window failed to load");
+    const row = title => [...log.querySelectorAll("tr.console-entry")].find(e => e.textContent.includes(title));
+    assert(log.textContent.includes("Enable Debug Mode"), "Idle console did not explain how to start recording");
+    changeMode(true);
     const field = find(".ai-draft textarea");
     flushSync(() => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(field, "哪些表有数据");
@@ -615,28 +654,33 @@
     });
     click(find(".ai-draft button[type=submit]"));
     await waitFor(() => find('.sql-tab-select[aria-label="AI draft"]'), "Draft did not finish");
-    menuAction("settings");
-    click(buttonWithText(find(".preference-sidebar nav"), "Request log"));
-    const settingsToggle = await waitFor(() => find(".preferences .request-log input:not(:disabled)"), "The log page did not load");
-    assert(settingsToggle.checked, "Settings did not share the AI draft debug session");
-    const entry = await waitFor(() => find(".request-log-entry > button"), "AI request missing");
-    assert(entry.textContent.includes("/v1/messages") && entry.textContent.includes("HTTP 200"), "Endpoint or status missing");
-    click(entry);
-    await waitFor(() => find(".request-log-detail details"), "Request details missing");
-    click(find(".request-log-detail details > summary"));
-    const values = [...document.querySelectorAll(".request-log-detail pre")].map(el => el.textContent);
+    const entry = await waitFor(() => row("/v1/messages"), "AI request missing in the independent console");
+    assert(entry.textContent.includes("Succeeded") && entry.textContent.includes("HTTP 200"), "AI status missing");
+    click(entry.querySelector("button"));
+    await waitFor(() => log.querySelector(".console-detail details"), "Request details missing");
+    click(log.querySelector(".console-detail details > summary"));
+    const values = [...log.querySelectorAll(".console-detail pre")].map(el => el.textContent);
     assert(values.includes(debugBody.system) && values.includes(debugBody.messages[0].content), "Final prompts were altered");
     assert(values.includes(JSON.stringify(debugBody, null, 2)) && values.includes("SELECT 42"), "Missing request JSON or model reply");
-    const select = find(".request-log select");
-    const filter = kind => flushSync(() => { select.value = kind; select.dispatchEvent(new Event("change", { bubbles: true })); });
-    filter("SQL");
-    assert(!find(".request-log-entry"), "AI request appeared under SQL");
-    filter("AI");
-    click(buttonWithText(find(".request-log"), "Clear log"));
-    await waitFor(() => !find(".request-log-entry"), "Cleared requests remained visible");
-    click(settingsToggle);
-    await waitFor(() => !find(".request-log select"), "Debug mode did not turn off");
-    assert(!debugState.enabled && ipc("sql_execute").length === 0, "Reading a request executed SQL or left recording enabled");
+    const failed = appInvoke("fixture_probe", { password: "never-log-fixture" }).catch(e => e);
+    await waitFor(() => row("fixture_probe")?.dataset.status === "Pending", "Missing pending IPC request");
+    finishProbe();
+    assert(await failed === "fixture error", "Tracing altered the request error");
+    await waitFor(() => row("fixture_probe")?.dataset.status === "Failed", "Missing failed IPC completion");
+    const [category, status] = log.querySelectorAll("select");
+    const filter = (select, value) => flushSync(() => { select.value = value; select.dispatchEvent(new frame.contentWindow.Event("change", { bubbles: true })); });
+    filter(category, "AI"); filter(status, "Failed");
+    assert(!log.querySelector(".console-entry"), "Filters did not intersect");
+    filter(category, "IPC");
+    assert(row("fixture_probe") && !row("/v1/messages") && !log.textContent.includes("never-log-fixture"), "Wrong entries or IPC payload exposed");
+    filter(status, "Succeeded");
+    assert(row("generate_sql_draft") && !row("fixture_probe"), "Successful IPC request was not recorded");
+    click(buttonWithText(log, "Clear log"));
+    await waitFor(() => !log.querySelector(".console-entry"), "Cleared requests remained visible");
+    changeMode(false);
+    await waitFor(() => log.textContent.includes("Enable Debug Mode"), "Menu and console recording state did not sync");
+    assert(ipc("sql_execute").length === 0, "Inspecting logs executed SQL");
+
   }
 
   async function draftShortcuts() {
@@ -647,7 +691,8 @@
       return event.defaultPrevented;
     }
     const view = editor();
-    assert(activePane().querySelector('button[aria-keyshortcuts="Meta+I"] kbd')?.textContent === "⌘I", "Missing visible format shortcut");
+    const formatButton = activePane().querySelector('button[aria-keyshortcuts="Meta+I"]');
+    assert(formatButton.title.includes("⌘I") && !formatButton.textContent.includes("⌘I") && !activePane().querySelector(".query-hint").textContent.includes("⌘"), "SQL toolbar should keep shortcuts in tooltips");
     for (const vim of [false, true]) {
       flushSync(() => updateSettings({ vim }));
       const first = "select 1;";

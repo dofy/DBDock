@@ -1,5 +1,5 @@
 import { localizeError } from "./i18n";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./invoke";
 
 export type Kind = "mysql" | "postgres" | "sqlite" | "redis" | "d1" | "mongodb";
 

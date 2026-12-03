@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./invoke";
 import { errText, type ConnectionConfig } from "./api";
 import type { PaletteCommand } from "./commandPalette";
 import type { useToast } from "./components/Toast";

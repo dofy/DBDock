@@ -106,9 +106,11 @@ pub fn run() {
             menu::observe_tab_modifiers(app.handle());
             Ok(())
         })
-        .invoke_handler(debug_log::trace_commands(tauri::generate_handler![
+        .invoke_handler(tauri::generate_handler![
             debug_log::debug_log_read,
-            debug_log::debug_log_enable,
+            debug_log::debug_log_enabled,
+            debug_log::debug_log_ipc_begin,
+            debug_log::debug_log_ipc_finish,
             debug_log::debug_log_clear,
             debug_log::debug_log_detail,
             ai::save_ai_key,
@@ -116,7 +118,7 @@ pub fn run() {
             ai::test_ai_model,
             ai::generate_sql_draft,
             ai::sql_draft_shortcut,
-            mcp::mcp_executable,
+            mcp::clients::mcp_client_configurations,
             mcp::mcp_draft_pending,
             mcp::finish_mcp_draft,
             commands::configuration::list_connections,
@@ -196,13 +198,15 @@ pub fn run() {
             commands::mongo::mongo_delete,
             commands::mongo::mongo_indexes,
             commands::mongo::mongo_shell,
-        ]))
+        ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
             if let tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } = &event {
                 if label == "main" {
-                    if let Some(window) = app.get_webview_window("settings") { let _ = window.close(); }
+                    for label in ["settings", "debug-console"] {
+                        if let Some(window) = app.get_webview_window(label) { let _ = window.close(); }
+                    }
                 }
             }
             if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {

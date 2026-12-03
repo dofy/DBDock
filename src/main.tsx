@@ -5,10 +5,15 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isTauri } from "@tauri-apps/api/core";
 import { SettingsDialog } from "./components/SettingsDialog";
 
-const preferences = isTauri() && getCurrentWindow().label === "settings";
+import { DebugConsole } from "./components/DebugConsole";
+import { observeDebugMode } from "./invoke";
+
+const windowLabel = isTauri() ? getCurrentWindow().label : "main";
+if (isTauri() && windowLabel !== "debug-console") void observeDebugMode().catch(() => {});
+const Root = windowLabel === "settings" ? SettingsDialog : windowLabel === "debug-console" ? DebugConsole : App;
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
-    {preferences ? <SettingsDialog /> : <App />}
+    <Root />
   </React.StrictMode>,
 );

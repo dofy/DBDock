@@ -1,7 +1,7 @@
 import { t } from "../i18n";
 import { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../invoke";
 import { BookOpen, X } from "lucide-react";
 import { siGithub } from "simple-icons";
 import type { Kind } from "../api";

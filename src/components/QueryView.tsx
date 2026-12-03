@@ -390,7 +390,7 @@ export function QueryView({ sessionId, protection, connectionName, database, env
         </button>
         <button type="button" aria-keyshortcuts="Meta+I" disabled={!value.trim()} onClick={() => void formatEditor()}
           title={`${t("Beautify selection or all SQL")} (⌘I)`}>
-          <AlignLeft size={14} aria-hidden="true" />{t("Format SQL")}<kbd className="button-shortcut" aria-hidden="true">⌘I</kbd>
+          <AlignLeft size={14} aria-hidden="true" />{t("Format SQL")}
         </button>
         <div className="workspace-tools" role="group" aria-label={t("SQL files and history")}>
           <button onClick={() => void saveFile()} title={t("Save SQL to file")} aria-label={t("Save SQL to file")}><FileDown size={14} /></button>
@@ -399,7 +399,7 @@ export function QueryView({ sessionId, protection, connectionName, database, env
         </div>
         {vimOn && <span className="vim-badge static">VIM</span>}
         {protection !== "browseOnly" && <span className="muted query-hint" title={runScope}>
-          {running ? t("Running…") : `${runScope} · ⌘↵${vimOn ? t(" · :w runs") : ""}`}
+          {running ? t("Running…") : runScope}
         </span>}
       </div>
       <div
@@ -515,7 +515,7 @@ export function QueryView({ sessionId, protection, connectionName, database, env
           <div className="query-feedback">
             {running ? <ResultEmpty title={t("Running…")} /> : elapsed !== null ? emptyResult : protection === "browseOnly"
               ? <ResultEmpty title={t("This connection is in browse-only mode")} detail={t("Open a table from the sidebar to view data.")} />
-              : <ResultEmpty illustrated title={t("Run SQL to see results")} detail={t("Use ⌘↵ to run the selected SQL or the current statement.")} />}
+              : <ResultEmpty illustrated title={t("Run SQL to see results")} />}
           </div>
         )}
         </>}

@@ -1,0 +1,35 @@
+.debug-console { height: 100%; display: flex; flex-direction: column; min-height: 0; background: var(--bg); color: var(--fg); }
+.console-toolbar { display: flex; align-items: center; gap: 14px; padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--bg2); }
+.console-toolbar label { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.console-toolbar select { padding-right: 24px; }
+.console-recording { margin-left: auto; color: var(--muted); font-size: 12px; }
+.console-recording::before, .console-status::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: currentColor; vertical-align: middle; }
+.console-recording[data-active=true]::before { background: var(--ok); }
+.console-scroll { min-height: 0; flex: 1; overflow: auto; overflow-anchor: none; }
+.console-table { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; font: 12px/1.5 var(--mono); font-variant-numeric: tabular-nums; }
+.console-col-time { width: 86px; } .console-col-category { width: 88px; } .console-col-status { width: 105px; } .console-col-duration { width: 78px; }
+.console-table th, .console-entry td { padding: 5px 10px; text-align: start; border-bottom: 1px solid var(--line); vertical-align: top; }
+.console-table th { position: sticky; top: 0; z-index: 1; color: var(--muted); background: var(--bg2); font: 500 12px var(--ui); }
+.console-table th:last-child, .console-entry td:last-child { text-align: end; white-space: nowrap; }
+.console-entry td:first-child, .console-entry td:last-child, .console-entry small { color: var(--muted); }
+.console-entry:has(button) { cursor: pointer; }
+.console-entry:hover, .console-entry:focus-within { background: var(--bg2); }
+.console-category { font-weight: 600; }
+.console-category[data-kind=AI] { color: var(--env-testing-text); }
+.console-category[data-kind=SQL] { color: var(--num); }
+.console-category[data-kind=MCP] { color: var(--env-staging-text); }
+.console-category[data-kind=Local] { color: var(--env-local-text); }
+.console-category[data-kind=IPC] { color: var(--muted); }
+.console-entry[data-status=Succeeded] .console-status { color: var(--ok-text); }
+.console-entry[data-status=Failed] .console-status, .console-error { color: var(--danger-text); }
+.console-entry[data-status=Pending] .console-status { color: var(--muted); }
+.console-entry .console-disclose { display: inline-flex; vertical-align: top; align-items: baseline; gap: 3px; min-width: 0; max-width: 100%; font: inherit; color: inherit; text-align: start; white-space: normal; border: 0; background: transparent; box-shadow: none; min-height: 0; padding: 0; }
+.console-disclose svg { flex: none; align-self: flex-start; margin-top: 2px; }
+.console-operation { display: flex; align-items: baseline; gap: 5px; }
+.console-disclose span, .console-title { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.console-entry small { flex: none; white-space: nowrap; }
+.console-detail-cell { padding: 0; }
+.console-detail { padding: 10px 14px 12px; border-left: 2px solid var(--accent); border-bottom: 1px solid var(--line); background: var(--bg2); user-select: text; }
+.console-detail pre { font: inherit; padding: 8px; margin: 4px 0 8px; max-height: 18rem; overflow: auto; background: var(--bg); white-space: pre-wrap; overflow-wrap: anywhere; }
+.console-detail summary { cursor: pointer; }
+.console-empty, .console-error { padding: 12px; margin: 0; } .console-empty { color: var(--muted); }

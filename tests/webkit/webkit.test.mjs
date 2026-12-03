@@ -88,7 +88,7 @@ test("WebKit can disable automatic checks and still manually check, install and 
 
 test("WebKit opens MCP and AI drafts separately without executing SQL", macOSOnly, () => runFixture("workspaceLifecycle.html?case=external-drafts"));
 
-test("WebKit shows captured AI prompts and request details across AI draft and Settings", macOSOnly, () => runFixture("workspaceLifecycle.html?case=request-log"));
+test("WebKit filters the independent debug console and inspects AI prompts and completed IPC outcomes", macOSOnly, () => runFixture("workspaceLifecycle.html?case=request-log"));
 
 test("WebKit formats SQL with Cmd+I and generates AI drafts with Cmd+Enter", macOSOnly, () => runFixture("workspaceLifecycle.html?case=draft-shortcuts"));
 
