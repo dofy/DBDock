@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
-import { api, cancellableBrowserRequest, errText, type SessionInfo, type TableInfo } from "../api";
+import { cancellableBrowserRequest, errText, type SessionInfo, type TableInfo } from "../api";
 import { aiPresets, validServiceUrl, type AiProfile } from "../aiProfile";
 import { t, tf } from "../i18n";
 import { updateSettings, useSettings } from "../settings";
@@ -40,7 +40,7 @@ export function AiSettings() {
         setModels(list);
         setStatus(tf("{count} models available", { count: list.length }));
       } else if (action === "test") {
-        await invoke("generate_sql_draft", { profile: current, dialect: "sqlite", prompt: "Return SELECT 1", schema: null });
+        await invoke("test_ai_model", { profile: current });
         setStatus(t("Model responded"));
       } else setStatus(t("Saved"));
     } catch (error) { setStatus(errText(error)); }
@@ -99,25 +99,23 @@ export function AiDraftDialog({ session, schema, tables, onClose, onDraft }: Dra
   const cancelRead = useRef<() => void>(undefined);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; cancelRead.current?.(); }; }, []);
   const workspace = { sessionId: session.sessionId, schema };
-  const canGenerate = !busy && !!ai.model.trim() && !!prompt.trim();
+  const canGenerate = !busy && !!schema && !!ai.model.trim() && !!prompt.trim();
 
   async function draftFromPrompt() {
-    let context = null;
-    if (table) {
-      const request = cancellableBrowserRequest(id => api.structure(session.sessionId, schema, table, id));
-      cancelRead.current = request.cancel;
-      const structure = await request.promise;
+    const request = cancellableBrowserRequest(id =>
+      invoke<string | { issue: string; detail: string }>("generate_sql_draft", {
+        profile: ai, prompt, table: table || null, workspace, requestId: id,
+      }));
+    cancelRead.current = request.cancel;
+    try {
+      const result = await request.promise;
+      if (typeof result === "string") return result;
+      // Keep every line inert, including provider and driver diagnostics with CR or LF.
+      return [t(result.issue), result.detail].filter(Boolean)
+        .flatMap(text => text.split(/[\r\n\u0085\u2028\u2029]+/)).map(line => `-- ${line}`).join("\n");
+    } finally {
       cancelRead.current = undefined;
-      if (!structure.rows.length) throw new Error(t("Table structure is unavailable"));
-      const fields = ["column", "type", "nullable", "key"];
-      const columns = structure.rows.map(row => Object.fromEntries(fields.flatMap(field => {
-        const index = structure.columns.indexOf(field);
-        return index < 0 ? [] : [[field, row[index]]];
-      })));
-      context = JSON.stringify({ schema, table, columns });
     }
-    if (!mounted.current) return;
-    return invoke<string>("generate_sql_draft", { profile: ai, dialect: session.kind, prompt, schema: context, workspace });
   }
 
   async function generate(shortcut?: "listTablesAndViews" | "listNonemptyTables") {
@@ -148,9 +146,10 @@ export function AiDraftDialog({ session, schema, tables, onClose, onDraft }: Dra
         <button type="button" onClick={() => void generate("listTablesAndViews")}>{t("List tables and views")}</button>
       </fieldset>
       <label>{t("Request")}<textarea autoFocus required maxLength={16384} rows={4} value={prompt} disabled={busy} onChange={e => setPrompt(e.target.value)} /></label>
-      <label>{t("Include table structure")}<select value={table} disabled={busy} onChange={e => setTable(e.target.value)}>
-        <option value="">{t("None")}</option>{tables.map(item => <option key={item.name}>{item.name}</option>)}
+      <label>{t("Schema shared with the model")}<select value={table} disabled={busy} onChange={e => setTable(e.target.value)}>
+        <option value="">{t("Auto-select from table and view names")}</option>{tables.map(item => <option key={item.name}>{item.name}</option>)}
       </select></label>
+      <p className="muted small">{table ? t("Sends this table’s name and column definitions.") : t("Shares table and view names and relevant columns when needed.")}</p>
       <p className="muted small">{ai.model ? `${ai.model} · ${ai.baseUrl}` : t("Choose a model in Settings → AI service.")}</p>
       {error && <p role="alert">{error}</p>}
       <RequestLog />

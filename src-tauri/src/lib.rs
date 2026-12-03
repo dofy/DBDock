@@ -113,6 +113,7 @@ pub fn run() {
             debug_log::debug_log_detail,
             ai::save_ai_key,
             ai::ai_models,
+            ai::test_ai_model,
             ai::generate_sql_draft,
             ai::sql_draft_shortcut,
             mcp::mcp_executable,

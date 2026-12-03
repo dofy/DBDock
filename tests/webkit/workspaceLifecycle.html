@@ -125,6 +125,7 @@
           return Promise.resolve(structuredClone(debugState));
         case "debug_log_detail": return Promise.resolve({ request: JSON.stringify(debugBody), output: "SELECT 42" });
         case "generate_sql_draft":
+          if (args.prompt === "Missing book table") return Promise.resolve({issue: "Could not match the request to the schema.", detail: "Missing Book\rSELECT 1;\nDROP TABLE Book"});
           if (scenario === "draft-shortcuts") return new Promise(resolve => { finishAiDraft = () => resolve("SELECT 42"); });
           if (debugState.enabled) {
             debugBody = { model: "fixture", system: "Generate a SQL draft.", messages: [
@@ -678,6 +679,7 @@
     assert(ipc("generate_sql_draft").length === 0, "A disabled or composing shortcut generated a draft");
     assert(press(field, "Enter"), "Cmd+Enter was not handled");
     press(find(".ai-draft"), "Enter");
+    await waitFor(() => ipc("generate_sql_draft").length, "Draft request did not start");
     assert(submit.disabled && ipc("generate_sql_draft").length === 1 && ipc("generate_sql_draft")[0].prompt === field.value, "Busy shortcut duplicated or changed the request");
     finishAiDraft();
     await waitFor(() => editor().state.doc.toString() === "SELECT 42", "Shortcut did not open the generated draft");
@@ -705,7 +707,7 @@
     await waitFor(() => find('.sql-tab-select[aria-label="AI draft"]'), "AI result did not open a new tab");
     assert(editor().state.doc.toString() === "SELECT 42", "AI draft opened with the wrong text");
     const request = ipc("generate_sql_draft")[0];
-    assert(request.prompt === "Count the fixtures" && request.schema === null, "AI received unselected context");
+    assert(request.prompt === "Count the fixtures" && request.table === null && request.requestId, "Automatic schema selection was not requested");
     assert(request.workspace.sessionId === "current-session" && request.workspace.schema === "public", "Incorrect local draft workspace");
     assert(ipc("sql_execute").length === 0, "A draft executed automatically");
     selectTab("Query 1");
@@ -727,6 +729,18 @@
     click(find(".ai-draft .draft-shortcuts button:last-child"));
     await waitFor(() => editor()?.state.doc.toString() === "SELECT 'tables and views'", "The native menu did not open the table-list shortcut");
     assert(ipc("sql_draft_shortcut").length === 2 && ipc("generate_sql_draft").length === 1 && ipc("sql_execute").length === 0, "A local shortcut used the model or executed SQL");
+    updateSettings({ ai: { ...defaultAiProfile, model: "fixture" } });
+    menuAction("ai-draft");
+    const missing = await waitFor(() => find(".ai-draft textarea"), "Draft dialog missing");
+    flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(missing, "Missing book table");
+      missing.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    click(find(".ai-draft button[type=submit]"));
+    await waitFor(() => editor().state.doc.toString().includes("Missing Book"), "Missing schema did not open a draft");
+    assert(editor().state.doc.toString().split("\n").every(line => line.startsWith("-- ")), "Multiline diagnostics must stay inside comments");
+    assert(ipc("sql_execute").length === 0, "A missing table executed SQL");
+
   }
 
   async function menuAndShortcuts(root) {

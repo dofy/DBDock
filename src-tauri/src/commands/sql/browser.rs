@@ -46,7 +46,7 @@ pub(crate) fn cancel_browser_request(state: State<'_, AppState>, request_id: Str
     }
 }
 
-async fn browser_request<T>(
+pub(crate) async fn browser_request<T>(
     state: &AppState,
     request_id: &str,
     operation: impl std::future::Future<Output = CmdResult<T>>,

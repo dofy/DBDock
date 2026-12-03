@@ -75,7 +75,11 @@ fn skip_trivia(bytes: &[u8], mut i: usize, kind: Kind) -> Result<usize> {
 
 /// SQLite and D1 accept statement batches. Reject a second command outside
 /// SQLite quotes and comments before sending the generated statement.
-fn check_sqlite_boundary(bytes: &[u8], mut i: usize) -> Result<()> {
+pub(crate) fn sqlite_validation_sql(sql: &str) -> Result<String> {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut copied = 0;
+    let mut strict = String::new();
     while i < bytes.len() {
         i = skip_trivia(bytes, i, Kind::Sqlite)?;
         let Some(&byte) = bytes.get(i) else { break };
@@ -90,6 +94,7 @@ fn check_sqlite_boundary(bytes: &[u8], mut i: usize) -> Result<()> {
                 break;
             }
             b'\'' | b'"' | b'`' | b'[' => {
+                let opening = i - 1;
                 let closing = if byte == b'[' { b']' } else { byte };
                 loop {
                     let current = bytes.get(i).copied().ok_or_else(|| anyhow::anyhow!("Select one statement for the execution plan"))?;
@@ -99,19 +104,36 @@ fn check_sqlite_boundary(bytes: &[u8], mut i: usize) -> Result<()> {
                         else { break; }
                     }
                 }
+                // SQLite can silently treat an unknown "column" as a string literal.
+                // Backticks require a real identifier. Keep literals and comments intact.
+                if byte == b'"' {
+                    strict.push_str(&sql[copied..opening]);
+                    strict.push('`');
+                    strict.push_str(&sql[opening + 1..i - 1].replace("\"\"", "\"").replace('`', "``"));
+                    strict.push('`');
+                    copied = i;
+                }
             }
             _ => {}
         }
     }
-    Ok(())
+    strict.push_str(&sql[copied..]);
+    Ok(strict)
 }
 
-fn plan_sql(sql: &str, kind: Kind, mode: PlanMode) -> Result<(String, PlanFormat)> {
+pub(crate) fn check_plannable_statement(sql: &str, kind: Kind) -> Result<String> {
     let bytes = sql.as_bytes();
     ensure!(!bytes.contains(&0), "Select one statement for the execution plan");
     let start = skip_trivia(bytes, 0, kind)?;
     let end = bytes[start..].iter().position(|b| !b.is_ascii_alphabetic()).map_or(bytes.len(), |n| start + n);
     let keyword = sql[start..end].to_ascii_uppercase();
+    ensure!(matches!(keyword.as_str(), "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE" |
+        "MERGE" | "REPLACE" | "VALUES" | "TABLE"), "Choose a SQL statement that supports EXPLAIN");
+    Ok(keyword)
+}
+
+fn plan_sql(sql: &str, kind: Kind, mode: PlanMode) -> Result<(String, PlanFormat)> {
+    let keyword = check_plannable_statement(sql, kind)?;
     let (prefix, format) = match (kind, mode) {
         (Kind::Postgres, PlanMode::Explain) => ("EXPLAIN (FORMAT JSON)", PlanFormat::PostgresJson),
         (Kind::Postgres, PlanMode::Analyze) => ("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)", PlanFormat::PostgresJson),
@@ -121,13 +143,11 @@ fn plan_sql(sql: &str, kind: Kind, mode: PlanMode) -> Result<(String, PlanFormat
             ("EXPLAIN ANALYZE FORMAT=TREE", PlanFormat::MysqlTree)
         }
         (Kind::Sqlite | Kind::D1, PlanMode::Explain) => {
-            check_sqlite_boundary(bytes, start)?;
+            sqlite_validation_sql(sql)?;
             ("EXPLAIN QUERY PLAN", PlanFormat::SqliteTree)
         }
         _ => anyhow::bail!("This database does not support EXPLAIN ANALYZE"),
     };
-    ensure!(matches!(keyword.as_str(), "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE" |
-        "MERGE" | "REPLACE" | "VALUES" | "TABLE"), "Choose a SQL statement that supports EXPLAIN");
     Ok((format!("{prefix} {sql}"), format))
 }
 

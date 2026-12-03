@@ -383,7 +383,7 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
           </button>
           <button type="button" className="tab-add" onClick={() => setShowAi(true)} title={`${t("AI draft")} (⇧⌘A)`}>{t("AI draft")}</button>
         </div>
-        {showAi && <AiDraftDialog session={session} schema={schema} tables={tables} onClose={() => setShowAi(false)}
+        {showAi && <AiDraftDialog key={JSON.stringify([sid, schema])} session={session} schema={schema} tables={tables} onClose={() => setShowAi(false)}
           onDraft={sql => { newQuery(sql, t("AI draft")); setShowAi(false); }} />}
         <div className="tab-body">
           {tabs.map((t) => (
