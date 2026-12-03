@@ -216,6 +216,10 @@ pub(crate) async fn open_session(
     cfg: &ConnectionConfig,
     secrets: Secrets,
 ) -> anyhow::Result<(Session, String, String)> {
+    open_session_with_access(cfg, secrets, false).await
+}
+
+pub(crate) async fn open_session_with_access(cfg: &ConnectionConfig, secrets: Secrets, read_only_file: bool) -> anyhow::Result<(Session, String, String)> {
     // Keep the route and its credentials together. An edited saved profile
     // must not send replacement credentials to the old session's host.
     let reconnect = matches!(cfg.kind, Kind::Postgres | Kind::Mysql).then(|| ReconnectConfig {
@@ -259,7 +263,7 @@ pub(crate) async fn open_session(
             mongo_db::MongoConn::connect(cfg, &host, port, secrets.password, tunnel.is_some())
                 .await?,
         ),
-        _ => Conn::Sql(sql::connect(cfg, &host, port, secrets.password).await?),
+        _ => Conn::Sql(sql::connect(cfg, &host, port, secrets.password, read_only_file).await?),
     };
     let (version, schema) = match &conn {
         Conn::Sql(c) => (

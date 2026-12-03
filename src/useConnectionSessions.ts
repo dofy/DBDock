@@ -21,6 +21,14 @@ interface PendingConnection {
 
 type ObjectTarget = Extract<NavigationTarget, { type: "schema" | "table" }>;
 
+// A grant or display-name change may happen while the user has a session open.
+function sameSqlDestination(a: ConnectionConfig, b: ConnectionConfig) {
+  return a.kind === b.kind && a.host === b.host && a.port === b.port && a.user === b.user
+    && a.database === b.database && a.file === b.file && a.cfAccountId === b.cfAccountId
+    && a.options === b.options && a.env === b.env && a.sqlProtection === b.sqlProtection
+    && JSON.stringify(a.ssh) === JSON.stringify(b.ssh);
+}
+
 const pendingTabPrefix = "connecting:";
 
 export function pendingConnectionTabId(key: string): string {
@@ -33,7 +41,7 @@ export function useConnectionSessions() {
   const [opened, setOpened] = useState<OpenSession[]>([]);
   const [active, setActive] = useState<string | null>(null); // Session or pending tab ID, null = home.
   const [connecting, setConnecting] = useState<PendingConnection[]>([]);
-  const connectingIds = useRef(new Map<string, { attemptId: string; target?: ObjectTarget }>());
+  const connectingIds = useRef(new Map<string, { attemptId: string; conn: ConnectionConfig; target?: ObjectTarget; drafts: ((sid?: string) => void)[] }>());
   const [navigationRequest, setNavigationRequest] = useState<{ sessionId: string; target: ObjectTarget }>();
   const dirtyTabs = useRef(new Map<string, Map<string, "dirty" | "busy">>());
   const closingSessions = useRef(new Set<string>());
@@ -42,18 +50,21 @@ export function useConnectionSessions() {
     const attempt = connectingIds.current.get(key);
     if (!attempt) return;
     connectingIds.current.delete(key);
+    attempt.drafts.splice(0).forEach(resolve => resolve());
     setConnecting((pending) => pending.filter((item) => item.key !== key));
     setActive((current) => current === pendingConnectionTabId(key) ? null : current);
     void api.cancelConnect(attempt.attemptId).catch(() => {});
   };
 
-  const connect = async (conn: ConnectionConfig, target?: NavigationTarget) => {
+  const connect = async (conn: ConnectionConfig, target?: NavigationTarget, onSession?: (sid?: string) => void) => {
     const database = target && "database" in target && ["mysql", "postgres"].includes(conn.kind) ? target.database : undefined;
     const wanted = sessionDatabase(conn.kind, database ?? conn.database, "");
     const key = destinationKey(conn.id, wanted);
     const objectTarget = target?.type === "table" || target?.type === "schema" ? target : undefined;
     const existing = opened.find((item) => item.conn.id === conn.id && (item.destination === key || item.database === wanted));
     if (existing) {
+      if (onSession && !sameSqlDestination(existing.conn, conn)) { onSession(); return; }
+      onSession?.(existing.session.sessionId);
       setActive(existing.session.sessionId);
       if (objectTarget) setNavigationRequest({ sessionId: existing.session.sessionId, target: objectTarget });
       return;
@@ -61,12 +72,14 @@ export function useConnectionSessions() {
     const pendingId = pendingConnectionTabId(key);
     const pending = connectingIds.current.get(key);
     if (pending) {
-      pending.target = objectTarget;
+      if (onSession && !sameSqlDestination(pending.conn, conn)) { onSession(); return; }
+      if (onSession) pending.drafts.push(onSession);
+      else pending.target = objectTarget;
       setActive(pendingId);
       return;
     }
     const attemptId = crypto.randomUUID();
-    const attempt = { attemptId, target: objectTarget };
+    const attempt = { attemptId, conn, target: objectTarget, drafts: onSession ? [onSession] : [] };
     connectingIds.current.set(key, attempt);
     setConnecting((items) => [...items, { key, conn, database }]);
     setActive(pendingId);
@@ -80,6 +93,7 @@ export function useConnectionSessions() {
       const actual = sessionDatabase(conn.kind, database ?? conn.database, session.defaultSchema);
       const alternate = !!database && database !== sessionDatabase(conn.kind, conn.database, "");
       setOpened((items) => [...items, { conn, session, database: actual, destination: key, alternate }]);
+      attempt.drafts.splice(0).forEach(resolve => resolve(session.sessionId));
       if (attempt.target) setNavigationRequest({ sessionId: session.sessionId, target: attempt.target });
       setActive((current) => current === pendingId ? session.sessionId : current);
     } catch (e) {
@@ -89,6 +103,7 @@ export function useConnectionSessions() {
         setActive((current) => current === pendingId ? null : current);
       }
     } finally {
+      attempt.drafts.splice(0).forEach(resolve => resolve());
       if (stillPending()) {
         connectingIds.current.delete(key);
         setConnecting((items) => items.filter((item) => item.key !== key));

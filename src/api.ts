@@ -37,6 +37,7 @@ export interface ConnectionConfig {
   /** local | development | testing | staging | production | "" */
   env: string;
   sqlProtection?: SqlProtection;
+  mcpAccess?: "off" | "schema" | "read";
   /** Folder path, e.g. "Acme / AI". */
   group: string;
   ssh: SshConfig;

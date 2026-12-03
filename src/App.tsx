@@ -1,8 +1,10 @@
 import { t, tf } from "./i18n";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ConnectionForm } from "./components/ConnectionForm";
 import { EnvBadge, Home } from "./components/Home";
-import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { api } from "./api";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { SqlWorkspace } from "./components/SqlWorkspace";
 import { RedisWorkspace } from "./components/RedisWorkspace";
 import { MongoWorkspace } from "./components/MongoWorkspace";
@@ -17,6 +19,7 @@ import { ArrowDownToLine, Database, Search, X } from "lucide-react";
 import { FeedbackDialogProvider } from "./components/FeedbackDialog";
 import { updateSettings, useDarkMode, useSettings } from "./settings";
 import { resolveLocale } from "./i18n";
+import { usePublishUpdates } from "./settingsWindow";
 import { SqlHistory } from "./sqlHistory";
 import { QuickNavigation } from "./components/QuickNavigation";
 import type { NavigationTarget } from "./navigation";
@@ -48,6 +51,32 @@ function Shell() {
     opened, active, setActive, connecting, navigationRequest, dirtyTabs,
     connect, cancelPending, close,
   } = sessions;
+  const connectRef = useRef(connect);
+  connectRef.current = connect;
+  type IncomingDraft = { id: string; connectionId: string; sql: string };
+  const [drafts, setDrafts] = useState<(IncomingDraft & { sid: string })[]>([]);
+  const finishDraft = useCallback((id: string, opened: boolean) => {
+    setDrafts(items => items.filter(item => item.id !== id));
+    void invoke("finish_mcp_draft", { id, opened }).catch(() => {});
+  }, []);
+  useEffect(() => {
+    let mounted = true;
+    const subscription = listen<IncomingDraft>("mcp-draft", async ({ payload }) => {
+      if (!mounted) return;
+      try {
+        const conn = (await api.listConnections()).find(item => item.id === payload.connectionId && item.mcpAccess && item.mcpAccess !== "off");
+        if (!conn) { finishDraft(payload.id, false); return; }
+        await connectRef.current(conn, undefined, sid => {
+          if (!sid || !mounted) { finishDraft(payload.id, false); return; }
+          void invoke<boolean>("mcp_draft_pending", { id: payload.id, connectionId: conn.id }).then(pending => {
+            if (mounted && pending) setDrafts(items => [...items, { ...payload, sid }]);
+            else finishDraft(payload.id, false);
+          }).catch(() => finishDraft(payload.id, false));
+        });
+      } catch { finishDraft(payload.id, false); }
+    }, { target: "main" });
+    return () => { mounted = false; void subscription.then(unlisten => unlisten()).catch(() => {}); };
+  }, [finishDraft]);
   const [showSettings, setShowSettings] = useState(false);
   const [showAbout, setShowAbout] = useState(false);
   const {
@@ -62,6 +91,8 @@ function Shell() {
   const quit = useAppQuit(sessions);
   const appUpdate = useAppUpdate(settings.automaticallyCheckForUpdates, () => quit(true));
 
+  usePublishUpdates(appUpdate);
+
   const { dispatchMenu, heldTabModifier, homeAction, consumeHomeAction } = useAppMenu({
     sessions,
     quit,
@@ -69,7 +100,10 @@ function Shell() {
     openQuick,
     openNewConnection,
     openNewConnectionFromUrl,
-    openSettings: () => setShowSettings(true),
+    openSettings: () => {
+      if (isTauri()) void invoke("open_settings").catch(e => toast("error", String(e)));
+      else setShowSettings(true);
+    },
     openAbout: () => setShowAbout(true),
   });
 
@@ -141,7 +175,7 @@ function Shell() {
           ) : session.kind === "mongodb" ? (
             <MongoWorkspace session={session} dark={dark} />
           ) : (
-            <SqlWorkspace session={session} connectionId={conn.id} connectionName={conn.name} database={database} env={conn.env} history={sqlHistory}
+            <SqlWorkspace draft={drafts.find(item => item.sid === session.sessionId)} onDraftOpened={finishDraft} session={session} connectionId={conn.id} connectionName={conn.name} database={database} env={conn.env} history={sqlHistory}
               visible={active === session.sessionId} showQuick={showQuick && active === session.sessionId} onCatalog={setCatalog}
               navigationRequest={navigationRequest?.sessionId === session.sessionId ? navigationRequest : undefined}
               onNavigate={navigate} onVisit={recordVisit} showTabNumbers={active === session.sessionId && heldTabModifier === "cmd"} dark={dark} dirtyTabs={dirtyTabs} />
@@ -152,7 +186,7 @@ function Shell() {
       {showCommand && <CommandPalette commands={commands} onClose={closeCommands} onRun={runCommand} />}
       {showQuick && <QuickNavigation connections={conns} catalog={catalog?.sessionId === active ? catalog : undefined} history={navigation}
         onClose={closeQuick} onNavigate={navigate} onFavorite={toggleFavoriteTarget} />}
-      {showSettings && <SettingsDialog onClose={() => setShowSettings(false)} appUpdate={appUpdate} />}
+      {showSettings && <SettingsDialog onClose={() => setShowSettings(false)} />}
       {showAbout && <AboutDialog onClose={() => setShowAbout(false)} />}
 
       {editing && (

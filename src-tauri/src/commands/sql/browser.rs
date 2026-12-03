@@ -11,7 +11,7 @@ use crate::{AppState, CmdResult, err};
 
 use super::sql_connection;
 
-fn browser_pool(s: &Session) -> &SqlPool {
+pub(crate) fn browser_pool(s: &Session) -> &SqlPool {
     let connection = sql_connection(s);
     connection.browser.as_ref().unwrap_or(&connection.pool)
 }

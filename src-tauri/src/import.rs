@@ -221,6 +221,7 @@ pub fn read_tableplus_file(file: &std::path::Path) -> Result<(Vec<ConnectionConf
             // TablePlus spells the key "Enviroment".
             env: env_tag(&s(d, "Enviroment")),
             sql_protection: Default::default(),
+            mcp_access: Default::default(),
             group: groups.get(&s(d, "GroupID")).cloned().unwrap_or_default(),
             ssh,
         });

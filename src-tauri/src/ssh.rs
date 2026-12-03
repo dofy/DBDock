@@ -41,6 +41,11 @@ impl client::Handler for HostCheck {
         let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
             return Ok(false);
         };
+        // A disposable SSH server has its own pinned host key during integration tests.
+        #[cfg(test)]
+        if let Some(path) = std::env::var_os("DBDOCK_IT_KNOWN_HOSTS") {
+            return Ok(russh::keys::check_known_hosts_path(&self.host, self.port, key, path).unwrap_or(false));
+        }
         match check_known_hosts(&self.host, self.port, key) {
             Ok(true) => Ok(true),
             Ok(false) => Ok(false),

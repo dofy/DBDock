@@ -24,6 +24,7 @@ fn cfg(kind: Kind, host: &str, port: u16, user: &str, db: &str) -> ConnectionCon
         color: String::new(),
         env: String::new(),
         sql_protection: Default::default(),
+        mcp_access: Default::default(),
         group: String::new(),
         ssh: SshConfig::default(),
     }
@@ -69,7 +70,7 @@ async fn smoke() {
     dump_sql(&cfg(Kind::Mysql, "127.0.0.1", 13306, "root", "shop"), pw("rootpw"), "shop", "products").await;
     dump_sql(&cfg(Kind::Postgres, "127.0.0.1", 15432, "postgres", "shop"), pw("pgpw"), "public", "users").await;
     let mut lite = cfg(Kind::Sqlite, "", 0, "", "");
-    lite.file = "/tmp/dbdock-test.sqlite".into();
+    lite.file = std::env::var("DBDOCK_IT_SQLITE").unwrap_or_else(|_| "/tmp/dbdock-test.sqlite".into());
     dump_sql(&lite, Secrets::default(), "main", "notes").await;
 
     let (sess, v, _) = open_session(&cfg(Kind::Redis, "127.0.0.1", 16379, "", ""), pw("redispw")).await.unwrap();
@@ -174,6 +175,10 @@ async fn d1() {
         let (sess, _, _) = open_session(&mk(&rw), tok.clone()).await.unwrap();
         let Conn::Sql(c) = &sess.conn else { panic!() };
         let p = &c.pool;
+        let crate::sql::SqlPool::D1(client) = p else { panic!("expected D1") };
+        let plan = client.estimated_plan("EXPLAIN QUERY PLAN SELECT body FROM notes WHERE id = ?", &[1.into()]).await.unwrap();
+        assert!(plan.columns.iter().any(|column| column == "detail"));
+        assert!(!plan.rows.is_empty());
         println!("rw tables {:?}", p.tables("main").await.unwrap().iter().map(|t| format!("{}:{}", t.name, t.kind)).collect::<Vec<_>>());
         println!("rw rows {}", serde_json::to_string(&p.execute("SELECT * FROM notes ORDER BY id".into()).await.unwrap()[0].rows).unwrap());
         let m = |pairs: &[(&str, serde_json::Value)]| pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect::<BTreeMap<_, _>>();
@@ -190,7 +195,8 @@ async fn d1() {
             Change::Delete { key: m(&[("id", 999.into())]), version: "missing".into() },
         ];
         println!("bad batch: {}", p.apply("main", "notes", &bad).await.unwrap_err());
-        println!("after {}", serde_json::to_string(&p.execute("SELECT id, body FROM notes ORDER BY id".into()).await.unwrap()[0].rows).unwrap());
+        let after = p.execute("SELECT body FROM notes WHERE id = 1".into()).await.unwrap();
+        assert_eq!(after[0].rows[0][0], serde_json::json!("edited"));
         println!("cancel: {}", c.cancel().await.unwrap_err());
     }
     let mut bad = mk(&std::env::var("DBDOCK_D1_RO").unwrap_or_default());
@@ -262,6 +268,6 @@ async fn edit() {
     edit_and_cancel(&cfg(Kind::Mysql, "127.0.0.1", 13306, "root", "shop"), pw("rootpw"), "shop", "SELECT SLEEP(10)").await;
     edit_and_cancel(&cfg(Kind::Postgres, "127.0.0.1", 15432, "postgres", "shop"), pw("pgpw"), "public", "SELECT pg_sleep(10)").await;
     let mut lite = cfg(Kind::Sqlite, "", 0, "", "");
-    lite.file = "/tmp/dbdock-test.sqlite".into();
+    lite.file = std::env::var("DBDOCK_IT_SQLITE").unwrap_or_else(|_| "/tmp/dbdock-test.sqlite".into());
     edit_and_cancel(&lite, Secrets::default(), "main", "").await;
 }

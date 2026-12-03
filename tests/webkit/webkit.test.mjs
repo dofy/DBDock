@@ -54,7 +54,11 @@ app.run()
 
 const macOSOnly = { skip: process.platform !== "darwin" };
 
+test("WebKit keeps the environment badge on one line in narrow connection cards", macOSOnly, () => runFixture("workspaceLifecycle.html?case=card-badge"));
+
 test("WebKit run options support mouse and keyboard ANALYZE confirmation", macOSOnly, () => runFixture("queryRunOptions.html"));
+
+test("WebKit highlights the exact SQL execution range alongside the active line", macOSOnly, () => runFixture("workspaceLifecycle.html?case=statement-highlight"));
 
 test("WebKit command palette lets the input method commit text before running a command", macOSOnly, () => runFixture("commandPalette.html"));
 
@@ -81,3 +85,11 @@ test("WebKit refreshes connections and groups and clears health after saving", m
 test("WebKit confirms quitting with open work and blocks it during commits", macOSOnly, () => runFixture("workspaceLifecycle.html?case=quit-guard"));
 
 test("WebKit can disable automatic checks and still manually check, install and restart", macOSOnly, () => runFixture("workspaceLifecycle.html?case=app-update"));
+
+test("WebKit opens MCP and AI drafts separately without executing SQL", macOSOnly, () => runFixture("workspaceLifecycle.html?case=external-drafts"));
+
+test("WebKit shows captured AI prompts and request details across AI draft and Settings", macOSOnly, () => runFixture("workspaceLifecycle.html?case=request-log"));
+
+test("WebKit formats SQL with Cmd+I and generates AI drafts with Cmd+Enter", macOSOnly, () => runFixture("workspaceLifecycle.html?case=draft-shortcuts"));
+
+test("WebKit settings navigation preserves SQL and syncs themes, language and editor preferences across windows", macOSOnly, () => runFixture("workspaceLifecycle.html?case=settings-layout"));

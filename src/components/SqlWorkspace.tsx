@@ -10,6 +10,7 @@ import { ResultEmpty } from "./DataGrid";
 import { Database, FileCode, LockKeyhole, Plus, RefreshCw, ShieldAlert, X } from "lucide-react";
 import { useFeedbackDialog } from "./FeedbackDialog";
 import { SchemaEditor } from "./SchemaEditor";
+import { AiDraftDialog } from "./AiSupport";
 import { EnvBadge } from "./Home";
 import { useToast } from "./Toast";
 import type { NavigationCatalog, NavigationTarget } from "../navigation";
@@ -21,6 +22,8 @@ type Tab =
   | { id: string; type: "query"; title: string; sql: string };
 
 interface Props {
+  draft?: { id: string; sql: string };
+  onDraftOpened: (id: string, opened: boolean) => void;
   session: SessionInfo;
   connectionId: string;
   connectionName: string;
@@ -41,7 +44,7 @@ interface Props {
 let seq = 0;
 const newId = () => `t${++seq}`;
 
-export function SqlWorkspace({ session, connectionId, connectionName, database, env, history, visible, showQuick, onCatalog,
+export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, connectionName, database, env, history, visible, showQuick, onCatalog,
   navigationRequest, onNavigate, onVisit, showTabNumbers, dark, dirtyTabs }: Props) {
   const sid = session.sessionId;
   const isMysql = session.kind === "mysql";
@@ -235,13 +238,22 @@ export function SqlWorkspace({ session, connectionId, connectionName, database, 
     });
   }, [showQuick, isPostgres, postgresDatabases, isMysql, schemas, schema, tables, databaseStatus, schemasStatus, schemaError, onCatalog, connectionId, database, sid]);
 
-  const newQuery = () => {
+  const [showAi, setShowAi] = useState(false);
+  const newQuery = (sql = "", title?: string) => {
     navigationEpoch.current++;
     const n = tabs.filter((t) => t.type === "query").length + 1;
-    const tab: Tab = { id: newId(), type: "query", title: `Query ${n}`, sql: "" };
+    const tab: Tab = { id: newId(), type: "query", title: title ?? `Query ${n}`, sql };
     setTabs((ts) => [...ts, tab]);
     setActive(tab.id);
   };
+
+  useEffect(() => {
+    if (!draft) return;
+    if (tabs.some(tab => tab.id === draft.id)) { onDraftOpened(draft.id, true); return; }
+    navigationEpoch.current++;
+    setTabs(items => items.some(tab => tab.id === draft.id) ? items : [...items, { id: draft.id, type: "query", title: t("MCP draft"), sql: draft.sql }]);
+    setActive(draft.id);
+  }, [draft, tabs, onDraftOpened]);
 
   const focusSqlEditor = () => {
     const queryTabs = tabs.filter((tab) => tab.type === "query");
@@ -268,6 +280,7 @@ export function SqlWorkspace({ session, connectionId, connectionName, database, 
       const { sessionId, action } = (event as CustomEvent<{ sessionId: string; action: string }>).detail;
       if (sessionId !== sid) return;
       if (action === "new-sql-tab") newQuery();
+      else if (action === "ai-draft") setShowAi(true);
       else if (action === "focus-sql-editor") focusSqlEditor();
       else if (action === "close-database-tab" && tabs.length) {
         // Claim the shortcut before any asynchronous discard confirmation.
@@ -365,10 +378,13 @@ export function SqlWorkspace({ session, connectionId, connectionName, database, 
               </button>
             </div>;
           })}
-          <button className="tab-add" onClick={newQuery} title={`${t("New query")} (⌘T)`}>
+          <button className="tab-add" onClick={() => newQuery()} title={`${t("New query")} (⌘T)`}>
             <FileCode size={14} />SQL
           </button>
+          <button type="button" className="tab-add" onClick={() => setShowAi(true)} title={`${t("AI draft")} (⇧⌘A)`}>{t("AI draft")}</button>
         </div>
+        {showAi && <AiDraftDialog session={session} schema={schema} tables={tables} onClose={() => setShowAi(false)}
+          onDraft={sql => { newQuery(sql, t("AI draft")); setShowAi(false); }} />}
         <div className="tab-body">
           {tabs.map((t) => (
             <div key={t.id} className="tab-pane" hidden={t.id !== active}>
@@ -418,7 +434,7 @@ export function SqlWorkspace({ session, connectionId, connectionName, database, 
             title={t("No open tabs")}
             detail={t("Open a table from the sidebar to view data.")}
             action={session.sqlProtection !== "browseOnly" && (
-              <button type="button" onClick={newQuery} title={`${t("New query")} (⌘T)`}>
+              <button type="button" onClick={() => newQuery()} title={`${t("New query")} (⌘T)`}>
                 <FileCode size={14} aria-hidden="true" />{t("New query")}
               </button>
             )}

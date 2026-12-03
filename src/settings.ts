@@ -1,7 +1,9 @@
+import { defaultAiProfile, loadAiProfile, type AiProfile } from "./aiProfile";
 import { useSyncExternalStore } from "react";
 
 /** UI preferences, per machine. */
 export interface Settings {
+  ai: AiProfile;
   /** Vim key bindings in every code editor. */
   vim: boolean;
   theme: "system" | "light" | "dark";
@@ -22,6 +24,7 @@ export function clampSqlEditorShare(value: unknown): number {
 
 const KEY = "dbdock.settings";
 const DEFAULTS: Settings = {
+  ai: defaultAiProfile,
   vim: false,
   theme: "system",
   language: "system",
@@ -30,10 +33,13 @@ const DEFAULTS: Settings = {
   automaticallyCheckForUpdates: true,
 };
 
-function load(): Settings {
+function load(fallback = DEFAULTS): Settings {
   try {
-    const saved = JSON.parse(localStorage.getItem(KEY) ?? "{}");
+    const raw = localStorage.getItem(KEY);
+    if (!raw) return fallback;
+    const saved = JSON.parse(raw);
     return {
+      ai: loadAiProfile(saved.ai),
       vim: typeof saved.vim === "boolean" ? saved.vim : DEFAULTS.vim,
       theme: ["system", "light", "dark"].includes(saved.theme) ? saved.theme : DEFAULTS.theme,
       language: ["system", "en", "zh-CN", "zh-TW", "ja"].includes(saved.language) ? saved.language : DEFAULTS.language,
@@ -42,7 +48,7 @@ function load(): Settings {
       automaticallyCheckForUpdates: saved.automaticallyCheckForUpdates !== false,
     };
   } catch {
-    return DEFAULTS;
+    return fallback;
   }
 }
 
@@ -59,12 +65,24 @@ export function useDarkMode(): boolean {
 let current = load();
 const listeners = new Set<() => void>();
 
+window.addEventListener("storage", event => {
+  if (event.storageArea === localStorage && (event.key === KEY || event.key === null)) {
+    current = load();
+    listeners.forEach(listener => listener());
+  }
+});
+
 export function getSettings(): Settings {
   return current;
 }
 
+// A storage event from the preferences window may still be queued when an update check completes.
+export function savedSettings(): Settings {
+  return load(current);
+}
+
 export function updateSettings(patch: Partial<Settings>) {
-  current = { ...current, ...patch };
+  current = { ...savedSettings(), ...patch };
   try {
     localStorage.setItem(KEY, JSON.stringify(current));
   } catch {

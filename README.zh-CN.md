@@ -2,7 +2,7 @@
 
 <h1 align="center">DBDock</h1>
 
-<p align="center"><strong>给数据库找个顺手的家。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.2.1</p>
+<p align="center"><strong>给数据库找个顺手的家。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.3.0</p>
 
 <p align="center"><a href="README.md">English</a> · 简体中文 · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a><br />
 <a href="https://dbdock.phpz.org/zh-Hans/">官网</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
@@ -54,6 +54,20 @@ DBDock 是一款桌面数据库客户端，支持 **MySQL、PostgreSQL、SQLite�
 - **MongoDB**：浏览集合和索引，过滤、排序、分页，编辑文档，并使用内置 Shell。SSH 隧道使用直连模式。
 - **界面**：浅色与深色主题以及英文、简体中文、繁体中文、日语；主题和语言默认跟随系统，可在设置中更改。支持 Vim 模式、原生菜单和离线帮助。
 
+## MCP 和 AI 草稿
+
+编辑要共享的 SQL 连接，设置 **MCP 访问**。已有连接和导入的连接默认关闭。保持 DBDock 运行，在 **设置 → MCP** 复制客户端配置。安装在 `/Applications` 时，可用以下命令接入 Codex。
+
+```sh
+codex mcp add dbdock -- /Applications/DBDock.app/Contents/MacOS/dbdock --mcp
+```
+
+六个工具覆盖连接、对象列表、表结构、参数化只读查询、预估执行计划和 SQL 草稿。查询默认返回 100 行，上限 1,000 行，工具结果上限 256 KiB。D1 支持结构、计划和草稿。“仅浏览”连接支持结构和草稿。
+
+按 ⌘, 打开独立设置窗口，可与数据库工作区并排使用。在 **设置 → AI 服务** 选择 Ollama、OpenAI、DeepSeek、Gemini、Qwen、OpenRouter、Claude 或自定义服务。可以获取模型或手填模型 ID，密钥保存在钥匙串。点击“测试模型”会向服务发送一次生成请求。在 SQL 工作区按 ⇧⌘A 打开 **AI 草稿**，填写需求，可选一张表附上结构，然后按 ⌘↵ 生成。服务收到方言、需求和所选结构，返回的 SQL 会打开为新标签页，供你审阅、执行。
+
+要排查 AI 草稿，请在设置或 AI 草稿窗口展开 **请求日志**，开启 **调试模式**，再生成一次草稿。展开 AI 请求可以查看模型、最终发送的系统和用户提示词、请求 JSON 和模型回复。快捷指令生成的 SQL 显示在 **本地草稿** 记录中。日志保存在内存中，关闭调试模式或退出 DBDock 时清空。
+
 ## 数据位置
 
 连接和分组存放在 `~/Library/Application Support/xyz.phpz.app.dbdock/`；密码、令牌和 SSH 口令存放在 macOS 钥匙串服务 `xyz.phpz.app.dbdock` 中；界面设置存放在应用的 Web 存储中。钥匙串权限与应用签名绑定，日常使用建议运行已安装的应用。
@@ -71,6 +85,12 @@ pnpm tauri dev
 在 `src-tauri` 目录执行 `cargo test` 运行单元测试。真实数据库集成测试默认忽略，只能针对一次性测试数据库手动运行；具体命令和 D1 配置参见[英文 README](README.md#develop)。
 
 ## 更新日志
+
+### 1.3.0 — 2026-12-03
+
+- 按连接开启 MCP，可浏览表结构、打开 SQL 草稿，并按需授权只读查询。
+- 可选择 AI 服务生成 SQL，在本次运行的请求日志里核对提示词和模型回复。PostgreSQL 支持在本机生成准确列出非空表的查询。
+- 新增可与工作区并排使用的独立设置窗口。SQL 编辑器高亮光标所在的完整语句，AI 草稿窗口支持 ⌘↵ 生成。
 
 ### 1.2.1 — 2026-11-26
 

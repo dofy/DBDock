@@ -2,7 +2,7 @@
 
 <h1 align="center">DBDock</h1>
 
-<p align="center"><strong>為資料庫打造順手的工作空間。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.2.1</p>
+<p align="center"><strong>為資料庫打造順手的工作空間。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.3.0</p>
 
 <p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · 繁體中文 · <a href="README.ja.md">日本語</a><br />
 <a href="https://dbdock.phpz.org/zh-Hant/">官網</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
@@ -54,6 +54,20 @@ DBDock 是桌面資料庫用戶端，支援 **MySQL、PostgreSQL、SQLite、Redi
 - **MongoDB**：瀏覽集合與索引，篩選、排序、分頁、編輯文件，並使用內建 Shell。SSH 通道使用直接連線模式。
 - **介面**：淺色與深色主題，以及英文、簡體中文、繁體中文、日文；主題與語言預設跟隨系統，可在設定中更改。支援 Vim 模式、原生選單和離線說明。
 
+## MCP 與 AI 草稿
+
+編輯要分享的 SQL 連線，設定 **MCP 存取**。現有和匯入的連線預設關閉。保持 DBDock 執行，在 **設定 → MCP** 複製用戶端設定。安裝在 `/Applications` 時，可用以下指令連接 Codex。
+
+```sh
+codex mcp add dbdock -- /Applications/DBDock.app/Contents/MacOS/dbdock --mcp
+```
+
+六項工具涵蓋連線、物件清單、資料表結構、參數化唯讀查詢、預估執行計畫和 SQL 草稿。查詢預設回傳 100 列，上限 1,000 列，工具結果上限 256 KiB。D1 支援結構、計畫與草稿。「僅瀏覽」連線支援結構與草稿。
+
+按 ⌘, 開啟獨立設定視窗，可與資料庫工作區並排使用。在 **設定 → AI 服務** 選擇 Ollama、OpenAI、DeepSeek、Gemini、Qwen、OpenRouter、Claude 或自訂服務。可取得模型或手動輸入模型 ID，金鑰儲存在鑰匙圈。「測試模型」會向服務發送一次生成請求。在 SQL 工作區按 ⇧⌘A 開啟 **AI 草稿**，輸入需求，可選一張資料表附上結構，再按 ⌘↵ 產生。服務取得方言、需求與所選結構，產生的 SQL 會在新分頁中開啟供審閱與執行。
+
+要檢查 AI 草稿，請在設定或 AI 草稿視窗展開 **請求日誌**，開啟 **偵錯模式**，再產生一次草稿。展開 AI 請求可查看模型、實際送出的系統與使用者提示詞、請求 JSON 和模型回覆。快捷指令產生的 SQL 會顯示在 **本機草稿** 紀錄中。日誌保存在記憶體中，關閉偵錯模式或結束 DBDock 時會清空。
+
 ## 資料位置
 
 連線與群組儲存在 `~/Library/Application Support/xyz.phpz.app.dbdock/`；密碼、權杖和 SSH 密語儲存在 macOS 鑰匙圈服務 `xyz.phpz.app.dbdock`；介面設定儲存在應用程式的 Web 儲存空間。鑰匙圈權限與應用程式簽章綁定，日常建議使用已安裝的應用程式。
@@ -71,6 +85,12 @@ pnpm tauri dev
 在 `src-tauri` 目錄執行 `cargo test` 可執行單元測試。真實資料庫整合測試預設忽略，僅應對一次性測試資料庫手動執行；命令和 D1 設定請見[英文 README](README.md#develop)。
 
 ## 更新記錄
+
+### 1.3.0 — 2026-12-03
+
+- 可針對個別連線啟用 MCP、瀏覽資料表結構、開啟 SQL 草稿，並依需要授權唯讀查詢。
+- 可選擇 AI 服務產生 SQL，並在本次執行的請求日誌查看提示詞與模型回覆。PostgreSQL 支援在本機產生準確列出非空資料表的查詢。
+- 新增可與工作區並排使用的獨立設定視窗。SQL 編輯器會標示游標所在的完整陳述式，AI 草稿視窗支援 ⌘↵ 產生草稿。
 
 ### 1.2.1 — 2026-11-26
 

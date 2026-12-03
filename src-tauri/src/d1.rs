@@ -103,6 +103,12 @@ impl D1Client {
     }
 
     fn url(&self, tail: &str) -> String {
+        #[cfg(test)]
+        if self.account == "dbdock-local-fixture" {
+            let port = std::env::var("DBDOCK_IT_D1_PORT").expect("set the local D1 fixture port");
+            let port: u16 = port.parse().expect("invalid local D1 fixture port");
+            return format!("http://127.0.0.1:{port}/accounts/{}/d1/database/{}{tail}", self.account, self.database);
+        }
         format!("{API}/accounts/{}/d1/database/{}{tail}", self.account, self.database)
     }
 
@@ -128,16 +134,23 @@ impl D1Client {
 
     /// One QueryResult per statement, in order.
     pub async fn query(&self, sql: &str) -> Result<Vec<QueryResult>> {
-        self.query_mode(sql, false).await
+        self.query_mode(sql, false, &[]).await
     }
 
     pub async fn export_data(&self, sql: &str) -> Result<Vec<QueryResult>> {
-        self.query_mode(sql, true).await
+        self.query_mode(sql, true, &[]).await
     }
 
-    async fn query_mode(&self, sql: &str, full_blobs: bool) -> Result<Vec<QueryResult>> {
+    pub(crate) async fn estimated_plan(&self, sql: &str, params: &[Value]) -> Result<QueryResult> {
+        let mut result = self.query_mode(sql, false, params).await?;
+        result.pop().context("Empty D1 plan")
+    }
+
+    async fn query_mode(&self, sql: &str, full_blobs: bool, params: &[Value]) -> Result<Vec<QueryResult>> {
         let started = Instant::now();
-        let res: Vec<RawResult> = self.send(self.http.post(self.url("/raw")).json(&serde_json::json!({ "sql": sql }))).await?;
+        let mut body = serde_json::json!({ "sql": sql });
+        if !params.is_empty() { body["params"] = serde_json::json!(params); }
+        let res: Vec<RawResult> = self.send(self.http.post(self.url("/raw")).json(&body)).await?;
         let wall = started.elapsed().as_millis() as u64;
         let n = res.len().max(1) as u64;
         Ok(res

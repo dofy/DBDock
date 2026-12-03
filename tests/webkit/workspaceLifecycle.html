@@ -11,6 +11,7 @@
   import App from "../../src/App";
   import { beginHealthCheck, finishHealthCheck } from "../../src/healthHistory";
   import { updateSettings } from "../../src/settings";
+  import { defaultAiProfile } from "../../src/aiProfile";
   import "../../src/styles.css";
 
   const connection = {
@@ -38,9 +39,13 @@
   const url = "postgres://reader:p%40ss@sample.invalid:6543/new_db";
   const draft = { ...connection, id: "", group: "", name: "sample.invalid/new_db",
     host: "sample.invalid", port: 6543, database: "new_db", user: "reader" };
+  const debugState = { enabled: false, entries: [] };
+  let debugBody;
   let savedConnection;
   let finishGroupReload;
   let finishCommit;
+  let finishStatement;
+  let finishAiDraft;
   let finishQuit;
   let finishUpdateCheck;
   let tableReadError;
@@ -48,7 +53,9 @@
   let refreshed = false;
   const pendingCounts = [];
   const scenario = new URLSearchParams(location.search).get("case");
+  if (scenario === "settings-layout") window.isTauri = true;
   if (scenario === "app-update") {
+    window.BroadcastChannel = undefined;
     window.isTauri = true;
     const schedule = window.setTimeout.bind(window);
     window.setTimeout = (callback, delay, ...args) => schedule(callback, delay === 10_000 ? 50 : delay, ...args);
@@ -67,6 +74,18 @@
           nativeListeners.set(args.event, args.handler);
           return Promise.resolve(args.handler);
         case "plugin:event|unlisten": return Promise.resolve();
+        case "open_settings": {
+          if (document.querySelector("#settings-fixture")) return Promise.resolve();
+          const frame = document.createElement("iframe");
+          frame.id = "settings-fixture";
+          frame.style.cssText = "position:fixed;inset:0;width:100%;height:100%;z-index:20;border:0";
+          frame.srcdoc = '<!doctype html><div id="root"></div><script>window.isTauri=true;if(!parent.BroadcastChannel)window.BroadcastChannel=undefined;window.__TAURI_INTERNALS__={...parent.__TAURI_INTERNALS__,metadata:{currentWindow:{label:"settings"},currentWebview:{label:"settings"}}};<\/script><script type="module" src="/src/main.tsx"><\/script>';
+          document.body.append(frame);
+          return Promise.resolve();
+        }
+        case "mcp_executable": return Promise.resolve("/Applications/DBDock.app/Contents/MacOS/dbdock");
+        case "plugin:window|set_title":
+        case "plugin:window|set_focus":
         case "set_menu_language":
         case "begin_connect":
         case "cancel_connect":
@@ -94,6 +113,28 @@
             return Promise.resolve(savedConnection);
           }
           return Promise.resolve({ ...args.config, id: "new-connection" });
+        case "mcp_draft_pending": return Promise.resolve(true);
+        case "finish_mcp_draft": return Promise.resolve();
+        case "debug_log_read": return Promise.resolve(structuredClone(debugState));
+        case "debug_log_enable":
+          debugState.enabled = args.enabled;
+          if (!args.enabled) debugState.entries = [];
+          return Promise.resolve(structuredClone(debugState));
+        case "debug_log_clear":
+          debugState.entries = [];
+          return Promise.resolve(structuredClone(debugState));
+        case "debug_log_detail": return Promise.resolve({ request: JSON.stringify(debugBody), output: "SELECT 42" });
+        case "generate_sql_draft":
+          if (scenario === "draft-shortcuts") return new Promise(resolve => { finishAiDraft = () => resolve("SELECT 42"); });
+          if (debugState.enabled) {
+            debugBody = { model: "fixture", system: "Generate a SQL draft.", messages: [
+              { role: "user", content: JSON.stringify({ dialect: args.dialect, task: args.prompt, schema: args.schema }) },
+            ] };
+            debugState.entries.unshift({ id: 1, time: Date.now(), kind: "AI", title: "POST https://example.invalid/v1/messages",
+              status: "Succeeded", httpStatus: 200, elapsedMs: 42, hasDetail: true });
+          }
+          return Promise.resolve("SELECT 42");
+        case "sql_draft_shortcut": return Promise.resolve(args.shortcut === "listNonemptyTables" ? "SELECT 'nonempty'" : "SELECT 'tables and views'");
         case "confirm_quit": return new Promise(resolve => { finishQuit = resolve; });
         case "supports_app_updates": return Promise.resolve(scenario === "app-update");
         case "plugin:app|version": return Promise.resolve("1.1.1");
@@ -129,7 +170,11 @@
         case "cancel_browser_request":
           reads.get(args.requestId)?.reject(new Error("browser request cancelled"));
           return Promise.resolve();
-        case "sql_execute": return Promise.resolve({ results: [result(["name"], [["query result"]])], metadataChanged: false });
+        case "sql_execute": {
+          const response = { results: [result(["name"], [["query result"]])], metadataChanged: false };
+          if (scenario === "statement-highlight") return new Promise(resolve => { finishStatement = () => resolve(response); });
+          return Promise.resolve(response);
+        }
         default:
           unexpected.push(command);
           return Promise.reject(new Error(`Unexpected IPC command ${command}`));
@@ -165,6 +210,20 @@
   const activePane = () => find(".session:not([hidden]) .tab-pane:not([hidden])");
   const editor = () => EditorView.findFromDOM(activePane().querySelector(".cm-editor"));
   const ipc = (command) => calls.filter(call => call.command === command);
+
+  async function cardBadge() {
+    const badge = await waitFor(() => find(".card-title .env-badge"), "Environment badge did not appear");
+    assert(badge.textContent === "本機", "Expected the Traditional Chinese local badge");
+    const name = find(".card-title b");
+    const text = document.createRange();
+    text.selectNodeContents(badge);
+    for (const width of [300, 324]) {
+      find(".card-grid").style.width = width + "px";
+      assert(name.scrollWidth > name.clientWidth, "Expected the long connection name to truncate");
+      assert(text.getClientRects().length === 1, "Environment badge wrapped at " + width + "px");
+      assert(badge.getBoundingClientRect().right <= find(".card-title").getBoundingClientRect().right + 1, "Badge overflowed the title");
+    }
+  }
 
   async function startConnection() {
     const count = attempts.size;
@@ -381,12 +440,76 @@
     finishQuit();
   }
 
+  async function settingsLayout() {
+    await openWorkspace();
+    const before = editor();
+    before.dispatch({ changes: { from: 0, insert: "SELECT saved_draft" } });
+    menuAction("settings");
+    const prefs = await waitFor(() => find("#settings-fixture")?.contentDocument?.querySelector(".preferences"), "Preferences window did not open");
+    const doc = prefs.ownerDocument;
+    // The workspace is behind the preferences webview. WebKit throttles background timers.
+    const changed = (read, failure) => new Promise((resolve, reject) => {
+      const observer = new MutationObserver(check);
+      const timeout = setTimeout(() => { observer.disconnect(); reject(new Error(failure)); }, 4000);
+      function check() {
+        const value = read();
+        if (value) { clearTimeout(timeout); observer.disconnect(); resolve(value); }
+      }
+      for (const root of [doc, document]) observer.observe(root, { subtree: true, childList: true, attributes: true, characterData: true });
+      check();
+    });
+    const nav = prefs.querySelector("nav");
+    const page = () => prefs.querySelector("h1").textContent;
+    const go = async label => { click(buttonWithText(nav, label)); await changed(() => page() === label, "Page did not open: " + label); };
+    const back = prefs.querySelector('button[aria-label="Back"]');
+    const forward = prefs.querySelector('button[aria-label="Forward"]');
+    assert(nav.querySelectorAll("button").length === 7 && page() === "General" && back.disabled && forward.disabled, "Initial sidebar or history is incorrect");
+    await go("Appearance");
+    const themes = [...prefs.querySelectorAll("input[name=theme]")];
+    click(themes[2]);
+    await changed(() => doc.documentElement.dataset.theme === "dark" && document.documentElement.dataset.theme === "dark", "Appearance did not sync to both windows");
+    click(themes[1]);
+    await changed(() => doc.documentElement.dataset.theme === "light" && document.documentElement.dataset.theme === "light", "Light appearance did not sync");
+    await go("Editor");
+    click(prefs.querySelector('input[aria-label="Vim mode"]'));
+    await changed(() => before.dom.querySelector(".cm-vim-panel") || find(".vim-badge.static"), "Editor preferences did not reach the workspace");
+    assert(prefs.textContent.includes("⌘I"), "Editor shortcuts missing");
+    click(back);
+    await changed(() => page() === "Appearance", "Back skipped a page");
+    click(forward);
+    await changed(() => page() === "Editor", "Forward skipped a page");
+    click(back); await changed(() => page() === "Appearance", "Back did not return to Appearance"); await go("AI service");
+    assert(forward.disabled && prefs.querySelector('input[aria-label="API key"]').type === "password", "Branch history or AI credential field is incorrect");
+    await go("MCP");
+    await changed(() => prefs.querySelector(".mcp-config")?.value.includes("--mcp"), "MCP client config did not load");
+    await go("Request log");
+    await changed(() => prefs.querySelector(".request-log input:not(:disabled)"), "Debug mode did not load");
+    await go("About");
+    assert(prefs.querySelector(".preference-brand")?.textContent.includes("1.1.1"), "About did not display the actual version");
+    await go("General");
+    const language = prefs.querySelector('select[aria-label="Language"]');
+    language.value = "zh-TW";
+    language.dispatchEvent(new doc.defaultView.Event("change", { bubbles: true }));
+    await changed(() => doc.documentElement.lang === "zh-TW" && document.documentElement.lang === "zh-TW", "Language did not sync to the workspace");
+    assert(page() === "一般" && before.state.doc.toString() === "SELECT saved_draft", "Preferences navigation lost the workspace");
+    const frame = find("#settings-fixture");
+    frame.style.width = "650px";
+    frame.style.height = "440px";
+    for (const button of nav.querySelectorAll("button")) {
+      await go(button.textContent.trim());
+      const main = prefs.querySelector(".preference-content");
+      assert(main.scrollWidth <= main.clientWidth + 1, "Page overflow at minimum width: " + page());
+    }
+    menuAction("settings");
+    assert(document.querySelectorAll("#settings-fixture").length === 1, "Repeated settings actions opened a duplicate window");
+  }
+
   async function appUpdate() {
     const update = { rid: 71, currentVersion: "1.1.1", version: "1.2.0", rawJson: {} };
     menuAction("settings");
     await waitFor(() => finishUpdateCheck, "The automatic check did not run");
-    const settings = find(".settings-backdrop");
-    const panel = [...settings.querySelectorAll("section")].find(section => section.querySelector("h3").textContent.trim() === "Updates");
+    const panel = await waitFor(() => [...(find("#settings-fixture")?.contentDocument?.querySelectorAll("section.preference-group") ?? [])]
+      .find(section => section.querySelector("h3").textContent.trim() === "Updates"), "The settings window did not receive update status");
     const toggle = panel.querySelector('input[type="checkbox"]');
     assert(toggle.checked, "Automatic checks should be enabled");
     click(toggle);
@@ -397,12 +520,12 @@
     assert(!buttonWithText(find(".topbar"), "Install 1.2.0"), "A background result must not prompt after disabling checks");
 
     click(buttonWithText(panel, "Check for Updates"));
-    assert(ipc("plugin:updater|check").length === 2, "Manual checking should remain available");
+    await waitFor(() => ipc("plugin:updater|check").length === 2, "Manual checking should remain available");
     finishUpdateCheck(update);
     click(await waitFor(() => buttonWithText(panel, "Install 1.2.0"), "The available update was not offered"));
-    assert(ipc("plugin:updater|download_and_install").length === 1, "Installation should require an explicit click");
+    await waitFor(() => ipc("plugin:updater|download_and_install").length === 1, "Installation should require an explicit click");
     click(await waitFor(() => buttonWithText(panel, "Restart to finish update"), "Restart was not offered after installation"));
-    assert(ipc("confirm_quit")[0]?.restart === true && !dialog(), "Restart should use the existing quit guard");
+    await waitFor(() => ipc("confirm_quit")[0]?.restart === true && !dialog(), "Restart should use the existing quit guard");
     finishQuit();
   }
 
@@ -432,6 +555,178 @@
     assert(!find(".palette-backdrop") && ipc("connect").length === 1, "Quick Switch should close and start one connection");
     attempts.get(attempt).resolve(session("quick-session"));
     await waitFor(() => find('.top-tab.on[title="quick-session"]'), "The selected connection did not become active");
+  }
+
+  async function statementHighlight() {
+    await openWorkspace();
+    const view = editor();
+    const sql = "WITH x AS (SELECT ';' AS label)\nSELECT label\nFROM x;";
+    const next = "SELECT 42;";
+    const script = `${sql} ${next}\n\nSELECT 3;`;
+    const move = (anchor, head = anchor) => view.dispatch({ selection: { anchor, head } });
+    const marked = () => [...view.contentDOM.querySelectorAll(".cm-line")].flatMap(line => {
+      const spans = [...line.querySelectorAll(".cm-sql-statement")];
+      return spans.length ? [spans.map(span => span.textContent).join("")] : [];
+    }).join("\n");
+    view.dispatch({ changes: { from: 0, insert: script }, selection: { anchor: sql.indexOf("FROM") } });
+    assert(marked() === sql, "The CTE highlight must stop before the next statement on the same line");
+    assert(view.contentDOM.querySelector(".cm-activeLine")?.textContent.includes("FROM x;"), "The active line highlight was lost");
+    const firstMark = view.contentDOM.querySelector(".cm-sql-statement");
+    assert(getComputedStyle(firstMark).backgroundColor !== "rgba(0, 0, 0, 0)", "The SQL highlight has no visible background");
+    click(activePane().querySelector(".query-run button"));
+    assert(ipc("sql_execute").at(-1)?.sql === sql, "The highlighted text differs from the submitted SQL");
+    move(sql.length + 3);
+    assert(marked() === sql, "Moving the caret changed the highlight of the running SQL");
+    finishStatement();
+    await waitFor(() => marked() === next, "The preview did not follow the caret after execution");
+    move(script.indexOf("\n\n") + 1);
+    assert(marked() === "", "An empty separator line highlighted unrelated SQL");
+    move(script.indexOf("42") + 2, script.indexOf("42"));
+    assert(marked() === "42", "A backwards selection must mark only the selected SQL");
+    click(activePane().querySelector(".query-run-toggle"));
+    click(activePane().querySelector(".query-run-options button"));
+    assert(ipc("sql_execute").at(-1)?.sql === script && marked().startsWith(sql) && marked().endsWith("SELECT 3;"), "Run all must highlight and submit the full script");
+    finishStatement();
+    await waitFor(() => marked() === "42", "The selection highlight did not return after Run all");
+    move(sql.indexOf("FROM"));
+    view.dispatch({ changes: { from: sql.indexOf("FROM"), insert: "; " } });
+    assert(marked() === "WITH x AS (SELECT ';' AS label)\nSELECT label\n;", "Editing a delimiter did not update the statement boundary");
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "SELECT 6;\n" + "SELECT 1;\n".repeat(3500) }, selection: { anchor: 0 } });
+    view.dispatch({ changes: { from: 7, to: 8, insert: "7" } });
+    await waitFor(() => marked() === "SELECT 7;", "The large-script preview used stale statement boundaries");
+  }
+
+  async function requestLog() {
+    await openWorkspace();
+    menuAction("ai-draft");
+    const openPanel = async () => {
+      click(await waitFor(() => find(".request-log-panel > summary"), "Request log panel missing"));
+      return waitFor(() => find(".request-log input:not(:disabled)"), "Debug mode unavailable");
+    };
+    const toggle = await openPanel();
+    assert(!toggle.checked, "Debug mode must start off");
+    click(toggle);
+    await waitFor(() => find(".request-log select"), "Debug mode did not turn on");
+    const field = find(".ai-draft textarea");
+    flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(field, "哪些表有数据");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    click(find(".ai-draft button[type=submit]"));
+    await waitFor(() => find('.sql-tab-select[aria-label="AI draft"]'), "Draft did not finish");
+    menuAction("settings");
+    click(buttonWithText(find(".preference-sidebar nav"), "Request log"));
+    const settingsToggle = await waitFor(() => find(".preferences .request-log input:not(:disabled)"), "The log page did not load");
+    assert(settingsToggle.checked, "Settings did not share the AI draft debug session");
+    const entry = await waitFor(() => find(".request-log-entry > button"), "AI request missing");
+    assert(entry.textContent.includes("/v1/messages") && entry.textContent.includes("HTTP 200"), "Endpoint or status missing");
+    click(entry);
+    await waitFor(() => find(".request-log-detail details"), "Request details missing");
+    click(find(".request-log-detail details > summary"));
+    const values = [...document.querySelectorAll(".request-log-detail pre")].map(el => el.textContent);
+    assert(values.includes(debugBody.system) && values.includes(debugBody.messages[0].content), "Final prompts were altered");
+    assert(values.includes(JSON.stringify(debugBody, null, 2)) && values.includes("SELECT 42"), "Missing request JSON or model reply");
+    const select = find(".request-log select");
+    const filter = kind => flushSync(() => { select.value = kind; select.dispatchEvent(new Event("change", { bubbles: true })); });
+    filter("SQL");
+    assert(!find(".request-log-entry"), "AI request appeared under SQL");
+    filter("AI");
+    click(buttonWithText(find(".request-log"), "Clear log"));
+    await waitFor(() => !find(".request-log-entry"), "Cleared requests remained visible");
+    click(settingsToggle);
+    await waitFor(() => !find(".request-log select"), "Debug mode did not turn off");
+    assert(!debugState.enabled && ipc("sql_execute").length === 0, "Reading a request executed SQL or left recording enabled");
+  }
+
+  async function draftShortcuts() {
+    await openWorkspace();
+    function press(target, key, options = {}) {
+      const event = new KeyboardEvent("keydown", { key, metaKey: true, bubbles: true, cancelable: true, ...options });
+      flushSync(() => target.dispatchEvent(event));
+      return event.defaultPrevented;
+    }
+    const view = editor();
+    assert(activePane().querySelector('button[aria-keyshortcuts="Meta+I"] kbd')?.textContent === "⌘I", "Missing visible format shortcut");
+    for (const vim of [false, true]) {
+      flushSync(() => updateSettings({ vim }));
+      const first = "select 1;";
+      const second = "select 2;";
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: first + "\n" + second },
+        selection: { anchor: 0, head: first.length } });
+      view.focus();
+      press(view.contentDOM, "i", { code: "KeyI" });
+      await waitFor(() => view.state.doc.toString().startsWith("SELECT"), "Cmd+I failed (Vim " + vim + ")");
+      assert(view.state.doc.toString().endsWith(second), "Formatting changed SQL outside the selection");
+    }
+
+    menuAction("ai-draft");
+    const field = await waitFor(() => find(".ai-draft textarea"), "AI draft window missing");
+    const submit = find('.ai-draft button[type="submit"]');
+    assert(submit.querySelector("kbd")?.textContent === "⌘↵", "Missing visible generate shortcut");
+    press(field, "Enter");
+    flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(field, "列出非空表");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      updateSettings({ ai: { ...defaultAiProfile, model: "" } });
+    });
+    press(field, "Enter");
+    flushSync(() => updateSettings({ ai: { ...defaultAiProfile, model: "fixture" } }));
+    assert(!press(field, "Enter", { metaKey: false }), "Plain Enter was intercepted");
+    assert(!press(field, "Enter", { isComposing: true }), "IME confirmation was intercepted");
+    assert(!press(field, "Enter", { shiftKey: true }), "Shift+Cmd+Enter was intercepted");
+    press(field, "Enter", { repeat: true });
+    assert(ipc("generate_sql_draft").length === 0, "A disabled or composing shortcut generated a draft");
+    assert(press(field, "Enter"), "Cmd+Enter was not handled");
+    press(find(".ai-draft"), "Enter");
+    assert(submit.disabled && ipc("generate_sql_draft").length === 1 && ipc("generate_sql_draft")[0].prompt === field.value, "Busy shortcut duplicated or changed the request");
+    finishAiDraft();
+    await waitFor(() => editor().state.doc.toString() === "SELECT 42", "Shortcut did not open the generated draft");
+    press(editor().contentDOM, "Enter", { repeat: true });
+    assert(ipc("sql_execute").length === 0, "Holding the generation shortcut ran SQL");
+  }
+
+  async function externalDrafts() {
+    connection.mcpAccess = "read";
+    await openWorkspace();
+    const original = editor();
+    original.dispatch({ changes: { from: 0, insert: "SELECT original" } });
+    assert(ipc("plugin:event|listen").find(call => call.event === "mcp-draft")?.target.label === "main", "The MCP listener must match the native main-window target");
+    const id = nativeListeners.get("mcp-draft");
+    callbacks.get(id)({ event: "mcp-draft", id, payload: { id: "sample", connectionId: connection.id, sql: "DELETE FROM fixtures" } });
+    await waitFor(() => ipc("finish_mcp_draft").some(call => call.opened), "MCP draft was not acknowledged");
+    assert(editor().state.doc.toString() === "DELETE FROM fixtures", "MCP draft opened with the wrong text");
+    click([...document.querySelectorAll(".tab-add")].find(b => b.textContent === "AI draft"));
+    const field = find(".ai-draft textarea");
+    flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(field, "Count the fixtures");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    click(find(".ai-draft button[type=submit]"));
+    await waitFor(() => find('.sql-tab-select[aria-label="AI draft"]'), "AI result did not open a new tab");
+    assert(editor().state.doc.toString() === "SELECT 42", "AI draft opened with the wrong text");
+    const request = ipc("generate_sql_draft")[0];
+    assert(request.prompt === "Count the fixtures" && request.schema === null, "AI received unselected context");
+    assert(request.workspace.sessionId === "current-session" && request.workspace.schema === "public", "Incorrect local draft workspace");
+    assert(ipc("sql_execute").length === 0, "A draft executed automatically");
+    selectTab("Query 1");
+    assert(editor().state.doc.toString() === "SELECT original", "The original draft was lost");
+    updateSettings({ ai: { ...defaultAiProfile, model: "" } });
+    menuAction("command-palette");
+    const paletteItem = await waitFor(() => [...document.querySelectorAll(".palette-item")].find(item => item.querySelector(".palette-title")?.textContent === "AI draft"), "Missing AI draft palette entry");
+    assert(paletteItem.textContent.includes("⇧⌘A"), "The AI draft shortcut was not discoverable");
+    click(paletteItem);
+    const shortcut = await waitFor(() => find(".ai-draft .draft-shortcuts button"), "The palette did not open AI draft");
+    assert(shortcut.textContent === "List nonempty tables", "Missing PostgreSQL nonempty table shortcut");
+    assert(find(".ai-draft button[type=submit]").disabled, "An unconfigured model allowed free-form drafting");
+    click(shortcut);
+    await waitFor(() => editor()?.state.doc.toString() === "SELECT 'nonempty'", "The shortcut did not open a draft");
+    const [local] = ipc("sql_draft_shortcut");
+    assert(local.shortcut === "listNonemptyTables" && local.workspace.schema === "public" && local.workspace.sessionId === "current-session", "Shortcut targeted the wrong schema or session");
+    const menuId = nativeListeners.get("menu");
+    flushSync(() => callbacks.get(menuId)({ event: "menu", id: menuId, payload: "ai-draft" }));
+    click(find(".ai-draft .draft-shortcuts button:last-child"));
+    await waitFor(() => editor()?.state.doc.toString() === "SELECT 'tables and views'", "The native menu did not open the table-list shortcut");
+    assert(ipc("sql_draft_shortcut").length === 2 && ipc("generate_sql_draft").length === 1 && ipc("sql_execute").length === 0, "A local shortcut used the model or executed SQL");
   }
 
   async function menuAndShortcuts(root) {
@@ -489,9 +784,10 @@
     click([...confirm.querySelectorAll("button")].find(button => button.textContent === "Cancel"));
     assert(find('.top-tab.on[title="current-session"]') && !ipc("disconnect").length, "Cancelling Close should keep the session");
 
-    assert(ipc("plugin:event|listen").length === 2, "Session changes should not resubscribe native listeners");
+    const subscriptions = ipc("plugin:event|listen").map(call => call.event).sort();
+    assert(JSON.stringify(subscriptions) === JSON.stringify(["mcp-draft", "menu", "tab-modifier"]), "Each native event should be subscribed exactly once");
     flushSync(() => root.unmount());
-    await waitFor(() => ipc("plugin:event|unlisten").length === 2, "Both native listeners should be released on unmount");
+    await waitFor(() => ipc("plugin:event|unlisten").length === subscriptions.length, "All native listeners should be released on unmount");
     assert(nativeListeners.size === 0, "A native listener survived unmount");
   }
 
@@ -587,9 +883,13 @@
 
   try {
     updateSettings({ language: "en", vim: false });
+    if (scenario === "card-badge") {
+      updateSettings({ language: "zh-TW" });
+      connection.name = "analytics_session_postgres_local_replica";
+    }
     const root = createRoot(find("#root"));
     flushSync(() => root.render(createElement(App)));
-    const cases = { reconnect, "reconnect-table": reconnectAfterTableReadFailure, "table-pagination": tablePagination, "close-table": closeTable, "switch-tabs": switchTabs, "menu-shortcuts": menuAndShortcuts,
+    const cases = { "settings-layout": settingsLayout, "draft-shortcuts": draftShortcuts, "request-log": requestLog, "statement-highlight": statementHighlight, "external-drafts": externalDrafts, "card-badge": cardBadge, reconnect, "reconnect-table": reconnectAfterTableReadFailure, "table-pagination": tablePagination, "close-table": closeTable, "switch-tabs": switchTabs, "menu-shortcuts": menuAndShortcuts,
       "palettes-focus": palettesAndFocus, "save-reload": saveConnectionAndReload, "quit-guard": quitGuard, "app-update": appUpdate,
       "no-import-replay": failureDoesNotReopenImport, "new-url": newConnectionFromUrl };
     await cases[scenario](root);

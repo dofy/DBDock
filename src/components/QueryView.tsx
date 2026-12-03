@@ -3,6 +3,7 @@ import { AlignLeft, ChevronDown, CircleAlert, Copy, FileDown, FileUp, History, L
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { useFeedbackDialog } from "./FeedbackDialog";
 import { selectedOrCurrentStatement } from "../sqlStatement";
+import { executingStatement, sqlStatementHighlight } from "../sqlStatementHighlight";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import CodeMirror, { type ReactCodeMirrorRef } from "@uiw/react-codemirror";
 import { EditorView, keymap, tooltips } from "@codemirror/view";
@@ -92,20 +93,28 @@ export function QueryView({ sessionId, protection, connectionName, database, env
     return () => cancelAnimationFrame(frame);
   }, [visible, focusRequest]);
 
-  const run = async (all = false) => {
+  const sqlTarget = (all = false) => {
     const view = ref.current?.view;
-    const doc = view?.state.doc.toString() ?? value;
+    const doc = view?.state.doc ?? value;
     const selection = view?.state.selection.main;
+    const range = all ? { from: 0, to: doc.length } : selectedOrCurrentStatement(doc, selection?.from ?? 0, selection?.to ?? 0, kind);
+    if (typeof range === "string") return range;
+    const text = typeof doc === "string" ? doc.slice(range.from, range.to) : doc.sliceString(range.from, range.to);
+    return { range, text, view };
+  };
+  const run = async (all = false) => {
     setShowRunOptions(false);
     if (executing.current || protection === "browseOnly") return;
-    const current = all ? { status: "sql" as const, text: doc } : selectedOrCurrentStatement(doc, selection?.from ?? 0, selection?.to ?? 0, kind);
-    if (current.status === "ambiguous") {
+    const current = sqlTarget(all);
+    if (current === "ambiguous") {
       toast("warning", t("Select the SQL you want to run, or use Run all"));
       return;
     }
-    if (current.status !== "sql" || !current.text.trim()) return;
-    const { text } = current;
+    if (current === "empty" || !current.text.trim()) return;
+    const { text, view, range } = current;
+    const selected = view?.state.selection.main.empty === false;
     executing.current = true;
+    view?.dispatch({ effects: executingStatement.of(range) });
     let t0: number | undefined;
     let metadataChanged = true;
     try {
@@ -113,7 +122,7 @@ export function QueryView({ sessionId, protection, connectionName, database, env
       if (confirmed && !(await confirmSqlWrite(ask, {
         connectionName, env, object: database, sql: text,
         title: t("Confirm SQL execution"), action: t("Run"),
-        summary: t(all ? "Run all SQL (⇧⌘↵)" : selection?.empty === false ? "Run selected SQL" : "Run current statement"),
+        summary: t(all ? "Run all SQL (⇧⌘↵)" : selected ? "Run selected SQL" : "Run current statement"),
       }))) return;
       setRunning(true);
       setShowPlan(false);
@@ -130,6 +139,7 @@ export function QueryView({ sessionId, protection, connectionName, database, env
       setError(errorDiagnostic(e));
       setResults([]);
     } finally {
+      if (view && ref.current?.view === view) view.dispatch({ effects: executingStatement.of(null) });
       executing.current = false;
       if (t0 !== undefined) {
         setElapsed(Math.round(performance.now() - t0));
@@ -141,15 +151,14 @@ export function QueryView({ sessionId, protection, connectionName, database, env
   const explain = async (mode: PlanMode) => {
     setShowRunOptions(false);
     if (executing.current || protection === "browseOnly") return;
-    const view = ref.current?.view;
-    const selection = view?.state.selection.main;
-    const current = selectedOrCurrentStatement(view?.state.doc.toString() ?? value, selection?.from ?? 0, selection?.to ?? 0, kind);
-    if (current.status !== "sql") {
-      if (current.status === "ambiguous") toast("warning", t("Select one statement for the execution plan"));
+    const current = sqlTarget();
+    if (typeof current === "string") {
+      if (current === "ambiguous") toast("warning", t("Select one statement for the execution plan"));
       return;
     }
-    const { text } = current;
+    const { text, view, range } = current;
     executing.current = true;
+    view?.dispatch({ effects: executingStatement.of(range) });
     let submitted = false;
     try {
       const analyze = mode === "analyze";
@@ -167,6 +176,7 @@ export function QueryView({ sessionId, protection, connectionName, database, env
     } catch (e) {
       setPlan({ mode, status: "error", error: errorDiagnostic(e) });
     } finally {
+      if (view && ref.current?.view === view) view.dispatch({ effects: executingStatement.of(null) });
       if (submitted && mode === "analyze") onCompletionChanged(true);
       executing.current = false;
       setRunning(false);
@@ -254,6 +264,8 @@ export function QueryView({ sessionId, protection, connectionName, database, env
       // Handle ⌘I before Vim can consume it as an editor command.
       Prec.highest(EditorView.domEventHandlers({
         keydown(event) {
+          // A held draft-generation shortcut may repeat after focus moves to the new SQL editor.
+          if (event.repeat && event.metaKey && event.key === "Enter") return true;
           if (event.isComposing || !event.metaKey || event.ctrlKey || event.altKey || event.shiftKey ||
               event.key.toLowerCase() !== "i") return false;
           if (!event.repeat) void formatRef.current();
@@ -263,6 +275,7 @@ export function QueryView({ sessionId, protection, connectionName, database, env
       // Vim handles `:w` and its editing commands.
       ...(vimOn ? [vimExtension(() => void runRef.current())] : []),
       ...querySqlExtensions(kind, completionCatalog),
+      ...(protection === "browseOnly" ? [] : [sqlStatementHighlight(kind)]),
       // Keep popups outside the editor's clipped scrolling pane, including in WebKit.
       ...(tooltipHost ? [tooltips({ parent: tooltipHost, position: "absolute" })] : []),
       EditorView.contentAttributes.of({ "aria-label": editorLabel }),
@@ -287,7 +300,7 @@ export function QueryView({ sessionId, protection, connectionName, database, env
         ]),
       ),
     ],
-    [kind, completionCatalog, completionRevision, tooltipHost, vimOn, editorLabel],
+    [kind, completionCatalog, completionRevision, tooltipHost, vimOn, editorLabel, protection],
   );
 
   const cur = results[active];
@@ -375,9 +388,9 @@ export function QueryView({ sessionId, protection, connectionName, database, env
           title={t("Explain the selected SQL or current statement")}>
           <ListTree size={14} aria-hidden="true" />{t("Explain")}
         </button>
-        <button type="button" disabled={!value.trim()} onClick={() => void formatEditor()}
+        <button type="button" aria-keyshortcuts="Meta+I" disabled={!value.trim()} onClick={() => void formatEditor()}
           title={`${t("Beautify selection or all SQL")} (⌘I)`}>
-          <AlignLeft size={14} aria-hidden="true" />{t("Format SQL")}
+          <AlignLeft size={14} aria-hidden="true" />{t("Format SQL")}<kbd className="button-shortcut" aria-hidden="true">⌘I</kbd>
         </button>
         <div className="workspace-tools" role="group" aria-label={t("SQL files and history")}>
           <button onClick={() => void saveFile()} title={t("Save SQL to file")} aria-label={t("Save SQL to file")}><FileDown size={14} /></button>

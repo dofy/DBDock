@@ -125,7 +125,7 @@ impl SqlConn {
 
 /// The editor uses one session for transactions and session settings. Network SQL
 /// browsing uses a separate, bounded pool and therefore sees committed data.
-pub async fn connect(cfg: &ConnectionConfig, host: &str, port: u16, password: Option<String>) -> Result<SqlConn> {
+pub async fn connect(cfg: &ConnectionConfig, host: &str, port: u16, password: Option<String>, read_only_file: bool) -> Result<SqlConn> {
     let timeout = Duration::from_secs(20);
     let pw = password.unwrap_or_default();
     let conn = match cfg.kind {
@@ -193,6 +193,7 @@ pub async fn connect(cfg: &ConnectionConfig, host: &str, port: u16, password: Op
         Kind::Sqlite => {
             let o = SqliteConnectOptions::new()
                 .filename(expand_tilde(&cfg.file))
+                .read_only(read_only_file)
                 .create_if_missing(false);
             let pool = SqlitePoolOptions::new()
                 .max_connections(1)
@@ -514,17 +515,33 @@ impl SqlPool {
         }
     }
 
+    pub(crate) fn pg_databases_sql() -> &'static str {
+        "SELECT datname::text AS name FROM pg_catalog.pg_database \
+             WHERE datallowconn AND NOT datistemplate \
+               AND pg_catalog.has_database_privilege(oid, 'CONNECT') ORDER BY datname"
+    }
+
     /// PostgreSQL databases are separate connection targets, unlike schemas.
     pub async fn databases(&self) -> Result<Vec<String>> {
         if !matches!(self, SqlPool::Pg(_) | SqlPool::BrowserPg(_)) {
             return Ok(Vec::new());
         }
-        let rows = self.strings(
-            "SELECT datname::text FROM pg_catalog.pg_database \
-             WHERE datallowconn AND NOT datistemplate \
-               AND pg_catalog.has_database_privilege(oid, 'CONNECT') ORDER BY datname".into(),
-        ).await?;
+        let rows = self.strings(Self::pg_databases_sql().into()).await?;
         Ok(rows.into_iter().filter_map(|row| row.into_iter().next()).collect())
+    }
+
+    pub(crate) fn schema_names_sql(&self) -> &'static str {
+        match self {
+            SqlPool::My(_) | SqlPool::BrowserMy(_) => "SELECT SCHEMA_NAME AS name FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME",
+            SqlPool::Pg(_) | SqlPool::BrowserPg(_) => {
+                "SELECT nspname AS name FROM pg_catalog.pg_namespace \
+                 WHERE nspname NOT IN ('pg_catalog','information_schema') \
+                 AND nspname NOT LIKE 'pg\\_toast%' AND nspname NOT LIKE 'pg\\_temp\\_%' \
+                 ORDER BY nspname"
+            }
+            SqlPool::Lite(_) => "SELECT name FROM pragma_database_list ORDER BY seq",
+            SqlPool::D1(_) => "SELECT 'main' AS name",
+        }
     }
 
     pub async fn schemas(&self) -> Result<Vec<String>> {
@@ -533,14 +550,7 @@ impl SqlPool {
         }
         let sql = match self {
             SqlPool::My(_) | SqlPool::BrowserMy(_) => "SHOW DATABASES",
-            SqlPool::Pg(_) | SqlPool::BrowserPg(_) => {
-                "SELECT nspname FROM pg_catalog.pg_namespace \
-                 WHERE nspname NOT IN ('pg_catalog','information_schema') \
-                 AND nspname NOT LIKE 'pg\\_toast%' AND nspname NOT LIKE 'pg\\_temp\\_%' \
-                 ORDER BY nspname"
-            }
-            SqlPool::Lite(_) => "SELECT name FROM pragma_database_list ORDER BY seq",
-            SqlPool::D1(_) => unreachable!(),
+            _ => self.schema_names_sql(),
         };
         Ok(self
             .strings(sql.into())
@@ -550,29 +560,33 @@ impl SqlPool {
             .collect())
     }
 
-    pub async fn tables(&self, schema: &str) -> Result<Vec<TableInfo>> {
+    pub(crate) fn tables_sql(&self, schema: &str) -> String {
         let lit = self.quote_lit(schema);
-        let sql = match self {
+        match self {
             SqlPool::My(_) | SqlPool::BrowserMy(_) => format!(
-                "SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES \
+                "SELECT TABLE_NAME AS name, TABLE_TYPE AS kind FROM information_schema.TABLES \
                  WHERE TABLE_SCHEMA = {lit} ORDER BY TABLE_NAME"
             ),
             SqlPool::Pg(_) | SqlPool::BrowserPg(_) => format!(
-                "SELECT c.relname, CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' \
-                 ELSE 'BASE TABLE' END FROM pg_catalog.pg_class c \
+                "SELECT c.relname AS name, CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' \
+                 ELSE 'BASE TABLE' END AS kind FROM pg_catalog.pg_class c \
                  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                  WHERE n.nspname = {lit} AND c.relkind IN ('r','p','v','m','f') ORDER BY c.relname"
             ),
             SqlPool::Lite(_) => format!(
-                "SELECT name, type FROM {}.sqlite_master WHERE type IN ('table','view') \
+                "SELECT name, type AS kind FROM {}.sqlite_master WHERE type IN ('table','view') \
                  AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name",
                 self.quote_ident(schema)
             ),
             // Hide D1's internal tables (_cf_KV, ...).
-            SqlPool::D1(_) => "SELECT name, type FROM sqlite_master WHERE type IN ('table','view') \
+            SqlPool::D1(_) => "SELECT name, type AS kind FROM sqlite_master WHERE type IN ('table','view') \
                  AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\' ORDER BY name"
                 .to_string(),
-        };
+        }
+    }
+
+    pub async fn tables(&self, schema: &str) -> Result<Vec<TableInfo>> {
+        let sql = self.tables_sql(schema);
         Ok(self
             .strings(sql)
             .await?

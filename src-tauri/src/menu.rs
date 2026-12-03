@@ -69,6 +69,7 @@ fn label<'a>(language: &str, english: &'a str) -> &'a str {
         "Format SQL" => ["格式化 SQL", "格式化 SQL", "SQL を整形"],
         "Focus SQL Editor" => ["聚焦 SQL 编辑器", "聚焦 SQL 編輯器", "SQL エディターにフォーカス"],
         "New SQL Tab" => ["新建 SQL 标签页", "新增 SQL 分頁", "SQL タブを新規作成"],
+        "AI Draft…" => ["AI 草稿…", "AI 草稿…", "AI 下書き…"],
         "Close Tab or Connection" => ["关闭标签页或连接", "關閉分頁或連線", "タブまたは接続を閉じる"],
         "New Group…" => ["新建分组…", "新增群組…", "新規グループ…"],
         "Import…" => ["导入…", "匯入…", "インポート…"],
@@ -132,6 +133,7 @@ pub fn build<R: Runtime>(app: &AppHandle<R>, language: &str) -> tauri::Result<Me
             &item(app, "new-connection-url", label(language, "New Connection from URL…"), Some("CmdOrCtrl+Shift+I"))?,
             &item(app, "new-group", label(language, "New Group…"), Some("CmdOrCtrl+Shift+N"))?,
             &item(app, "new-sql-tab", label(language, "New SQL Tab"), Some("CmdOrCtrl+T"))?,
+            &item(app, "ai-draft", label(language, "AI Draft…"), Some("CmdOrCtrl+Shift+A"))?,
             &item(app, "focus-sql-editor", label(language, "Focus SQL Editor"), Some("CmdOrCtrl+L"))?,
             &item(app, "close-database-tab", label(language, "Close Tab or Connection"), Some("CmdOrCtrl+W"))?,
             &sep()?,
@@ -200,7 +202,7 @@ pub fn handle<R: Runtime>(app: &AppHandle<R>, id: &str) {
         "help" => {
             let _ = open_help(app, None);
         }
-        "command-palette" | "quick-switch" | "new-sql-tab" | "focus-sql-editor" | "format-sql" | "close-tab" => {
+        "command-palette" | "quick-switch" | "new-sql-tab" | "ai-draft" | "focus-sql-editor" | "format-sql" | "close-tab" => {
             use tauri::Manager;
             if app.get_webview_window("main").is_some_and(|w| w.is_focused().unwrap_or(false)) {
                 let _ = app.emit("menu", id);

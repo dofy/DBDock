@@ -70,6 +70,15 @@ impl SqlProtection {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum McpAccess {
+    #[default]
+    Off,
+    Schema,
+    Read,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionConfig {
@@ -103,11 +112,27 @@ pub struct ConnectionConfig {
     pub env: String,
     #[serde(default)]
     pub sql_protection: SqlProtection,
+    #[serde(default)]
+    pub mcp_access: McpAccess,
     /// Folder path shown in the list, e.g. "Acme / AI".
     #[serde(default)]
     pub group: String,
     #[serde(default)]
     pub ssh: SshConfig,
+}
+
+impl ConnectionConfig {
+    pub(crate) fn mcp_enabled(&self) -> bool {
+        self.mcp_access != McpAccess::Off && matches!(self.kind, Kind::Mysql | Kind::Postgres | Kind::Sqlite | Kind::D1)
+    }
+
+    pub(crate) fn mcp_queries(&self) -> bool {
+        self.mcp_plans() && self.kind != Kind::D1
+    }
+
+    pub(crate) fn mcp_plans(&self) -> bool {
+        self.mcp_enabled() && self.mcp_access == McpAccess::Read && self.sql_protection != SqlProtection::BrowseOnly
+    }
 }
 
 /// Secrets sent from the UI. `None` keeps the stored value, `Some("")` deletes it.
@@ -326,6 +351,10 @@ impl Store {
 
     pub fn resolve_secrets(&self, id: &str, input: &SecretsInput) -> Result<Secrets> {
         let _guard = self.acquire()?;
+        self.resolve_locked(id, input)
+    }
+
+    fn resolve_locked(&self, id: &str, input: &SecretsInput) -> Result<Secrets> {
         let needs_saved = !id.is_empty() && input.as_array().iter().any(|value| value.is_none());
         let mut secrets = if !needs_saved { Secrets::default() } else {
             let mut vault = self.vault()?.unwrap_or_else(|| Vault { version: 1, secrets: BTreeMap::new() });
@@ -340,11 +369,25 @@ impl Store {
         Ok(secrets)
     }
 
+    /// Snapshot the route, authorization and credentials under the same store lock.
+    pub(crate) fn mcp_connection(&self, id: &str, query: bool, explain: bool) -> Result<(ConnectionConfig, Secrets)> {
+        let _guard = self.acquire()?;
+        let cfg = self.list_locked()?.into_iter().find(|c| c.id == id && c.mcp_enabled())
+            .context("Connection is unavailable to MCP")?;
+        anyhow::ensure!(!query || cfg.mcp_queries(), "Read-only queries are disabled for this connection");
+        anyhow::ensure!(!explain || cfg.mcp_plans(), "Estimated plans are disabled for this connection");
+        let secrets = if cfg.kind == Kind::Sqlite { Secrets::default() }
+            else { self.resolve_locked(id, &SecretsInput::default())? };
+        Ok((cfg, secrets))
+    }
+
     /// Take a consistent snapshot while preventing concurrent credential updates.
     pub fn export_snapshot(&self, include_secrets: bool, ids: Option<&[String]>) -> Result<(Vec<ConnectionConfig>, BTreeMap<String, Secrets>)> {
         let _guard = self.acquire()?;
         let configs = self.list_locked()?;
         let secrets = if include_secrets { self.migrate_vault(&configs, ids)?.secrets } else { BTreeMap::new() };
+        let mut configs = configs;
+        for cfg in &mut configs { cfg.mcp_access = McpAccess::Off; }
         Ok((configs, secrets))
     }
 
@@ -438,6 +481,8 @@ impl Store {
         let (mut added, mut updated) = (0, 0);
         let mut updates = Vec::new();
         for (mut cfg, mut secrets) in items {
+            // Imports, including replacements by ID, require a fresh local grant.
+            cfg.mcp_access = McpAccess::Off;
             if let Some(password) = strip_mongo_password(&mut cfg)? {
                 if secrets.password.is_none() { secrets.password = Some(password); }
             }

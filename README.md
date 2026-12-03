@@ -2,7 +2,7 @@
 
 <h1 align="center">DBDock</h1>
 
-<p align="center"><strong>A desktop home for your databases.</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.2.1</p>
+<p align="center"><strong>A desktop home for your databases.</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.3.0</p>
 
 <p align="center">English · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a><br />
 <a href="https://dbdock.phpz.org/">Website</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
@@ -138,6 +138,20 @@ document edit / insert / delete by `_id`, and indexes. The Shell tab runs
 - **Help** (⌘?, Help menu, Settings): a bundled, offline page (`public/help.html`) in its
   own window, with search and the selected language; **About DBDock** is an in-app panel with version, GitHub and help.
 
+## MCP and AI SQL drafts
+
+In the connection editor, choose **MCP access** for each SQL connection you want to share. Existing and imported connections start with access off. Keep DBDock running and copy the stdio configuration from **Settings → MCP**. For an installation in `/Applications`, register it with Codex using this command.
+
+```sh
+codex mcp add dbdock -- /Applications/DBDock.app/Contents/MacOS/dbdock --mcp
+```
+
+The six tools are `list_connections`, `list_objects`, `describe_table`, `query_sql`, `explain_sql`, and `open_sql_draft`. Query results default to 100 rows (maximum 1,000) with a 256 KiB tool payload limit. SQLite, PostgreSQL and MySQL support parameterized reads. D1 supports metadata, estimated plans and drafts. Browse-only connections allow metadata and drafts.
+
+Press ⌘, to open the settings window alongside your database workspace. In **Settings → AI service**, choose Ollama, OpenAI, DeepSeek, Gemini, Qwen, OpenRouter, Claude or Custom. Fetch models or enter a model ID. Save an optional API key in Keychain. **Test model** sends a small generation request to the configured provider. In a SQL workspace, press ⇧⌘A to open **AI draft**, enter your request, then press ⌘↵ to generate. Only the dialect, prompt and optional selected table structure are sent. Review the generated SQL in a new tab before running it.
+
+To inspect a draft, enable **Request log → Debug mode** in Settings or the AI draft dialog, then generate it again. Open the AI request to see the model, final system and user prompts, request JSON, and model reply. Local shortcuts appear as **Local draft** entries. The log stays in memory and clears when you turn debugging off or quit DBDock.
+
 ## Data
 
 | What | Where |
@@ -185,12 +199,18 @@ DBDOCK_IT=1 cargo test it::mongo -- --ignored --nocapture
 DBDOCK_IT=1 cargo test it::edit -- --ignored --nocapture
 ```
 
-The `it::d1` test additionally requires D1 credentials and explicitly configured scratch databases.
+The `it::d1` test uses explicitly configured scratch databases. A loopback REST fixture can be used in test builds by setting `DBDOCK_D1_ACCOUNT=dbdock-local-fixture` and `DBDOCK_IT_D1_PORT` to its port.
 `rediss://` imports are rejected until Redis TLS is supported.
 
-Frontend language and help coverage: `node --test tests/*.test.mjs` (Node 22.18+).
+Run frontend and macOS WebKit tests with `node --test tests/*.test.mjs tests/webkit/webkit.test.mjs` (Node 22.18+). For isolated SSH fixtures, set `DBDOCK_IT_KNOWN_HOSTS` to the pinned test host key file and `DBDOCK_IT_KEY` to the test identity. Set `DBDOCK_IT_SQLITE` to the disposable SQLite file.
 
 ## Changelog
+
+### 1.3.0 — 2026-12-03
+
+- Connect MCP clients to individual SQL connections with schema access, draft review and optional read-only queries.
+- Generate SQL drafts with your chosen AI service. Inspect final prompts and replies in the session request log, or generate an exact list of nonempty PostgreSQL tables locally.
+- Use the separate settings window alongside the workspace. The editor highlights the full statement under the cursor, and ⌘↵ generates a draft inside the AI dialog.
 
 ### 1.2.1 — 2026-11-26
 

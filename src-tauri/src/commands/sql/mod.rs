@@ -9,6 +9,7 @@ use crate::sql_browser::CompletionForeignKey;
 use crate::sql_plan::{ExecutionPlan, PlanMode};
 use crate::store::SqlProtection;
 use crate::{AppState, CmdResult, err, sql_protection};
+use crate::debug_log::safe_text;
 
 fn sql_connection(session: &Session) -> &SqlConn {
     let Conn::Sql(connection) = &session.conn else {
@@ -41,7 +42,10 @@ pub(crate) async fn sql_execute(
     if s.sql_protection != SqlProtection::Confirm || (!confirmed && metadata_changed) {
         s.sql_protection.check_execution(confirmed).map_err(err)?;
     }
-    let results = pool.execute(sql).await.map_err(err)?;
+    let ticket = state.log.begin("SQL", || ("Run SQL".into(), Some(safe_text(&sql))));
+    let results = pool.execute(sql).await.map_err(err);
+    state.log.finish(ticket, results.is_ok(), None, || results.as_ref().err().map(|error| safe_text(error)));
+    let results = results?;
     Ok(QueryExecution {
         results,
         metadata_changed,
@@ -57,11 +61,15 @@ pub(crate) async fn sql_execution_plan(
     confirmed: bool,
 ) -> CmdResult<ExecutionPlan> {
     let s = state.sessions.sql(&session_id)?;
-    sql_connection(&s)
+    let title = match mode { PlanMode::Explain => "Explain SQL", PlanMode::Analyze => "Analyze SQL" };
+    let ticket = state.log.begin("SQL", || (title.into(), Some(safe_text(&sql))));
+    let result = sql_connection(&s)
         .pool
         .execution_plan(&sql, mode, s.sql_protection, confirmed)
         .await
-        .map_err(err)
+        .map_err(err);
+    state.log.finish(ticket, result.is_ok(), None, || result.as_ref().err().map(|error| safe_text(error)));
+    result
 }
 
 #[tauri::command]

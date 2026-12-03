@@ -3,7 +3,7 @@ import { check, type Update } from "@tauri-apps/plugin-updater";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useToast } from "./components/Toast";
 import { t, tf } from "./i18n";
-import { getSettings } from "./settings";
+import { savedSettings } from "./settings";
 
 const STARTUP_DELAY = 10_000;
 const CHECK_INTERVAL = 24 * 60 * 60 * 1000;
@@ -15,6 +15,11 @@ export function useAppUpdate(automatic: boolean, restart: () => Promise<void>) {
   const [installed, setInstalled] = useState(false);
   const [status, setStatus] = useState<"checking" | "installing" | null>(null);
   const busy = useRef(false);
+  const [notice, setNotice] = useState("");
+  const report = useCallback((kind: Parameters<typeof toast>[0], text: string) => {
+    setNotice(text);
+    toast(kind, text);
+  }, [toast]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -27,28 +32,29 @@ export function useAppUpdate(automatic: boolean, restart: () => Promise<void>) {
 
   const checkForUpdates = useCallback(async (manual: boolean) => {
     if (busy.current) return;
-    if (!manual && !getSettings().automaticallyCheckForUpdates) return;
+    if (!manual && !savedSettings().automaticallyCheckForUpdates) return;
     busy.current = true;
     setStatus("checking");
+    setNotice("");
     try {
       const update = await check({ timeout: 20_000 });
       if (!update) {
-        if (manual) toast("info", t("DBDock is up to date."));
+        if (manual) report("info", t("DBDock is up to date."));
         return;
       }
-      if (!manual && !getSettings().automaticallyCheckForUpdates) {
+      if (!manual && !savedSettings().automaticallyCheckForUpdates) {
         await update.close();
         return;
       }
       setAvailable(update);
-      toast("info", tf("DBDock {version} is available.", { version: update.version }));
+      report("info", tf("DBDock {version} is available.", { version: update.version }));
     } catch {
-      if (manual) toast("error", t("Could not check for updates. Try again later."));
+      if (manual) report("error", t("Could not check for updates. Try again later."));
     } finally {
       busy.current = false;
       setStatus(null);
     }
-  }, [toast]);
+  }, [report]);
 
   useEffect(() => {
     if (!supported || !automatic || available || installed) return;
@@ -78,10 +84,10 @@ export function useAppUpdate(automatic: boolean, restart: () => Promise<void>) {
       await available.downloadAndInstall(undefined, { timeout: 120_000 });
       setInstalled(true);
       setAvailable(null);
-      toast("ok", t("Update installed. Restart DBDock to finish."));
+      report("ok", t("Update installed. Restart DBDock to finish."));
       await available.close().catch(() => {});
     } catch {
-      toast("error", t("Could not install the update. Try again later."));
+      report("error", t("Could not install the update. Try again later."));
     } finally {
       busy.current = false;
       setStatus(null);
@@ -94,5 +100,5 @@ export function useAppUpdate(automatic: boolean, restart: () => Promise<void>) {
     : available ? tf("Install {version}", { version: available.version })
     : t("Check for Updates");
 
-  return { supported, pending: !!available || installed, busy: status !== null, label, run };
+  return { supported, notice, pending: !!available || installed, busy: status !== null, label, run };
 }

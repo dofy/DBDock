@@ -2,7 +2,7 @@
 
 <h1 align="center">DBDock</h1>
 
-<p align="center"><strong>データベースのための使いやすい作業空間。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.2.1</p>
+<p align="center"><strong>データベースのための使いやすい作業空間。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.3.0</p>
 
 <p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · 日本語<br />
 <a href="https://dbdock.phpz.org/">公式サイト</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
@@ -54,6 +54,20 @@ DBDock は **MySQL、PostgreSQL、SQLite、Redis、MongoDB、Cloudflare D1** に
 - **MongoDB**：コレクションとインデックスの参照、フィルター、並べ替え、ページング、ドキュメントの編集、内蔵シェルに対応。SSH トンネルでは直接接続を使用します。
 - **インターフェース**：ライト・ダークテーマと英語、簡体字中国語、繁体字中国語、日本語に対応。テーマと言語は既定でシステムに従い、設定から変更できます。Vim モード、ネイティブメニュー、オフラインヘルプを搭載。
 
+## MCP と AI 下書き
+
+共有する SQL 接続の編集画面で **MCP アクセス** を設定します。既存の接続とインポートした接続は初期状態でオフです。DBDock を起動し、**設定 → MCP** でクライアント設定をコピーします。`/Applications` にインストールした場合は次のコマンドで Codex に登録できます。
+
+```sh
+codex mcp add dbdock -- /Applications/DBDock.app/Contents/MacOS/dbdock --mcp
+```
+
+6 つのツールで接続、オブジェクト、テーブル構造、パラメーター付き読み取りクエリ、推定実行計画、SQL 下書きを扱えます。既定は 100 行、最大 1,000 行で、結果は最大 256 KiB です。D1 は構造、計画、下書きに対応します。閲覧専用の接続は構造と下書きに対応します。
+
+⌘, で独立した設定ウインドウを開くと、データベースの作業画面を開いたまま設定を変更できます。**設定 → AI サービス** で Ollama、OpenAI、DeepSeek、Gemini、Qwen、OpenRouter、Claude、またはカスタムを選び、モデル一覧を取得するか ID を入力します。API キーはキーチェーンに保存されます。モデルのテストは生成リクエストを送信します。SQL ワークスペースで ⇧⌘A を押して **AI 下書き** を開き、依頼を入力します。必要ならテーブル構造を選び、⌘↵ で生成します。サービスに送る内容は方言、依頼、選択したテーブル構造です。生成された SQL は新しいタブで確認してから実行できます。
+
+下書きを調べるには、設定または AI 下書き画面で **リクエストログ → デバッグモード** をオンにし、もう一度生成します。AI リクエストを開くと、モデル、実際に送信したシステムとユーザーのプロンプト、リクエスト JSON、モデルの応答を確認できます。クイックコマンドで生成した SQL は **ローカル下書き** に表示されます。ログはメモリに保持され、デバッグモードをオフにするか DBDock を終了すると消去されます。
+
 ## データの保存先
 
 接続とグループは `~/Library/Application Support/xyz.phpz.app.dbdock/`、パスワード・トークン・SSH パスフレーズは macOS キーチェーンの `xyz.phpz.app.dbdock` サービス、画面設定はアプリの Web ストレージに保存されます。キーチェーンの許可はアプリの署名に紐づくため、通常はインストール済みアプリを使用してください。
@@ -71,6 +85,12 @@ pnpm tauri dev
 `src-tauri` ディレクトリで `cargo test` を実行すると単体テストが走ります。実際のデータベースを使う統合テストは既定で無効です。使い捨てのテスト用データベースに対してのみ実行してください。コマンドと D1 の設定は[英語版 README](README.md#develop) を参照してください。
 
 ## 変更履歴
+
+### 1.3.0 — 2026-12-03
+
+- 接続ごとに MCP を有効にし、テーブル構造の参照、SQL 下書きの作成、読み取り専用クエリの許可を設定できます。
+- 選択した AI サービスで SQL 下書きを生成し、送信したプロンプトと応答をリクエストログで確認できます。PostgreSQL では空でないテーブルを正確に調べる SQL をローカルで生成できます。
+- 独立した設定ウインドウを作業画面と並べて使えます。カーソル位置にある SQL 文全体が強調され、AI 下書きでは ⌘↵ で生成できます。
 
 ### 1.2.1 — 2026-11-26
 

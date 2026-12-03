@@ -1,4 +1,8 @@
 mod commands;
+mod ai;
+mod debug_log;
+mod mcp;
+pub use mcp::bridge as run_mcp;
 mod d1;
 mod groups;
 mod menu;
@@ -58,7 +62,8 @@ pub(crate) fn default_port(kind: Kind) -> u16 {
 }
 
 struct AppState {
-    store: Store,
+    log: debug_log::RequestLog,
+    store: std::sync::Arc<Store>,
     groups: groups::Groups,
     sessions: Sessions,
     browser_requests: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
@@ -93,13 +98,26 @@ pub fn run() {
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             migrate_legacy_data(&dir);
-            let store = Store::new(dir.clone());
-            app.manage(AppState { store, groups: groups::Groups::new(dir), sessions: Sessions::default(), browser_requests: Mutex::new(HashMap::new()) });
+            let store = std::sync::Arc::new(Store::new(dir.clone()));
+            app.manage(mcp::DraftRequests::default());
+            if let Err(e) = mcp::start(&dir, store.clone(), app.handle().clone()) { eprintln!("DBDock MCP unavailable: {e}"); }
+            app.manage(AppState { log: debug_log::RequestLog::default(), store, groups: groups::Groups::new(dir), sessions: Sessions::default(), browser_requests: Mutex::new(HashMap::new()) });
             #[cfg(target_os = "macos")]
             menu::observe_tab_modifiers(app.handle());
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(debug_log::trace_commands(tauri::generate_handler![
+            debug_log::debug_log_read,
+            debug_log::debug_log_enable,
+            debug_log::debug_log_clear,
+            debug_log::debug_log_detail,
+            ai::save_ai_key,
+            ai::ai_models,
+            ai::generate_sql_draft,
+            ai::sql_draft_shortcut,
+            mcp::mcp_executable,
+            mcp::mcp_draft_pending,
+            mcp::finish_mcp_draft,
             commands::configuration::list_connections,
             commands::connections::check_saved_connection,
             commands::configuration::save_connection,
@@ -113,6 +131,7 @@ pub fn run() {
             commands::configuration::inspect_connections_file,
             commands::configuration::import_connections,
             commands::ssh::ssh_config_hosts,
+            commands::app::open_settings,
             commands::app::open_help,
             commands::app::open_github,
             commands::app::set_menu_language,
@@ -176,10 +195,15 @@ pub fn run() {
             commands::mongo::mongo_delete,
             commands::mongo::mongo_indexes,
             commands::mongo::mongo_shell,
-        ])
+        ]))
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
+            if let tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } = &event {
+                if label == "main" {
+                    if let Some(window) = app.get_webview_window("settings") { let _ = window.close(); }
+                }
+            }
             if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {
                 if app.get_webview_window("main").is_some() {
                     api.prevent_exit();

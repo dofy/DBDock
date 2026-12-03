@@ -1,6 +1,6 @@
 [package]
 name = "dbdock"
-version = "1.2.1"
+version = "1.3.0"
 description = "DBDock: database client for MySQL, PostgreSQL, SQLite, Redis, MongoDB and Cloudflare D1"
 authors = ["phpz.org"]
 license = "MIT"
@@ -20,6 +20,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+rmcp = { version = "3.12.1", default-features = false, features = ["server", "macros"] }
+schemars = "1"
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }

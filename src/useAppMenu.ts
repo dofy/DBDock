@@ -69,6 +69,7 @@ export function useAppMenu({
         return setActive(null);
       case "close-tab":
       case "new-sql-tab":
+      case "ai-draft":
       case "focus-sql-editor":
       case "format-sql":
       case "close-database-tab": {

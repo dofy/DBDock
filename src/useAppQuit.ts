@@ -1,4 +1,5 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useRef } from "react";
 import { errText } from "./api";
 import { useFeedbackDialog } from "./components/FeedbackDialog";
@@ -21,6 +22,9 @@ export function useAppQuit({ opened, connecting, dirtyTabs }: QuitState) {
       const busy = [...dirtyTabs.current.values()].some((tabs) => [...tabs.values()].includes("busy"));
       const overlays = restart ? '.modal-backdrop:not([hidden], .settings-backdrop)' : '.modal-backdrop:not([hidden])';
       const decision = quitDecision(opened.length, connecting.length, !!document.querySelector(overlays), busy);
+      if (decision !== "exit" && isTauri() && !document.hasFocus()) {
+        await getCurrentWindow().setFocus().catch(() => {});
+      }
       if (decision === "blocked") {
         await message(t(restart ? "Wait for the commit to finish before restarting." : "Wait for the commit to finish before quitting."), { kind: "warning" });
         return;

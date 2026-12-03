@@ -60,6 +60,9 @@ fn tokens(sql: &str, dialect: Kind) -> Option<Vec<Token<'_>>> {
                 }
             }
             result.push(Token::Quoted);
+        } else if dialect == Kind::Postgres && byte == b'$' && tail.get(1).is_some_and(u8::is_ascii_digit) {
+            i += 1 + tail[1..].iter().take_while(|b| b.is_ascii_digit()).count();
+            result.push(Token::Symbol(b'?'));
         } else if byte.is_ascii_alphanumeric() || byte == b'_' {
             let start = i;
             while bytes
@@ -258,6 +261,12 @@ pub(crate) fn is_single_read(sql: &str, dialect: Kind) -> bool {
     tokens(sql, dialect).is_some_and(|tokens| {
         !tokens.contains(&Token::Symbol(b';')) && ordinary_read(&tokens)
     })
+}
+
+pub(crate) fn mcp_select(sql: &str, dialect: Kind) -> bool {
+    let Some(tokens) = tokens(sql, dialect) else { return false };
+    matches!(tokens.first(), Some(Token::Word(first)) if first.eq_ignore_ascii_case("SELECT") || first.eq_ignore_ascii_case("WITH"))
+        && !tokens.contains(&Token::Symbol(b';')) && ordinary_read(&tokens)
 }
 
 #[cfg(test)]

@@ -1,14 +1,15 @@
 import { MySQL, PostgreSQL, SQLite, SQLDialect } from "@codemirror/lang-sql";
+import type { Text } from "@codemirror/state";
 import type { Kind } from "./api";
 
 const mysqlEscaped = SQLDialect.define({ ...MySQL.spec, backslashEscapes: true });
 const postgresEscaped = SQLDialect.define({ ...PostgreSQL.spec, backslashEscapes: true });
 
-type Range = { from: number; to: number };
-type Selection = { status: "sql"; text: string } | { status: "empty" | "ambiguous" };
+export type StatementRange = { from: number; to: number };
+type Target = StatementRange | "empty" | "ambiguous";
 
-function statements(doc: string, dialect: SQLDialect, kind: Kind): Range[] | null {
-  const ranges: Range[] = [];
+function statements(doc: string, dialect: SQLDialect, kind: Kind): StatementRange[] | null {
+  const ranges: StatementRange[] = [];
   const tree = dialect.language.parser.parse(doc);
   let ambiguousComment = false;
   if (kind !== "postgres") {
@@ -65,43 +66,60 @@ function statements(doc: string, dialect: SQLDialect, kind: Kind): Range[] | nul
   return ranges;
 }
 
-function atCursor(doc: string, ranges: Range[], position: number): Range | undefined {
-  let previous: Range | undefined;
-  const inPadding = position === doc.length || /[\t \r\n]/.test(doc[position]);
-  for (const range of ranges) {
-    if (range.from <= position && position < range.to) return range;
-    if (position < range.from) {
-      if (!inPadding) return undefined;
-      // A caret in indentation starts the next statement, while same-line padding after a statement belongs to the previous one.
-      if (previous && /^[\t ]*$/.test(doc.slice(previous.to, position))) return previous;
-      return /^[\t ]*$/.test(doc.slice(position, range.from)) ? range : undefined;
-    }
-    previous = range;
+function atCursor(doc: string, ranges: StatementRange[], position: number): StatementRange | undefined {
+  let low = 0, high = ranges.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (ranges[middle].to <= position) low = middle + 1;
+    else high = middle;
   }
-  return inPadding && previous && /^[\t ]*$/.test(doc.slice(previous.to, position)) ? previous : undefined;
+  const next = ranges[low], previous = ranges[low - 1];
+  if (next && next.from <= position) return next;
+  const inPadding = position === doc.length || /[\t \r\n]/.test(doc[position]);
+  if (!inPadding) return undefined;
+  // Indentation belongs to the next statement, same-line trailing space to the previous one.
+  if (previous && /^[\t ]*$/.test(doc.slice(previous.to, position))) return previous;
+  return next && /^[\t ]*$/.test(doc.slice(position, next.from)) ? next : undefined;
 }
 
-/** An explicit selection wins. Otherwise send only the bounded statement at the caret. */
-export function selectedOrCurrentStatement(doc: string, from: number, to: number, kind: Kind): Selection {
-  if (from !== to) {
-    const text = doc.slice(from, to).trim();
-    return text ? { status: "sql", text } : { status: "empty" };
-  }
+function indexStatements(doc: string, kind: Kind): (position: number) => Target {
   // MySQL accepts a control character after --, while the editor expects a space.
-  if (kind === "mysql" && /--[\x00-\x1f\x7f]/.test(doc)) return { status: "ambiguous" };
+  if (kind === "mysql" && /--[\x00-\x1f\x7f]/.test(doc)) return () => "ambiguous";
   if (kind === "postgres" && /\$[a-z_0-9\u0080-\uffff]*[\u0080-\uffff][a-z_0-9\u0080-\uffff]*\$/i.test(doc)) {
     // PostgreSQL accepts non-ASCII dollar tags that the editor grammar does not recognize.
-    return { status: "ambiguous" };
+    return () => "ambiguous";
   }
   const dialect = kind === "mysql" ? MySQL : kind === "postgres" ? PostgreSQL : SQLite;
   const ranges = statements(doc, dialect, kind);
-  if (!ranges) return { status: "ambiguous" };
-  const current = atCursor(doc, ranges, from);
-  if (doc.includes("\\") && (kind === "mysql" || kind === "postgres")) {
-    // The two session escape modes must agree before we infer an execution boundary.
-    const escaped = statements(doc, kind === "mysql" ? mysqlEscaped : postgresEscaped, kind);
-    const alternative = escaped && atCursor(doc, escaped, from);
-    if (escaped === null || alternative?.from !== current?.from || alternative?.to !== current?.to) return { status: "ambiguous" };
+  if (!ranges) return () => "ambiguous";
+  const escaped = doc.includes("\\") && (kind === "mysql" || kind === "postgres")
+    ? statements(doc, kind === "mysql" ? mysqlEscaped : postgresEscaped, kind) : undefined;
+  if (escaped === null) return () => "ambiguous";
+  return position => {
+    const current = atCursor(doc, ranges, position);
+    if (escaped) {
+      // The two session escape modes must agree before we infer an execution boundary.
+      const alternative = atCursor(doc, escaped, position);
+      if (alternative?.from !== current?.from || alternative?.to !== current?.to) return "ambiguous";
+    }
+    return current ?? "empty";
+  };
+}
+
+// CodeMirror documents are immutable. Cursor moves and Run share the parsed boundaries.
+const indexes = new WeakMap<Text, { kind: Kind; at: (position: number) => Target }>();
+
+export function selectedOrCurrentStatement(doc: Text | string, from: number, to: number, kind: Kind): Target {
+  if (from !== to) {
+    const selection = typeof doc === "string" ? doc.slice(from, to) : doc.sliceString(from, to);
+    const trimmed = selection.trimStart();
+    return trimmed.length ? { from: to - trimmed.length, to: from + selection.trimEnd().length } : "empty";
   }
-  return current ? { status: "sql", text: doc.slice(current.from, current.to) } : { status: "empty" };
+  if (typeof doc === "string") return indexStatements(doc, kind)(from);
+  let index = indexes.get(doc);
+  if (index?.kind !== kind) {
+    index = { kind, at: indexStatements(doc.toString(), kind) };
+    indexes.set(doc, index);
+  }
+  return index.at(from);
 }

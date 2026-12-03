@@ -40,6 +40,7 @@ export function appPaletteCommands({ conns, active, activeSession, settings, dis
   if (activeSession && !["redis", "mongodb"].includes(activeSession.session.kind)) {
     commands.splice(1, 0,
       action("new-sql-tab", "New query", databaseCategory, "new sql query", "⌘T"),
+      action("ai-draft", "AI draft", databaseCategory, "ai sql draft prompt generate", "⇧⌘A"),
       action("focus-sql-editor", "Focus SQL editor", databaseCategory, "focus input editor query", "⌘L"),
       action("format-sql", "Format SQL", databaseCategory, "beautify format indent query", "⌘I"),
     );

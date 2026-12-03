@@ -4,7 +4,7 @@ import { createServer } from 'vite';
 
 const store = new Map();
 globalThis.localStorage = { getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, value) };
-globalThis.window = { matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) };
+globalThis.window = Object.assign(new EventTarget(), { matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) });
 Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { languages: ['en-US'] } });
 const vite = await createServer({ server: { middlewareMode: true }, appType: 'custom' });
 after(() => vite.close());

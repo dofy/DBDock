@@ -74,7 +74,7 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
 
   const changeKind = (kind: Kind) => {
     const b = blankConnection(kind);
-    setC((p) => ({ ...p, kind, port: DEFAULT_PORT[kind], user: p.user || b.user, host: kind === "sqlite" || kind === "d1" ? "" : p.host || b.host }));
+    setC((p) => ({ ...p, kind, mcpAccess: "off", port: DEFAULT_PORT[kind], user: p.user || b.user, host: kind === "sqlite" || kind === "d1" ? "" : p.host || b.host }));
   };
 
   const pickFile = async () => {
@@ -191,8 +191,20 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
             ))}
           </div>
           {isSql(c.kind) && <>
+            <label htmlFor="mcp-access">{t("MCP access")}</label>
+            <select id="mcp-access" value={c.mcpAccess ?? "off"} onChange={(e) => set("mcpAccess", e.target.value as ConnectionConfig["mcpAccess"])}>
+              <option value="off">{t("Off")}</option>
+              <option value="schema">{t("Schema and SQL drafts")}</option>
+              <option value="read" disabled={c.sqlProtection === "browseOnly"}>{c.kind === "d1" ? t("Schema, plans and drafts") : t("Read-only queries")}</option>
+            </select>
             <label htmlFor="sql-protection">{t("SQL protection")}</label>
-            <select id="sql-protection" value={c.sqlProtection ?? "automatic"} onChange={(e) => set("sqlProtection", e.target.value as ConnectionConfig["sqlProtection"])}>
+            <select id="sql-protection" value={c.sqlProtection ?? "automatic"} onChange={(e) => {
+              const mode = e.target.value as ConnectionConfig["sqlProtection"];
+              setC(current => ({
+                ...current, sqlProtection: mode,
+                mcpAccess: mode === "browseOnly" && current.mcpAccess === "read" ? "schema" : current.mcpAccess,
+              }));
+            }}>
               <option value="automatic">{t("Automatic (protect production)")}</option>
               <option value="confirm">{t("Confirm risky SQL and edits")}</option>
               <option value="browseOnly">{t("Browse only")}</option>
