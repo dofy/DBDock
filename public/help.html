@@ -49,7 +49,6 @@
   header.hero img { width: 76px; height: 76px; filter: drop-shadow(0 8px 16px rgb(255 103 77 / 0.3)); }
   header.hero h1 { margin: 0; font-size: 26px; letter-spacing: -0.02em; }
   header.hero p { margin: 4px 0 0; color: var(--muted); }
-  .hero-github { display: inline-block; margin-top: 8px; font-size: 12px; overflow-wrap: anywhere; }
   section { padding-top: 24px; }
   section.hidden { display: none; }
   h2 { font-size: 20px; line-height: 1.4; margin: 16px 0; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
@@ -69,6 +68,9 @@
   .tags span { display: inline-block; padding: 0 6px; margin-right: 4px; border-radius: 4px; color: #fff; font-size: 10px; font-weight: 700; letter-spacing: 0.04em; }
   .empty { color: var(--muted); padding: 30px 0; display: none; }
   footer { margin-top: 40px; padding-top: 14px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11.5px; }
+  .github-link { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; vertical-align: middle; color: inherit; border-radius: 4px; }
+  .github-link:hover, .github-link:focus-visible { color: var(--fg); }
+  .github-link:focus-visible { outline: 2px solid var(--link); }
   @media (max-width: 720px) { nav { display: none; } main { padding: 22px 16px 60px; } }
 </style>
 </head>
@@ -85,7 +87,6 @@
     <div>
       <h1>DBDock Help</h1>
       <p>MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1, with SSH built in.</p>
-      <a class="hero-github github-link" href="https://github.com/dofy/DBDock" target="_blank" rel="noopener noreferrer">GitHub · github.com/dofy/DBDock ↗</a>
     </div>
   </header>
 
@@ -193,8 +194,10 @@ jdbc:postgresql://localhost/app</code></pre>
       <li>The SQL editor uses one connection, so <code>USE</code>, <code>SET</code> and transactions remain in that session. MySQL and PostgreSQL table browsing uses separate connections and shows committed data; editor session settings and temporary tables are not shared.</li>
     </ul>
     <h3>AI assist and MCP</h3>
-    <p>Choose a model in Settings → AI service. In the SQL editor, press ⇧⌘A to open AI assist. Enter a request and press ⌘↵ to insert SQL at the cursor. Select SQL first to ask for a correction, optimization or explanation. An edit replaces the selection in one undoable step. Explanations and validation errors appear in the assistant. For fragments, the model also receives the surrounding statement. DBDock shares relevant schema metadata and you can limit it to one table. Run the query when ready. Choose Debug → Debug Mode to record requests. The debug console shows the final prompts and reply and can filter by category and status.</p>
-    <p>MCP access starts off for each connection. Edit a SQL connection to allow schema browsing or read-only queries, then copy the client configuration from Settings → MCP.</p>
+    <p>Choose a model in <b>Settings → AI service</b>. In the SQL editor, press ⇧⌘A to open AI assist. For example, ask which tables are empty, or select part of a query and ask for an explanation or an edit. The model receives relevant schema details and, for a selection, the surrounding statement. It can use declared foreign keys for joins.</p>
+    <p>Press ⌘↵ to insert a draft in the current tab. Inside a statement or at its end, the draft starts on the next line. With a selection, the draft replaces the selected SQL in one undo step. Press ⇧⌘↵ to put the draft in a new query tab and keep the original. Drafts include a short comment. Review the SQL before running it. Explanations and validation errors appear in the assistant.</p>
+    <p>Enable <b>Debug → Debug Mode</b> to record requests. In the debug console, filter by category or status and open an entry to see the prompts and model reply.</p>
+    <p>MCP access starts off for each SQL connection. Enable schema access or read-only queries in the connection editor, then copy the registration command for Codex or Claude Code from <b>Settings → MCP</b>. Keep DBDock running. SQLite, PostgreSQL and MySQL support parameterized reads. D1 supports metadata, estimated plans and SQL drafts.</p>
     <h3>SQL completion</h3>
     <p>Type a space after <code>FROM</code> or <code>JOIN</code> to see tables, views and CTEs. Unqualified table names follow the editor connection’s current search path or database, including changes made with <code>SET search_path</code> or <code>USE</code>. Type <code>schema.</code> for tables in another schema and <code>alias.</code> for its fields, including columns projected by a CTE or subquery. Give computed expressions an alias to use them in an outer query. After <code>WHERE</code> or <code>UPDATE … SET</code>, suggestions use the current SQL scope and available column types. Press <kbd>Tab</kbd> to accept a suggestion.</p>
     <p>Type a space after <code>JOIN … ON</code> to see conditions from declared foreign keys between the tables. A composite key inserts every column pair. For PostgreSQL and MySQL <code>ENUM</code> columns, the editor suggests the declared values in comparisons, <code>IN</code> lists and <code>UPDATE … SET</code> assignments.</p>
@@ -258,7 +261,7 @@ show dbs        show collections        use otherdb</code></pre>
 
   <section id="shortcuts" data-title="Keyboard shortcuts">
     <h2>Keyboard shortcuts</h2>
-    <p>Hold Control or Command to show numbered tab hints.</p><table><thead><tr><th scope="col">Keys</th><th scope="col">Action</th></tr></thead><tbody><tr><td><kbd>⌘N</kbd></td><td>New connection</td></tr><tr><td><kbd>⇧⌘N</kbd></td><td>New group</td></tr><tr><td><kbd>⌘K</kbd></td><td>Quick switch</td></tr><tr><td><kbd>⇧⌘P</kbd></td><td>Open command palette</td></tr><tr><td><kbd>⌘O</kbd></td><td>Import connections</td></tr><tr><td><kbd>⇧⌘I</kbd></td><td>New connection from URL</td></tr><tr><td><kbd>⇧⌘E</kbd></td><td>Export connections</td></tr><tr><td><kbd>⇧⌘H</kbd></td><td>Open SSH hosts</td></tr><tr><td><kbd>⌘,</kbd></td><td>Open settings</td></tr><tr><td><kbd>⌘?</kbd></td><td>Open help</td></tr><tr><td><kbd>⌃1–9</kbd></td><td>Switch top-level tabs; 1 opens connections</td></tr><tr><td><kbd>⌘1–9</kbd></td><td>Switch database tabs</td></tr><tr><td><kbd>⌃⇧Tab</kbd> / <kbd>⌃Tab</kbd></td><td>Previous / next session</td></tr><tr><td><kbd>⌥⌘←</kbd> / <kbd>⌥⌘→</kbd></td><td>Previous / next database tab</td></tr><tr><td><kbd>⌘T</kbd></td><td>Open a SQL tab in the current SQL connection</td></tr><tr><td><kbd>⌘I</kbd></td><td>Beautify the selection or the whole SQL editor with uppercase keywords and identifier quotes</td></tr><tr><td><kbd>⌘L</kbd></td><td>Focus an existing SQL editor</td></tr><tr><td><kbd>⇧⌘A</kbd></td><td>Open AI assist</td></tr><tr><td><kbd>⌘↵</kbd></td><td>Submit a request in AI assist</td></tr><tr><td><kbd>⌘W</kbd></td><td>Close the current tab, or confirm closing the connection when no tabs remain</td></tr><tr><td><kbd>⌥⌘W</kbd></td><td>Close the current connection directly (confirmation required)</td></tr><tr><td><kbd>⌘Q</kbd></td><td>Quit (confirmation required for open work)</td></tr><tr><td><kbd>⌘F</kbd></td><td>Search connections</td></tr><tr><td><kbd>⌘R</kbd></td><td>Reload the connection list</td></tr><tr><td><kbd>⌘↵</kbd></td><td>Run the selected SQL or current statement (current line in Mongo shell)</td></tr><tr><td><kbd>⇧⌘↵</kbd></td><td>Run the whole SQL script</td></tr><tr><td><kbd>⌘S</kbd></td><td>Save SQL or commit grid edits; save document / config</td></tr><tr><td><kbd>Tab</kbd></td><td>Accept a completion</td></tr></tbody></table>
+    <p>Hold Control or Command to show numbered tab hints.</p><table><thead><tr><th scope="col">Keys</th><th scope="col">Action</th></tr></thead><tbody><tr><td><kbd>⌘N</kbd></td><td>New connection</td></tr><tr><td><kbd>⇧⌘N</kbd></td><td>New group</td></tr><tr><td><kbd>⌘K</kbd></td><td>Quick switch</td></tr><tr><td><kbd>⇧⌘P</kbd></td><td>Open command palette</td></tr><tr><td><kbd>⌘O</kbd></td><td>Import connections</td></tr><tr><td><kbd>⇧⌘I</kbd></td><td>New connection from URL</td></tr><tr><td><kbd>⇧⌘E</kbd></td><td>Export connections</td></tr><tr><td><kbd>⇧⌘H</kbd></td><td>Open SSH hosts</td></tr><tr><td><kbd>⌘,</kbd></td><td>Open settings</td></tr><tr><td><kbd>⌘?</kbd></td><td>Open help</td></tr><tr><td><kbd>⌃1–9</kbd></td><td>Switch top-level tabs; 1 opens connections</td></tr><tr><td><kbd>⌘1–9</kbd></td><td>Switch database tabs</td></tr><tr><td><kbd>⌃⇧Tab</kbd> / <kbd>⌃Tab</kbd></td><td>Previous / next session</td></tr><tr><td><kbd>⌥⌘←</kbd> / <kbd>⌥⌘→</kbd></td><td>Previous / next database tab</td></tr><tr><td><kbd>⌘T</kbd></td><td>Open a SQL tab in the current SQL connection</td></tr><tr><td><kbd>⌘I</kbd></td><td>Beautify the selection or the whole SQL editor with uppercase keywords and identifier quotes</td></tr><tr><td><kbd>⌘L</kbd></td><td>Focus an existing SQL editor</td></tr><tr><td><kbd>⇧⌘A</kbd></td><td>Open AI assist</td></tr><tr><td><kbd>⌘↵</kbd></td><td>AI assist: insert the draft in the current query or replace the selection</td></tr><tr><td><kbd>⇧⌘↵</kbd></td><td>AI assist: open the draft in a new query tab</td></tr><tr><td><kbd>⌘W</kbd></td><td>Close the current tab, or confirm closing the connection when no tabs remain</td></tr><tr><td><kbd>⌥⌘W</kbd></td><td>Close the current connection directly (confirmation required)</td></tr><tr><td><kbd>⌘Q</kbd></td><td>Quit (confirmation required for open work)</td></tr><tr><td><kbd>⌘F</kbd></td><td>Search connections</td></tr><tr><td><kbd>⌘R</kbd></td><td>Reload the connection list</td></tr><tr><td><kbd>⌘↵</kbd></td><td>Run the selected SQL or current statement (current line in Mongo shell)</td></tr><tr><td><kbd>⇧⌘↵</kbd></td><td>Run the whole SQL script</td></tr><tr><td><kbd>⌘S</kbd></td><td>Save SQL or commit grid edits; save document / config</td></tr><tr><td><kbd>Tab</kbd></td><td>Accept a completion</td></tr></tbody></table>
   </section>
 
   <section id="data" data-title="Where your data lives">
@@ -266,11 +269,12 @@ show dbs        show collections        use otherdb</code></pre>
     <table>
       <tr><th>What</th><th>Where</th></tr>
       <tr><td>Connections, groups</td><td><code>~/Library/Application Support/xyz.phpz.app.dbdock/</code></td></tr>
-      <tr><td>Passwords, API tokens, SSH passphrases</td><td>macOS Keychain, service <code>xyz.phpz.app.dbdock</code></td></tr>
+      <tr><td>Database passwords, connection tokens, SSH passphrases</td><td>macOS Keychain, service <code>xyz.phpz.app.dbdock</code></td></tr>
+      <tr><td>AI service API key</td><td>macOS Keychain, service <code>xyz.phpz.app.dbdock.ai</code></td></tr>
       <tr><td>SSH hosts</td><td><code>~/.ssh/config</code> (shared with <code>ssh</code>)</td></tr>
-      <tr><td>Settings</td><td>inside the app</td></tr>
+      <tr><td>Interface and AI model settings</td><td>the app’s local web storage</td></tr>
     </table>
-    <p>DBDock does not send anything anywhere except to the databases and SSH servers you connect to (and the Cloudflare API for D1).</p>
+    <p>DBDock connects to your databases, SSH hosts and the Cloudflare API for D1. AI requests go to the model service you choose. Update checks contact GitHub Releases.</p>
   </section>
 
   <section id="trouble" data-title="Troubleshooting">
@@ -291,7 +295,9 @@ show dbs        show collections        use otherdb</code></pre>
 
   <footer>
     DBDock %APP_VERSION% · Copyright © 2026 phpz.org · MIT License ·
-    <a class="github-link" href="https://github.com/dofy/DBDock" target="_blank" rel="noopener noreferrer">github.com/dofy/DBDock</a>
+    <a class="github-link" href="https://github.com/dofy/DBDock" target="_blank" rel="noopener noreferrer" aria-label="DBDock · GitHub" title="DBDock · GitHub">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true" focusable="false"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>
+    </a>
   </footer>
 </main>
 </div>
@@ -299,14 +305,12 @@ show dbs        show collections        use otherdb</code></pre>
 <script>
   // In the desktop app, use the same system-browser command as the native menu.
   // Ordinary browser/file previews keep the normal anchor behavior.
-  for (const link of document.querySelectorAll('.github-link')) {
-    link.addEventListener('click', (event) => {
-      if (typeof window.__TAURI_INTERNALS__?.invoke === 'function') {
-        event.preventDefault();
-        window.__TAURI_INTERNALS__.invoke('open_github').catch(console.error);
-      }
-    });
-  }
+  document.querySelector('footer .github-link').addEventListener('click', (event) => {
+    if (typeof window.__TAURI_INTERNALS__?.invoke === 'function') {
+      event.preventDefault();
+      window.__TAURI_INTERNALS__.invoke('open_github').catch(console.error);
+    }
+  });
   const appearance = matchMedia('(prefers-color-scheme: dark)');
   function updateAppearance() {
     let theme = 'system';

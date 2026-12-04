@@ -71,6 +71,18 @@ test('keyboard shortcuts use matching tables in every language', async () => {
   }
 });
 
+test('the copyright footer contains the only repository link and gives its icon a name', async () => {
+  const html = await readFile(new URL('../public/help.html', import.meta.url), 'utf8');
+  const repository = 'href="https://github.com/dofy/DBDock"';
+  assert.equal(html.split(repository).length - 1, 1);
+  const footer = html.match(/<footer>([\s\S]*?)<\/footer>/)[1];
+  const link = footer.match(/<a\b([^>]*)>([\s\S]*?)<\/a>/);
+  assert.ok(link[1].includes(repository));
+  assert.match(link[1], /aria-label="[^"]*GitHub[^"]*"/);
+  assert.match(link[2], /<svg\b/);
+  assert.equal(link[2].replace(/<[^>]+>/g, '').trim(), '');
+});
+
 test('help takes its version from package.json instead of hard-coding it', async () => {
   const html = await readFile(new URL('../public/help.html', import.meta.url), 'utf8');
   assert.equal(html.match(/%APP_VERSION%/g)?.length, 2);
