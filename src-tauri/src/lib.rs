@@ -117,7 +117,6 @@ pub fn run() {
             ai::ai_models,
             ai::test_ai_model,
             ai::generate_sql_draft,
-            ai::sql_draft_shortcut,
             mcp::clients::mcp_client_configurations,
             mcp::mcp_draft_pending,
             mcp::finish_mcp_draft,

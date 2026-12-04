@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::debug_log::{RequestLog, safe_text};
-use crate::{AppState, CmdResult, commands::sql::browser::browser_pool, err, sql::SqlPool};
+use crate::{AppState, CmdResult, commands::sql::browser::browser_pool, err};
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -375,48 +375,6 @@ async fn nonempty_tables_draft(pool: &sqlx::PgPool, schema: &str) -> Result<Stri
     ))
 }
 
-#[tauri::command]
-pub(crate) async fn sql_draft_shortcut(
-    state: tauri::State<'_, AppState>,
-    workspace: DraftWorkspace,
-    shortcut: DraftShortcut,
-) -> CmdResult<String> {
-    let session = state.sessions.sql(&workspace.session_id)?;
-    let pool = browser_pool(&session);
-    let title = match shortcut {
-        DraftShortcut::ListTablesAndViews => "List tables and views",
-        DraftShortcut::ListNonemptyTables => "List nonempty tables",
-    };
-    let ticket = state.log.begin("Local", || {
-        (title.into(), Some(safe_text(&workspace.schema)))
-    });
-    let result = match shortcut {
-        DraftShortcut::ListTablesAndViews => Ok(pool.tables_sql(&workspace.schema)),
-        DraftShortcut::ListNonemptyTables => match pool {
-            SqlPool::Pg(pool) | SqlPool::BrowserPg(pool) => {
-                nonempty_tables_draft(pool, &workspace.schema)
-                    .await
-                    .map_err(err)
-            }
-            _ => Err("This request needs an active PostgreSQL schema".into()),
-        },
-    };
-    state.log.finish(ticket, result.is_ok(), None, || {
-        Some(safe_text(match &result {
-            Ok(sql) => sql,
-            Err(error) => error,
-        }))
-    });
-    result
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum DraftShortcut {
-    ListTablesAndViews,
-    ListNonemptyTables,
-}
-
 struct Model<'a> {
     profile: &'a Profile,
     log: &'a RequestLog,
@@ -478,6 +436,7 @@ pub(crate) async fn generate_sql_draft(
     prompt: String,
     workspace: DraftWorkspace,
     table: Option<String>,
+    edit: Option<grounded::SqlEdit>,
     request_id: String,
 ) -> CmdResult<grounded::Draft> {
     crate::commands::sql::browser::browser_request(&state, &request_id, async {
@@ -487,12 +446,19 @@ pub(crate) async fn generate_sql_draft(
                 !prompt.trim().is_empty() && prompt.len() <= 16384,
                 "Enter a prompt of at most 16384 bytes"
             );
+            if let Some(edit) = &edit {
+                ensure!(
+                    edit.size() <= 64 * 1024,
+                    "Selected SQL and its statement context exceed 64 KiB"
+                );
+            }
             let model = Model::new(&profile, &state.log)?;
             let draft = grounded::generate(
                 browser_pool(&session),
                 &workspace.schema,
                 table.as_deref(),
                 &prompt,
+                edit.as_ref(),
                 |system, content| model.ask(messages(&profile, system, content)),
             )
             .await?;
@@ -504,11 +470,12 @@ pub(crate) async fn generate_sql_draft(
             });
             state.log.finish(
                 ticket,
-                matches!(&draft, grounded::Draft::Sql(_)),
+                !matches!(&draft, grounded::Draft::Issue { .. }),
                 None,
                 || {
                     Some(match &draft {
                         grounded::Draft::Sql(sql) => safe_text(sql),
+                        grounded::Draft::Answer { answer } => safe_text(answer),
                         grounded::Draft::Issue { issue, detail } => {
                             safe_text(&format!("{issue} {detail}"))
                         }

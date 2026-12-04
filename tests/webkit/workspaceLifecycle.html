@@ -145,7 +145,8 @@
         case "debug_log_detail": return Promise.resolve({ request: JSON.stringify(debugBody), output: "SELECT 42" });
         case "generate_sql_draft":
           if (args.prompt === "Missing book table") return Promise.resolve({issue: "Could not match the request to the schema.", detail: "Missing Book\rSELECT 1;\nDROP TABLE Book"});
-          if (scenario === "draft-shortcuts") return new Promise(resolve => { finishAiDraft = () => resolve("SELECT 42"); });
+          if (args.prompt === "Explain this") return Promise.resolve({answer: "This returns one row."});
+          if (args.prompt === "Wait" || scenario === "draft-shortcuts") return new Promise(resolve => { finishAiDraft = () => resolve("SELECT 42"); });
           if (debugState.enabled) {
             debugBody = { model: "fixture", system: "Generate a SQL draft.", messages: [
               { role: "user", content: JSON.stringify({ dialect: args.dialect, task: args.prompt, schema: args.schema }) },
@@ -154,7 +155,6 @@
               status: "Succeeded", httpStatus: 200, elapsedMs: 42, hasDetail: true });
           }
           return Promise.resolve("SELECT 42");
-        case "sql_draft_shortcut": return Promise.resolve(args.shortcut === "listNonemptyTables" ? "SELECT 'nonempty'" : "SELECT 'tables and views'");
         case "confirm_quit": return new Promise(resolve => { finishQuit = resolve; });
         case "supports_app_updates": return Promise.resolve(scenario === "app-update");
         case "plugin:app|version": return Promise.resolve("1.1.1");
@@ -633,7 +633,7 @@
   async function requestLog() {
     await openWorkspace();
     menuAction("ai-draft");
-    assert(find(".ai-draft") && !find(".ai-draft .request-log-panel"), "The AI dialog contains the debug console");
+    assert(find(".sql-assist") && !find(".sql-assist .request-log-panel"), "The AI dialog contains the debug console");
     await observeDebugMode();
     const changeMode = enabled => {
       debugState.enabled = enabled;
@@ -647,13 +647,13 @@
     const row = title => [...log.querySelectorAll("tr.console-entry")].find(e => e.textContent.includes(title));
     assert(log.textContent.includes("Enable Debug Mode"), "Idle console did not explain how to start recording");
     changeMode(true);
-    const field = find(".ai-draft textarea");
+    const field = find(".sql-assist textarea");
     flushSync(() => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(field, "哪些表有数据");
       field.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    click(find(".ai-draft button[type=submit]"));
-    await waitFor(() => find('.sql-tab-select[aria-label="AI draft"]'), "Draft did not finish");
+    click(find(".sql-assist button[type=submit]"));
+    await waitFor(() => !find(".sql-assist"), "AI assist did not finish");
     const entry = await waitFor(() => row("/v1/messages"), "AI request missing in the independent console");
     assert(entry.textContent.includes("Succeeded") && entry.textContent.includes("HTTP 200"), "AI status missing");
     click(entry.querySelector("button"));
@@ -705,9 +705,10 @@
       assert(view.state.doc.toString().endsWith(second), "Formatting changed SQL outside the selection");
     }
 
+    view.dispatch({ selection: { anchor: 0, head: view.state.doc.length } });
     menuAction("ai-draft");
-    const field = await waitFor(() => find(".ai-draft textarea"), "AI draft window missing");
-    const submit = find('.ai-draft button[type="submit"]');
+    const field = await waitFor(() => find(".sql-assist textarea"), "AI draft window missing");
+    const submit = find('.sql-assist button[type="submit"]');
     assert(submit.querySelector("kbd")?.textContent === "⌘↵", "Missing visible generate shortcut");
     press(field, "Enter");
     flushSync(() => {
@@ -723,7 +724,7 @@
     press(field, "Enter", { repeat: true });
     assert(ipc("generate_sql_draft").length === 0, "A disabled or composing shortcut generated a draft");
     assert(press(field, "Enter"), "Cmd+Enter was not handled");
-    press(find(".ai-draft"), "Enter");
+    press(find(".sql-assist"), "Enter");
     await waitFor(() => ipc("generate_sql_draft").length, "Draft request did not start");
     assert(submit.disabled && ipc("generate_sql_draft").length === 1 && ipc("generate_sql_draft")[0].prompt === field.value, "Busy shortcut duplicated or changed the request");
     finishAiDraft();
@@ -735,6 +736,8 @@
   async function externalDrafts() {
     connection.mcpAccess = "read";
     await openWorkspace();
+    const name = find(".sql-tab-name");
+    assert(name.scrollWidth <= name.clientWidth, "A single short tab was truncated despite available space");
     const original = editor();
     original.dispatch({ changes: { from: 0, insert: "SELECT original" } });
     assert(ipc("plugin:event|listen").find(call => call.event === "mcp-draft")?.target.label === "main", "The MCP listener must match the native main-window target");
@@ -742,50 +745,103 @@
     callbacks.get(id)({ event: "mcp-draft", id, payload: { id: "sample", connectionId: connection.id, sql: "DELETE FROM fixtures" } });
     await waitFor(() => ipc("finish_mcp_draft").some(call => call.opened), "MCP draft was not acknowledged");
     assert(editor().state.doc.toString() === "DELETE FROM fixtures", "MCP draft opened with the wrong text");
-    click([...document.querySelectorAll(".tab-add")].find(b => b.textContent === "AI draft"));
-    const field = find(".ai-draft textarea");
-    flushSync(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(field, "Count the fixtures");
-      field.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    click(find(".ai-draft button[type=submit]"));
-    await waitFor(() => find('.sql-tab-select[aria-label="AI draft"]'), "AI result did not open a new tab");
-    assert(editor().state.doc.toString() === "SELECT 42", "AI draft opened with the wrong text");
-    const request = ipc("generate_sql_draft")[0];
-    assert(request.prompt === "Count the fixtures" && request.table === null && request.requestId, "Automatic schema selection was not requested");
-    assert(request.workspace.sessionId === "current-session" && request.workspace.schema === "public", "Incorrect local draft workspace");
-    assert(ipc("sql_execute").length === 0, "A draft executed automatically");
     selectTab("Query 1");
-    assert(editor().state.doc.toString() === "SELECT original", "The original draft was lost");
-    updateSettings({ ai: { ...defaultAiProfile, model: "" } });
-    menuAction("command-palette");
-    const paletteItem = await waitFor(() => [...document.querySelectorAll(".palette-item")].find(item => item.querySelector(".palette-title")?.textContent === "AI draft"), "Missing AI draft palette entry");
-    assert(paletteItem.textContent.includes("⇧⌘A"), "The AI draft shortcut was not discoverable");
-    click(paletteItem);
-    const shortcut = await waitFor(() => find(".ai-draft .draft-shortcuts button"), "The palette did not open AI draft");
-    assert(shortcut.textContent === "List nonempty tables", "Missing PostgreSQL nonempty table shortcut");
-    assert(find(".ai-draft button[type=submit]").disabled, "An unconfigured model allowed free-form drafting");
-    click(shortcut);
-    await waitFor(() => editor()?.state.doc.toString() === "SELECT 'nonempty'", "The shortcut did not open a draft");
-    const [local] = ipc("sql_draft_shortcut");
-    assert(local.shortcut === "listNonemptyTables" && local.workspace.schema === "public" && local.workspace.sessionId === "current-session", "Shortcut targeted the wrong schema or session");
-    const menuId = nativeListeners.get("menu");
-    flushSync(() => callbacks.get(menuId)({ event: "menu", id: menuId, payload: "ai-draft" }));
-    click(find(".ai-draft .draft-shortcuts button:last-child"));
-    await waitFor(() => editor()?.state.doc.toString() === "SELECT 'tables and views'", "The native menu did not open the table-list shortcut");
-    assert(ipc("sql_draft_shortcut").length === 2 && ipc("generate_sql_draft").length === 1 && ipc("sql_execute").length === 0, "A local shortcut used the model or executed SQL");
-    updateSettings({ ai: { ...defaultAiProfile, model: "fixture" } });
-    menuAction("ai-draft");
-    const missing = await waitFor(() => find(".ai-draft textarea"), "Draft dialog missing");
-    flushSync(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(missing, "Missing book table");
-      missing.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    click(find(".ai-draft button[type=submit]"));
-    await waitFor(() => editor().state.doc.toString().includes("Missing Book"), "Missing schema did not open a draft");
-    assert(editor().state.doc.toString().split("\n").every(line => line.startsWith("-- ")), "Multiline diagnostics must stay inside comments");
-    assert(ipc("sql_execute").length === 0, "A missing table executed SQL");
+    const view = editor();
+    const script = "SELECT 1;\n\nSELECT private_value;";
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: script }, selection: { anchor: 10 } });
+    const tabCount = () => document.querySelectorAll(".sql-tab-select").length;
+    const initialCount = tabCount();
+    const open = () => menuAction("ai-draft");
+    const submit = prompt => {
+      const field = find(".sql-assist textarea");
+      flushSync(() => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(field, prompt);
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      click(find(".sql-assist button[type=submit]"));
+    };
+    const bar = find('[aria-label="Workspace tabs"]');
+    const add = bar.querySelector('button[aria-label="New query"]');
+    const assist = bar.querySelector(".sql-assist-trigger");
+    assert(add.textContent.trim() === "" && add.querySelector("svg") && add.title.includes("⌘T"), "Expected an icon-only new Query button");
+    assert(assist.textContent.trim() === "AI assist" && assist.querySelector("svg"), "AI assist needs a label and icon");
+    const rightInset = () => bar.getBoundingClientRect().right - assist.getBoundingClientRect().right;
+    assert(rightInset() >= 0 && rightInset() < 12, "AI assist is not at the right edge");
+    // Narrow the strip enough to overflow and verify both controls stay reachable.
+    bar.style.maxWidth = "210px";
+    const strip = bar.querySelector(".sql-tab-strip");
+    assert(strip.scrollWidth > strip.clientWidth && rightInset() < 12, "Tab overflow displaced AI assist");
+    strip.scrollLeft = strip.scrollWidth;
+    assert(add.getBoundingClientRect().left >= strip.getBoundingClientRect().right && rightInset() < 12, "Scrolling the tabs displaced their controls");
+    bar.style.maxWidth = "";
+    click(assist);
+    assert(!find(".sql-assist").closest(".modal-backdrop") && !find(".draft-shortcuts"), "Assistant should be inline and free of presets");
+    submit("Insert at cursor");
+    await waitFor(() => !find(".sql-assist"), "Insertion did not finish");
+    assert(view.state.doc.toString() === script.slice(0,10) + "SELECT 42" + script.slice(10), "Cursor insertion damaged surrounding SQL");
+    const first = ipc("generate_sql_draft")[0];
+    assert(first.edit === null && first.workspace.schema === "public" && first.workspace.sessionId === "current-session" && first.requestId, "Incorrect insertion context");
 
+    const selected = "SELECT a\nFROM books;";
+    const prefix = "SELECT 0;\n", suffix = "\nSELECT private_value;";
+    const setSelection = () => view.dispatch({ selection: { anchor: prefix.length + selected.length, head: prefix.length } });
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: prefix + selected + suffix } });
+    setSelection();
+    menuAction("command-palette");
+    const action = await waitFor(() => [...document.querySelectorAll(".palette-item")].find(x => x.querySelector(".palette-title")?.textContent === "AI assist"), "AI assist missing from palette");
+    assert(action.textContent.includes("⇧⌘A"), "AI shortcut missing");
+    click(action);
+    await waitFor(() => find(".sql-assist textarea"), "Palette action did not open assistant");
+    assert(find(".sql-assist pre").textContent === selected, "Backwards multiline selection was lost");
+    submit("Optimize this");
+    await waitFor(() => !find(".sql-assist"), "Selection edit did not finish");
+    const edit = ipc("generate_sql_draft").at(-1).edit;
+    assert(edit.sql === selected && edit.before === "" && edit.after === "", "Unselected statements leaked into the edit");
+    assert(view.state.doc.toString() === prefix + "SELECT 42" + suffix && tabCount() === initialCount, "Replacement touched another statement or opened a tab");
+    view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", {key: "z", code: "KeyZ", metaKey: true, bubbles: true, cancelable: true}));
+    await waitFor(() => view.state.doc.toString() === prefix + selected + suffix, "AI edit was not undoable as one change");
+
+    const a = prefix.length + selected.indexOf("a");
+    view.dispatch({selection: {anchor:a, head:a+1}});
+    open();
+    submit("Explain this");
+    await waitFor(() => find(".sql-assist [role=status]")?.textContent === "This returns one row.", "Explanation missing");
+    const fragment = ipc("generate_sql_draft").at(-1).edit;
+    assert(fragment.sql === "a" && fragment.before === "SELECT " && fragment.after === "\nFROM books;", "Fragment context crossed a statement boundary");
+    assert(view.state.doc.toString() === prefix + selected + suffix, "Explanation overwrote SQL");
+    submit("Missing book table");
+    await waitFor(() => find(".sql-assist [role=alert]")?.textContent.includes("Missing Book"), "Missing schema diagnosis");
+    assert(view.state.doc.toString() === prefix + selected + suffix, "Validation failure overwrote the selection");
+
+    finishAiDraft = null;
+    submit("Wait");
+    await waitFor(() => finishAiDraft, "Pending edit did not start");
+    view.dispatch({changes: {from: 0, insert: "-- edited concurrently\n"}});
+    finishAiDraft();
+    await waitFor(() => find(".sql-assist [role=alert]")?.textContent.includes("query changed"), "A stale edit was applied");
+    view.dispatch({selection:{anchor:3,head:9}});
+    open();
+    assert(find(".sql-assist pre").textContent === "edited" && !find(".sql-assist [role=alert]"), "Invoking again did not retarget the edited query");
+    finishAiDraft = null;
+    submit("Wait");
+    await waitFor(() => finishAiDraft, "Second pending edit did not start");
+    selectTab("MCP draft");
+    finishAiDraft();
+    await waitFor(() => !find(".sql-assist"), "Switching tabs did not dismiss assistant");
+    assert(editor().state.doc.toString() === "DELETE FROM fixtures", "Late response was applied to another tab");
+    selectTab("Query 1");
+    assert(view.state.doc.toString() === "-- edited concurrently\n" + prefix + selected + suffix, "Cancelled request changed original text");
+    assert(!ipc("sql_execute").length && tabCount() === initialCount, "AI ran SQL or created a tab");
+
+    // Invoking from a table returns to the most recently used Query.
+    click(find(".sql-object button"));
+    open();
+    await waitFor(() => activePane()?.querySelector(".sql-assist textarea"), "Table invocation did not return to Query");
+    assert(editor() === view, "Assistant selected the wrong Query");
+    for (const title of ["Query 1", "MCP draft"]) click(find(`button[aria-label="Close tab ${title}"]`));
+    open();
+    await waitFor(() => activePane()?.querySelector(".sql-assist textarea"), "Assistant failed to open in a fresh Query");
+    assert(editor().state.doc.length === 0 && find('.sql-tab-select[aria-label="Query 1"]'), "Expected an ordinary blank Query");
   }
 
   async function menuAndShortcuts(root) {
@@ -922,7 +978,7 @@
     click(addRow);
     assert(activePane().querySelector(".pending-bar")?.textContent.includes("pending change"), "Expected a pending row insertion");
 
-    click(find(".tab-add"));
+    click(find('.sql-tab-bar button[aria-label="New query"]'));
     await waitFor(() => activePane()?.querySelector(".cm-editor"), "The second editor did not mount");
     enterSql(secondSql);
     assert(!activePane().textContent.includes("query result"), "The second query inherited the first query's result");

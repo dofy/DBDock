@@ -9,7 +9,7 @@ import CodeMirror, { type ReactCodeMirrorRef } from "@uiw/react-codemirror";
 import { EditorView, keymap, tooltips } from "@codemirror/view";
 import { getCM, Vim } from "@replit/codemirror-vim";
 import { EditorSelection, Prec } from "@codemirror/state";
-import { api, errorDiagnostic, errText, type ExecutionPlan, type Kind, type PlanMode, type QueryResult, type SqlProtection } from "../api";
+import { api, errorDiagnostic, errText, type ExecutionPlan, type Kind, type PlanMode, type QueryResult, type SqlProtection, type TableInfo } from "../api";
 import type { CompletionCatalog } from "../sqlCompletionCatalog";
 import { DataGrid, ResultEmpty } from "./DataGrid";
 import { ExecutionPlanView } from "./ExecutionPlanView";
@@ -19,6 +19,7 @@ import { vimExtension } from "./CodeEditor";
 import { serializeResult, type ExportFormat } from "../sqlResultExport";
 import { confirmSqlWrite } from "../sqlWriteConfirmation";
 import { CommandPalette } from "./CommandPalette";
+import { SqlAssistant } from "./AiSupport";
 import { useToast } from "./Toast";
 
 interface Props {
@@ -31,6 +32,10 @@ interface Props {
   history: string[];
   visible: boolean;
   focusRequest: number;
+  assistOpen: boolean;
+  closeAssist: () => void;
+  schema: string;
+  tables: TableInfo[];
   onExecuted: (sql: string) => void;
   value: string;
   onChange: (v: string) => void;
@@ -45,7 +50,7 @@ type PlanState =
   | { mode: PlanMode; status: "ready"; plan: ExecutionPlan }
   | { mode: PlanMode; status: "error"; error: string };
 
-export function QueryView({ sessionId, protection, connectionName, database, env, kind, history, visible, focusRequest, onExecuted, value, onChange, completionCatalog, completionRevision, onCompletionChanged, dark }: Props) {
+export function QueryView({ sessionId, protection, connectionName, database, env, kind, history, visible, focusRequest, assistOpen, closeAssist, schema, tables, onExecuted, value, onChange, completionCatalog, completionRevision, onCompletionChanged, dark }: Props) {
   const [results, setResults] = useState<QueryResult[]>([]);
   const [plan, setPlan] = useState<PlanState | null>(null);
   const [showPlan, setShowPlan] = useState(false);
@@ -63,6 +68,7 @@ export function QueryView({ sessionId, protection, connectionName, database, env
   const { ask, message } = useFeedbackDialog();
   const executing = useRef(false);
   const ref = useRef<ReactCodeMirrorRef>(null);
+  const [editor, setEditor] = useState<EditorView | null>(null);
   const runOptionsButton = useRef<HTMLButtonElement>(null);
   const runAllButton = useRef<HTMLButtonElement>(null);
   const initiallyFocused = useRef(false);
@@ -74,7 +80,7 @@ export function QueryView({ sessionId, protection, connectionName, database, env
   const [pendingShare, setPendingShare] = useState<number | null>(null);
 
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || assistOpen) return;
     const frame = requestAnimationFrame(() => {
       const view = ref.current?.view;
       if (!view || view.dom.closest("[hidden]")) return;
@@ -91,7 +97,7 @@ export function QueryView({ sessionId, protection, connectionName, database, env
       }
     });
     return () => cancelAnimationFrame(frame);
-  }, [visible, focusRequest]);
+  }, [visible, focusRequest, assistOpen]);
 
   const sqlTarget = (all = false) => {
     const view = ref.current?.view;
@@ -264,7 +270,7 @@ export function QueryView({ sessionId, protection, connectionName, database, env
       // Handle ⌘I before Vim can consume it as an editor command.
       Prec.highest(EditorView.domEventHandlers({
         keydown(event) {
-          // A held draft-generation shortcut may repeat after focus moves to the new SQL editor.
+          // A held draft-generation shortcut may repeat after focus returns to the SQL editor.
           if (event.repeat && event.metaKey && event.key === "Enter") return true;
           if (event.isComposing || !event.metaKey || event.ctrlKey || event.altKey || event.shiftKey ||
               event.key.toLowerCase() !== "i") return false;
@@ -331,10 +337,13 @@ export function QueryView({ sessionId, protection, connectionName, database, env
     }
   };
 
-  return (
+  return (<>
+    {assistOpen && editor && <SqlAssistant key={JSON.stringify([sessionId, schema])}
+      editor={editor} sessionId={sessionId} schema={schema} kind={kind} tables={tables}
+      focusRequest={focusRequest} onClose={closeAssist} />}
     <div className="query" ref={queryPane} style={{ gridTemplateRows: `minmax(0, ${share}fr) auto auto minmax(0, ${100 - share}fr)` }}>
       <div className="editor" id={editorId}>
-        <CodeMirror ref={ref} value={value} onChange={onChange} onUpdate={(update) => {
+        <CodeMirror ref={ref} onCreateEditor={setEditor} value={value} onChange={onChange} onUpdate={(update) => {
           if (update.selectionSet || update.docChanged) setHasSelection(!update.state.selection.main.empty);
         }} extensions={extensions} theme={dark ? "dark" : "light"} height="100%" basicSetup={{ foldGutter: false }} />
       </div>
@@ -530,5 +539,5 @@ export function QueryView({ sessionId, protection, connectionName, database, env
         onRun={(command) => command.run()}
       />}
     </div>
-  );
+  </>);
 }

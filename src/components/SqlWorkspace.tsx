@@ -7,10 +7,9 @@ import { createCompletionCatalog } from "../sqlCompletionCatalog";
 import { TableView } from "./TableView";
 import { QueryView } from "./QueryView";
 import { ResultEmpty } from "./DataGrid";
-import { Database, FileCode, LockKeyhole, Plus, RefreshCw, ShieldAlert, X } from "lucide-react";
+import { Database, FileCode, LockKeyhole, Plus, RefreshCw, ShieldAlert, Sparkles, X } from "lucide-react";
 import { useFeedbackDialog } from "./FeedbackDialog";
 import { SchemaEditor } from "./SchemaEditor";
-import { AiDraftDialog } from "./AiSupport";
 import { EnvBadge } from "./Home";
 import { useToast } from "./Toast";
 import type { NavigationCatalog, NavigationTarget } from "../navigation";
@@ -66,6 +65,10 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
   const [tabs, setTabs] = useState<Tab[]>(() => [{ id: newId(), type: "query", title: "Query 1", sql: "" }]);
   const [active, setActive] = useState<string | null>(() => tabs[0].id);
   const [focusRequest, setFocusRequest] = useState(0);
+  const tabStrip = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (visible) tabStrip.current?.querySelector(".tab.on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [active, visible]);
   const lastQueryId = useRef(active);
   const selectTab = useCallback((id: string) => {
     setActive(id);
@@ -238,13 +241,14 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
     });
   }, [showQuick, isPostgres, postgresDatabases, isMysql, schemas, schema, tables, databaseStatus, schemasStatus, schemaError, onCatalog, connectionId, database, sid]);
 
-  const [showAi, setShowAi] = useState(false);
-  const newQuery = (sql = "", title?: string) => {
+  const [assistTab, setAssistTab] = useState<string | null>(null);
+  const newQuery = () => {
     navigationEpoch.current++;
     const n = tabs.filter((t) => t.type === "query").length + 1;
-    const tab: Tab = { id: newId(), type: "query", title: title ?? `Query ${n}`, sql };
+    const tab: Tab = { id: newId(), type: "query", title: `Query ${n}`, sql: "" };
     setTabs((ts) => [...ts, tab]);
     setActive(tab.id);
+    return tab.id;
   };
 
   useEffect(() => {
@@ -255,12 +259,29 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
     setActive(draft.id);
   }, [draft, tabs, onDraftOpened]);
 
-  const focusSqlEditor = () => {
+  const queryToFocus = () => {
     const queryTabs = tabs.filter((tab) => tab.type === "query");
-    const target = activeQueryId ?? queryTabs.find((tab) => tab.id === lastQueryId.current)?.id ?? queryTabs[0]?.id;
-    if (!target) return;
+    return activeQueryId ?? queryTabs.find((tab) => tab.id === lastQueryId.current)?.id ?? queryTabs[0]?.id;
+  };
+
+  const openAssistant = () => {
     navigationEpoch.current++;
+    const target = queryToFocus() ?? newQuery();
     selectTab(target);
+    setAssistTab(target);
+  };
+
+  useEffect(() => {
+    if (!visible || assistTab !== active) setAssistTab(null);
+  }, [active, assistTab, visible]);
+
+  const focusSqlEditor = () => {
+    const target = queryToFocus();
+    if (target) {
+      setAssistTab(null);
+      navigationEpoch.current++;
+      selectTab(target);
+    }
   };
 
   const closeTab = async (id: string) => {
@@ -280,7 +301,7 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
       const { sessionId, action } = (event as CustomEvent<{ sessionId: string; action: string }>).detail;
       if (sessionId !== sid) return;
       if (action === "new-sql-tab") newQuery();
-      else if (action === "ai-draft") setShowAi(true);
+      else if (action === "ai-draft") openAssistant();
       else if (action === "focus-sql-editor") focusSqlEditor();
       else if (action === "close-database-tab" && tabs.length) {
         // Claim the shortcut before any asynchronous discard confirmation.
@@ -357,34 +378,37 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
             {t(session.sqlProtection === "browseOnly" ? "Browse only" : "Confirm writes")}
           </span>}
         </div>
-        <div className="tabs" role="group" aria-label={t("Workspace tabs")}>
-          {tabs.map((tab, index) => {
-            const fullName = tab.type === "table" ? `${tab.schema}.${tab.table}` : tab.title;
-            const qualified = tab.type === "table" && (tableNameCounts.get(tab.table) ?? 0) > 1;
-            return <div key={tab.id} className={`tab sql-workspace-tab ${tab.id === active ? "on" : ""}`}>
-              <button type="button" className="link sql-tab-select" aria-label={fullName} aria-pressed={tab.id === active}
-                title={fullName} onClick={() => { navigationEpoch.current++; selectTab(tab.id); }}>
-                {qualified && <span className="sql-tab-schema" aria-hidden="true">{tab.schema}.</span>}
-                <span className="sql-tab-name">{tab.type === "table" ? tab.table : tab.title}</span>
-                {showTabNumbers && index < 9 && <kbd className="tab-number" aria-hidden="true">{index + 1}</kbd>}
-              </button>
-              <button
-                type="button"
-                className="x"
-                aria-label={tf("Close tab {name}", { name: fullName })}
-                onClick={() => void closeTab(tab.id)}
-              >
-                <X size={12} aria-hidden="true" />
-              </button>
-            </div>;
-          })}
-          <button className="tab-add" onClick={() => newQuery()} title={`${t("New query")} (⌘T)`}>
-            <FileCode size={14} />SQL
+        <div className="sql-tab-bar" role="group" aria-label={t("Workspace tabs")}>
+          <div className="sql-tab-strip" ref={tabStrip}>
+            {tabs.map((tab, index) => {
+              const fullName = tab.type === "table" ? `${tab.schema}.${tab.table}` : tab.title;
+              const qualified = tab.type === "table" && (tableNameCounts.get(tab.table) ?? 0) > 1;
+              return <div key={tab.id} className={`tab sql-workspace-tab ${tab.id === active ? "on" : ""}`}>
+                <button type="button" className="link sql-tab-select" aria-label={fullName} aria-pressed={tab.id === active}
+                  title={fullName} onClick={() => { navigationEpoch.current++; selectTab(tab.id); }}>
+                  {qualified && <span className="sql-tab-schema" aria-hidden="true">{tab.schema}.</span>}
+                  <span className="sql-tab-name">{tab.type === "table" ? tab.table : tab.title}</span>
+                  {showTabNumbers && index < 9 && <kbd className="tab-number" aria-hidden="true">{index + 1}</kbd>}
+                </button>
+                <button
+                  type="button"
+                  className="x"
+                  aria-label={tf("Close tab {name}", { name: fullName })}
+                  onClick={() => void closeTab(tab.id)}
+                >
+                  <X size={12} aria-hidden="true" />
+                </button>
+              </div>;
+            })}
+          </div>
+          <button type="button" className="tab-add sql-new-query" onClick={() => newQuery()}
+            aria-label={t("New query")} title={`${t("New query")} (⌘T)`}>
+            <Plus size={15} aria-hidden="true" />
           </button>
-          <button type="button" className="tab-add" onClick={() => setShowAi(true)} title={`${t("AI draft")} (⇧⌘A)`}>{t("AI draft")}</button>
+          <button type="button" className="sql-assist-trigger" onClick={openAssistant} title={`${t("AI assist")} (⇧⌘A)`}>
+            <Sparkles size={14} aria-hidden="true" />{t("AI assist")}
+          </button>
         </div>
-        {showAi && <AiDraftDialog key={JSON.stringify([sid, schema])} session={session} schema={schema} tables={tables} onClose={() => setShowAi(false)}
-          onDraft={sql => { newQuery(sql, t("AI draft")); setShowAi(false); }} />}
         <div className="tab-body">
           {tabs.map((t) => (
             <div key={t.id} className="tab-pane" hidden={t.id !== active}>
@@ -414,6 +438,10 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
                   history={history.get(connectionId, database)}
                   visible={visible && t.id === active}
                   focusRequest={focusRequest}
+                  assistOpen={visible && t.id === active && t.id === assistTab}
+                  closeAssist={() => setAssistTab(null)}
+                  schema={schema}
+                  tables={tables}
                   protection={session.sqlProtection}
                   connectionName={connectionName}
                   database={database}

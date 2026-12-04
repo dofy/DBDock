@@ -1,10 +1,12 @@
 import { invoke } from "../invoke";
-import { useEffect, useRef, useState } from "react";
-import { cancellableBrowserRequest, errText, type SessionInfo, type TableInfo } from "../api";
+import { useLayoutEffect, useRef, useState } from "react";
+import { cancellableBrowserRequest, errText, type Kind, type TableInfo } from "../api";
+import type { EditorView } from "@codemirror/view";
+import { selectedOrCurrentStatement } from "../sqlStatement";
 import { aiPresets, validServiceUrl, type AiProfile } from "../aiProfile";
 import { t, tf } from "../i18n";
 import { updateSettings, useSettings } from "../settings";
-import { Cable, KeyRound, List, Network, SlidersHorizontal } from "lucide-react";
+import { Cable, KeyRound, List, Network, SlidersHorizontal, Sparkles, X } from "lucide-react";
 import { PreferenceGroup, PreferenceRow } from "./PreferenceGroup";
 
 export function AiSettings() {
@@ -79,82 +81,115 @@ export function AiSettings() {
   </fieldset>;
 }
 
-interface DraftProps {
-  session: SessionInfo;
+type AssistReply = string | { issue: string; detail: string } | { answer: string };
+
+interface AssistProps {
+  editor: EditorView;
+  sessionId: string;
   schema: string;
+  kind: Kind;
   tables: TableInfo[];
+  focusRequest: number;
   onClose: () => void;
-  onDraft: (sql: string) => void;
 }
 
-export function AiDraftDialog({ session, schema, tables, onClose, onDraft }: DraftProps) {
+function assistTarget(editor: EditorView, kind: Kind) {
+  const { doc, selection } = editor.state;
+  const { from, to } = selection.main;
+  if (from === to) return { doc, from, to, edit: null };
+  const start = selectedOrCurrentStatement(doc, from, from, kind);
+  const end = selectedOrCurrentStatement(doc, to - 1, to - 1, kind);
+  return { doc, from, to, edit: {
+    sql: doc.sliceString(from, to),
+    before: typeof start === "object" && start.from < from && start.to > from ? doc.sliceString(start.from, from) : "",
+    after: typeof end === "object" && end.from < to && end.to > to ? doc.sliceString(to, end.to) : "",
+  } };
+}
+
+export function SqlAssistant({ editor, sessionId, schema, kind, tables, focusRequest, onClose }: AssistProps) {
   const { ai } = useSettings();
+  const [target, setTarget] = useState(() => assistTarget(editor, kind));
   const [prompt, setPrompt] = useState("");
   const [table, setTable] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const generateButton = useRef<HTMLButtonElement>(null);
-  const mounted = useRef(true);
-  const cancelRead = useRef<() => void>(undefined);
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false; cancelRead.current?.(); }; }, []);
-  const workspace = { sessionId: session.sessionId, schema };
-  const canGenerate = !busy && !!schema && !!ai.model.trim() && !!prompt.trim();
-
-  async function draftFromPrompt() {
-    const request = cancellableBrowserRequest(id =>
-      invoke<string | { issue: string; detail: string }>("generate_sql_draft", {
-        profile: ai, prompt, table: table || null, workspace, requestId: id,
-      }));
-    cancelRead.current = request.cancel;
+  const [answer, setAnswer] = useState("");
+  const input = useRef<HTMLTextAreaElement>(null);
+  const pending = useRef<{ cancel: () => void } | null>(null);
+  useLayoutEffect(() => {
+    const { doc, selection } = editor.state;
+    if (doc !== target.doc || selection.main.from !== target.from || selection.main.to !== target.to) {
+      pending.current?.cancel();
+      pending.current = null;
+      setTarget(assistTarget(editor, kind));
+      setBusy(false);
+      setError("");
+      setAnswer("");
+    }
+    input.current?.focus();
+  }, [editor, kind, focusRequest, target]);
+  useLayoutEffect(() => () => { pending.current?.cancel(); pending.current = null; }, []);
+  const ready = !busy && !!prompt.trim() && !!schema && !!ai.model.trim();
+  const changed = () => editor.state.doc !== target.doc;
+  async function generate() {
+    if (!ready || pending.current) return;
+    if (changed()) { setError(t("The query changed. Reopen AI assist at the intended selection.")); return; }
+    setBusy(true);
+    setError("");
+    setAnswer("");
+    const request = cancellableBrowserRequest(id => invoke<AssistReply>("generate_sql_draft", {
+      profile: ai, prompt, table: table || null, edit: target.edit, workspace: { sessionId, schema }, requestId: id,
+    }));
+    pending.current = request;
     try {
       const result = await request.promise;
-      if (typeof result === "string") return result;
-      // Keep every line inert, including provider and driver diagnostics with CR or LF.
-      return [t(result.issue), result.detail].filter(Boolean)
-        .flatMap(text => text.split(/[\r\n\u0085\u2028\u2029]+/)).map(line => `-- ${line}`).join("\n");
+      if (pending.current !== request || !editor.dom.isConnected || editor.dom.closest("[hidden]")) return;
+      if (typeof result !== "string") {
+        if ("answer" in result) setAnswer(result.answer);
+        else setError([t(result.issue), result.detail].filter(Boolean).join("\n"));
+        return;
+      }
+      if (changed()) { setError(t("The query changed. Reopen AI assist at the intended selection.")); return; }
+      const insert = editor.state.toText(result);
+      editor.dispatch({
+        changes: { from: target.from, to: target.to, insert },
+        selection: { anchor: target.from + insert.length },
+        scrollIntoView: true,
+        userEvent: "input.ai",
+      });
+      onClose();
+      editor.focus();
+    } catch (e) {
+      if (pending.current === request) setError(errText(e));
     } finally {
-      cancelRead.current = undefined;
+      if (pending.current === request) { pending.current = null; setBusy(false); }
     }
   }
 
-  async function generate(shortcut?: "listTablesAndViews" | "listNonemptyTables") {
-    if (busy || (!shortcut && !canGenerate)) return;
-    setBusy(true); setError("");
-    try {
-      const sql = shortcut
-        ? await invoke<string>("sql_draft_shortcut", { workspace, shortcut })
-        : await draftFromPrompt();
-      if (mounted.current && sql) onDraft(sql);
-    } catch (e) { if (mounted.current) setError(errText(e)); }
-    finally { if (mounted.current) setBusy(false); }
-  }
-  return <div className="modal-backdrop" onMouseDown={onClose} onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); onClose(); } }}>
-    <form className="modal small ai-draft" role="dialog" aria-modal="true" aria-label={t("AI draft")} onMouseDown={e => e.stopPropagation()}
-      onKeyDown={e => {
-        if (e.key !== "Enter" || !e.metaKey || e.ctrlKey || e.shiftKey || e.altKey ||
-            e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
-        e.preventDefault();
-        e.stopPropagation();
-        if (!e.repeat && canGenerate) generateButton.current?.click();
-      }}
-      onSubmit={e => { e.preventDefault(); void generate(); }}>
-      <h2>{t("AI draft")}</h2>
-      <fieldset className="draft-shortcuts" disabled={busy || !schema}>
-        <legend>{t("Quick commands")}</legend>
-        {session.kind === "postgres" && <button type="button" onClick={() => void generate("listNonemptyTables")}>{t("List nonempty tables")}</button>}
-        <button type="button" onClick={() => void generate("listTablesAndViews")}>{t("List tables and views")}</button>
-      </fieldset>
-      <label>{t("Request")}<textarea autoFocus required maxLength={16384} rows={4} value={prompt} disabled={busy} onChange={e => setPrompt(e.target.value)} /></label>
-      <label>{t("Schema shared with the model")}<select value={table} disabled={busy} onChange={e => setTable(e.target.value)}>
-        <option value="">{t("Auto-select from table and view names")}</option>{tables.map(item => <option key={item.name}>{item.name}</option>)}
-      </select></label>
-      <p className="muted small">{table ? t("Sends this table’s name and column definitions.") : t("Shares table and view names and relevant columns when needed.")}</p>
-      <p className="muted small">{ai.model ? `${ai.model} · ${ai.baseUrl}` : t("Choose a model in Settings → AI service.")}</p>
-      {error && <p role="alert">{error}</p>}
-      <div className="row"><button type="button" onClick={onClose}>{t("Cancel")}</button>
-        <button ref={generateButton} type="submit" className="primary" aria-keyshortcuts="Meta+Enter" disabled={!canGenerate}>
-          {busy ? t("Generating…") : t("Generate draft")}<kbd className="button-shortcut" aria-hidden="true">⌘↵</kbd>
-        </button></div>
-    </form>
-  </div>;
+  return <form className="sql-assist" aria-label={t("AI assist")} onSubmit={e => { e.preventDefault(); void generate(); }}
+    onKeyDown={e => {
+      if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onClose(); editor.focus(); }
+      if (e.key === "Enter" && e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+        e.preventDefault(); e.stopPropagation(); if (!e.repeat) void generate();
+      }
+    }}>
+    <div className="assist-heading"><strong><Sparkles size={14} aria-hidden="true" />{t("AI assist")}</strong>
+      <button type="button" className="link" aria-label={t("Close")} onClick={() => { onClose(); editor.focus(); }}><X size={14}/></button></div>
+    {target.edit && <details><summary>{t("Selected SQL")}</summary><pre>{target.edit.sql}</pre></details>}
+    <textarea ref={input} rows={2} maxLength={16384} aria-label={t("Request")} readOnly={busy}
+      placeholder={t(target.edit ? "How should this SQL change?" : "What SQL would you like to insert?")}
+      value={prompt} onChange={e => setPrompt(e.target.value)} />
+    <div className="assist-actions"><select aria-label={t("Schema shared with the model")} value={table} disabled={busy} onChange={e => setTable(e.target.value)}>
+      <option value="">{t("Auto-select from table and view names")}</option>
+      {tables.map(item => <option key={item.name}>{item.name}</option>)}
+    </select>
+      <button type="submit" className="primary" aria-keyshortcuts="Meta+Enter" disabled={!ready}>
+        {t(busy ? "Generating…" : target.edit ? "Replace selection" : "Insert SQL")} <kbd>⌘↵</kbd>
+      </button>
+    </div>
+    {!ai.model.trim() && <small>{t("Choose a model in Settings → AI service.")}</small>}
+    {answer && <div role="status" className="assist-answer">{answer}</div>}
+    {error && <div role="alert" className="assist-error">{error}</div>}
+  </form>;
 }
