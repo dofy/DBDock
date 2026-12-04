@@ -2,10 +2,10 @@
 
 <h1 align="center">DBDock</h1>
 
-<p align="center"><strong>A desktop home for your databases.</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.3.0</p>
+<p align="center"><strong>A desktop home for your databases.</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.3.0 (development)</p>
 
 <p align="center">English · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a><br />
-<a href="https://dbdock.phpz.org/">Website</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
+<a href="https://dbdock.phpz.org/">Website</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/releases">Download &amp; release notes</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Mac-Apple%20Silicon-536b83?style=flat-square" alt="Mac: Apple Silicon" />
@@ -45,7 +45,7 @@ A desktop database client for **MySQL, PostgreSQL, SQLite, Redis, MongoDB and Cl
   - DBeaver `data-sources.json` (folders, types, SSH tunnels),
   - text / `.env` with connection URLs, including pasted batches: `postgres://`, `mysql://`,
     `redis://`, `mongodb+srv://`, `sqlite:///path`, `jdbc:…`. URL passwords go to the
-    Keychain; importing the same URL again updates it.
+    Keychain; importing the same URL again updates it. URL imports reject `rediss://` because Redis TLS is unsupported.
 - **Export…** (⇧⌘E) with or without passwords; with a passphrase the file is encrypted
   (AES-256-GCM, Argon2id key), without one it is plain text and written with mode 0600.
 
@@ -148,7 +148,13 @@ codex mcp add dbdock -- /Applications/DBDock.app/Contents/MacOS/dbdock --mcp
 
 The six tools are `list_connections`, `list_objects`, `describe_table`, `query_sql`, `explain_sql`, and `open_sql_draft`. Query results default to 100 rows (maximum 1,000) with a 256 KiB tool payload limit. SQLite, PostgreSQL and MySQL support parameterized reads. D1 supports metadata, estimated plans and drafts. Browse-only connections allow metadata and drafts.
 
-Press ⌘, to open the settings window alongside your database workspace. In **Settings → AI service**, choose Ollama, OpenAI, DeepSeek, Gemini, Qwen, OpenRouter, Claude or Custom. Fetch models or enter a model ID. Save an optional API key in Keychain. **Test model** sends a small generation request to the configured provider. In the SQL editor, press ⇧⌘A to open AI assist. Enter a request and press ⌘↵ to insert SQL at the cursor. Select SQL first to ask for a correction, optimization or explanation. An edit replaces the selection in one undoable step. Explanations and validation errors appear in the assistant. For fragments, the model also receives the surrounding statement. DBDock shares relevant schema metadata and you can limit it to one table. Run the query when ready.
+Press ⌘, to open the settings window alongside your database workspace. In **Settings → AI service**, choose Ollama, OpenAI, DeepSeek, Gemini, Qwen, OpenRouter, Claude or Custom. Fetch models or enter a model ID. Save an optional API key in Keychain. **Test model** sends a small generation request to the configured provider.
+
+> In the current source build, ⌘↵ inserts the draft at the cursor or replaces the selected SQL. The insertion shortcuts and schema-aware requests described below are part of the upcoming AI update.
+
+In the SQL editor, press ⇧⌘A to open AI assist. Press ⌘↵ to insert SQL in the current query. When the cursor is inside a statement or at its end, the new SQL starts on the following line. Each insertion includes a short SQL comment describing its purpose. Select SQL first to ask for a correction, optimization or explanation. ⌘↵ replaces the selection in one undoable step. Press ⇧⌘↵ to open the generated SQL in a new query and keep the original query and selection. Explanations and validation errors appear in the assistant. For fragments, the model also receives the surrounding statement.
+
+AI first classifies your request, distinguishing table counts from row counts and SQL edits from explanations. A schema-wide table count includes all matching objects even when you select a reference table. DBDock shares relevant schema metadata and you can limit it to one table. You can also ask for empty tables, exact row counts per matching table, the largest tables including ties, or a table’s column definitions. For analytical queries, AI can use declared foreign keys between the tables it inspects. When a status or business metric has a specific meaning, include its stored value or definition in the request. Run the query when ready.
 
 To inspect a draft, choose **Debug → Debug Mode**, then generate it again. The separate console lists requests in time order and filters by category and status. Reopen it with **Debug → Open Debug Console**. Open the AI request to see the model, final system and user prompts, request JSON, and model reply. The log stays in memory and clears when you turn debugging off or quit DBDock.
 
@@ -157,93 +163,13 @@ To inspect a draft, choose **Debug → Debug Mode**, then generate it again. The
 | What | Where |
 |---|---|
 | Connections, groups | `~/Library/Application Support/xyz.phpz.app.dbdock/` (`connections.json`, `groups.json`) |
-| Passwords, tokens, SSH passphrases | macOS Keychain, service `xyz.phpz.app.dbdock`, account `<connection id>:password` (`:ssh_password`, `:ssh_passphrase`) |
-| Settings (Vim) | the app's web storage |
+| Passwords, tokens, SSH passphrases | macOS Keychain, service `xyz.phpz.app.dbdock`, in the shared credential vault |
+| AI service API key | macOS Keychain, service `xyz.phpz.app.dbdock.ai` |
+| Settings (theme, language, Vim mode and AI profile) | the app's web storage |
 
-Keychain entries are bound to the signature of the build that wrote them: the installed
-app and `pnpm tauri dev` builds cannot read each other's entries without a prompt every
-time. Use the installed app day to day.
+Keychain access depends on the app’s signature. Switching between installed and development builds can trigger a new access prompt. Use the installed app day to day.
 
-The Mac release is built for Apple Silicon. Run `./scripts/package-release.sh` to create an ad hoc signed, unnotarized DMG in `dist-release/`.
-
-## Build and install
-
-```bash
-pnpm install
-pnpm install:local   # scripts/install-local.sh → /Applications/DBDock.app
-```
-
-Like Cruft / LinguaDock / WordClip: bundle id `xyz.phpz.app.dbdock`, signed with the
-self-signed certificate **DBDock Local Development** (created on first run). The stable
-certificate is what keeps Keychain grants across rebuilds; it is backed up with the other
-identities in `~/Library/Mobile Documents/com~apple~CloudDocs/codesign-backup/`, and must
-be restored there before the next run on a new machine. The script also touches the bundle
-and re-registers it so the Dock picks up icon changes.
-
-App icon: `branding/dbdock-icon.svg` (regenerate with `pnpm tauri icon branding/dbdock-icon.svg`).
-
-## Develop
-
-```bash
-pnpm tauri dev
-```
-
-Tests (`src-tauri`): `cargo test` runs the unit tests. Live tests against throwaway Docker
-servers (`dbdock-test-{mysql,pg,redis,ssh,mongo}`) and Cloudflare D1 are ignored by
-default in `src-tauri/src/lib.rs`, module `it`. Run only against disposable databases:
-
-```bash
-cd src-tauri
-DBDOCK_IT=1 cargo test it::smoke -- --ignored --nocapture
-DBDOCK_IT=1 cargo test it::mongo -- --ignored --nocapture
-DBDOCK_IT=1 cargo test it::edit -- --ignored --nocapture
-```
-
-The `it::d1` test uses explicitly configured scratch databases. A loopback REST fixture can be used in test builds by setting `DBDOCK_D1_ACCOUNT=dbdock-local-fixture` and `DBDOCK_IT_D1_PORT` to its port.
-`rediss://` imports are rejected until Redis TLS is supported.
-
-Run frontend and macOS WebKit tests with `node --test tests/*.test.mjs tests/webkit/webkit.test.mjs` (Node 22.18+). For isolated SSH fixtures, set `DBDOCK_IT_KNOWN_HOSTS` to the pinned test host key file and `DBDOCK_IT_KEY` to the test identity. Set `DBDOCK_IT_SQLITE` to the disposable SQLite file.
-
-## Changelog
-
-### 1.3.0 — 2026-12-03
-
-- Connect MCP clients to individual SQL connections with schema access, draft review and optional read-only queries.
-- Generate SQL drafts with your chosen AI service. Inspect final prompts and replies in the session request log, or generate an exact list of nonempty PostgreSQL tables locally.
-- Use the separate settings window alongside the workspace. The editor highlights the full statement under the cursor, and ⌘↵ generates a draft inside the AI dialog.
-
-### 1.2.1 — 2026-11-26
-
-- Reconnect a dropped PostgreSQL or MySQL connection directly from the table view while keeping tabs and SQL drafts.
-- Default to 100 rows per page, accept validated custom page sizes and show the displayed range with the filtered total.
-- Show an illustration and setup guidance when the connection list is empty.
-
-### 1.2.0 — 2026-11-24
-
-- Added automatic checks for signed updates. In **Settings → Updates**, turn off automatic checks or select **Check for Updates**. Installing and restarting require confirmation.
-- A single pasted connection URL opens an editable draft before saving.
-- Separated connection, session, menu and SQL command handling into smaller modules and expanded WebKit regression coverage.
-
-### 1.1.1 — 2026-11-19
-
-- Fixed the command palette running an action when Return confirms English text in a Chinese input method.
-- Made command palette shortcuts easier to read with larger monospaced keycaps and more space between symbols.
-- Restored the confirmation dialog when clicking **Analyze query…** in macOS WebKit.
-
-### 1.1.0 — 2026-11-18
-
-- Added visual execution plans and context-aware SQL completion.
-- Added table creation, structure editing, data import and export, and production write protection.
-- Added quick switching, favorites, recently visited items and searchable query history.
-- Fixed clipped SQL completion suggestions near the bottom of the editor and stopped
-  the popup container from covering the query pane.
-
-### 1.0.0 — 2026-11-16
-
-First release: in-app About and offline Help; MySQL, PostgreSQL, SQLite, Redis, MongoDB and Cloudflare D1; SSH tunnels and
-SSH Hosts manager; groups, environment tags, multi-select; unified import (DBDock, TablePlus,
-DBeaver, URLs) and encrypted export; grid editing with transactional commit; Vim mode;
-native menu; phpz.xyz-style icon and signing.
+The release DMG requires an Apple Silicon Mac running macOS 11 or later. The app uses ad hoc signing and is distributed without Apple notarization.
 
 ## License
 
