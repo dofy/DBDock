@@ -1,5 +1,6 @@
 import { invoke } from "../invoke";
-import { useLayoutEffect, useRef, useState } from "react";
+import { currentQueryInsertion, standaloneDraft, type SqlDraft } from "../aiSqlInsertion";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { cancellableBrowserRequest, errText, type Kind, type TableInfo } from "../api";
 import type { EditorView } from "@codemirror/view";
 import { selectedOrCurrentStatement } from "../sqlStatement";
@@ -16,6 +17,21 @@ export function AiSettings() {
   const [models, setModels] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
+
+  const [credential, setCredential] = useState<{ scope: string; saved: boolean } | null>(null);
+  const keyCheck = useRef(0);
+  const { protocol, baseUrl } = profile;
+  const keyScope = (endpoint: string) => JSON.stringify([protocol, endpoint.trim()]);
+  const saved = credential?.scope === keyScope(url) ? credential.saved : undefined;
+  useEffect(() => {
+    const revision = ++keyCheck.current;
+    if (!validServiceUrl(baseUrl)) return;
+    const scope = JSON.stringify([protocol, baseUrl.trim()]);
+    invoke<boolean>("has_ai_key", { profile: { protocol, baseUrl, model: "" } })
+      .then(saved => { if (revision === keyCheck.current) setCredential({ scope, saved }); })
+      .catch(() => { if (revision === keyCheck.current) setCredential(null); });
+    return () => { ++keyCheck.current; };
+  }, [protocol, baseUrl]);
 
   function change(next: AiProfile) {
     updateSettings({ ai: next });
@@ -34,6 +50,8 @@ export function AiSettings() {
     try {
       if (key || action === "clear") {
         await invoke("save_ai_key", { profile: current, key: action === "clear" ? "" : key });
+        ++keyCheck.current;
+        setCredential({ scope: keyScope(current.baseUrl), saved: action !== "clear" && !!key.trim() });
         setKey("");
       }
       if (action === "models") {
@@ -66,9 +84,11 @@ export function AiSettings() {
     </PreferenceGroup>
     <PreferenceGroup title={t("API key")}>
       <PreferenceRow icon={KeyRound} title={t("API key")} detail={t("Stored in Keychain")}>
-        <input aria-label={t("API key")} type="password" autoComplete="new-password" value={key} onChange={e => setKey(e.target.value)} />
+        <input aria-label={t("API key")} type="password" autoComplete="new-password"
+          placeholder={t(saved === true ? "Key saved · enter a replacement" : saved === false ? "No key saved · enter an API key" : "API key")}
+          value={key} onChange={e => setKey(e.target.value)} />
       </PreferenceRow>
-      <div className="preference-actions"><button type="button" onClick={() => void configure("clear")}>{t("Clear saved key")}</button>
+      <div className="preference-actions"><button type="button" disabled={saved === false} onClick={() => void configure("clear")}>{t("Clear saved key")}</button>
         <button type="button" disabled={!key.trim()} onClick={() => void configure("save")}>{t("Save key")}</button></div>
     </PreferenceGroup>
     <PreferenceGroup title={t("Model")}>
@@ -81,7 +101,8 @@ export function AiSettings() {
   </fieldset>;
 }
 
-type AssistReply = string | { issue: string; detail: string } | { answer: string };
+type AssistReply = SqlDraft | { issue: string; detail: string } | { answer: string };
+type InsertDestination = "current" | "new";
 
 interface AssistProps {
   editor: EditorView;
@@ -90,6 +111,9 @@ interface AssistProps {
   kind: Kind;
   tables: TableInfo[];
   focusRequest: number;
+  prompt: string;
+  onPromptChange: (value: string) => void;
+  onNewQuery: (sql: string) => void;
   onClose: () => void;
 }
 
@@ -106,23 +130,23 @@ function assistTarget(editor: EditorView, kind: Kind) {
   } };
 }
 
-export function SqlAssistant({ editor, sessionId, schema, kind, tables, focusRequest, onClose }: AssistProps) {
+export function SqlAssistant({ editor, sessionId, schema, kind, tables, focusRequest, prompt, onPromptChange, onNewQuery, onClose }: AssistProps) {
   const { ai } = useSettings();
   const [target, setTarget] = useState(() => assistTarget(editor, kind));
-  const [prompt, setPrompt] = useState("");
   const [table, setTable] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [generating, setGenerating] = useState<InsertDestination | null>(null);
+  const busy = generating !== null;
   const [error, setError] = useState("");
   const [answer, setAnswer] = useState("");
   const input = useRef<HTMLTextAreaElement>(null);
   const pending = useRef<{ cancel: () => void } | null>(null);
   useLayoutEffect(() => {
     const { doc, selection } = editor.state;
-    if (doc !== target.doc || selection.main.from !== target.from || selection.main.to !== target.to) {
+    if (!doc.eq(target.doc) || selection.main.from !== target.from || selection.main.to !== target.to) {
       pending.current?.cancel();
       pending.current = null;
       setTarget(assistTarget(editor, kind));
-      setBusy(false);
+      setGenerating(null);
       setError("");
       setAnswer("");
     }
@@ -130,11 +154,11 @@ export function SqlAssistant({ editor, sessionId, schema, kind, tables, focusReq
   }, [editor, kind, focusRequest, target]);
   useLayoutEffect(() => () => { pending.current?.cancel(); pending.current = null; }, []);
   const ready = !busy && !!prompt.trim() && !!schema && !!ai.model.trim();
-  const changed = () => editor.state.doc !== target.doc;
-  async function generate() {
+  const changed = () => !editor.state.doc.eq(target.doc);
+  async function generate(destination: InsertDestination) {
     if (!ready || pending.current) return;
     if (changed()) { setError(t("The query changed. Reopen AI assist at the intended selection.")); return; }
-    setBusy(true);
+    setGenerating(destination);
     setError("");
     setAnswer("");
     const request = cancellableBrowserRequest(id => invoke<AssistReply>("generate_sql_draft", {
@@ -144,16 +168,24 @@ export function SqlAssistant({ editor, sessionId, schema, kind, tables, focusReq
     try {
       const result = await request.promise;
       if (pending.current !== request || !editor.dom.isConnected || editor.dom.closest("[hidden]")) return;
-      if (typeof result !== "string") {
+      if (!("sql" in result)) {
         if ("answer" in result) setAnswer(result.answer);
         else setError([t(result.issue), result.detail].filter(Boolean).join("\n"));
         return;
       }
       if (changed()) { setError(t("The query changed. Reopen AI assist at the intended selection.")); return; }
-      const insert = editor.state.toText(result);
+      const draft = { sql: editor.state.toText(result.sql).toString(), summary: t(result.summary) };
+      if (destination === "new") {
+        const sql = (target.edit?.before ?? "") + draft.sql + (target.edit?.after ?? "");
+        onNewQuery(standaloneDraft({ ...draft, sql }, kind));
+        onClose();
+        return;
+      }
+      const insertion = currentQueryInsertion(target.doc, kind, target, draft);
+      if (!insertion) { setError(t("Select the SQL to replace or insert the draft in a new query.")); return; }
       editor.dispatch({
-        changes: { from: target.from, to: target.to, insert },
-        selection: { anchor: target.from + insert.length },
+        changes: insertion.changes,
+        selection: { anchor: insertion.cursor },
         scrollIntoView: true,
         userEvent: "input.ai",
       });
@@ -162,16 +194,16 @@ export function SqlAssistant({ editor, sessionId, schema, kind, tables, focusReq
     } catch (e) {
       if (pending.current === request) setError(errText(e));
     } finally {
-      if (pending.current === request) { pending.current = null; setBusy(false); }
+      if (pending.current === request) { pending.current = null; setGenerating(null); }
     }
   }
 
-  return <form className="sql-assist" aria-label={t("AI assist")} onSubmit={e => { e.preventDefault(); void generate(); }}
+  return <form className="sql-assist" aria-label={t("AI assist")} onSubmit={e => { e.preventDefault(); void generate("current"); }}
     onKeyDown={e => {
       if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
       if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onClose(); editor.focus(); }
-      if (e.key === "Enter" && e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
-        e.preventDefault(); e.stopPropagation(); if (!e.repeat) void generate();
+      if (e.key === "Enter" && e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault(); e.stopPropagation(); if (!e.repeat) void generate(e.shiftKey ? "new" : "current");
       }
     }}>
     <div className="assist-heading"><strong><Sparkles size={14} aria-hidden="true" />{t("AI assist")}</strong>
@@ -179,14 +211,23 @@ export function SqlAssistant({ editor, sessionId, schema, kind, tables, focusReq
     {target.edit && <details><summary>{t("Selected SQL")}</summary><pre>{target.edit.sql}</pre></details>}
     <textarea ref={input} rows={2} maxLength={16384} aria-label={t("Request")} readOnly={busy}
       placeholder={t(target.edit ? "How should this SQL change?" : "What SQL would you like to insert?")}
-      value={prompt} onChange={e => setPrompt(e.target.value)} />
-    <div className="assist-actions"><select aria-label={t("Schema shared with the model")} value={table} disabled={busy} onChange={e => setTable(e.target.value)}>
-      <option value="">{t("Auto-select from table and view names")}</option>
-      {tables.map(item => <option key={item.name}>{item.name}</option>)}
-    </select>
-      <button type="submit" className="primary" aria-keyshortcuts="Meta+Enter" disabled={!ready}>
-        {t(busy ? "Generating…" : target.edit ? "Replace selection" : "Insert SQL")} <kbd>⌘↵</kbd>
-      </button>
+      value={prompt} onChange={e => onPromptChange(e.target.value)} />
+    <div className="assist-actions">
+      <label className="assist-schema" title={t("AI can choose relevant tables automatically, or use the column names and types of one table or view you select.")}>
+        <span>{t("Reference schema")}</span>
+        <select value={table} disabled={busy} onChange={e => setTable(e.target.value)}>
+          <option value="">{t("Auto-select")}</option>
+          {tables.map(item => <option key={item.name}>{item.name}</option>)}
+        </select>
+      </label>
+      <div className="assist-destinations">
+        <button type="button" aria-keyshortcuts="Meta+Shift+Enter" disabled={!ready} onClick={() => void generate("new")}>
+          {t(generating === "new" ? "Generating…" : "Insert in new query")} <kbd>⇧⌘↵</kbd>
+        </button>
+        <button type="submit" className="primary" aria-keyshortcuts="Meta+Enter" disabled={!ready}>
+          {t(generating === "current" ? "Generating…" : target.edit ? "Replace selection" : "Insert SQL")} <kbd>⌘↵</kbd>
+        </button>
+      </div>
     </div>
     {!ai.model.trim() && <small>{t("Choose a model in Settings → AI service.")}</small>}
     {answer && <div role="status" className="assist-answer">{answer}</div>}

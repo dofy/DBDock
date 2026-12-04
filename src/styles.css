@@ -112,8 +112,12 @@ select {
 .sql-assist summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .sql-assist pre, .assist-error, .assist-answer { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 6em; overflow: auto; }
 .sql-assist pre { margin: 5px 0; font: 12px var(--mono); }
-.assist-actions select { min-width: 0; max-width: 58%; text-overflow: ellipsis; }
-.assist-actions button { white-space: nowrap; }
+.assist-actions { flex-wrap: wrap; }
+.assist-schema { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; color: var(--muted); }
+.assist-schema span { white-space: nowrap; }
+.assist-schema select { max-width: 24ch; text-overflow: ellipsis; }
+.assist-destinations { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; margin-inline-start: auto; }
+.assist-destinations button { appearance: none; height: 30px; margin: 0; padding-block: 0; line-height: 1.25; }
 .assist-actions kbd { font: inherit; opacity: .8; }
 .assist-error { color: var(--danger-text); }
 input:focus, select:focus { outline: 2px solid color-mix(in srgb, var(--accent) 45%, transparent); outline-offset: -1px; }
@@ -284,7 +288,11 @@ pre.error { margin: 8px; padding: 8px 10px; border-radius: 6px; background: colo
 .editor { min-height: 0; min-width: 0; border-bottom: 1px solid var(--line); overflow: hidden; }
 .editor > div, .editor .cm-editor { height: 100%; }
 .editor .cm-editor { font-size: 13px; }
-.editor .cm-sql-statement { background-color: color-mix(in srgb, var(--accent) 15%, transparent); }
+/* Layer the statement tint over CodeMirror's active-line color. */
+.editor .cm-sql-statement-line, .editor .cm-sql-statement-part {
+  --statement-tint: color-mix(in srgb, var(--accent) 13%, transparent);
+  background-image: linear-gradient(var(--statement-tint), var(--statement-tint));
+}
 .editor .cm-scroller { font-family: var(--mono); }
 .query-tooltip-host { position: absolute; inset: 0 0 auto; z-index: 6; font-size: 13px; pointer-events: none; }
 /* CodeMirror copies its editor theme classes to the tooltip container. */

@@ -2,14 +2,40 @@ import { useMemo, useRef } from "react";
 import CodeMirror from "@uiw/react-codemirror";
 import { Vim, getCM, vim } from "@replit/codemirror-vim";
 import { closeCompletion, completionStatus } from "@codemirror/autocomplete";
-import { Prec, type Extension } from "@codemirror/state";
-import { EditorView, keymap } from "@codemirror/view";
+import { Prec, StateEffect, StateField, type Extension } from "@codemirror/state";
+import { EditorView, keymap, ViewPlugin } from "@codemirror/view";
 import { json } from "@codemirror/lang-json";
 import { useDarkMode, useSettings } from "../settings";
 
 // Ex commands are global in the Vim plugin: `:w` saves whichever editor last had focus.
 let writeHandler: (() => void) | undefined;
 Vim.defineEx("write", "w", () => writeHandler?.());
+
+// Keep command mode focusable for Vim keybindings, but don't offer WebKit
+// an editable text target for an IME. Vim commands still edit via transactions.
+const setTextInput = StateEffect.define<boolean>();
+const vimTextInput = StateField.define<boolean>({
+  create: () => false,
+  update(enabled, tr) {
+    for (const effect of tr.effects) if (effect.is(setTextInput)) return effect.value;
+    return enabled;
+  },
+  provide: field => EditorView.editable.from(field),
+});
+
+const syncVimTextInput = ViewPlugin.define(view => {
+  const cm = getCM(view);
+  let active = true;
+  // A mode notification may arrive inside a Vim operation or a view update.
+  const sync = () => queueMicrotask(() => {
+    if (!active) return;
+    const enabled = !!cm?.state.vim?.insertMode;
+    if (view.state.field(vimTextInput) !== enabled) view.dispatch({ effects: setTextInput.of(enabled) });
+  });
+  cm?.on("vim-mode-change", sync);
+  sync();
+  return { destroy() { active = false; cm?.off("vim-mode-change", sync); } };
+});
 
 /**
  * Vim bindings for any CodeMirror instance. `onWrite` runs for `:w` while this
@@ -33,6 +59,10 @@ export function vimExtension(onWrite?: () => void): Extension {
       }),
     ),
     vim(),
+    vimTextInput,
+    syncVimTextInput,
+    EditorView.contentAttributes.of({ tabindex: "0" }),
+    Prec.highest(EditorView.inputHandler.of(view => !view.state.field(vimTextInput))),
     EditorView.domEventHandlers({
       focus: () => {
         writeHandler = onWrite;

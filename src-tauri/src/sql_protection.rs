@@ -5,7 +5,7 @@ use crate::store::Kind;
 #[derive(Debug, PartialEq, Eq)]
 enum Token<'a> {
     Word(&'a str),
-    Quoted,
+    Quoted(&'a str),
     Symbol(u8),
 }
 
@@ -43,6 +43,7 @@ fn tokens(sql: &str, dialect: Kind) -> Option<Vec<Token<'_>>> {
             }
             i += end + 4;
         } else if matches!(byte, b'\'' | b'"') || (byte == b'`' && dialect != Kind::Postgres) {
+            let start = i;
             i += 1;
             loop {
                 let current = *bytes.get(i)?;
@@ -59,8 +60,11 @@ fn tokens(sql: &str, dialect: Kind) -> Option<Vec<Token<'_>>> {
                     }
                 }
             }
-            result.push(Token::Quoted);
-        } else if dialect == Kind::Postgres && byte == b'$' && tail.get(1).is_some_and(u8::is_ascii_digit) {
+            result.push(Token::Quoted(&sql[start..i]));
+        } else if dialect == Kind::Postgres
+            && byte == b'$'
+            && tail.get(1).is_some_and(u8::is_ascii_digit)
+        {
             i += 1 + tail[1..].iter().take_while(|b| b.is_ascii_digit()).count();
             result.push(Token::Symbol(b'?'));
         } else if byte.is_ascii_alphanumeric() || byte == b'_' {
@@ -152,7 +156,7 @@ fn ordinary_read(statement: &[Token<'_>]) -> bool {
                 let Some(previous) = i.checked_sub(1) else {
                     continue;
                 };
-                if statement[previous] == Token::Quoted {
+                if matches!(statement[previous], Token::Quoted(_)) {
                     return false;
                 }
                 if let Token::Word(_) = statement[previous] {
@@ -254,6 +258,62 @@ pub fn needs_confirmation(sql: &str, dialect: Kind) -> bool {
         }
     }
     !any
+}
+
+/// Check FROM/JOIN sources, including schema-qualified names. A projection
+/// alias, string literal or comment mentioning a view is not a read from it.
+pub(crate) fn reads_named_relation(sql: &str, dialect: Kind, relation: &str) -> bool {
+    let Some(tokens) = tokens(sql, dialect) else { return false };
+    tokens.iter().enumerate().any(|(i, token)| {
+        if !matches!(token, Token::Word(w) if w.eq_ignore_ascii_case("FROM") || w.eq_ignore_ascii_case("JOIN")) {
+            return false;
+        }
+        let mut pos = i + 1;
+        while tokens.get(pos + 1) == Some(&Token::Symbol(b'.')) {
+            pos += 2;
+        }
+        match tokens.get(pos) {
+            Some(Token::Word(name)) => name.eq_ignore_ascii_case(relation),
+            Some(Token::Quoted(name)) if name.starts_with(['"', '`']) => {
+                name[1..name.len()-1].eq_ignore_ascii_case(relation)
+            }
+            _ => false,
+        }
+    })
+}
+
+/// Simple text-column equality predicates in a generated SELECT. This is a
+/// drafting hint; unfamiliar SQL forms are left to normal database validation.
+pub(crate) fn text_filter_literals(sql: &str, dialect: Kind) -> Vec<(&str, String)> {
+    let Some(tokens) = tokens(sql, dialect) else {
+        return Vec::new();
+    };
+    if !matches!(tokens.first(), Some(Token::Word(w)) if w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH"))
+    {
+        return Vec::new();
+    }
+    tokens
+        .windows(3)
+        .filter_map(|window| {
+            let [column, Token::Symbol(b'='), Token::Quoted(literal)] = window else {
+                return None;
+            };
+            let column = match column {
+                Token::Word(word) => *word,
+                Token::Quoted(name) if name.starts_with(['"', '`']) => &name[1..name.len() - 1],
+                _ => return None,
+            };
+            let value = literal
+                .strip_prefix('\'')?
+                .strip_suffix('\'')?
+                .replace("''", "'");
+            value
+                .chars()
+                .next()?
+                .is_alphabetic()
+                .then_some((column, value))
+        })
+        .collect()
 }
 
 /// Only rerun raw predicates automatically when they form one recognized read.

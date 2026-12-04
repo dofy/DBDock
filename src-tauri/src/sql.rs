@@ -601,12 +601,9 @@ impl SqlPool {
             .collect())
     }
 
-    pub async fn structure(&self, schema: &str, table: &str) -> Result<QueryResult> {
-        if let SqlPool::D1(_) = self {
-            return Ok(d1_structure(self.execute(format!("PRAGMA table_info({})", self.quote_ident(table))).await?.into_iter().next().unwrap_or_default()));
-        }
+    pub(crate) fn structure_sql(&self, schema: &str, table: &str) -> String {
         let (s, t) = (self.quote_lit(schema), self.quote_lit(table));
-        let sql = match self {
+        match self {
             SqlPool::My(_) | SqlPool::BrowserMy(_) => format!(
                 "SELECT COLUMN_NAME AS `column`, COLUMN_TYPE AS `type`, IS_NULLABLE AS `nullable`, \
                  COLUMN_DEFAULT AS `default`, COLUMN_KEY AS `key`, EXTRA AS `extra`, COLUMN_COMMENT AS `comment` \
@@ -632,9 +629,22 @@ impl SqlPool {
                  dflt_value AS \"default\", CASE WHEN pk > 0 THEN 'PRI' ELSE '' END AS \"key\" \
                  FROM pragma_table_info({t}, {s}) ORDER BY cid"
             ),
-            SqlPool::D1(_) => unreachable!(),
-        };
-        Ok(self.execute(sql).await?.into_iter().next().unwrap_or_default())
+            SqlPool::D1(_) => format!("PRAGMA table_info({})", self.quote_ident(table)),
+        }
+    }
+
+    pub async fn structure(&self, schema: &str, table: &str) -> Result<QueryResult> {
+        let result = self
+            .execute(self.structure_sql(schema, table))
+            .await?
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        Ok(if matches!(self, SqlPool::D1(_)) {
+            d1_structure(result)
+        } else {
+            result
+        })
     }
 
     // Use the server representation of the full row, including values that the

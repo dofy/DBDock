@@ -242,10 +242,10 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
   }, [showQuick, isPostgres, postgresDatabases, isMysql, schemas, schema, tables, databaseStatus, schemasStatus, schemaError, onCatalog, connectionId, database, sid]);
 
   const [assistTab, setAssistTab] = useState<string | null>(null);
-  const newQuery = () => {
+  const newQuery = (sql = "") => {
     navigationEpoch.current++;
     const n = tabs.filter((t) => t.type === "query").length + 1;
-    const tab: Tab = { id: newId(), type: "query", title: `Query ${n}`, sql: "" };
+    const tab: Tab = { id: newId(), type: "query", title: `Query ${n}`, sql };
     setTabs((ts) => [...ts, tab]);
     setActive(tab.id);
     return tab.id;
@@ -440,6 +440,7 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
                   focusRequest={focusRequest}
                   assistOpen={visible && t.id === active && t.id === assistTab}
                   closeAssist={() => setAssistTab(null)}
+                  onNewQuery={newQuery}
                   schema={schema}
                   tables={tables}
                   protection={session.sqlProtection}

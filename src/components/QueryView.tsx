@@ -34,6 +34,7 @@ interface Props {
   focusRequest: number;
   assistOpen: boolean;
   closeAssist: () => void;
+  onNewQuery: (sql: string) => void;
   schema: string;
   tables: TableInfo[];
   onExecuted: (sql: string) => void;
@@ -50,7 +51,7 @@ type PlanState =
   | { mode: PlanMode; status: "ready"; plan: ExecutionPlan }
   | { mode: PlanMode; status: "error"; error: string };
 
-export function QueryView({ sessionId, protection, connectionName, database, env, kind, history, visible, focusRequest, assistOpen, closeAssist, schema, tables, onExecuted, value, onChange, completionCatalog, completionRevision, onCompletionChanged, dark }: Props) {
+export function QueryView({ sessionId, protection, connectionName, database, env, kind, history, visible, focusRequest, assistOpen, closeAssist, onNewQuery, schema, tables, onExecuted, value, onChange, completionCatalog, completionRevision, onCompletionChanged, dark }: Props) {
   const [results, setResults] = useState<QueryResult[]>([]);
   const [plan, setPlan] = useState<PlanState | null>(null);
   const [showPlan, setShowPlan] = useState(false);
@@ -60,6 +61,7 @@ export function QueryView({ sessionId, protection, connectionName, database, env
   const [elapsed, setElapsed] = useState<number | null>(null);
   const [format, setFormat] = useState<ExportFormat>("csv");
   const [exporting, setExporting] = useState(false);
+  const [assistPrompt, setAssistPrompt] = useState("");
   const [hasSelection, setHasSelection] = useState(false);
   const [showRunOptions, setShowRunOptions] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
@@ -340,7 +342,7 @@ export function QueryView({ sessionId, protection, connectionName, database, env
   return (<>
     {assistOpen && editor && <SqlAssistant key={JSON.stringify([sessionId, schema])}
       editor={editor} sessionId={sessionId} schema={schema} kind={kind} tables={tables}
-      focusRequest={focusRequest} onClose={closeAssist} />}
+      focusRequest={focusRequest} prompt={assistPrompt} onPromptChange={setAssistPrompt} onNewQuery={onNewQuery} onClose={closeAssist} />}
     <div className="query" ref={queryPane} style={{ gridTemplateRows: `minmax(0, ${share}fr) auto auto minmax(0, ${100 - share}fr)` }}>
       <div className="editor" id={editorId}>
         <CodeMirror ref={ref} onCreateEditor={setEditor} value={value} onChange={onChange} onUpdate={(update) => {

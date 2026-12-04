@@ -2,7 +2,6 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use futures::TryStreamExt;
 use reqwest::{Client, RequestBuilder, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -110,6 +109,11 @@ fn saved_key(profile: &Profile) -> Result<String> {
 }
 
 #[tauri::command]
+pub(crate) async fn has_ai_key(profile: Profile) -> CmdResult<bool> {
+    saved_key(&profile).map(|value| !value.is_empty()).map_err(err)
+}
+
+#[tauri::command]
 pub(crate) async fn save_ai_key(profile: Profile, key: String) -> CmdResult<()> {
     let save = || -> Result<()> {
         let endpoint = profile.endpoint(false)?.to_string();
@@ -173,6 +177,7 @@ fn request_body(request: &reqwest::Request, key: &str) -> Option<String> {
 async fn response(
     log: &RequestLog,
     protocol: Protocol,
+    operation: &str,
     builder: RequestBuilder,
     key: &str,
 ) -> Result<Value> {
@@ -184,7 +189,11 @@ async fn response(
             url.set_query(Some("[redacted]"));
         }
         (
-            format!("{} {}", request.method(), safe_ai_text(url.as_str(), key)),
+            format!(
+                "{operation} · {} {}",
+                request.method(),
+                safe_ai_text(url.as_str(), key)
+            ),
             request_body(&request, key),
         )
     });
@@ -239,6 +248,7 @@ pub(crate) async fn ai_models(
             let page = response(
                 &state.log,
                 profile.protocol,
+                "List models",
                 profile.request(&client, url, true, &key)?,
                 &key,
             )
@@ -288,7 +298,9 @@ fn messages(profile: &Profile, system: &str, content: String) -> Value {
             body["think"] = json!(false);
             // SQL drafting and tool selection both need repeatable output.
             body["options"] = json!({"temperature": 0});
-            if matches!(system, grounded::INTERPRET | grounded::SELECT_TOOL) {
+            if system == grounded::INTERPRET {
+                body["format"] = json!(schemars::schema_for!(grounded::Intent));
+            } else if matches!(system, grounded::SELECT_TOOL | grounded::SELECT_EDIT_TABLES | grounded::SELECT_FAMILY) {
                 body["format"] = json!("json");
             }
         }
@@ -342,39 +354,6 @@ pub(crate) struct DraftWorkspace {
     schema: String,
 }
 
-async fn nonempty_tables_draft(pool: &sqlx::PgPool, schema: &str) -> Result<String> {
-    // PostgreSQL quotes the identifier and its display label independently. Only
-    // the catalog is read here. The editor runs the EXISTS probes on request.
-    let mut rows = sqlx::query_scalar::<_, String>(
-        "SELECT pg_catalog.format('SELECT %L::text AS table_name WHERE EXISTS (SELECT 1 FROM %I.%I)', c.relname, n.nspname, c.relname)
-         FROM pg_catalog.pg_class c
-         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-         WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'f')
-           AND pg_catalog.has_schema_privilege(n.oid, 'USAGE')
-           AND pg_catalog.has_any_column_privilege(c.oid, 'SELECT')
-         ORDER BY c.relname",
-    )
-    .bind(schema)
-    .fetch(pool);
-    let mut entries = Vec::new();
-    let mut bytes = 0;
-    while let Some(row) = rows.try_next().await? {
-        bytes += row.len() + "\nUNION ALL\n".len();
-        ensure!(
-            bytes <= 1024 * 1024,
-            "The generated table list exceeds 1 MiB"
-        );
-        entries.push(row);
-    }
-    if entries.is_empty() {
-        return Ok("SELECT NULL::text AS table_name WHERE FALSE;".into());
-    }
-    Ok(format!(
-        "{}\nORDER BY table_name;",
-        entries.join("\nUNION ALL\n")
-    ))
-}
-
 struct Model<'a> {
     profile: &'a Profile,
     log: &'a RequestLog,
@@ -396,7 +375,8 @@ impl<'a> Model<'a> {
         })
     }
 
-    async fn ask(&self, body: Value) -> Result<String> {
+    async fn ask(&self, system: &str, content: String) -> Result<String> {
+        let body = messages(self.profile, system, content);
         let request = self
             .profile
             .request(
@@ -408,7 +388,14 @@ impl<'a> Model<'a> {
             .json(&body);
         draft(
             self.profile.protocol,
-            response(self.log, self.profile.protocol, request, &self.key).await?,
+            response(
+                self.log,
+                self.profile.protocol,
+                grounded::stage_title(system),
+                request,
+                &self.key,
+            )
+            .await?,
         )
     }
 }
@@ -420,9 +407,7 @@ pub(crate) async fn test_ai_model(
 ) -> CmdResult<()> {
     async {
         let model = Model::new(&profile, &state.log)?;
-        model
-            .ask(messages(&profile, TEST_MODEL, "Test model".into()))
-            .await?;
+        model.ask(TEST_MODEL, "Test model".into()).await?;
         Ok(())
     }
     .await
@@ -459,7 +444,7 @@ pub(crate) async fn generate_sql_draft(
                 table.as_deref(),
                 &prompt,
                 edit.as_ref(),
-                |system, content| model.ask(messages(&profile, system, content)),
+                |system, content| model.ask(system, content),
             )
             .await?;
             let ticket = state.log.begin("Local", || {
@@ -474,7 +459,7 @@ pub(crate) async fn generate_sql_draft(
                 None,
                 || {
                     Some(match &draft {
-                        grounded::Draft::Sql(sql) => safe_text(sql),
+                        grounded::Draft::Sql { sql, .. } => safe_text(sql),
                         grounded::Draft::Answer { answer } => safe_text(answer),
                         grounded::Draft::Issue { issue, detail } => {
                             safe_text(&format!("{issue} {detail}"))
@@ -527,7 +512,22 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        let sql = nonempty_tables_draft(&pool, &schema).await.unwrap();
+        let db = crate::sql::SqlPool::Pg(pool.clone());
+        let report = async |schema: &str| {
+            let draft =
+                grounded::generate(&db, schema, None, "哪些表有数据", None, |_, _| {
+                    std::future::ready(Ok(
+                        r#"{"action":"nonempty_tables","name_contains":""}"#.into()
+                    ))
+                })
+                .await
+                .unwrap();
+            let grounded::Draft::Sql { sql, .. } = draft else {
+                panic!("{draft:?}")
+            };
+            sql
+        };
+        let sql = report(&schema).await;
         assert!(crate::sql_protection::mcp_select(
             sql.trim_end_matches(';'),
             crate::store::Kind::Postgres
@@ -542,9 +542,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(query().fetch_all(&pool).await.unwrap(), ["empty_fixture"]);
-        let sql = nonempty_tables_draft(&pool, "fixture_missing_schema")
-            .await
-            .unwrap();
+        let sql = report("fixture_missing_schema").await;
         assert!(
             sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
                 .fetch_all(&pool)
@@ -640,6 +638,7 @@ mod tests {
         let list = response(
             &log,
             profile.protocol,
+            "List models",
             profile
                 .request(
                     &client().unwrap(),
@@ -670,14 +669,16 @@ mod tests {
             .json(&messages(&profile, TEST_MODEL, "Test model".into()));
         let text = draft(
             profile.protocol,
-            response(&log, profile.protocol, request, "").await.unwrap(),
+            response(&log, profile.protocol, "Test model", request, "")
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert!(text.to_ascii_uppercase().contains("SELECT 1"));
 
         let expected_body = messages(
-            &profile, grounded::SELECT_TOOL,
-            json!({"dialect":"postgres","task":"想看看哪些表有数据","schema":"public","catalog":[{"name":"Book","kind":"table"}]}).to_string(),
+            &profile, grounded::INTERPRET,
+            json!({"dialect":"postgres","task":"想看看哪些表有数据","schema":"public","hasSelectedSql":false}).to_string(),
         );
         let request = profile
             .request(
@@ -690,12 +691,14 @@ mod tests {
             .json(&expected_body);
         let text = draft(
             profile.protocol,
-            response(&log, profile.protocol, request, "").await.unwrap(),
+            response(&log, profile.protocol, "Classify intent", request, "")
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&text).unwrap()["action"],
-            "nonempty"
+            "nonempty_tables"
         );
         let entry = log.detail(3).unwrap();
         assert_eq!(

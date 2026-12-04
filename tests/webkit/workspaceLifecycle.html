@@ -56,6 +56,7 @@
   let finishCommit;
   let finishStatement;
   let finishAiDraft;
+  let savedKeyEndpoint = "http://localhost:11434";
   let finishQuit;
   let finishUpdateCheck;
   let tableReadError;
@@ -93,6 +94,10 @@
           document.body.append(frame);
           return Promise.resolve();
         }
+        case "has_ai_key": return Promise.resolve(args.profile.baseUrl === savedKeyEndpoint);
+        case "save_ai_key":
+          savedKeyEndpoint = args.key ? args.profile.baseUrl : null;
+          return Promise.resolve();
         case "mcp_client_configurations": return Promise.resolve(detectedClients);
         case "plugin:window|set_title":
         case "plugin:window|set_focus":
@@ -143,10 +148,11 @@
           debugState.entries = [];
           return Promise.resolve(structuredClone(debugState));
         case "debug_log_detail": return Promise.resolve({ request: JSON.stringify(debugBody), output: "SELECT 42" });
-        case "generate_sql_draft":
+        case "generate_sql_draft": {
+          const draft = { sql: "SELECT 42", summary: "Return a constant." };
           if (args.prompt === "Missing book table") return Promise.resolve({issue: "Could not match the request to the schema.", detail: "Missing Book\rSELECT 1;\nDROP TABLE Book"});
           if (args.prompt === "Explain this") return Promise.resolve({answer: "This returns one row."});
-          if (args.prompt === "Wait" || scenario === "draft-shortcuts") return new Promise(resolve => { finishAiDraft = () => resolve("SELECT 42"); });
+          if (args.prompt === "Wait" || scenario === "draft-shortcuts") return new Promise(resolve => { finishAiDraft = () => resolve(draft); });
           if (debugState.enabled) {
             debugBody = { model: "fixture", system: "Generate a SQL draft.", messages: [
               { role: "user", content: JSON.stringify({ dialect: args.dialect, task: args.prompt, schema: args.schema }) },
@@ -154,7 +160,8 @@
             debugState.entries.unshift({ id: ++nextLogId, time: Date.now(), kind: "AI", title: "POST https://example.invalid/v1/messages",
               status: "Succeeded", httpStatus: 200, elapsedMs: 42, hasDetail: true });
           }
-          return Promise.resolve("SELECT 42");
+          return Promise.resolve(draft);
+        }
         case "confirm_quit": return new Promise(resolve => { finishQuit = resolve; });
         case "supports_app_updates": return Promise.resolve(scenario === "app-update");
         case "plugin:app|version": return Promise.resolve("1.1.1");
@@ -517,6 +524,24 @@
     click(back); await changed(() => page() === "General", "Back did not return to General");
     await go("AI service");
     assert(forward.disabled && prefs.querySelector('input[aria-label="API key"]').type === "password", "Branch history or AI credential field is incorrect");
+    const credential = prefs.querySelector('input[aria-label="API key"]');
+    const provider = prefs.querySelector('select[aria-label="Provider"]');
+    const choose = value => {
+      provider.value = value;
+      provider.dispatchEvent(new doc.defaultView.Event("change", { bubbles: true }));
+    };
+    await changed(() => credential.placeholder.startsWith("Key saved") && !credential.value, "Existing endpoint credential was not recognized");
+    choose("OpenAI");
+    await changed(() => credential.placeholder.startsWith("No key saved") && buttonWithText(prefs, "Clear saved key").disabled, "Provider switch showed the previous key");
+    choose("Ollama");
+    await changed(() => credential.placeholder.startsWith("Key saved"), "Existing provider key was lost");
+    click(buttonWithText(prefs, "Clear saved key"));
+    await changed(() => credential.placeholder.startsWith("No key saved"), "Clearing did not update the placeholder");
+    Object.getOwnPropertyDescriptor(doc.defaultView.HTMLInputElement.prototype, "value").set.call(credential, "fixture");
+    credential.dispatchEvent(new doc.defaultView.Event("input", { bubbles: true }));
+    await changed(() => !buttonWithText(prefs, "Save key").disabled, "Save remained disabled after typing");
+    click(buttonWithText(prefs, "Save key"));
+    await changed(() => credential.placeholder.startsWith("Key saved") && credential.value === "", "Saving should hide the new key and update its placeholder");
     assert(!buttonWithText(nav, "Request log"), "Debug console is still embedded in settings");
     await go("About");
     assert(prefs.querySelector(".preference-brand")?.textContent.includes("1.1.1"), "About did not display the actual version");
@@ -599,15 +624,18 @@
     const script = `${sql} ${next}\n\nSELECT 3;`;
     const move = (anchor, head = anchor) => view.dispatch({ selection: { anchor, head } });
     const marked = () => [...view.contentDOM.querySelectorAll(".cm-line")].flatMap(line => {
-      const spans = [...line.querySelectorAll(".cm-sql-statement")];
+      if (line.classList.contains("cm-sql-statement-line")) return [line.textContent];
+      const spans = [...line.querySelectorAll(".cm-sql-statement-part")];
       return spans.length ? [spans.map(span => span.textContent).join("")] : [];
     }).join("\n");
     view.dispatch({ changes: { from: 0, insert: script }, selection: { anchor: sql.indexOf("FROM") } });
     assert(marked() === sql, "The CTE highlight must stop before the next statement on the same line");
     assert(view.contentDOM.querySelector(".cm-activeLine")?.textContent.includes("FROM x;"), "The active line highlight was lost");
-    const firstMark = view.contentDOM.querySelector(".cm-sql-statement");
-    assert(getComputedStyle(firstMark).backgroundColor !== "rgba(0, 0, 0, 0)", "The SQL highlight has no visible background");
-    click(activePane().querySelector(".query-run button"));
+    const fullLines = () => [...view.contentDOM.querySelectorAll(".cm-sql-statement-line")];
+    assert(fullLines().length === 2 && fullLines()[0].clientWidth >= view.contentDOM.clientWidth - 4 &&
+      getComputedStyle(fullLines()[0]).backgroundImage !== "none", "Standalone lines should form a full-width block");
+    assert(view.contentDOM.querySelector(".cm-sql-statement-part")?.textContent === "FROM x;", "Shared end line included the next SELECT");
+    click(await waitFor(() => activePane().querySelector(".query-run button:not(:disabled)"), "Run was not enabled"));
     assert(ipc("sql_execute").at(-1)?.sql === sql, "The highlighted text differs from the submitted SQL");
     move(sql.length + 3);
     assert(marked() === sql, "Moving the caret changed the highlight of the running SQL");
@@ -625,6 +653,14 @@
     move(sql.indexOf("FROM"));
     view.dispatch({ changes: { from: sql.indexOf("FROM"), insert: "; " } });
     assert(marked() === "WITH x AS (SELECT ';' AS label)\nSELECT label\n;", "Editing a delimiter did not update the statement boundary");
+    const first = "SELECT 1;", second = "SELECT 2\n\n  FROM books;";
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: first + " " + second }, selection: { anchor: first.length + 2 } });
+    assert(marked() === second && fullLines().length === 2 && fullLines()[0].textContent === "", "Multiline block lost an interior blank or the indented last line");
+    const shared = view.contentDOM.querySelector(".cm-line");
+    assert(!shared.classList.contains("cm-sql-statement-line") && shared.querySelector(".cm-sql-statement-part")?.textContent === "SELECT 2",
+      "Shared starting line included the previous statement");
+    move(1);
+    assert(marked() === first && fullLines().length === 0, "Moving back to the first statement colored its neighbor");
     view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "SELECT 6;\n" + "SELECT 1;\n".repeat(3500) }, selection: { anchor: 0 } });
     view.dispatch({ changes: { from: 7, to: 8, insert: "7" } });
     await waitFor(() => marked() === "SELECT 7;", "The large-script preview used stale statement boundaries");
@@ -709,8 +745,17 @@
     menuAction("ai-draft");
     const field = await waitFor(() => find(".sql-assist textarea"), "AI draft window missing");
     const submit = find('.sql-assist button[type="submit"]');
+    const insertInNew = () => find('.sql-assist button[aria-keyshortcuts="Meta+Shift+Enter"]');
+    const checkButtonHeight = () => {
+      const [left, right] = [...find(".assist-destinations").children].map(button => button.getBoundingClientRect());
+      assert(left.height === 30 && right.height === 30 && left.top === right.top, "AI insertion buttons should align at the same height");
+    };
+    const schemaSelect = () => find(".assist-schema select");
+    assert(schemaSelect().labels[0].querySelector("span").textContent === "Reference schema" && schemaSelect().value === "", "Expected a labeled, automatic schema selector");
     assert(submit.querySelector("kbd")?.textContent === "⌘↵", "Missing visible generate shortcut");
+    assert(insertInNew().querySelector("kbd")?.textContent === "⇧⌘↵", "Missing new Query shortcut");
     press(field, "Enter");
+    press(field, "Enter", { shiftKey: true });
     flushSync(() => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(field, "列出非空表");
       field.dispatchEvent(new Event("input", { bubbles: true }));
@@ -720,17 +765,85 @@
     flushSync(() => updateSettings({ ai: { ...defaultAiProfile, model: "fixture" } }));
     assert(!press(field, "Enter", { metaKey: false }), "Plain Enter was intercepted");
     assert(!press(field, "Enter", { isComposing: true }), "IME confirmation was intercepted");
-    assert(!press(field, "Enter", { shiftKey: true }), "Shift+Cmd+Enter was intercepted");
+    assert(!press(field, "Enter", { shiftKey: true, isComposing: true }), "New Query intercepted IME confirmation");
     press(field, "Enter", { repeat: true });
+    press(field, "Enter", { shiftKey: true, repeat: true });
     assert(ipc("generate_sql_draft").length === 0, "A disabled or composing shortcut generated a draft");
+    flushSync(() => updateSettings({ language: "zh-TW" }));
+    checkButtonHeight();
     assert(press(field, "Enter"), "Cmd+Enter was not handled");
-    press(find(".sql-assist"), "Enter");
+    press(find(".sql-assist"), "Enter", { shiftKey: true });
     await waitFor(() => ipc("generate_sql_draft").length, "Draft request did not start");
-    assert(submit.disabled && ipc("generate_sql_draft").length === 1 && ipc("generate_sql_draft")[0].prompt === field.value, "Busy shortcut duplicated or changed the request");
+    checkButtonHeight();
+    assert(ipc("generate_sql_draft")[0].table === null, "Automatic mode selected a specific table");
+    assert(submit.disabled && insertInNew().disabled && ipc("generate_sql_draft").length === 1 && ipc("generate_sql_draft")[0].prompt === field.value, "Busy shortcut duplicated or changed the request");
     finishAiDraft();
-    await waitFor(() => editor().state.doc.toString() === "SELECT 42", "Shortcut did not open the generated draft");
+    await waitFor(() => editor().state.doc.toString() === "-- Return a constant.\nSELECT 42", "Shortcut did not insert the annotated draft");
+    assert(editor() === view && document.querySelectorAll(".sql-tab-select").length === 1, "Cmd+Enter opened a new Query");
     press(editor().contentDOM, "Enter", { repeat: true });
+    flushSync(() => updateSettings({ vim: false }));
+    const source = "SELECT 7;\nSELECT 8;";
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: source }, selection: { anchor: 8, head: 0 } });
+    menuAction("ai-draft");
+    const sourceField = await waitFor(() => find(".sql-assist textarea"), "AI did not reopen");
+    flushSync(() => {
+      schemaSelect().value = "second";
+      schemaSelect().dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    assert(press(sourceField, "Enter", { shiftKey: true }), "Cmd+Shift+Enter was not handled");
+    await waitFor(() => ipc("generate_sql_draft").length === 2, "New Query request did not start");
+    checkButtonHeight();
+    assert(ipc("generate_sql_draft")[1].table === "second", "The selected reference table did not reach the AI request");
+    assert(ipc("generate_sql_draft").at(-1).edit.sql === "SELECT 7", "New Query lost the source selection");
+    assert(document.querySelectorAll(".sql-tab-select").length === 1, "An empty tab appeared before SQL was ready");
+    press(sourceField, "Enter");
+    finishAiDraft();
+    await waitFor(() => activePane()?.querySelector(".cm-editor") && editor() !== view && document.activeElement === editor().contentDOM, "The new Query did not open and receive focus");
+    assert(editor().state.doc.toString() === "-- Return a constant.\nSELECT 42;" && document.querySelectorAll(".sql-tab-select").length === 2, "Expected one new Query containing just the generated SQL");
+    press(editor().contentDOM, "Enter", { shiftKey: true, repeat: true });
+    selectTab("Query 1");
+    assert(view.state.doc.toString() === source && view.state.selection.main.anchor === 8 && view.state.selection.main.head === 0, "New Query changed the original SQL or selection");
+    assert(ipc("generate_sql_draft").length === 2, "An overlapping shortcut generated another draft");
     assert(ipc("sql_execute").length === 0, "Holding the generation shortcut ran SQL");
+  }
+
+  async function assistantDocumentSnapshot() {
+    await openWorkspace();
+    flushSync(() => updateSettings({ vim: true }));
+    const view = editor();
+    menuAction("ai-draft");
+    const field = await waitFor(() => find(".sql-assist textarea"), "AI did not open on the empty Query");
+    const rebuildEmptyDocument = () => {
+      const before = view.state.doc;
+      flushSync(() => {
+        view.dispatch({ changes: { from: 0, insert: " " } });
+        view.dispatch({ changes: { from: 0, to: 1 } });
+      });
+      assert(view.state.doc !== before && view.state.doc.length === 0, "Expected a fresh empty document snapshot");
+    };
+    flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(field, "Wait");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    rebuildEmptyDocument();
+    click(await waitFor(() => find(".sql-assist button[type=submit]:enabled"), "AI insert button did not become ready"));
+    await waitFor(() => finishAiDraft || find(".sql-assist [role=alert]"), "No response to the insert command");
+    assert(finishAiDraft, "An unchanged empty Query was rejected before generation");
+    rebuildEmptyDocument();
+    finishAiDraft();
+    await waitFor(() => !find(".sql-assist") || find(".sql-assist [role=alert]"), "AI did not finish");
+    assert(view.state.doc.toString() === "-- Return a constant.\nSELECT 42;", "An unchanged Query was rejected after generation");
+    assert(ipc("generate_sql_draft").length === 1 && !ipc("sql_execute").length, "Expected one draft and no execution");
+
+    menuAction("ai-draft");
+    finishAiDraft = null;
+    click(await waitFor(() => find(".sql-assist button[type=submit]:enabled"), "AI insert button did not become ready"));
+    await waitFor(() => finishAiDraft, "Second request did not start");
+    const number = view.state.doc.toString().indexOf("42");
+    view.dispatch({ changes: { from: number, to: number + 2, insert: "43" } });
+    finishAiDraft();
+    await waitFor(() => find(".sql-assist [role=alert]")?.textContent.includes("query changed"), "A same-length SQL edit was missed");
+    assert(view.state.doc.toString().endsWith("SELECT 43;"), "The late response overwrote the user's SQL");
   }
 
   async function externalDrafts() {
@@ -748,16 +861,19 @@
     selectTab("Query 1");
     const view = editor();
     const script = "SELECT 1;\n\nSELECT private_value;";
-    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: script }, selection: { anchor: 10 } });
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: script }, selection: { anchor: 3 } });
     const tabCount = () => document.querySelectorAll(".sql-tab-select").length;
     const initialCount = tabCount();
     const open = () => menuAction("ai-draft");
-    const submit = prompt => {
+    const typePrompt = prompt => {
       const field = find(".sql-assist textarea");
       flushSync(() => {
         Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(field, prompt);
         field.dispatchEvent(new Event("input", { bubbles: true }));
       });
+    };
+    const submit = prompt => {
+      typePrompt(prompt);
       click(find(".sql-assist button[type=submit]"));
     };
     const bar = find('[aria-label="Workspace tabs"]');
@@ -778,7 +894,7 @@
     assert(!find(".sql-assist").closest(".modal-backdrop") && !find(".draft-shortcuts"), "Assistant should be inline and free of presets");
     submit("Insert at cursor");
     await waitFor(() => !find(".sql-assist"), "Insertion did not finish");
-    assert(view.state.doc.toString() === script.slice(0,10) + "SELECT 42" + script.slice(10), "Cursor insertion damaged surrounding SQL");
+    assert(view.state.doc.toString() === "SELECT 1;\n-- Return a constant.\nSELECT 42;\n\nSELECT private_value;", "The annotated draft must follow the statement containing the cursor");
     const first = ipc("generate_sql_draft")[0];
     assert(first.edit === null && first.workspace.schema === "public" && first.workspace.sessionId === "current-session" && first.requestId, "Incorrect insertion context");
 
@@ -793,22 +909,29 @@
     click(action);
     await waitFor(() => find(".sql-assist textarea"), "Palette action did not open assistant");
     assert(find(".sql-assist pre").textContent === selected, "Backwards multiline selection was lost");
-    submit("Optimize this");
+    const restored = find(".sql-assist textarea");
+    assert(restored.value === first.prompt, "Reopening after insertion lost the last prompt");
+    const revised = restored.value + "\n改为优化选中的 SQL";
+    submit(revised);
     await waitFor(() => !find(".sql-assist"), "Selection edit did not finish");
-    const edit = ipc("generate_sql_draft").at(-1).edit;
+    const latest = ipc("generate_sql_draft").at(-1);
+    assert(latest.prompt === revised, "The edited prompt was not sent");
+    const edit = latest.edit;
     assert(edit.sql === selected && edit.before === "" && edit.after === "", "Unselected statements leaked into the edit");
-    assert(view.state.doc.toString() === prefix + "SELECT 42" + suffix && tabCount() === initialCount, "Replacement touched another statement or opened a tab");
+    assert(view.state.doc.toString() === prefix + "-- Return a constant.\nSELECT 42" + suffix && tabCount() === initialCount, "Replacement touched another statement or opened a tab");
     view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", {key: "z", code: "KeyZ", metaKey: true, bubbles: true, cancelable: true}));
     await waitFor(() => view.state.doc.toString() === prefix + selected + suffix, "AI edit was not undoable as one change");
 
     const a = prefix.length + selected.indexOf("a");
     view.dispatch({selection: {anchor:a, head:a+1}});
     open();
-    submit("Explain this");
+    assert(find(".sql-assist textarea").value === revised, "Reopening after replacement lost the edited prompt");
+    typePrompt("Explain this");
+    click(find('.sql-assist button[aria-keyshortcuts="Meta+Shift+Enter"]'));
     await waitFor(() => find(".sql-assist [role=status]")?.textContent === "This returns one row.", "Explanation missing");
     const fragment = ipc("generate_sql_draft").at(-1).edit;
     assert(fragment.sql === "a" && fragment.before === "SELECT " && fragment.after === "\nFROM books;", "Fragment context crossed a statement boundary");
-    assert(view.state.doc.toString() === prefix + selected + suffix, "Explanation overwrote SQL");
+    assert(view.state.doc.toString() === prefix + selected + suffix && tabCount() === initialCount, "Explanation overwrote SQL or opened a Query");
     submit("Missing book table");
     await waitFor(() => find(".sql-assist [role=alert]")?.textContent.includes("Missing Book"), "Missing schema diagnosis");
     assert(view.state.doc.toString() === prefix + selected + suffix, "Validation failure overwrote the selection");
@@ -823,12 +946,14 @@
     open();
     assert(find(".sql-assist pre").textContent === "edited" && !find(".sql-assist [role=alert]"), "Invoking again did not retarget the edited query");
     finishAiDraft = null;
-    submit("Wait");
+    click(find('.sql-assist button[aria-keyshortcuts="Meta+Shift+Enter"]'));
     await waitFor(() => finishAiDraft, "Second pending edit did not start");
     selectTab("MCP draft");
     finishAiDraft();
     await waitFor(() => !find(".sql-assist"), "Switching tabs did not dismiss assistant");
     assert(editor().state.doc.toString() === "DELETE FROM fixtures", "Late response was applied to another tab");
+    open();
+    assert(find(".sql-assist textarea").value === "", "Another tab inherited the prompt");
     selectTab("Query 1");
     assert(view.state.doc.toString() === "-- edited concurrently\n" + prefix + selected + suffix, "Cancelled request changed original text");
     assert(!ipc("sql_execute").length && tabCount() === initialCount, "AI ran SQL or created a tab");
@@ -838,6 +963,16 @@
     open();
     await waitFor(() => activePane()?.querySelector(".sql-assist textarea"), "Table invocation did not return to Query");
     assert(editor() === view, "Assistant selected the wrong Query");
+    assert(find(".sql-assist textarea").value === "Wait", "Switching away lost this Query's prompt");
+    typePrompt("还想加一个条件\n按日期排序");
+    find(".sql-assist textarea").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await waitFor(() => !find(".sql-assist"), "Escape did not close the assistant");
+    open();
+    assert(find(".sql-assist textarea").value === "还想加一个条件\n按日期排序", "Closing lost the unsent draft");
+    typePrompt("");
+    click(find('.sql-assist button[aria-label="Close"]'));
+    open();
+    assert(find(".sql-assist textarea").value === "" && find(".sql-assist button[type=submit]").disabled, "Clearing the field restored stale text");
     for (const title of ["Query 1", "MCP draft"]) click(find(`button[aria-label="Close tab ${title}"]`));
     open();
     await waitFor(() => activePane()?.querySelector(".sql-assist textarea"), "Assistant failed to open in a fresh Query");
@@ -1006,7 +1141,7 @@
     flushSync(() => root.render(createElement(App)));
     const cases = { "settings-layout": settingsLayout, "draft-shortcuts": draftShortcuts, "request-log": requestLog, "statement-highlight": statementHighlight, "external-drafts": externalDrafts, "card-badge": cardBadge, reconnect, "reconnect-table": reconnectAfterTableReadFailure, "table-pagination": tablePagination, "close-table": closeTable, "switch-tabs": switchTabs, "menu-shortcuts": menuAndShortcuts,
       "palettes-focus": palettesAndFocus, "save-reload": saveConnectionAndReload, "quit-guard": quitGuard, "app-update": appUpdate,
-      "no-import-replay": failureDoesNotReopenImport, "new-url": newConnectionFromUrl };
+      "no-import-replay": failureDoesNotReopenImport, "new-url": newConnectionFromUrl, "assist-document-snapshot": assistantDocumentSnapshot };
     await cases[scenario](root);
     assert(unexpected.length === 0, `Unexpected IPC commands: ${unexpected.join(", ")}`);
     window.webkit.messageHandlers.result.postMessage("ok");

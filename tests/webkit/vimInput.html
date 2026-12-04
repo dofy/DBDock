@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Vim input modes</title>
+<div id="editor"></div>
+<script type="module">
+  import { Compartment, EditorState } from "@codemirror/state";
+  import { EditorView } from "@codemirror/view";
+  import { vimExtension } from "../../src/components/CodeEditor";
+  const assert = (yes, message) => { if (!yes) throw Error(message); };
+  try {
+    const binding = new Compartment();
+    const initial = "SELECT 1;\nSELECT 2;";
+    const view = new EditorView({ state: EditorState.create({ doc: initial, extensions: [binding.of(vimExtension())] }), parent: document.querySelector("#editor") });
+    const content = view.contentDOM;
+    view.focus();
+    const key = async (key, code) => {
+      content.dispatchEvent(new KeyboardEvent("keydown", { key, code, bubbles: true, cancelable: true }));
+      await Promise.resolve();
+    };
+    const compose = async (marked, committed) => {
+      await window.webkit.messageHandlers.ime.postMessage({action: "mark", text: marked});
+      await window.webkit.messageHandlers.ime.postMessage({action: "commit", text: committed});
+      // Allow WebKit to finish the candidate-confirmation keystroke before the next Vim command.
+      await new Promise(r => setTimeout(r, 150));
+    };
+    const doc = () => view.state.doc.toString();
+    assert(!content.isContentEditable && document.activeElement === content, "Normal mode must remain focusable without a text input target");
+    await compose("jk", "就");
+    assert(doc() === initial, "Normal mode accepted native text");
+    await key("j","KeyJ");
+    assert(view.state.doc.lineAt(view.state.selection.main.head).number === 2, "Normal-mode j must still move down");
+    await key("k","KeyK");
+    assert(view.state.doc.lineAt(view.state.selection.main.head).number === 1, "Normal-mode k must still move up");
+    await key("v","KeyV"); await key("j","KeyJ");
+    assert(!content.isContentEditable && !view.state.selection.main.empty, "Visual mode should select without accepting composition");
+    await compose("jinzhi", "禁止");
+    assert(doc() === initial, "Native text overwrote the visual selection");
+    await key("Escape","Escape"); await key("i","KeyI");
+    assert(content.isContentEditable, "Insert mode did not enable text input");
+    await compose("zhongwen", "中文");
+    assert(doc().includes("中文"), "Insert mode dropped Chinese text");
+    await key("Escape","Escape");
+    assert(!content.isContentEditable, "Escape left the composition target enabled");
+    const prior = doc();
+    await key("x","KeyX");
+    assert(doc().length === prior.length - 1, "Vim's normal-mode edit was blocked");
+    await key("R","KeyR");
+    assert(content.isContentEditable, "Replace mode should accept text");
+    await key("Escape","Escape");
+    view.dispatch({ effects: binding.reconfigure([]) });
+    assert(content.isContentEditable, "Disabling Vim left the editor locked");
+    view.destroy();
+    window.webkit.messageHandlers.result.postMessage("ok");
+  } catch (e) { window.webkit.messageHandlers.result.postMessage(String(e) + "\n" + e.stack); }
+</script>
+</html>

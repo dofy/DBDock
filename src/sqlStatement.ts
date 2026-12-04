@@ -5,6 +5,10 @@ import type { Kind } from "./api";
 const mysqlEscaped = SQLDialect.define({ ...MySQL.spec, backslashEscapes: true });
 const postgresEscaped = SQLDialect.define({ ...PostgreSQL.spec, backslashEscapes: true });
 
+export function sqlDialect(kind: Kind) {
+  return kind === "mysql" ? MySQL : kind === "postgres" ? PostgreSQL : SQLite;
+}
+
 export type StatementRange = { from: number; to: number };
 type Target = StatementRange | "empty" | "ambiguous";
 
@@ -89,7 +93,7 @@ function indexStatements(doc: string, kind: Kind): (position: number) => Target 
     // PostgreSQL accepts non-ASCII dollar tags that the editor grammar does not recognize.
     return () => "ambiguous";
   }
-  const dialect = kind === "mysql" ? MySQL : kind === "postgres" ? PostgreSQL : SQLite;
+  const dialect = sqlDialect(kind);
   const ranges = statements(doc, dialect, kind);
   if (!ranges) return () => "ambiguous";
   const escaped = doc.includes("\\") && (kind === "mysql" || kind === "postgres")

@@ -113,6 +113,7 @@ pub fn run() {
             debug_log::debug_log_ipc_finish,
             debug_log::debug_log_clear,
             debug_log::debug_log_detail,
+            ai::has_ai_key,
             ai::save_ai_key,
             ai::ai_models,
             ai::test_ai_model,

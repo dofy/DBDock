@@ -22,7 +22,7 @@ pub struct CompletionForeignKey {
     pub columns: Vec<ForeignKeyColumn>,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForeignKeyColumn {
     pub column: String,
