@@ -32,8 +32,7 @@ Drag the app to Applications. This build is not notarized by Apple.
 After trying to open it, go to System Settings > Privacy & Security > Open Anyway.
 确认信任下载来源后，将应用拖入「应用程序」，尝试打开，再前往「系统设置」>「隐私与安全性」>「仍要打开」。
 NOTE
-hdiutil create -volname "DBDock $version" -srcfolder "$stage" -fs HFS+ -format UDZO "$work/$filename" >/dev/null
-hdiutil verify "$work/$filename" >/dev/null
+scripts/create-release-dmg.sh "$stage" "DBDock $version" "$work/$filename"
 archive=DBDock.app.tar.gz
 COPYFILE_DISABLE=1 tar -czf "$work/$archive" -C "$stage" DBDock.app
 pnpm tauri signer sign --private-key-path "$key" --app-version "$version" "$work/$archive" >/dev/null
