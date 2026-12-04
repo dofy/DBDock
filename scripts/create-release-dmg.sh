@@ -49,7 +49,7 @@ on run argv
         set background picture of opts to artwork
         set position of item "DBDock.app" of w to {355, 197}
         set position of item "Applications" of w to {588, 197}
-        set position of item "Read Me.txt" of w to {470, 340}
+        set position of item "Read Me.txt" of w to {595, 338}
         update volumeRoot without registering applications
         close w
     end tell
