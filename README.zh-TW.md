@@ -2,10 +2,10 @@
 
 <h1 align="center">DBDock</h1>
 
-<p align="center"><strong>為資料庫打造順手的工作空間。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.3.0</p>
+<p align="center"><strong>為資料庫打造順手的工作空間。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.3.0 開發版</p>
 
 <p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · 繁體中文 · <a href="README.ja.md">日本語</a><br />
-<a href="https://dbdock.phpz.org/zh-Hant/">官網</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
+<a href="https://dbdock.phpz.org/zh-Hant/">官網</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/releases">下載與版本說明</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Mac-Apple%20Silicon-536b83?style=flat-square" alt="Mac: Apple Silicon" />
@@ -64,58 +64,19 @@ codex mcp add dbdock -- /Applications/DBDock.app/Contents/MacOS/dbdock --mcp
 
 六項工具涵蓋連線、物件清單、資料表結構、參數化唯讀查詢、預估執行計畫和 SQL 草稿。查詢預設回傳 100 列，上限 1,000 列，工具結果上限 256 KiB。D1 支援結構、計畫與草稿。「僅瀏覽」連線支援結構與草稿。
 
-按 ⌘, 開啟獨立設定視窗，可與資料庫工作區並排使用。在 **設定 → AI 服務** 選擇 Ollama、OpenAI、DeepSeek、Gemini、Qwen、OpenRouter、Claude 或自訂服務。可取得模型或手動輸入模型 ID，金鑰儲存在鑰匙圈。「測試模型」會向服務發送一次生成請求。在 SQL 編輯器按 ⇧⌘A 開啟 AI 輔助，輸入需求後按 ⌘↵，產生的 SQL 會插入游標位置。也可以先選取 SQL，再要求修正、最佳化或解釋。修改只取代選取內容，可一次還原；解釋與驗證錯誤會顯示在輔助面板。選取片段時，模型也會收到該陳述式的前後文。DBDock 視需要傳送相關資料表結構，也可以指定一張資料表。檢查後可手動執行。
+按 ⌘, 開啟獨立設定視窗，可與資料庫工作區並排使用。在 **設定 → AI 服務** 選擇 Ollama、OpenAI、DeepSeek、Gemini、Qwen、OpenRouter、Claude 或自訂服務。可取得模型或手動輸入模型 ID，金鑰儲存在鑰匙圈。「測試模型」會向服務發送一次生成請求。
+
+> 目前的原始碼版本可用 ⌘↵ 在游標位置插入草稿，或取代選取的 SQL。下文的插入快捷鍵與根據資料表結構產生查詢的範例屬於開發中的 AI 更新。
+
+在 SQL 編輯器按 ⇧⌘A 開啟 AI 輔助，按 ⌘↵ 將 SQL 插入目前的查詢。游標在陳述式中間或結尾時，產生的完整 SQL 會插在該陳述式的下一行。每次插入都會在 SQL 前加上一行簡短的說明註解。也可以先選取 SQL，再要求修正、最佳化或解釋。⌘↵ 取代選取內容，可一次還原。⇧⌘↵ 將產生的 SQL 插入新查詢，保留原查詢與選取範圍。解釋與驗證錯誤會顯示在輔助面板。選取片段時，模型也會收到該陳述式的前後文。
+
+AI 會先判斷你要統計資料表、統計資料列、產生 SQL，還是編輯或解釋選取內容。統計整個 schema 時會包含其中所有符合條件的物件。DBDock 視需要傳送相關資料表結構，也可以指定一張資料表。也能找空資料表、依名稱篩選並統計每張表的實際列數、依列數排名（含並列），或查看欄位定義。跨表分析會參考所選資料表之間宣告的外鍵。查詢業務狀態或指標時，可在提問中附上實際儲存值或計算方式。檢查後可手動執行。
 
 要檢查 AI 草稿，請選擇 **偵錯 → 偵錯模式**，再產生一次草稿。獨立主控台依時間逐筆顯示請求，可依類別與狀態篩選。關閉視窗後可透過 **偵錯 → 開啟偵錯主控台** 再次查看。展開 AI 請求可查看模型、實際送出的系統與使用者提示詞、請求 JSON 和模型回覆。日誌保存在記憶體中，關閉偵錯模式或結束 DBDock 時會清空。
 
 ## 資料位置
 
-連線與群組儲存在 `~/Library/Application Support/xyz.phpz.app.dbdock/`；密碼、權杖和 SSH 密語儲存在 macOS 鑰匙圈服務 `xyz.phpz.app.dbdock`；介面設定儲存在應用程式的 Web 儲存空間。鑰匙圈權限與應用程式簽章綁定，日常建議使用已安裝的應用程式。
-
-## 建置與開發
-
-```bash
-pnpm install
-pnpm install:local  # 安裝至 /Applications/DBDock.app
-pnpm tauri dev
-```
-
-本機安裝指令使用自簽憑證 **DBDock Local Development**，讓重新建置後仍能使用鑰匙圈授權；憑證備份位於 iCloud Drive 的 `codesign-backup/`。圖示來源為 `branding/dbdock-icon.svg`。
-
-在 `src-tauri` 目錄執行 `cargo test` 可執行單元測試。真實資料庫整合測試預設忽略，僅應對一次性測試資料庫手動執行；命令和 D1 設定請見[英文 README](README.md#develop)。
-
-## 更新記錄
-
-### 1.3.0 — 2026-12-03
-
-- 可針對個別連線啟用 MCP、瀏覽資料表結構、開啟 SQL 草稿，並依需要授權唯讀查詢。
-- 可選擇 AI 服務產生 SQL，並在本次執行的請求日誌查看提示詞與模型回覆。PostgreSQL 支援在本機產生準確列出非空資料表的查詢。
-- 新增可與工作區並排使用的獨立設定視窗。SQL 編輯器會標示游標所在的完整陳述式，AI 草稿視窗支援 ⌘↵ 產生草稿。
-
-### 1.2.1 — 2026-11-26
-
-- PostgreSQL 和 MySQL 資料表斷線後可在原分頁重新連線並重新整理，保留分頁和 SQL 草稿。
-- 預設每頁 100 列，可輸入並驗證自訂頁面大小，顯示目前列範圍與篩選後的總數。
-- 連線清單為空時顯示插圖和操作提示。
-
-### 1.2.0 — 2026-11-24
-
-- 新增簽章更新。可在**設定 → 更新**中關閉自動檢查或手動檢查。安裝由使用者確認，重新啟動時會檢查未儲存的變更。
-- 貼上單筆連線 URL 時，先開啟可編輯的連線草稿，再由使用者儲存。
-- 拆分連線、工作階段、選單及 SQL 命令模組，並擴充 WebKit 回歸測試。
-
-### 1.1.1 — 2026-11-19
-
-- 修正在中文輸入法中按 Enter 確認英文時，命令面板提前執行命令的問題。
-- 命令面板快捷鍵採用較大的等寬字型鍵帽，並增加按鍵符號間距。
-- 修正 macOS 上用滑鼠點選「分析查詢…」時未開啟確認對話框的問題。
-
-### 1.1.0 — 2026-11-18
-
-- 新增視覺化執行計畫和依上下文補全 SQL。
-- 新增建立資料表、結構編輯、資料匯入匯出和正式環境寫入保護。
-- 新增快速切換、收藏、最近存取和可搜尋的查詢記錄。
-- 修正 SQL 編輯器底部的補全浮層。建議現在能完整顯示，浮層容器也不會遮住編輯器、工具列和結果區。
+連線與群組儲存在 `~/Library/Application Support/xyz.phpz.app.dbdock/`。資料庫密碼、連線權杖與 SSH 密語存放在 macOS 鑰匙圈的 `xyz.phpz.app.dbdock` 服務中，AI 服務的 API 金鑰存放在 `xyz.phpz.app.dbdock.ai` 服務中。介面設定與 AI 模型設定儲存在應用程式的 Web 儲存空間。鑰匙圈權限與應用程式簽章綁定，日常建議使用已安裝的應用程式。
 
 ## 授權
 
