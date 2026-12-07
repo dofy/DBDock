@@ -14,11 +14,12 @@ interface Options {
   activeSession: Sessions["opened"][number] | undefined;
   settings: Settings;
   dispatchMenu: (id: string) => void;
+  checkForUpdates?: () => void;
   connect: Sessions["connect"];
   toast: ReturnType<typeof useToast>;
 }
 
-export function appPaletteCommands({ conns, active, activeSession, settings, dispatchMenu, connect, toast }: Options): PaletteCommand[] {
+export function appPaletteCommands({ conns, active, activeSession, settings, dispatchMenu, checkForUpdates, connect, toast }: Options): PaletteCommand[] {
   const noteCategory = t("Connections"), settingsCategory = t("Settings"), databaseCategory = t("Database");
   const action = (id: string, label: string, category: string, keywords: string, shortcut?: string): PaletteCommand => ({ id, label: t(label), category, keywords, shortcut, run: () => dispatchMenu(id) });
   const commands: PaletteCommand[] = [
@@ -37,6 +38,10 @@ export function appPaletteCommands({ conns, active, activeSession, settings, dis
     ...(["system","en","zh-CN","zh-TW","ja"] as const).map((language): PaletteCommand => ({id:`language-${language}`,label:`${t("Language")}: ${language === "system" ? t("System") : ({en:"English", "zh-CN":"简体中文", "zh-TW":"繁體中文", ja:"日本語"} as Record<string,string>)[language]}`,category:settingsCategory,keywords:`language locale ${language}`,run:()=>updateSettings({language})})),
     { id:"help",label:t("Help"),category:settingsCategory,keywords:"help documentation",run:()=>{void invoke("open_help").catch((error)=>toast("error",errText(error)));} },
   ];
+  if (checkForUpdates) commands.push({
+    id: "check-for-updates", label: t("Check for Updates"), category: settingsCategory,
+    keywords: "check for updates 检查更新 檢查更新", run: checkForUpdates,
+  });
   if (activeSession && !["redis", "mongodb"].includes(activeSession.session.kind)) {
     commands.splice(1, 0,
       action("new-sql-tab", "New query", databaseCategory, "new sql query", "⌘T"),

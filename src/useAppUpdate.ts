@@ -68,6 +68,13 @@ export function useAppUpdate(automatic: boolean, restart: () => Promise<void>) {
     };
   }, [supported, automatic, available, installed, checkForUpdates]);
 
+  const checkManually = () => {
+    if (!supported || busy.current) return;
+    if (installed) report("info", t("Update installed. Restart DBDock to finish."));
+    else if (available) report("info", tf("DBDock {version} is available.", { version: available.version }));
+    else return checkForUpdates(true);
+  };
+
   const run = async () => {
     if (!supported || busy.current) return;
     if (installed) {
@@ -101,5 +108,6 @@ export function useAppUpdate(automatic: boolean, restart: () => Promise<void>) {
     : available ? tf("Install {version}", { version: available.version })
     : t("Check for Updates");
 
-  return { supported, notice, pending: !!available || installed, busy: status !== null, label, run };
+  return { supported, notice, pending: !!available || installed, busy: status !== null, label, run,
+    checkManually: supported && status === null ? checkManually : undefined };
 }

@@ -118,7 +118,8 @@ function Shell() {
     }
   }, [activeSession, recordVisit]);
 
-  const commands = appPaletteCommands({ conns, active, activeSession, settings, dispatchMenu, connect, toast });
+  const commands = appPaletteCommands({ conns, active, activeSession, settings, dispatchMenu, connect, toast,
+    checkForUpdates: appUpdate.checkManually });
 
   return (
     <div className="app">

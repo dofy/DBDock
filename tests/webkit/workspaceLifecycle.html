@@ -580,10 +580,31 @@
 
     click(buttonWithText(panel, "Check for Updates"));
     await waitFor(() => ipc("plugin:updater|check").length === 2, "Manual checking should remain available");
+    finishUpdateCheck(null);
+    await waitFor(() => panel.textContent.includes("DBDock is up to date."), "Missing manual check result");
+
+    function runPaletteCheck(query) {
+      menuAction("command-palette");
+      const input = find(".command-palette input");
+      flushSync(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, query);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      assert(find('.palette-item[aria-selected="true"] .palette-title')?.textContent === "Check for Updates", "Missing update command for " + query);
+      flushSync(() => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    }
+    runPaletteCheck("check update");
+    await waitFor(() => ipc("plugin:updater|check").length === 3, "The palette did not check for updates");
     finishUpdateCheck(update);
-    click(await waitFor(() => buttonWithText(panel, "Install 1.2.0"), "The available update was not offered"));
+    const install = await waitFor(() => buttonWithText(panel, "Install 1.2.0"), "The available update was not offered");
+    runPaletteCheck("检查更新");
+    assert(ipc("plugin:updater|download_and_install").length === 0, "Checking a known update must not install it");
+    click(install);
     await waitFor(() => ipc("plugin:updater|download_and_install").length === 1, "Installation should require an explicit click");
-    click(await waitFor(() => buttonWithText(panel, "Restart to finish update"), "Restart was not offered after installation"));
+    const restart = await waitFor(() => buttonWithText(panel, "Restart to finish update"), "Restart was not offered after installation");
+    runPaletteCheck("check update");
+    assert(ipc("confirm_quit").length === 0, "Checking an installed update must not restart DBDock");
+    click(restart);
     await waitFor(() => ipc("confirm_quit")[0]?.restart === true && !dialog(), "Restart should use the existing quit guard");
     finishQuit();
   }
