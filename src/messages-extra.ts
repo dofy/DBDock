@@ -313,6 +313,7 @@ export const extraMessages: Record<string, readonly [string, string, string]> = 
   'Loading structure…': ['正在加载结构…', '正在載入結構…', '構造を読み込み中…'],
   'Check health': ['健康检查', '健康檢查', 'ヘルスチェック'],
   'Batch check shown ({count})': ['批量检查当前列表（{count}）', '批次檢查目前清單（{count}）', '表示中を一括チェック（{count}）'],
+  'Batch check ({count})': ['批量检查（{count}）', '批次檢查（{count}）', '一括チェック（{count}）'],
   'Check selected ({count})': ['检查已选（{count}）', '檢查已選（{count}）', '選択した {count} 件をチェック'],
   'Batch test {count} connection(s)': ['批量测试 {count} 个连接', '批次測試 {count} 個連線', '{count} 件の接続を一括テスト'],
   'Connection health': ['连接健康检查', '連線健康檢查', '接続のヘルスチェック'],

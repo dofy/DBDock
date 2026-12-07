@@ -298,7 +298,9 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
           <h1 title={title}>{title}</h1>
           <span className="muted">{shown.length}</span>
           <span className="spacer" />
-          <button disabled={!shown.length} onClick={() => openHealth([...shown])}><Activity size={14} />{tf("Batch check shown ({count})", { count: shown.length })}</button>
+          <button disabled={!shown.length} onClick={() => openHealth([...shown])} title={tf("Batch check shown ({count})", { count: shown.length })}>
+            <Activity size={14} />{tf("Batch check ({count})", { count: shown.length })}
+          </button>
           <button className="primary" onClick={() => onEdit({ newInGroup: sel ?? "" })}>
             <Plus size={14} />{t("New connection")} </button>
         </div>

@@ -429,7 +429,22 @@ pre.value { margin: 0; padding: 10px 12px; flex: 1; overflow: auto; font-family:
 .icon-btn:hover { background: var(--bg3); border-color: var(--line); color: var(--fg); }
 .side-hint { margin: 0; padding: 0 4px; font-size: 11px; }
 
-.home-main { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 14px 20px 0; }
+.home-main { position: relative; isolation: isolate; overflow: clip; flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 14px 20px 0; }
+.home-main:has(.conn-group)::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  pointer-events: none;
+  right: 0;
+  bottom: 0;
+  width: 58vw;
+  aspect-ratio: 3 / 2;
+  background: url("./assets/folded-ledger.webp") center / contain no-repeat;
+  filter: grayscale(1);
+  transform: translate(11%, 16%) rotate(-11deg);
+  opacity: .32;
+}
+:root[data-theme="dark"] .home-main::before { opacity: .11; }
 .home-main .home-head { display: flex; align-items: baseline; gap: 8px; margin: 0 0 10px; }
 .home-main h1 { margin: 0; font-size: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .home-main .env-filter { margin: 0 0 10px; }
