@@ -161,12 +161,17 @@ function Shell() {
 
       {active === null && <Home action={homeAction} onActionHandled={consumeHomeAction} conns={conns} groups={groups} reload={reload} connecting={connecting.filter((item) => !item.database).map(({ conn }) => conn.id)} onConnect={(c) => void connect(c)} onEdit={setEditing} />}
 
-      {connecting.map(({ key, conn, database }) => <div key={key} className="session connecting-workspace" hidden={active !== pendingConnectionTabId(key)}>
+      {connecting.map(({ key, conn, database, stage }) => <div key={key} className="session connecting-workspace" hidden={active !== pendingConnectionTabId(key)}>
         <aside className="connecting-sidebar" aria-hidden="true"><span /><span /><span /><span /></aside>
         <div className="connecting-content" role="status" aria-live="polite">
           <div className="connecting-icon"><Database size={26} aria-hidden="true" /><span className="connecting-spinner" aria-hidden="true"><span className="loading-spinner" /></span></div>
           <strong>{tf("Connecting to {name}…", { name: database ? `${conn.name} / ${database}` : conn.name })}</strong>
-          <span>{t("Waiting for the connection or Keychain authorization…")}</span>
+          <span>{t({
+            credentials: "Reading saved settings and credentials. Check for a Keychain prompt.",
+            ssh: "Establishing the SSH tunnel…",
+            database: "Connecting to the database…",
+          }[stage])}</span>
+          <button onClick={() => cancelPending(key)}>{t("Cancel")}</button>
         </div>
       </div>)}
 

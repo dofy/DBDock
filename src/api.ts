@@ -1,7 +1,9 @@
 import { localizeError } from "./i18n";
+import { Channel } from "@tauri-apps/api/core";
 import { invoke } from "./invoke";
 
 export type Kind = "mysql" | "postgres" | "sqlite" | "redis" | "d1" | "mongodb";
+export type ConnectionStage = "credentials" | "ssh" | "database";
 
 /** Kinds handled by the SQL workspace. */
 export const isSql = (k: Kind) => k === "mysql" || k === "postgres" || k === "sqlite" || k === "d1";
@@ -229,7 +231,8 @@ export const api = {
   checkSavedConnection: (id: string) => invoke<void>("check_saved_connection", { id }),
   beginConnect: (attemptId: string) => invoke<void>("begin_connect", { attemptId }),
   cancelConnect: (attemptId: string) => invoke<void>("cancel_connect", { attemptId }),
-  connect: (id: string, attemptId: string, database?: string) => invoke<SessionInfo>("connect", { id, attemptId, database }),
+  connect: (id: string, attemptId: string, database: string | undefined, onStage: (stage: ConnectionStage) => void) =>
+    invoke<SessionInfo>("connect", { id, attemptId, database, progress: new Channel(onStage) }),
   disconnect: (sessionId: string) => invoke<void>("disconnect", { sessionId }),
   reconnectSql: (sessionId: string) => invoke<void>("reconnect_sql", { sessionId }),
 

@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::redis_db::RedisConn;
 use crate::sql::SqlConn;
 use crate::ssh::Tunnel;
-use crate::store::{ConnectionConfig, Kind, Secrets, SecretsInput, SqlProtection, Store};
+use crate::store::{ConnectionConfig, Kind, Secrets, SqlProtection, Store};
 use crate::{CmdResult, default_port, err, mongo_db, sql, ssh};
 
 pub(crate) enum Conn {
@@ -33,6 +33,24 @@ struct ReconnectConfig {
 struct ActiveSession {
     session: Arc<Session>,
     reconnect_gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ConnectionStage {
+    Credentials,
+    Ssh,
+    Database,
+}
+
+impl ConnectionStage {
+    fn timeout_error(self) -> &'static str {
+        match self {
+            Self::Credentials => "Reading saved connection settings and credentials timed out",
+            Self::Ssh => "SSH tunnel setup timed out",
+            Self::Database => "Database connection timed out",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -71,17 +89,24 @@ impl Sessions {
     }
 
     pub(crate) fn cancel_connect(&self, attempt_id: &str) {
-        if let Some(sender) = self.pending.lock().unwrap().get(attempt_id) {
+        let mut pending = self.pending.lock().unwrap();
+        if let Some(sender) = pending.get(attempt_id) {
             sender.send_replace(true);
+            // An in-flight connect removes its own registration on exit.
+            if sender.receiver_count() == 0 {
+                pending.remove(attempt_id);
+            }
         }
     }
 
     pub(crate) async fn connect(
         &self,
-        store: &Store,
+        store: &Arc<Store>,
         id: &str,
         attempt_id: &str,
         database: Option<String>,
+        deadline: tokio::time::Instant,
+        report: impl Fn(ConnectionStage),
     ) -> CmdResult<SessionInfo> {
         let mut cancelled = {
             let pending = self.pending.lock().unwrap();
@@ -94,25 +119,29 @@ impl Sessions {
             if *cancelled.borrow() {
                 return Err("connection cancelled".into());
             }
-            let mut cfg = store.get(id).map_err(err)?;
-            if let Some(database) = database {
-                if !matches!(cfg.kind, Kind::Postgres | Kind::Mysql)
-                    || database.is_empty()
-                    || database.contains('\0')
-                {
-                    return Err("Invalid database for this connection".into());
+            let mut stage = ConnectionStage::Credentials;
+            let worker_cancelled = cancelled.clone();
+            let opening = wait_for_connection(&mut cancelled, async {
+                let store = Arc::clone(store);
+                let id = id.to_owned();
+                let (mut cfg, secrets) = tokio::task::spawn_blocking(move || {
+                    store.session_connection(&id, || !*worker_cancelled.borrow() && tokio::time::Instant::now() < deadline)
+                }).await.map_err(|e| e.to_string())?.map_err(err)?;
+                if let Some(database) = database {
+                    if !matches!(cfg.kind, Kind::Postgres | Kind::Mysql) || database.is_empty() || database.contains('\0') {
+                        return Err("Invalid database for this connection".into());
+                    }
+                    cfg.database = database;
                 }
-                // An alternate database is a separate session using the saved connection's credentials and protection.
-                cfg.database = database;
-            }
-            let secrets = store
-                .resolve_secrets(id, &SecretsInput::default())
-                .map_err(err)?;
-            let opened = wait_for_connection(&mut cancelled, async {
-                open_session(&cfg, secrets).await.map_err(err)
-            })
-            .await?;
-            let (session, server_version, default_schema) = opened;
+                let opened = open_session_reporting(&cfg, secrets, false, |next| {
+                    stage = next;
+                    report(next);
+                }).await.map_err(err)?;
+                Ok((cfg.kind, opened))
+            });
+            let outcome = tokio::time::timeout_at(deadline, opening).await;
+            let (kind, (session, server_version, default_schema)) =
+                outcome.map_err(|_| stage.timeout_error().to_owned())??;
             // Serialize the final cancellation check and session insertion with cancel_connect.
             let pending = self.pending.lock().unwrap();
             if pending
@@ -132,7 +161,7 @@ impl Sessions {
             );
             Ok(SessionInfo {
                 session_id,
-                kind: cfg.kind,
+                kind,
                 server_version,
                 default_schema,
                 sql_protection,
@@ -220,6 +249,10 @@ pub(crate) async fn open_session(
 }
 
 pub(crate) async fn open_session_with_access(cfg: &ConnectionConfig, secrets: Secrets, read_only_file: bool) -> anyhow::Result<(Session, String, String)> {
+    open_session_reporting(cfg, secrets, read_only_file, |_| {}).await
+}
+
+async fn open_session_reporting(cfg: &ConnectionConfig, secrets: Secrets, read_only_file: bool, mut report: impl FnMut(ConnectionStage)) -> anyhow::Result<(Session, String, String)> {
     // Keep the route and its credentials together. An edited saved profile
     // must not send replacement credentials to the old session's host.
     let reconnect = matches!(cfg.kind, Kind::Postgres | Kind::Mysql).then(|| ReconnectConfig {
@@ -238,6 +271,7 @@ pub(crate) async fn open_session_with_access(cfg: &ConnectionConfig, secrets: Se
         );
     }
     if cfg.ssh.enabled && tunnelable {
+        report(ConnectionStage::Ssh);
         let target_port = if port == 0 {
             default_port(cfg.kind)
         } else {
@@ -255,6 +289,7 @@ pub(crate) async fn open_session_with_access(cfg: &ConnectionConfig, secrets: Se
         port = t.local_port;
         tunnel = Some(t);
     }
+    report(ConnectionStage::Database);
     let conn = match cfg.kind {
         Kind::Redis => Conn::Redis(
             RedisConn::connect(&host, port, &cfg.user, secrets.password, cfg.redis_db).await?,
@@ -303,6 +338,38 @@ async fn wait_for_connection<T>(
 mod connection_cancel_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn blocked_profile_read_times_out_without_opening_a_session_and_can_retry() {
+        use std::{fs, os::fd::AsRawFd};
+        use tokio::time::Instant;
+
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let db = dir.join("test.sqlite");
+        fs::File::create(&db).unwrap();
+        let config = serde_json::json!([{"id":"test","name":"test","kind":"sqlite","file":db}]);
+        fs::write(dir.join("connections.json"), config.to_string()).unwrap();
+        let lock = fs::File::create(dir.join("connections.lock")).unwrap();
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+
+        let store = Arc::new(Store::new(dir.clone()));
+        let sessions = Sessions::default();
+        sessions.begin_connect("blocked".into()).unwrap();
+        let first = sessions.connect(&store, "test", "blocked", None,
+            Instant::now() + Duration::from_millis(50), |_| panic!("unexpected network access")).await;
+        drop(lock);
+        assert_eq!(first.err().as_deref(), Some(ConnectionStage::Credentials.timeout_error()));
+        assert!(sessions.pending.lock().unwrap().is_empty());
+        assert!(sessions.active.lock().unwrap().is_empty());
+
+        sessions.begin_connect("retry".into()).unwrap();
+        let session = sessions.connect(&store, "test", "retry", None,
+            Instant::now() + Duration::from_secs(5), |stage| assert!(matches!(stage, ConnectionStage::Database))).await.unwrap();
+        sessions.disconnect(&session.session_id);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn cancelling_drops_an_in_progress_connection_and_pre_cancel_is_safe() {

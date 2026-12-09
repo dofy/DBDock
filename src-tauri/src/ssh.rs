@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use russh::client;
-use russh::keys::agent::client::AgentClient;
+use russh::keys::agent::{AgentIdentity, client::{AgentClient, AgentStream}};
 use russh::keys::{
     check_known_hosts, load_secret_key, PrivateKeyWithHashAlg,
     PublicKeyOrCertificate,
@@ -61,20 +61,30 @@ impl client::Handler for HostCheck {
     }
 }
 
-/// Offer every agent identity; false when there is no agent or none is accepted.
-async fn try_agent(handle: &mut client::Handle<HostCheck>, user: &str) -> bool {
-    let Ok(mut agent) = AgentClient::connect_env().await else { return false };
-    let Ok(ids) = agent.request_identities().await else { return false };
+async fn discover_agent<S: AgentStream + Unpin>(
+    connect: impl std::future::Future<Output = Result<AgentClient<S>, russh::keys::Error>>,
+) -> Result<Option<(AgentClient<S>, Vec<AgentIdentity>)>> {
+    // A socket can accept connections without answering. File keys must still
+    // be tried. This short deadline does not apply to signing with a hardware key.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut agent = connect.await.ok()?;
+        let ids = agent.request_identities().await.ok()?;
+        (!ids.is_empty()).then_some((agent, ids))
+    }).await.context("SSH agent did not respond")
+}
+
+async fn try_agent(handle: &mut client::Handle<HostCheck>, user: &str) -> Result<bool> {
+    let Some((mut agent, ids)) = discover_agent(AgentClient::connect_env()).await? else { return Ok(false) };
     let hash = handle.best_supported_rsa_hash().await.ok().flatten().flatten();
     for id in ids {
         let key = id.public_key().into_owned();
         if let Ok(res) = handle.authenticate_publickey_with(user, key, hash, &mut agent).await {
             if res.success() {
-                return true;
+                return Ok(true);
             }
         }
     }
-    false
+    Ok(false)
 }
 
 fn default_keys() -> Vec<String> {
@@ -129,7 +139,8 @@ pub async fn open(
             let explicit = !cfg.key_path.trim().is_empty();
             // No key file chosen: ssh-agent first (covers ForwardAgent-style setups
             // and keychain-held passphrases), then the default key files.
-            let mut ok = !explicit && try_agent(&mut handle, &cfg.user).await;
+            let agent = if explicit { Ok(false) } else { try_agent(&mut handle, &cfg.user).await };
+            let mut ok = matches!(agent, Ok(true));
             let paths = if explicit {
                 vec![cfg.key_path.trim().to_string()]
             } else {
@@ -163,6 +174,7 @@ pub async fn open(
             if let (false, Some(e)) = (ok, last_err) {
                 bail!("SSH key auth failed ({e})");
             }
+            if !ok { agent?; }
             ok
         }
     };
@@ -199,4 +211,28 @@ pub async fn open(
     });
 
     Ok(Tunnel { local_port, task, _handle: handle })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    #[tokio::test]
+    async fn an_agent_that_accepts_but_never_lists_keys_releases_the_file_key_fallback() {
+        let (client, mut agent) = duplex(128);
+        let pending = discover_agent(async { Ok(AgentClient::connect(client)) });
+        let verify = async {
+            let mut request = [0; 5];
+            agent.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, [0, 0, 0, 1, 11]); // SSH_AGENTC_REQUEST_IDENTITIES
+            assert_eq!(agent.read(&mut [0]).await.unwrap(), 0);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(pending, verify) }).await.unwrap();
+        assert_eq!(result.err().unwrap().to_string(), "SSH agent did not respond");
+
+        let (client, mut agent) = duplex(128);
+        agent.write_all(&[0, 0, 0, 5, 12, 0, 0, 0, 0]).await.unwrap();
+        assert!(discover_agent(async { Ok(AgentClient::connect(client)) }).await.unwrap().is_none());
+    }
 }

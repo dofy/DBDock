@@ -1,6 +1,6 @@
 use tauri::State;
 
-use crate::sessions::{SessionInfo, open_session};
+use crate::sessions::{ConnectionStage, SessionInfo, open_session};
 use crate::store::{ConnectionConfig, Kind, SecretsInput};
 use crate::{AppState, CmdResult, err, sql};
 
@@ -64,10 +64,15 @@ pub(crate) async fn connect(
     id: String,
     attempt_id: String,
     database: Option<String>,
+    progress: tauri::ipc::Channel<ConnectionStage>,
 ) -> CmdResult<SessionInfo> {
     state
         .sessions
-        .connect(&state.store, &id, &attempt_id, database)
+        .connect(
+            &state.store, &id, &attempt_id, database,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(45),
+            |stage| { let _ = progress.send(stage); },
+        )
         .await
 }
 

@@ -272,13 +272,32 @@
   }
 
   async function reconnect() {
+    let expire;
+    const schedule = window.setTimeout.bind(window);
+    window.setTimeout = (callback, delay, ...args) => {
+      if (delay === 50_000) expire = callback;
+      return schedule(callback, delay, ...args);
+    };
     const oldAttempt = await startConnection();
-    click(find('button[aria-label="Cancel connection"]'));
+    const oldProgress = ipc("connect").at(-1).progress;
+    assert(find(".connecting-content").textContent.includes("Reading saved"), "Missing credential phase");
+    oldProgress.onmessage("ssh");
+    await waitFor(() => find(".connecting-content").textContent.includes("SSH tunnel"), "Missing SSH phase");
+    click(find(".connecting-content button"));
     assert(ipc("cancel_connect").some(call => call.attemptId === oldAttempt), "Cancel targeted the wrong attempt");
     assert(!find(".connecting-workspace"), "Cancelled connection remained open");
     const newAttempt = await startConnection();
     assert(newAttempt !== oldAttempt, "Reconnect reused the cancelled attempt ID");
-    attempts.get(newAttempt).resolve(session("new-session"));
+    oldProgress.onmessage("database");
+    assert(find(".connecting-content").textContent.includes("Reading saved"), "Stale progress changed the retry");
+    const stalled = newAttempt;
+    expire();
+    await waitFor(() => find(".card-connect") && !find(".connecting-workspace"), "Missing IPC reply left a pending tab");
+    assert(ipc("cancel_connect").some(call => call.attemptId === stalled), "Stalled native attempt was not cancelled");
+    const retry = await startConnection();
+    ipc("connect").at(-1).progress.onmessage("database");
+    await waitFor(() => find(".connecting-content").textContent.includes("Connecting to the database"), "Missing database phase");
+    attempts.get(retry).resolve(session("new-session"));
     await waitFor(() => find('.top-tab.on[title="new-session"]'), "The replacement session did not open");
 
     // Return a success even after cancellation to model an IPC result already in flight.
@@ -287,6 +306,9 @@
     assert(!find('.top-tab[title="old-session"]'), "Late attempt opened its own session tab");
     assert(find('.top-tab.on[title="new-session"]'), "Late attempt replaced the active session");
     assert(!ipc("disconnect").some(call => call.sessionId === "new-session"), "Late attempt disconnected the replacement");
+    attempts.get(stalled).resolve(session("stalled-session"));
+    await waitFor(() => ipc("disconnect").some(call => call.sessionId === "stalled-session"), "Late timed-out session leaked");
+    window.setTimeout = schedule;
   }
 
   const menuAction = (id) => flushSync(() => window.dispatchEvent(new CustomEvent("dbdock:menu", { detail: id })));

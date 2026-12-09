@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { api, errText, type ConnectionConfig, type SessionInfo } from "./api";
+import { api, errText, type ConnectionConfig, type ConnectionStage, type SessionInfo } from "./api";
 import { useFeedbackDialog } from "./components/FeedbackDialog";
 import { useToast } from "./components/Toast";
 import { t, tf } from "./i18n";
@@ -16,6 +16,7 @@ interface OpenSession {
 interface PendingConnection {
   key: string;
   conn: ConnectionConfig;
+  stage: ConnectionStage;
   database?: string;
 }
 
@@ -81,14 +82,22 @@ export function useConnectionSessions() {
     const attemptId = crypto.randomUUID();
     const attempt = { attemptId, conn, target: objectTarget, drafts: onSession ? [onSession] : [] };
     connectingIds.current.set(key, attempt);
-    setConnecting((items) => [...items, { key, conn, database }]);
+    setConnecting((items) => [...items, { key, conn, database, stage: "credentials" }]);
     setActive(pendingId);
     const stillPending = () => connectingIds.current.get(key) === attempt;
+    // The native deadline is 45 s. Also settle the UI if an IPC reply never arrives.
+    const watchdog = window.setTimeout(() => {
+      if (!stillPending()) return;
+      cancelPending(key);
+      toast("error", tf("DBDock did not receive a connection result for {name}. Please retry.", { name: conn.name }));
+    }, 50_000);
     try {
       await api.beginConnect(attemptId);
       // Cancellation may have happened before the backend registered the attempt.
-      if (!stillPending()) await api.cancelConnect(attemptId);
-      const session = await api.connect(conn.id, attemptId, database || undefined);
+      if (!stillPending()) { await api.cancelConnect(attemptId); return; }
+      const session = await api.connect(conn.id, attemptId, database || undefined, (stage) => {
+        if (stillPending()) setConnecting((items) => items.map((item) => item.key === key ? { ...item, stage } : item));
+      });
       if (!stillPending()) { await api.disconnect(session.sessionId); return; }
       const actual = sessionDatabase(conn.kind, database ?? conn.database, session.defaultSchema);
       const alternate = !!database && database !== sessionDatabase(conn.kind, conn.database, "");
@@ -103,6 +112,7 @@ export function useConnectionSessions() {
         setActive((current) => current === pendingId ? null : current);
       }
     } finally {
+      window.clearTimeout(watchdog);
       attempt.drafts.splice(0).forEach(resolve => resolve());
       if (stillPending()) {
         connectingIds.current.delete(key);

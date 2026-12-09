@@ -369,6 +369,21 @@ impl Store {
         Ok(secrets)
     }
 
+    /// Read the route and its credentials together. A queued attempt may have
+    /// expired while another process held the store lock or a Keychain prompt.
+    pub(crate) fn session_connection(&self, id: &str, still_needed: impl Fn() -> bool) -> Result<(ConnectionConfig, Secrets)> {
+        let _guard = self.acquire()?;
+        anyhow::ensure!(still_needed(), "connection cancelled");
+        let cfg = self.list_locked()?.into_iter().find(|c| c.id == id)
+            .with_context(|| format!("connection {id} not found"))?;
+        let secrets = if cfg.kind == Kind::Sqlite { Secrets::default() }
+            else {
+                anyhow::ensure!(still_needed(), "connection cancelled");
+                self.resolve_locked(id, &SecretsInput::default())?
+            };
+        Ok((cfg, secrets))
+    }
+
     /// Snapshot the route, authorization and credentials under the same store lock.
     pub(crate) fn mcp_connection(&self, id: &str, query: bool, explain: bool) -> Result<(ConnectionConfig, Secrets)> {
         let _guard = self.acquire()?;
