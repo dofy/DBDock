@@ -22,13 +22,14 @@
     ssh: { enabled: false, host: "", user: "", port: 22, auth: "key", keyPath: "" },
   };
   const session = (sessionId) => ({
-    sessionId, kind: connection.kind, serverVersion: sessionId, defaultSchema: "public", sqlProtection: "automatic",
+    sessionId, kind: connection.kind, serverVersion: sessionId, defaultSchema: "public", sqlProtection: scenario === "row-details" ? "confirm" : "automatic",
   });
   const result = (columns, rows) => ({ columns, rows, rowsAffected: null, truncated: false, elapsedMs: 1 });
   const tableData = (table) => ({
     sql: `SELECT * FROM ${table}`, result: result(["id", "name"], [[1, `${table} row`]]),
     hasMore: false, rowVersions: ["fixture-version"],
   });
+  const longDescription = "A guide to coastal plants.\n" + "Field notes from the shore. ".repeat(10);
 
   const mcpCommand = "/Applications/DBDock.app/Contents/MacOS/dbdock";
   const mcpClients = [
@@ -178,6 +179,7 @@
         case "plugin:updater|check": return new Promise(resolve => { finishUpdateCheck = resolve; });
         case "plugin:updater|download_and_install":
         case "plugin:resources|close": return Promise.resolve();
+        case "sql_preview_changes": return Promise.resolve(["UPDATE first SET title = 'Revised' WHERE id = 17"]);
         case "sql_apply_changes": return new Promise(resolve => { finishCommit = () => resolve(1); });
         case "sql_schemas": return Promise.resolve(["public"]);
         case "sql_databases": return Promise.resolve(["fixture"]);
@@ -188,7 +190,7 @@
           const names = args.offset == null ? tables : tables
             .filter(name => args.search.split(/\s+/).every(part => name.includes(part)))
             .slice(args.offset, args.offset + 251);
-          return Promise.resolve(names.map(name => ({ name, kind: "table" })));
+          return Promise.resolve(names.map(name => ({ name, kind: scenario === "row-details" && name === "second" ? "view" : "table" })));
         }
         case "sql_completion_session": return Promise.resolve({ schemas: ["public"], searchPath: ["public"] });
         case "sql_columns": return Promise.resolve({});
@@ -197,8 +199,19 @@
             [["idx_pair", "category"], ["idx_pair", "n"]]));
           return Promise.resolve(result(["constraint", "column", "referenced table", "referenced column"],
             [["fk_parent", "parent_id", "parent", "id"]]));
-        case "sql_structure": return Promise.resolve(result(["name", "type", "key"], [["id", "integer", "PRI"], ["name", "text", ""]]));
+        case "sql_structure": return Promise.resolve(result(["name", "type", "key"],
+          scenario === "row-details" ? [["id", "integer", "PRI"], ["title", "text", ""], ["description", "text", ""],
+            ["category", "varchar(80)", ""], ["cover", "bytea", ""]] : [["id", "integer", "PRI"], ["name", "text", ""]]));
         case "sql_table_data":
+          if (scenario === "row-details" && args.table === "second") return Promise.resolve({
+            ...tableData(args.table), rowVersions: [],
+            result: result(["id", "title"], Array.from({ length: 300 }, (_, i) => [i + 1, "Title " + (i + 1)])),
+          });
+          if (scenario === "row-details") return Promise.resolve({
+            ...tableData(args.table), rowVersions: ["version-17", "version-23"],
+            result: result(["id", "title", "description", "category", "cover"],
+              [[17, "Coastal plants", longDescription, null, "0x0123"], [23, "City birds", "", "Nature", null]]),
+          });
           if (scenario === "table-pagination") {
             const size = args.filter ? 60 : 1660;
             const count = Math.max(0, Math.min(args.limit, size - args.offset));
@@ -373,6 +386,8 @@
     await waitFor(() => caption().includes("1–100 of 1,660 rows"), "The first page total was not shown");
     click(activePane().querySelector('button[aria-label="Next page"]'));
     await waitFor(() => caption().includes("101–200 of 1,660 rows"), "The range did not advance to page two");
+    click(activePane().querySelector("td.rownum"));
+    assert(activePane().querySelector(".row-position")?.textContent === "#101", "Row details lost the page offset");
     assert(ipc("sql_table_data").at(-1).offset === 100 && pendingCounts.length === 1,
       "Paging should use the selected limit and reuse the total");
 
@@ -385,6 +400,7 @@
     assert(input().value === "100" && input().getAttribute("aria-invalid") === "false", "Escape should restore the current size");
     applySize("37");
     await waitFor(() => caption().includes("1–37 of 1,660 rows"), "Applying a custom limit did not return to the first page");
+    assert(!activePane().querySelector(".row-details"), "Page size change kept a stale row");
     assert(ipc("sql_table_data").at(-1).limit === 37 && ipc("sql_table_data").at(-1).offset === 0
       && pendingCounts.length === 1, "Changing page size should reset the offset and reuse the total");
 
@@ -1090,6 +1106,12 @@
       assert(!field().value && panel().querySelector('button[type="submit"]').textContent.includes("Insert in new query"), "Table inherited an editor or prompt");
       const tableDraft = await start();
       assert(ipc("generate_sql_draft").at(-1).table === "first", "Table draft lost its reference");
+      click(activePane().querySelector("td.rownum"));
+      assert(panel() && !activePane().querySelector(".row-details"), "Row selection replaced pinned AI");
+      click(activePane().querySelector(".row-details-toggle"));
+      assert(!panel() && activePane().querySelector(".row-details"), "Row details could not temporarily replace AI");
+      click(activePane().querySelector('[aria-label="Close row details"]'));
+      assert(panel()?.querySelector(".assist-pending") && pin()?.getAttribute("aria-pressed") === "true", "Inspecting a row dropped the AI request or pin");
       tableDraft();
       await waitFor(() => activePane()?.querySelector(".cm-editor") && editor().state.doc.toString().includes("SELECT 42"), "Table draft did not open a query");
       assert(find('.sql-tab-select[aria-label="Query 3"][aria-pressed=true]') && pin()?.getAttribute("aria-pressed") === "true", "Table draft overwrote an editor or unpinned the assistant");
@@ -1642,6 +1664,102 @@
     assert(!activePane().querySelector(".grid-windowed"), "Reopening a draft should restore text only");
   }
 
+  async function rowDetails() {
+    await openWorkspace();
+    await openTable("first");
+    const get = selector => activePane().querySelector(selector);
+    const tool = name => get('button[aria-label="' + name + '"]');
+    const field = i => get(".row-field:nth-child(" + i + ") textarea");
+    const change = (input, value) => { flushSync(() => input.focus()); fillTextarea(input, value); };
+    const key = (node, key, options) => flushSync(() => node.dispatchEvent(
+      new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options })));
+    await waitFor(() => tool("Add a row") && get("tbody td"), "Table not ready");
+    assert(!get(".row-details"), "Opened details without selecting a row");
+    click(get("td.rownum"));
+    assert(get(".row-details") && !get(".cell-detail") && get(".grid-scroll").clientWidth > 180, "Row panel did not fit beside the grid");
+    assert(field(1).value === "17" && field(3).value === longDescription && field(4).placeholder === "NULL", "Incomplete row data");
+    assert(field(5).readOnly && !field(2).readOnly && get(".row-key"), "Wrong column permissions or missing primary key");
+    key(get("tbody"), "ArrowDown");
+    assert(field(2).value === "City birds" && field(3).placeholder === "Empty string", "Keyboard selection did not follow the row");
+    click(tool("Previous row"));
+    assert(field(1).value === "17" && tool("Previous row").disabled, "Wrong first row");
+    change(field(2), "Revised");
+    assert(get("td.sel.dirty")?.textContent === "Revised" && get(".pending-bar"), "Field edit did not update the grid");
+    key(field(2), "Escape", { isComposing: true });
+    assert(field(2).value === "Revised", "Composition cancelled the draft");
+    key(field(2), "Escape");
+    assert(field(2).value === "Coastal plants" && !get(".pending-bar"), "Escape left a phantom change");
+    change(field(2), "Revised");
+    click(tool("Set to empty string"));
+    assert(field(4).placeholder === "Empty string", "Could not replace NULL with empty text");
+    click(get('.row-field:nth-child(3) [aria-label="Set to NULL"]'));
+    assert(field(3).placeholder === "NULL", "NULL action missed its field");
+    click(tool("Revert description"));
+    assert(field(3).value === longDescription, "Revert lost the original text");
+    click(tool("Next row"));
+    const cell = get("tr.sel-row td:nth-child(3)");
+    flushSync(() => cell.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    const editor = await waitFor(() => get(".cell-input"), "Grid editing unavailable");
+    fillTextarea(editor, "Night birds");
+    key(editor, "Enter");
+    assert(field(2).value === "Night birds", "Grid edit missing in row details");
+    click(tool("Revert title"));
+    click(tool("Delete or restore the selected row"));
+    assert(field(2).readOnly && !tool("Set to NULL"), "Deletion still editable");
+    click(tool("Delete or restore the selected row"));
+    click(tool("Add a row"));
+    assert(field(1).placeholder === "DEFAULT", "New row did not show defaults");
+    change(field(2), "New title");
+    click(tool("Revert title"));
+    assert(field(2).placeholder === "DEFAULT", "New field did not return to DEFAULT");
+    click(tool("Delete or restore the selected row"));
+    assert(!get(".row-details") && !get("td.sel"), "Removed insert kept its selection");
+    click(get("tbody td:nth-child(3)"));
+    click(tool("Close row details"));
+    assert(get(".cell-detail") && !get(".row-details"), "Closing the panel lost the original cell view");
+    click(tool("Row details"));
+    click(find(".inspector-trigger"));
+    assert(find(".object-inspector") && !get(".row-details"), "Two right panels competed for space");
+    click(tool("Row details"));
+    assert(!find(".object-inspector") && get(".row-details"), "Row action did not restore the panel");
+    await openTable("second");
+    click(await waitFor(() => get("tbody td"), "View did not load"));
+    assert(field(2).readOnly && !tool("Set to NULL"), "A view was editable");
+    const grid = get(".grid-scroll");
+    grid.scrollTop = grid.scrollHeight;
+    await waitFor(() => get('tr[aria-rowindex="301"]'), "Last view row not reachable");
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    assert(grid.scrollTop > 0 && field(1).value === "1", "Scrolling moved the selection or jumped back to it");
+    click(tool("Next row"));
+    await waitFor(() => get("td.sel")?.textContent === "2" && grid.scrollTop < 100, "The panel did not reveal the next row");
+    selectTab("public.first");
+    assert(field(2).value === "Revised" && field(4).placeholder === "Empty string", "Switching tabs lost staged fields");
+    assert(ipc("sql_table_data").length === 2 && !ipc("sql_execute").length && !ipc("sql_apply_changes").length, "Inspecting a row touched the database");
+    click(buttonWithText(get(".pending-bar"), "Preview SQL"));
+    const preview = await waitFor(() => get(".sql-preview"), "Preview missing");
+    const changes = ipc("sql_preview_changes").at(-1).changes;
+    assert(JSON.stringify(changes) === JSON.stringify([{op: "update", key: {id: 17}, version: "version-17",
+      set: {title: "Revised", category: ""}}]), "Preview used the wrong row, version or fields");
+    click(buttonWithText(preview.closest(".modal"), "Close"));
+    key(field(2), "s", { metaKey: true });
+    const confirm = await waitFor(dialog, "Commit bypassed write confirmation");
+    assert(!ipc("sql_apply_changes").length && field(2).value === "Revised", "Draft changed during confirmation");
+    click(buttonWithText(confirm, "Cancel"));
+    await waitFor(() => !field(2).readOnly, "Cancelled commit left the panel locked");
+    click(buttonWithText(get(".pending-bar"), "Discard"));
+    assert(!get(".pending-bar") && field(2).value === "Coastal plants" && field(4).placeholder === "NULL", "Discard did not restore the row");
+    change(field(2), "Revised");
+    click(buttonWithText(get(".pending-bar"), "Commit ⌘S"));
+    click(buttonWithText(await waitFor(dialog, "Missing write confirmation"), "Commit"));
+    await waitFor(() => finishCommit, "Confirmed edit did not reach the write handler");
+    const writes = ipc("sql_apply_changes");
+    assert(writes.length === 1 && writes[0].confirmed && writes[0].table === "first" && field(2).readOnly &&
+      JSON.stringify(writes[0].changes) === JSON.stringify([{op: "update", key: {id: 17}, version: "version-17",
+        set: {title: "Revised"}}]), "Wrong changes submitted after confirmation");
+    finishCommit();
+    await waitFor(() => !get(".pending-bar") && !get(".row-details"), "Commit did not clear the selection and edits");
+  }
+
   async function switchTabs() {
     await openWorkspace();
     await waitFor(() => activePane()?.querySelector(".cm-editor"), "The first editor did not mount");
@@ -1686,7 +1804,7 @@
     }
     const root = createRoot(find("#root"));
     flushSync(() => root.render(createElement(App)));
-    const cases = { "assist-chat": assistantChat, "assist-pin": assistantTabs, "assist-background": assistantTabs, "assist-review": assistantTabs, workbench, "toolbar-geometry": toolbarGeometry, "catalog-pages": catalogPages, "sql-preferences": sqlPreferences, "query-ownership": queryOwnership, "settings-layout": settingsLayout, "draft-shortcuts": draftShortcuts, "request-log": requestLog, "statement-highlight": statementHighlight, "external-drafts": externalDrafts, "card-badge": cardBadge, reconnect, "reconnect-table": reconnectAfterTableReadFailure, "table-pagination": tablePagination, "close-table": closeTable, "switch-tabs": switchTabs, "menu-shortcuts": menuAndShortcuts,
+    const cases = { "assist-chat": assistantChat, "assist-pin": assistantTabs, "assist-background": assistantTabs, "assist-review": assistantTabs, workbench, "toolbar-geometry": toolbarGeometry, "catalog-pages": catalogPages, "sql-preferences": sqlPreferences, "query-ownership": queryOwnership, "settings-layout": settingsLayout, "draft-shortcuts": draftShortcuts, "request-log": requestLog, "statement-highlight": statementHighlight, "external-drafts": externalDrafts, "card-badge": cardBadge, reconnect, "reconnect-table": reconnectAfterTableReadFailure, "table-pagination": tablePagination, "row-details": rowDetails, "close-table": closeTable, "switch-tabs": switchTabs, "menu-shortcuts": menuAndShortcuts,
       "palettes-focus": palettesAndFocus, "save-reload": saveConnectionAndReload, "quit-guard": quitGuard, "app-update": appUpdate,
       "no-import-replay": failureDoesNotReopenImport, "new-url": newConnectionFromUrl, "assist-document-snapshot": assistantDocumentSnapshot };
     await cases[scenario](root);

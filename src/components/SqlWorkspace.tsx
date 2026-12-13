@@ -221,11 +221,11 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
   const [pinned, setPinned] = useState(false);
   const [assistTab, setAssistTab] = useState<string | null>(null);
   const [compact, setCompact] = useState(() => window.matchMedia("(max-width: 1050px)").matches);
-  const [showCompactTree, setShowCompactTree] = useState(false);
-  useEffect(() => setShowCompactTree(false), [active, compact]);
+  const [panelOverride, setPanelOverride] = useState<"tree" | "row" | null>(null);
+  useEffect(() => setPanelOverride(null), [active, compact]);
   const [assistStatus, setAssistStatus] = useState<Record<string, AssistStatus>>({});
   const activeTab = tabs.find(tab => tab.id === active);
-  const assistantVisible = !inspector && !showCompactTree && !!activeTab && (pinned || assistTab === active || !!assistStatus[activeTab.id]);
+  const assistantVisible = !inspector && !panelOverride && !!activeTab && (pinned || assistTab === active || !!assistStatus[activeTab.id]);
   const forgetAssist = (id: string) => {
     setAssistStatus(current => {
       if (!current[id]) return current;
@@ -399,7 +399,7 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
   const openAssistant = () => {
     navigationEpoch.current++;
     const target = activeTab && (assistantVisible || pinned || assistStatus[activeTab.id]) ? activeTab.id : queryToFocus() ?? newQuery();
-    setShowCompactTree(false);
+    setPanelOverride(null);
     selectTab(target);
     setInspector(false);
     setAssistTab(target);
@@ -478,20 +478,28 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
   const columns = useObjectRead(sid, visible && (inspector || (expanded && showTree)) ? object : undefined, objectRevision);
   const toggleInspector = () => {
     setAssistTab(null);
-    setShowCompactTree(false);
+    setPanelOverride(null);
     setInspector(!inspector);
   };
   const toggleTree = () => {
     if (compact && rightOpen) {
       // The catalog temporarily occupies the panel space. Keep the pin and
       // any in-flight request intact until the user explicitly closes AI.
-      setShowCompactTree(true);
+      setPanelOverride("tree");
       setAssistTab(null);
       setInspector(false);
     } else {
-      setShowCompactTree(false);
+      setPanelOverride(null);
     }
     setSidebar(!showTree);
+  };
+  const toggleRowDetails = (open: boolean) => {
+    // Explicitly switching panels should not unpin AI or cancel a request.
+    if (open && rightOpen) {
+      setInspector(false);
+      setAssistTab(null);
+      setPanelOverride("row");
+    } else if (!open && panelOverride === "row") setPanelOverride(null);
   };
   const assistantFor = (tab: Tab): AssistProps => {
     const selected = active === tab.id;
@@ -646,6 +654,8 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
                   schema={t.schema}
                   table={t.table}
                   isView={t.isView}
+                  sidePanelOpen={rightOpen}
+                  onRowToggle={toggleRowDetails}
                   protection={session.sqlProtection}
                   connectionName={connectionName}
                   env={env}

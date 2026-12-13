@@ -3,12 +3,13 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { useFeedbackDialog } from "./FeedbackDialog";
 import { api, cancellableBrowserRequest, errorDiagnostic, errText, type Cell, type Change, type Kind, type MetadataKind, type QueryResult, type SqlProtection, type TableData, type TableFilter } from "../api";
 import { DataGrid, ResultEmpty, type GridEditing, type Selection } from "./DataGrid";
+import { RowDetails } from "./RowDetails";
 import { SqlInput } from "./SqlInput";
 import { describeVisualFilter, VisualFilter } from "./VisualFilter";
 import { SchemaEditor } from "./SchemaEditor";
 import { TableTransfer } from "./TableTransfer";
 import { confirmSqlWrite } from "../sqlWriteConfirmation";
-import { Check, CircleSlash, Copy, Eye, FileDown, FileUp, Filter, Info, Minus, Plus, RefreshCw, Settings2, Undo2, X } from "lucide-react";
+import { Check, CircleSlash, Copy, Eye, FileDown, FileUp, Filter, Info, List, Minus, Plus, RefreshCw, Settings2, Undo2, X } from "lucide-react";
 
 interface Props {
   sessionId: string;
@@ -16,6 +17,8 @@ interface Props {
   schema: string;
   table: string;
   isView: boolean;
+  sidePanelOpen: boolean;
+  onRowToggle: (open: boolean) => void;
   protection: SqlProtection;
   connectionName: string;
   env: string;
@@ -30,7 +33,7 @@ const MAX_PAGE_SIZE = 1000;
 const BINARY = /blob|binary|bytea|bit\b|geometry|point|polygon/i;
 const CONNECTION_ERROR = /error communicating with database|database connection wait timed out|connection (?:reset|aborted|refused)|broken pipe|unexpected eof|unexpected end of (?:file|stream)|without sending tls close_notify|server closed the connection|terminating connection due to idle|server has gone away|lost connection to (?:mysql |mariadb )?server/i;
 
-export function TableView({ sessionId, kind, schema, table, isView, protection, connectionName, env, dark, onSchemaChanged, onReconnected, onDirtyChange }: Props) {
+export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpen, onRowToggle, protection, connectionName, env, dark, onSchemaChanged, onReconnected, onDirtyChange }: Props) {
   const { ask } = useFeedbackDialog();
   const [mode, setMode] = useState<"data" | "structure" | MetadataKind>("data");
   const [data, setData] = useState<TableData | null>(null);
@@ -62,6 +65,7 @@ export function TableView({ sessionId, kind, schema, table, isView, protection, 
   const [deleted, setDeleted] = useState<Set<number>>(new Set());
   const [inserted, setInserted] = useState<(Cell | undefined)[][]>([]);
   const [sel, setSel] = useState<Selection | null>(null);
+  const [showRow, setShowRow] = useState(true);
   const [preview, setPreview] = useState<string[] | null>(null);
   const [working, setBusy] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
@@ -85,7 +89,9 @@ export function TableView({ sessionId, kind, schema, table, isView, protection, 
     currentCount.current = null;
   }, []);
 
+  const baseRows = data?.result.rows.length ?? 0;
   const clearPending = () => {
+    setSel(current => current && current.r >= baseRows ? null : current);
     setEdits({});
     setDeleted(new Set());
     setInserted([]);
@@ -105,6 +111,7 @@ export function TableView({ sessionId, kind, schema, table, isView, protection, 
       const d = await read.promise;
       if (current !== request.current) return;
       setData(d);
+      setSel(null);
       setLoadedOffset(offset);
       clearPending();
       if (!currentCount.current) {
@@ -177,7 +184,6 @@ export function TableView({ sessionId, kind, schema, table, isView, protection, 
     return { pk, colTypes };
   }, [structure]);
 
-  const baseRows = data?.result.rows.length ?? 0;
   const editable = protection !== "browseOnly" && !isView && pk.length > 0 && pk.every((k) => columns.includes(k)) && data?.rowVersions.length === baseRows;
   const pendingCount = Object.keys(edits).filter((r) => !deleted.has(Number(r))).length + deleted.size + inserted.length;
   useEffect(() => {
@@ -191,9 +197,16 @@ export function TableView({ sessionId, kind, schema, table, isView, protection, 
     return { ...data.result, columns, rows: [...data.result.rows, ...inserted.map(() => columns.map(() => undefined as unknown as Cell))] };
   }, [data, inserted, columns]);
 
-  const editing: GridEditing | undefined = editable && !loading && !busy
+  const rowSelected = sel && display?.rows[sel.r] ? sel : null;
+  const rowOpen = !!rowSelected && showRow && !sidePanelOpen;
+  const toggleRowDetails = () => {
+    if (!rowSelected) setSel({ r: 0, c: 0 });
+    setShowRow(!rowOpen);
+    onRowToggle(!rowOpen);
+  };
+  const editing: GridEditing | undefined = editable
     ? {
-        canEdit: (c) => !BINARY.test(colTypes.get(columns[c]) ?? ""),
+        canEdit: (c) => !loading && !busy && !BINARY.test(colTypes.get(columns[c]) ?? ""),
         // Untouched cells of inserted rows stay undefined and render as DEFAULT.
         pending: (r, c) => (r >= baseRows ? inserted[r - baseRows]?.[c] : edits[r]?.[c]),
         rowState: (r) => (r >= baseRows ? "inserted" : deleted.has(r) ? "deleted" : undefined),
@@ -201,7 +214,18 @@ export function TableView({ sessionId, kind, schema, table, isView, protection, 
           if (r >= baseRows) {
             setInserted((rows) => rows.map((row, i) => (i === r - baseRows ? row.map((x, j) => (j === c ? v : x)) : row)));
           } else {
-            setEdits((e) => ({ ...e, [r]: { ...e[r], [c]: v } }));
+            const original = data.result.rows[r][c];
+            setEdits((previous) => {
+              const unchanged = v === original || (original != null && v === String(original));
+              if (v !== undefined && !unchanged) {
+                return { ...previous, [r]: { ...previous[r], [c]: v } };
+              }
+              if (previous[r]?.[c] === undefined) return previous;
+              const next = { ...previous, [r]: { ...previous[r] } };
+              delete next[r][c];
+              if (!Object.keys(next[r]).length) delete next[r];
+              return next;
+            });
           }
         },
       }
@@ -272,7 +296,7 @@ export function TableView({ sessionId, kind, schema, table, isView, protection, 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       // Only the visible tab reacts.
-      if ((e.metaKey || e.ctrlKey) && e.key === "s" && root.current?.offsetParent) {
+      if ((e.metaKey || e.ctrlKey) && e.key === "s" && !e.isComposing && root.current?.offsetParent) {
         e.preventDefault();
         void commitRef.current();
       }
@@ -339,6 +363,7 @@ export function TableView({ sessionId, kind, schema, table, isView, protection, 
     if (!sel || !editable || busy || loading) return;
     if (sel.r >= baseRows) {
       setInserted((rows) => rows.filter((_, i) => i !== sel.r - baseRows));
+      setSel(null);
       return;
     }
     setDeleted((d) => {
@@ -363,7 +388,10 @@ export function TableView({ sessionId, kind, schema, table, isView, protection, 
     setVisualFilter(visual);
     setShowFilters(false);
   });
-  const addRow = () => setInserted((rows) => [...rows, columns.map(() => undefined)]);
+  const addRow = () => {
+    setInserted((rows) => [...rows, columns.map(() => undefined)]);
+    setSel({ r: baseRows + inserted.length, c: 0 });
+  };
   const emptyState = !loading && !error && (appliedFilter
     ? <ResultEmpty illustrated title={t("No rows match these filters")} detail={t("Clear the filters to show all rows.")}
         action={<button type="button" disabled={busy} onClick={() => applyFilter("")}>{t("Clear filters")}</button>} />
@@ -415,7 +443,7 @@ export function TableView({ sessionId, kind, schema, table, isView, protection, 
               <Plus size={14} /><span className="table-row-label">{t("Row")}</span></button>
             <button onClick={toggleDelete} disabled={!sel || loading || busy} title={t("Delete or restore the selected row")} aria-label={t("Delete or restore the selected row")}>
               <Minus size={14} /><span className="table-row-label">{t("Row")}</span></button>
-            <button onClick={setNull} disabled={!sel || loading || busy} title={t("Set the selected cell to NULL")} aria-label={t("Set the selected cell to NULL")}>
+            <button onClick={setNull} disabled={!rowSelected || !editing?.canEdit(rowSelected.c) || editing.rowState(rowSelected.r) === "deleted"} title={t("Set the selected cell to NULL")} aria-label={t("Set the selected cell to NULL")}>
               <CircleSlash size={14} /><span className="table-row-label">NULL</span>
             </button>
           </>}
@@ -424,6 +452,9 @@ export function TableView({ sessionId, kind, schema, table, isView, protection, 
           {mode === "data" && allowTableWrites && <button className="tool-icon" disabled={busy || !colNames.length || pendingCount > 0}
             title={pendingTitle ?? t("Import table data")} onClick={() => setOperation("import")} aria-label={t("Import table data")}><FileUp size={14} /></button>}
           {mode === "data" && <button className="tool-icon" disabled={busy} title={t("Export table data")} onClick={() => setOperation("export")} aria-label={t("Export table data")}><FileDown size={14} /></button>}
+          {mode === "data" && <button className={rowOpen ? "row-details-toggle on" : "row-details-toggle"} aria-expanded={rowOpen}
+            disabled={!display?.rows.length || loading} title={t("Row details")} aria-label={t("Row details")}
+            onClick={toggleRowDetails}><List size={16} /><span className="table-row-label">{t("Row details")}</span></button>}
           <button className="tool-icon" onClick={refresh} disabled={busy || (mode === "data" && loading)} title={t("Refresh")} aria-label={t("Refresh")}>
             <RefreshCw size={14} />
           </button>
@@ -489,6 +520,7 @@ export function TableView({ sessionId, kind, schema, table, isView, protection, 
       </>}
 
       {mode === "data" && display && (
+        <div className="table-content">
           <DataGrid
             result={display}
             fallbackColumns={colNames}
@@ -498,9 +530,16 @@ export function TableView({ sessionId, kind, schema, table, isView, protection, 
             rowOffset={loadedOffset}
             editing={editing}
             resetKey={data}
-            onSelect={setSel}
+            selection={{ current: rowSelected, onChange: setSel }}
+            hideCellDetails={rowOpen}
             emptyState={emptyState || undefined}
           />
+          {rowOpen && rowSelected && <RowDetails
+            columns={columns} types={colTypes} primaryKeys={pk}
+            row={display.rows[rowSelected.r]} selected={rowSelected} editing={editing}
+            offset={loadedOffset} count={display.rows.length} onSelect={setSel}
+            onClose={toggleRowDetails} />}
+        </div>
       )}
 
       {mode === "data" && <div className="statusbar table-status">

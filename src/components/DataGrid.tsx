@@ -11,7 +11,8 @@ export interface GridEditing {
   /** Pending value overriding the stored one, if any. */
   pending: (row: number, col: number) => Cell | undefined;
   rowState: (row: number) => RowState;
-  onChange: (row: number, col: number, value: Cell) => void;
+  /** undefined restores the stored value (DEFAULT for a new row). */
+  onChange: (row: number, col: number, value: Cell | undefined) => void;
 }
 
 export interface Selection {
@@ -28,7 +29,8 @@ interface Props {
   onSort?: (column: string) => void;
   rowOffset?: number;
   editing?: GridEditing;
-  onSelect?: (sel: Selection | null) => void;
+  selection?: { current: Selection | null; onChange: (sel: Selection | null) => void };
+  hideCellDetails?: boolean;
   /** Selection resets when this changes (defaults to `result`). */
   resetKey?: unknown;
   emptyState?: ReactNode;
@@ -100,8 +102,10 @@ function CellEditor({ initial, label, onDone }: {
   );
 }
 
-export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, rowOffset = 0, editing, onSelect, resetKey, emptyState }: Props) {
-  const [sel, setSelState] = useState<Selection | null>(null);
+export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, rowOffset = 0, editing, selection, hideCellDetails, resetKey, emptyState }: Props) {
+  const [localSelection, setLocalSelection] = useState<Selection | null>(null);
+  const sel = selection ? selection.current : localSelection;
+  const setSel = selection?.onChange ?? setLocalSelection;
   const [editCell, setEditCell] = useState<Selection | null>(null);
   const gridBody = useRef<HTMLTableSectionElement>(null);
   const selectedCell = useRef<HTMLTableCellElement>(null);
@@ -133,21 +137,28 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
   const spacer = (count: number) => count > 0 && <tr aria-hidden="true"><td colSpan={columns.length + 1}
     style={{ height: count * rowHeight, padding: 0, border: 0 }} /></tr>;
 
-  const setSel = (s: Selection | null) => {
-    setSelState(s);
-    onSelect?.(s);
+  const selectCell = (r: number, c: number) => {
+    gridBody.current?.focus({ preventScroll: true });
+    setSel({ r, c });
   };
 
-  // Selection refers to row indices; reset when the rows change underneath.
-  useEffect(() => {
-    const first = gridBody.current === document.activeElement && result.rows.length && columns.length
-      ? { r: 0, c: 0 }
-      : null;
-    setSelState(first);
+  // TableView clears its own selection when it replaces a page. Other grids
+  // manage selection here and keep the first cell reachable from the keyboard.
+  useLayoutEffect(() => {
+    if (!selection) {
+      setLocalSelection(gridBody.current === document.activeElement && result.rows.length && columns.length
+        ? { r: 0, c: 0 } : null);
+    }
     setEditCell(null);
-    onSelect?.(first);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resetKey ?? result]);
+
+  // Follow changes from the row panel, but let the user scroll the virtual
+  // grid away from the selection without snapping back on every render.
+  const controlledCell = selection?.current;
+  useEffect(() => {
+    if (controlledCell) revealCell.current = true;
+  }, [controlledCell, hideCellDetails]);
 
   useEffect(() => {
     if (restoreFocus.current && !editCell) {
@@ -163,7 +174,7 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
       revealCell.current = false;
       selectedCell.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
-  }, [editCell, sel, firstRow, endRow, windowed]);
+  }, [editCell, sel, firstRow, endRow, windowed, hideCellDetails]);
 
   const valueAt = (r: number, c: number): Cell | undefined => {
     const p = editing?.pending(r, c);
@@ -230,8 +241,8 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
               const move = (dr: number, dc: number) => {
                 e.preventDefault();
                 revealCell.current = true;
-                const r = Math.max(0, Math.min(result.rows.length - 1, (sel?.r ?? 0) + dr));
-                const c = Math.max(0, Math.min(columns.length - 1, (sel?.c ?? 0) + dc));
+                const r = sel ? Math.max(0, Math.min(result.rows.length - 1, sel.r + dr)) : 0;
+                const c = sel ? Math.max(0, Math.min(columns.length - 1, sel.c + dc)) : 0;
                 setSel({ r, c });
               };
               if (e.key === "ArrowDown") move(1, 0);
@@ -252,7 +263,7 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
               const state = editing?.rowState(r);
               return (
                 <tr key={r} aria-rowindex={r+2} className={`${sel?.r === r ? "sel-row" : ""} ${state ? `row-${state}` : ""}`}>
-                  <td className="rownum">{state === "inserted" ? "+" : rowOffset + r + 1}</td>
+                  <td className="rownum" onClick={() => selectCell(r, 0)}>{state === "inserted" ? "+" : rowOffset + r + 1}</td>
                   {row.map((_, c) => {
                     const v = valueAt(r, c);
                     const dirty = editing?.pending(r, c) !== undefined;
@@ -263,11 +274,7 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
                         key={c}
                         ref={isSelected ? selectedCell : undefined}
                         className={`${v == null ? "null" : typeof v === "number" ? "num" : ""} ${isSelected ? "sel" : ""} ${dirty ? "dirty" : ""} ${isEditing ? "editing" : ""}`}
-                        onClick={() => {
-                          if (isEditing) return;
-                          gridBody.current?.focus({ preventScroll: true });
-                          setSel({ r, c });
-                        }}
+                        onClick={() => { if (!isEditing) selectCell(r, c); }}
                         onDoubleClick={() => startEdit(r, c)}
                         title={typeof v === "string" && v.length > 60 ? v.slice(0, 500) : undefined}
                       >
@@ -295,7 +302,7 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
         </table>
         {!result.rows.length && (emptyState ?? <div className="grid-empty">{t("0 rows")}</div>)}
       </div>
-      {hasSel && sel && (
+      {!hideCellDetails && hasSel && sel && (
         <div className="cell-detail">
           <div className="cell-detail-head">
             <b>{columns[sel.c]}</b>

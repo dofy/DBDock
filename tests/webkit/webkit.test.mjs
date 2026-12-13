@@ -46,6 +46,7 @@ for (const [fixture, name] of [
   ["reconnect", "reconnect ignores a late result from the cancelled connection"],
   ["reconnect-table", "reconnects a failed table read in place and preserves the SQL draft"],
   ["table-pagination", "validates custom page sizes and displays the filtered row total"],
+  ["row-details", "row details share staged grid edits, respect read-only fields and confirm writes"],
   ["close-table", "closing a table tab cancels only its own reads"],
   ["switch-tabs", "switching workspace tabs preserves SQL drafts, results and pending edits"],
   ["no-import-replay", "a failed imported connection does not reopen the import dialog"],
