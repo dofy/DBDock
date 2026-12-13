@@ -270,7 +270,12 @@ enum Choice {
 #[derive(Serialize, Debug)]
 #[serde(untagged)]
 pub(crate) enum Draft {
-    Sql { sql: String, summary: String },
+    Sql {
+        sql: String,
+        summary: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        validation: Option<Validation>,
+    },
     Answer { answer: String },
     Issue { issue: &'static str, detail: String },
 }
@@ -278,6 +283,35 @@ fn sql_draft(sql: String, summary: &str) -> Draft {
     Draft::Sql {
         sql,
         summary: summary.to_owned(),
+        validation: None,
+    }
+}
+
+// Only report checks that actually completed. The context is the catalog
+// input, not a claim that every supplied table occurs in the final statement.
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Validation {
+    context: Vec<String>,
+    read_query: bool,
+}
+
+fn validated_draft(
+    pool: &SqlPool,
+    statement: String,
+    replacement: Option<String>,
+    summary: &str,
+    context: &[&str],
+) -> Draft {
+    let sql = statement.trim().trim_end_matches(';');
+    let read_query = crate::sql_protection::is_single_read(sql, pool.dialect());
+    Draft::Sql {
+        sql: replacement.unwrap_or(statement),
+        summary: summary.to_owned(),
+        validation: Some(Validation {
+            context: context.iter().map(|name| (*name).to_owned()).collect(),
+            read_query,
+        }),
     }
 }
 
@@ -562,7 +596,9 @@ where
                 pool.table_ref(schema, &table.name)
             );
             return Ok(match validate(pool, &sql).await {
-                Ok(_) => sql_draft(sql, "Count all rows in the table."),
+                Ok(_) => validated_draft(
+                    pool, sql, None, "Count all rows in the table.", &[&table.name],
+                ),
                 Err(e) => issue(INVALID, e.to_string()),
             });
         }
@@ -1019,7 +1055,9 @@ where
             }
         }
         match verified {
-            Ok(_) => return Ok(sql_draft(replacement.unwrap_or(statement), summary)),
+            Ok(_) => {
+                return Ok(validated_draft(pool, statement, replacement, summary, &resolved));
+            }
             Err(e) if corrected_sql || attempt == 2 => return Ok(issue(INVALID, e.to_string())),
             Err(error) => {
                 corrected_sql = true;
@@ -1323,7 +1361,7 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            matches!(result, Draft::Sql { sql, summary } if sql == " displayTitle " && summary == "使用实际的书名字段。")
+            matches!(result, Draft::Sql { sql, summary, .. } if sql == " displayTitle " && summary == "使用实际的书名字段。")
         );
         let result = generate(
             &pool,
@@ -1713,6 +1751,8 @@ mod tests {
             }).await.unwrap();
             assert_eq!(step, 3);
             if valid {
+                let data = serde_json::to_value(&result).unwrap();
+                assert_eq!(data["validation"]["context"], json!(["Book"]));
                 assert!(matches!(result, Draft::Sql { sql, .. } if sql.starts_with("WITH B")));
             } else {
                 assert!(matches!(result, Draft::Issue { issue: INVALID, .. }));
@@ -1738,6 +1778,10 @@ mod tests {
         })
         .await
         .unwrap();
+        assert_eq!(
+            serde_json::to_value(&result).unwrap()["validation"],
+            json!({"readQuery": true, "context": ["Book"]})
+        );
         assert!(
             matches!(result, Draft::Sql { sql, .. } if sql == r#"SELECT COUNT(*) FROM "Book";"#)
         );
@@ -1788,6 +1832,10 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(
+            serde_json::to_value(&result).unwrap()["validation"]["readQuery"],
+            false
+        );
         assert!(matches!(result, Draft::Sql { .. }));
         assert_eq!(
             pool.execute("SELECT COUNT(*) FROM Book".into())

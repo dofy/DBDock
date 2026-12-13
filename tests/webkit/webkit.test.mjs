@@ -120,3 +120,5 @@ test("WebKit settings navigation preserves SQL and syncs themes, language and ed
 test("WebKit queues queries, protects busy tabs and restores SQL without stale results", macOSOnly, () => runFixture("workspaceLifecycle.html?case=query-ownership"));
 test("WebKit keeps draft storage opt-in and reviews matching glossary terms", macOSOnly, () => runFixture("workspaceLifecycle.html?case=sql-preferences"));
 test("WebKit pages and searches the catalog independently from AI references", macOSOnly, () => runFixture("workspaceLifecycle.html?case=catalog-pages"));
+test("WebKit aligns workspace toolbar actions in both themes and all languages", macOSOnly, () => runFixture("workspaceLifecycle.html?case=toolbar-geometry"));
+test("WebKit shares object metadata, pins AI validation and charts returned rows without executing SQL again", macOSOnly, () => runFixture("workspaceLifecycle.html?case=workbench"));

@@ -5,10 +5,11 @@ import { SqlHistory } from "../sqlHistory";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, errText, type SessionInfo, type TableInfo } from "../api";
 import { createCompletionCatalog } from "../sqlCompletionCatalog";
+import { ObjectColumns, ObjectInspector, useObjectRead, type CatalogObject } from "./ObjectInspector";
 import { TableView } from "./TableView";
 import { QueryView } from "./QueryView";
 import { ResultEmpty } from "./DataGrid";
-import { RotateCcw, Save, Database, FileCode, LockKeyhole, Plus, RefreshCw, ShieldAlert, Sparkles, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Database, Eye, FileCode, LockKeyhole, PanelLeft, PanelRight, Plus, RefreshCw, RotateCcw, Save, Search, ShieldAlert, Sparkles, Table2, X } from "lucide-react";
 import { useFeedbackDialog } from "./FeedbackDialog";
 import { SchemaEditor } from "./SchemaEditor";
 import { EnvBadge } from "./Home";
@@ -99,6 +100,11 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
   const tableRequest = useRef(0);
   const navigationEpoch = useRef(0);
   const [filter, setFilter] = useState("");
+  const [sidebar, setSidebar] = useState(true);
+  const [inspector, setInspector] = useState(false);
+  const [object, setObject] = useState<CatalogObject>();
+  const [expanded, setExpanded] = useState(false);
+  const [objectRevision, setObjectRevision] = useState(0);
   const [creating, setCreating] = useState(false);
   const queue = useMemo(() => new EditorQueue(), [sid]);
   const draftKey = "dbdock.openSql." + JSON.stringify([connectionId, database]);
@@ -163,6 +169,7 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
   ), [sid]);
   const [completionRevision, setCompletionRevision] = useState(0);
   const refreshCompletion = useCallback((clearColumns: boolean) => {
+    if (clearColumns) setObjectRevision(n => n + 1);
     completionCatalog.invalidate(clearColumns);
     setCompletionRevision((version) => version + 1);
   }, [completionCatalog]);
@@ -197,6 +204,7 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
   }, [sid, schema]);
 
   const refreshTables = (name = schema) => {
+    setObjectRevision(n => n + 1);
     refreshCompletion(false);
     if (name) completionCatalog.forget(name);
     if (name === schema) loadTables();
@@ -244,6 +252,8 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
 
   const selectSchema = useCallback((name: string) => {
     navigationEpoch.current++;
+    setObject(undefined);
+    setExpanded(false);
     setSchema(name);
     setFilter("");
   }, []);
@@ -269,6 +279,11 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
     }
   }, [visible, activeTable, connectionId, database, onVisit]);
 
+  // Keep the last inspected object available while editing a query.
+  useEffect(() => {
+    if (activeTable?.type !== "table") return;
+    setObject({ schema: activeTable.schema, name: activeTable.table, kind: activeTable.isView ? "view" : "table" });
+  }, [activeTable]);
   const tableActions = useRef({ openTable, tableState, tabs, schemas, schemasStatus });
   tableActions.current = { openTable, tableState, tabs, schemas, schemasStatus };
   useEffect(() => {
@@ -362,6 +377,7 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
     navigationEpoch.current++;
     const target = queryToFocus() ?? newQuery();
     selectTab(target);
+    setInspector(false);
     setAssistTab(target);
   };
 
@@ -419,6 +435,29 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
   const list = useTableList(sid, tableState, filter);
   const shown = tableState.schema === schema ? list.items : [];
   const listStatus = tableListStatus(schema, schemasStatus, tableState.schema, tableState.status, tables.length, shown.length);
+  const currentSchema = activeTable?.type === "table" ? activeTable.schema : schema;
+  const assistantVisible = assistTab !== null && assistTab === active;
+  const rightOpen = inspector || assistantVisible;
+  const [compact, setCompact] = useState(() => window.matchMedia("(max-width: 1050px)").matches);
+  useEffect(() => {
+    const media = window.matchMedia("(max-width: 1050px)");
+    const update = () => setCompact(media.matches);
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+  const showTree = sidebar && !(compact && rightOpen);
+  const columns = useObjectRead(sid, visible && (inspector || (expanded && showTree)) ? object : undefined, objectRevision);
+  const toggleInspector = () => {
+    setAssistTab(null);
+    setInspector(!inspector);
+  };
+  const toggleTree = () => {
+    if (compact && rightOpen) {
+      setAssistTab(null);
+      setInspector(false);
+    }
+    setSidebar(!showTree);
+  };
   const tableNameCounts = new Map<string, number>();
   for (const tab of tabs) {
     if (tab.type === "table") tableNameCounts.set(tab.table, (tableNameCounts.get(tab.table) ?? 0) + 1);
@@ -426,41 +465,56 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
 
   return (
     <div className="workspace sql-workspace">
-      <aside className="sidebar">
-        <select value={schema} onChange={(e) => {
-          const name = e.target.value;
-          if (isMysql) onNavigate({ type: "database", connectionId, database: name });
-          else {
-            selectSchema(name);
-            onVisit({ type: "schema", connectionId, database, schema: name });
-          }
-        }} title={t(isMysql ? "Database" : "Schema")} aria-label={t(isMysql ? "Database" : "Schema")}>
-          {!schema && <option value="" disabled>{isMysql ? t("Choose database") : ""}</option>}
-          {!!schema && !schemas.includes(schema) && <option>{schema}</option>}
-          {schemas.map((s) => (
-            <option key={s}>{s}</option>
-          ))}
-        </select>
-        <div className="row">
-          <input className="search" maxLength={256} placeholder={t("Filter tables")} value={filter} onChange={(e) => setFilter(e.target.value)} />
-          <button onClick={() => { setSchemaReload((n) => n + 1); refreshTables(); }} title={t("Reload")}>
-            <RefreshCw size={14} />
+      <aside className="sidebar" hidden={!showTree}>
+        <div className="row schema-selector">
+          <Database size={16} />
+          <select value={schema} onChange={(e) => {
+            const name = e.target.value;
+            if (isMysql) onNavigate({ type: "database", connectionId, database: name });
+            else {
+              selectSchema(name);
+              onVisit({ type: "schema", connectionId, database, schema: name });
+            }
+          }} title={t(isMysql ? "Database" : "Schema")} aria-label={t(isMysql ? "Database" : "Schema")}>
+            {!schema && <option value="" disabled>{isMysql ? t("Choose database") : ""}</option>}
+            {!!schema && !schemas.includes(schema) && <option>{schema}</option>}
+            {schemas.map((s) => (
+              <option key={s}>{s}</option>
+            ))}
+          </select>
+          <button className="tool-icon" aria-label={t("Reload")} onClick={() => { setSchemaReload(n => n + 1); refreshTables(); }} title={t("Reload")}>
+            <RefreshCw size={16} />
           </button>
         </div>
-        {session.sqlProtection !== "browseOnly" && <button disabled={!schema || schemasStatus !== "ready"} onClick={() => setCreating(true)}>
-          <Plus size={14} />{t("New table")}
-        </button>}
+        <div className="catalog-search">
+          <Search size={16} aria-hidden="true" />
+          <input className="search" aria-label={t("Filter tables")} maxLength={256} placeholder={t("Filter tables")} value={filter} onChange={e => setFilter(e.target.value)} />
+          {filter && <button className="link" aria-label={t("Clear filter")} onClick={() => setFilter("")}><X size={14} /></button>}
+        </div>
+        <div className="catalog-heading">{t("Tables and views")}<span>{shown.length}{list.more && "+"}</span></div>
         {schemaError && <div className="status bad">{schemaError}</div>}
         {tableError && <div className="status bad">{tableError}</div>}
         <ul className="list">
           {shown.map((table) => {
             const on = tabs.some((x) => x.id === active && x.type === "table" && x.schema === schema && x.table === table.name);
+            const open = expanded && object?.schema === schema && object.name === table.name;
+            const Icon = table.kind === "view" ? Eye : Table2;
             return (
-              <li key={table.name} className={`sql-object ${on ? "on" : ""}`}>
-                <button type="button" className="link" aria-current={on ? "true" : undefined} onClick={() => openTable(table)} title={table.name}>
-                  <span className={`icon ${table.kind}`} aria-hidden="true">{table.kind === "view" ? "◇" : "▦"}</span>
-                  <span className="sql-object-name">{table.name}</span>
-                </button>
+              <li key={table.name} className={`sql-object ${on || open ? "on" : ""}`}>
+                <div className="object-row">
+                  <button type="button" className="link" aria-current={on ? "true" : undefined} onClick={() => openTable(table)} title={table.name}>
+                    <Icon size={16} aria-hidden="true" />
+                    <span className="sql-object-name">{table.name}</span>
+                  </button>
+                  <button type="button" className="link object-expand" aria-label={tf("Fields of {name}", { name: table.name })}
+                    aria-expanded={open} onClick={() => {
+                      setObject({ ...table, schema });
+                      setExpanded(!open);
+                    }}>
+                    {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                  </button>
+                </div>
+                {open && <ObjectColumns read={columns} />}
               </li>
             );
           })}
@@ -471,14 +525,21 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
           {listStatus === "no-tables" && <li className="muted">{t("No tables")}</li>}
           {listStatus === "no-matches" && !list.pending && !list.error && <li className="muted">{t("No matching tables")}</li>}
         </ul>
+        {session.sqlProtection !== "browseOnly" && <button disabled={!schema || schemasStatus !== "ready"} onClick={() => setCreating(true)}>
+          <Plus size={14} />{t("New table")}
+        </button>}
       </aside>
 
       <section className="main">
         <div className={`sql-connection-context${env === "production" ? " production" : ""}`}>
+          <button type="button" className="link sidebar-toggle" aria-expanded={showTree} aria-label={t("Tables and views")}
+            title={t("Tables and views")} onClick={toggleTree}><PanelLeft size={16} /></button>
           {env === "production" ? <ShieldAlert size={15} aria-hidden="true" /> : <Database size={15} aria-hidden="true" />}
           <EnvBadge env={env} />
           <strong title={connectionName}>{connectionName}</strong>
           {(isMysql || isPostgres) && database && <span className="sql-context-database" title={database}>{database}</span>}
+          {currentSchema && currentSchema !== database && <span className="sql-context-database" title={currentSchema}>{currentSchema}</span>}
+          <span className="context-space" />
           {session.sqlProtection !== "automatic" && <span className="sql-protection">
             <LockKeyhole size={13} aria-hidden="true" />
             {t(session.sqlProtection === "browseOnly" ? "Browse only" : "Confirm writes")}
@@ -492,6 +553,7 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
               return <div key={tab.id} className={`tab sql-workspace-tab ${tab.id === active ? "on" : ""}`}>
                 <button type="button" className="link sql-tab-select" aria-label={fullName} aria-pressed={tab.id === active}
                   title={fullName} onClick={() => { navigationEpoch.current++; selectTab(tab.id); }}>
+                  {tab.type === "table" ? <Table2 size={14} /> : <FileCode size={14} />}
                   {qualified && <span className="sql-tab-schema" aria-hidden="true">{tab.schema}.</span>}
                   <span className="sql-tab-name">{tab.type === "table" ? tab.table : tab.title}</span>
                   {showTabNumbers && index < 9 && <kbd className="tab-number" aria-hidden="true">{index + 1}</kbd>}
@@ -507,7 +569,7 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
               </div>;
             })}
           </div>
-          <button type="button" className="tab-add sql-new-query" onClick={() => newQuery()}
+          <button type="button" className="tab-add" onClick={() => newQuery()}
             aria-label={t("New query")} title={`${t("New query")} (⌘T)`}>
             <Plus size={15} aria-hidden="true" />
           </button>
@@ -515,8 +577,11 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
             onClick={() => { selectTab(newQuery(closed[0])); setClosed(prev => prev.slice(1)); }}><RotateCcw size={14} /></button>}
           <button type="button" className="tab-add" aria-pressed={remember} aria-label={t("Restore SQL drafts on reconnect")} title={t("Restore SQL drafts on reconnect")}
             onClick={() => void toggleRemember()}><Save size={14} /></button>
-          <button type="button" className="sql-assist-trigger" onClick={openAssistant} title={`${t("AI assist")} (⇧⌘A)`}>
-            <Sparkles size={14} aria-hidden="true" />{t("AI assist")}
+          <button type="button" className="tab-add inspector-trigger" aria-expanded={inspector} aria-label={t("Object details")}
+            title={t("Object details")} onClick={toggleInspector}><PanelRight size={16} /></button>
+          <button type="button" className="sql-assist-trigger" aria-expanded={assistantVisible}
+            onClick={() => assistantVisible ? setAssistTab(null) : openAssistant()} title={`${t("AI assist")} (⇧⌘A)`}>
+            <Sparkles size={16} aria-hidden="true" />{t("AI assist")}
           </button>
         </div>
         <div className="tab-body">
@@ -585,6 +650,9 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
               </button>
             )}
           />}
+          {inspector && visible && <ObjectInspector sessionId={sid} schema={schema} target={object}
+            tables={shown} columns={columns} revision={objectRevision} onChange={setObject}
+            onRefresh={() => setObjectRevision(n => n + 1)} onClose={() => setInspector(false)} />}
         </div>
         {creating && <SchemaEditor sessionId={sid} schema={schema} connectionName={connectionName} env={env} kind={session.kind} protection={session.sqlProtection}
           onClose={() => setCreating(false)}

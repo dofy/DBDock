@@ -250,9 +250,12 @@ pub(super) async fn distinct(
         super::table_report::combined_selects(&branches)
     );
     Ok(match validate(pool, &sql).await {
-        Ok(_) => sql_draft(
+        Ok(_) => validated_draft(
+            pool,
             sql,
+            None,
             "Count distinct entity IDs linked to at least one activity row in each table group.",
+            &[],
         ),
         Err(e) => issue(INVALID, e.to_string()),
     })

@@ -174,6 +174,10 @@ jdbc:postgresql://localhost/app</code></pre>
 
   <section id="sql" data-title="SQL databases">
     <h2>MySQL, PostgreSQL, SQLite, D1</h2>
+    <h3>SQL workspace</h3>
+    <p>Use the arrow beside a table or view to see its columns without loading rows. Object details next to AI assist shows fields, outgoing foreign keys and indexes. Its picker follows the loaded sidebar list. Filter or load more to find other objects.</p>
+    <p>Press ⇧⌘A and pin AI assist to keep it open after inserting into the current query. The last draft can show the tables supplied for context. SQL validated means the database resolved that statement at generation time. Review its meaning and any edits before running it.</p>
+    <p>If Book has a category column, run <code>SELECT category, COUNT(*) AS n FROM Book GROUP BY category</code>. Choose Chart and select a label and numeric column. Switching views uses the current result and plots up to the first 100 rows in order. Shares appear for complete nonnegative series with no missing values and a positive sum. Export still uses the table data.</p>
     <h3>Quick switch</h3>
     <p>Press <kbd>⌘K</kbd> to find saved connections, databases and schemas available in the active SQL session, and tables in the sidebar’s current schema. Select an item and use <b>Add favorite</b>, or open the <b>Recent</b> list to revisit it. Favorites and recent visits are saved on this Mac. Switching PostgreSQL or MySQL databases opens or reuses a separate session.</p>
     <h3>Browsing</h3>

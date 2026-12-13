@@ -138,6 +138,14 @@ document edit / insert / delete by `_id`, and indexes. The Shell tab runs
 - **Help** (⌘?, Help menu, Settings): a bundled, offline page (`public/help.html`) in its
   own window, with search and the selected language; **About DBDock** is an in-app panel with version, GitHub and help.
 
+### SQL workspace
+
+Use the arrow beside a table or view to see its columns without loading rows. Object details next to AI assist shows fields, outgoing foreign keys and indexes. Its picker follows the loaded sidebar list. Filter or load more to find other objects.
+
+Press ⇧⌘A and pin AI assist to keep it open after inserting into the current query. The last draft can show the tables supplied for context. SQL validated means the database resolved that statement at generation time. Review its meaning and any edits before running it.
+
+If Book has a category column, run `SELECT category, COUNT(*) AS n FROM Book GROUP BY category`. Choose Chart and select a label and numeric column. Switching views uses the current result and plots up to the first 100 rows in order. Shares appear for complete nonnegative series with no missing values and a positive sum. Export still uses the table data.
+
 ## MCP and AI SQL drafts
 
 In the connection editor, choose **MCP access** for each SQL connection you want to share. Existing and imported connections start with access off. Keep DBDock running and select the installed Codex or Claude Code agent in **Settings → MCP** and copy its registration command, or choose JSON for other clients. For an installation in `/Applications`, register it with Codex using this command.

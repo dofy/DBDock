@@ -149,6 +149,8 @@
           return Promise.resolve(structuredClone(debugState));
         case "debug_log_detail": return Promise.resolve({ request: JSON.stringify(debugBody), output: "SELECT 42" });
         case "generate_sql_draft": {
+          if (scenario === "workbench") return Promise.resolve({ sql: "SELECT category, n FROM first", summary: "Show counts.",
+            validation: { context: ["first"], readQuery: true } });
           const draft = { sql: "SELECT 42", summary: "Return a constant." };
           if (args.prompt === "Missing book table") return Promise.resolve({issue: "Could not match the request to the schema.", detail: "Missing Book\rSELECT 1;\nDROP TABLE Book"});
           if (args.prompt === "Explain this") return Promise.resolve({answer: "This returns one row."});
@@ -182,6 +184,11 @@
         }
         case "sql_completion_session": return Promise.resolve({ schemas: ["public"], searchPath: ["public"] });
         case "sql_columns": return Promise.resolve({});
+        case "sql_table_metadata":
+          if (args.kind === "indexes") return Promise.resolve(result(["index", "column"],
+            [["idx_pair", "category"], ["idx_pair", "n"]]));
+          return Promise.resolve(result(["constraint", "column", "referenced table", "referenced column"],
+            [["fk_parent", "parent_id", "parent", "id"]]));
         case "sql_structure": return Promise.resolve(result(["name", "type", "key"], [["id", "integer", "PRI"], ["name", "text", ""]]));
         case "sql_table_data":
           if (scenario === "table-pagination") {
@@ -206,6 +213,9 @@
           reads.get(args.requestId)?.reject(new Error("browser request cancelled"));
           return Promise.resolve();
         case "sql_execute": {
+          if (scenario === "workbench" && args.sql.includes("category")) return Promise.resolve({
+            results: [result(["category", "n", "m"], [["fiction", 30, -1], ["art", 10, 2]])], metadataChanged: false
+          });
           const response = { results: [result(["name"], [["query result"]])], metadataChanged: false };
           if (scenario === "query-ownership") {
             response.results = [result(["n"], Array.from({length: 5000}, (_, i) => [i+1]))];
@@ -1181,6 +1191,97 @@
     await waitFor(() => find('.sql-assist select')?.options.length === 502, "AI reference list only had one page");
   }
 
+  async function workbench() {
+    updateSettings({ ai: { ...defaultAiProfile, model: "fixture" } });
+    await openWorkspace();
+    const expand = await waitFor(() => find(".object-expand"), "Catalog is missing");
+    assert(!ipc("sql_structure").length && !ipc("sql_table_metadata").length, "Collapsed objects loaded metadata");
+    click(expand);
+    await waitFor(() => find(".sidebar .key-column"), "Missing inline columns");
+    assert(!ipc("sql_table_data").length && !ipc("sql_table_metadata").length, "Preview opened table data or indexes");
+    click(find(".inspector-trigger"));
+    await waitFor(() => find(".object-inspector")?.textContent.includes("parent_id → parent.id"), "Missing relationship");
+    assert(find(".object-inspector").textContent.includes("category, n"), "Composite index split into duplicate rows");
+    assert(ipc("sql_structure").length === 1 && ipc("sql_table_metadata").length === 2, "Metadata should be shared and loaded on demand");
+    const view = editor();
+    click(find(".sql-assist-trigger"));
+    const field = await waitFor(() => find(".sql-assist textarea"), "AI panel missing");
+    assert(!find(".object-inspector") && editor() === view, "AI and inspector must share space without replacing the editor");
+    click(find(".assist-pin"));
+    flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(field, "Show counts");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    click(find(".sql-assist button[type=submit]"));
+    await waitFor(() => find(".assist-receipt")?.textContent.includes("SQL validated"), "Missing AI validation");
+    assert(find(".assist-check code").textContent === "first" && !ipc("sql_execute").length, "Draft context missing or generated SQL executed");
+    assert(view.state.doc.toString().includes("SELECT category"), "The editor lost the pinned draft");
+    click(find(".query-run .primary"));
+    await waitFor(() => find(".result-switch"), "Missing result switch");
+    click(find(".result-switch button:last-child"));
+    assert(find(".chart-share").textContent === "75.0%", "Expected the fraction of all rows");
+    const metric = find(".chart-options label:last-of-type select");
+    flushSync(() => { metric.value = "2"; metric.dispatchEvent(new Event("change", { bubbles: true })); });
+    assert(find(".chart-track b.negative") && !find(".chart-share"), "Signed metric retained shares");
+    for (const language of ["en", "zh-TW", "zh-CN", "ja"]) {
+      flushSync(() => updateSettings({ language }));
+      const assistant = find(".sql-assist").getBoundingClientRect();
+      const query = find(".query").getBoundingClientRect();
+      assert(query.right <= assistant.left + 1 && Math.abs(query.y - assistant.y) < 1, "Assistant overlapped the SQL editor");
+      assert(find(".assist-destinations").getBoundingClientRect().bottom <= assistant.bottom + 1, "Insertion buttons are out of view");
+      for (const selector of [".query-toolbar", ".sql-assist", ".result-heading", ".result-chart"]) {
+        const box = find(selector);
+        assert(box.scrollWidth <= box.clientWidth, selector + " overflow in " + language);
+      }
+    }
+    click(find(".result-switch button:first-child"));
+    assert(find(".grid")?.textContent.includes("fiction") && ipc("sql_execute").length === 1, "Changing charts reran the query");
+    click(find(".result-switch button:last-child"));
+    enterSql("SELECT 'text'");
+    click(find(".query-run .primary"));
+    await waitFor(() => find(".grid")?.textContent.includes("query result"), "Old chart leaked into a new result");
+    assert(!find(".result-switch"), "Chart switch shown without a numeric column");
+  }
+
+  async function toolbarGeometry() {
+    await openWorkspace();
+    await waitFor(() => activePane()?.querySelector(".query-toolbar") && find('button.link[title="first"]'), "SQL controls not ready");
+    enterSql("SELECT 1");
+    menuAction("close-database-tab");
+    await waitFor(() => find('button[aria-label="Reopen closed query"]'), "Missing reopen button");
+    menuAction("new-sql-tab");
+    await waitFor(() => activePane()?.querySelector(".query-toolbar"), "New editor did not mount");
+
+    const boxes = (root, selector) => [...root.querySelectorAll(selector)].map(el => el.getBoundingClientRect());
+    const aligned = (root, selector, count) => {
+      const items = boxes(root, selector);
+      assert(items.length >= count && items.every(r => r.height === 28 && r.top === items[0].top),
+        selector + " buttons should align at 28px: " + items.map(r => r.width + "×" + r.height + " at " + r.top).join(", "));
+    };
+    const workspace = find(".sql-workspace");
+    workspace.style.maxWidth = "760px";
+    for (const [theme, language] of [["light", "zh-TW"], ["dark", "en"], ["light", "ja"], ["dark", "zh-CN"]]) {
+      flushSync(() => updateSettings({ theme, language, vim: true }));
+      const bar = find(".sql-tab-bar");
+      const tools = activePane().querySelector(".query-toolbar");
+      aligned(bar, ":scope > button", 4);
+      aligned(tools, ":scope > button, .query-run > button, .workspace-tools > button", 7);
+      for (const rect of [...boxes(bar, ".tab-add"), ...boxes(tools, ".workspace-tools button")]) {
+        assert(rect.width === rect.height, "Icon-only actions must be square");
+      }
+      const [run, toggle] = boxes(tools, ".query-run > button");
+      assert(run.right === toggle.left, "Split run button has a gap");
+      assert(tools.querySelector(".query-hint").getBoundingClientRect().bottom <= run.bottom, "Hint wrapped onto a separate row");
+      assert(bar.scrollWidth <= bar.clientWidth && tools.scrollWidth <= tools.clientWidth, "Toolbar overflowed in " + language);
+    }
+    workspace.style.maxWidth = "";
+    flushSync(() => updateSettings({ language: "en", vim: false }));
+    await openTable("first");
+    await waitFor(() => activePane()?.querySelector(".table-tools"), "Table tools did not mount");
+    const table = activePane().querySelector(".table-toolbar");
+    assert(boxes(table, "button").every(rect => rect.height === 28), "Table tools should match query controls");
+  }
+
   async function sqlPreferences() {
     await openWorkspace();
     await waitFor(() => activePane()?.querySelector(".cm-editor") && find('button.link[title="first"]'), "Workspace not ready");
@@ -1304,7 +1405,7 @@
     }
     const root = createRoot(find("#root"));
     flushSync(() => root.render(createElement(App)));
-    const cases = { "catalog-pages": catalogPages, "sql-preferences": sqlPreferences, "query-ownership": queryOwnership, "settings-layout": settingsLayout, "draft-shortcuts": draftShortcuts, "request-log": requestLog, "statement-highlight": statementHighlight, "external-drafts": externalDrafts, "card-badge": cardBadge, reconnect, "reconnect-table": reconnectAfterTableReadFailure, "table-pagination": tablePagination, "close-table": closeTable, "switch-tabs": switchTabs, "menu-shortcuts": menuAndShortcuts,
+    const cases = { workbench, "toolbar-geometry": toolbarGeometry, "catalog-pages": catalogPages, "sql-preferences": sqlPreferences, "query-ownership": queryOwnership, "settings-layout": settingsLayout, "draft-shortcuts": draftShortcuts, "request-log": requestLog, "statement-highlight": statementHighlight, "external-drafts": externalDrafts, "card-badge": cardBadge, reconnect, "reconnect-table": reconnectAfterTableReadFailure, "table-pagination": tablePagination, "close-table": closeTable, "switch-tabs": switchTabs, "menu-shortcuts": menuAndShortcuts,
       "palettes-focus": palettesAndFocus, "save-reload": saveConnectionAndReload, "quit-guard": quitGuard, "app-update": appUpdate,
       "no-import-replay": failureDoesNotReopenImport, "new-url": newConnectionFromUrl, "assist-document-snapshot": assistantDocumentSnapshot };
     await cases[scenario](root);

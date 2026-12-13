@@ -10,7 +10,7 @@ import { selectedOrCurrentStatement } from "../sqlStatement";
 import { aiPresets, validServiceUrl, type AiProfile } from "../aiProfile";
 import { t, tf } from "../i18n";
 import { updateSettings, useSettings } from "../settings";
-import { Cable, KeyRound, List, Network, SlidersHorizontal, Sparkles, X } from "lucide-react";
+import { Cable, CircleCheck, Database, KeyRound, List, Network, Pin, SlidersHorizontal, Sparkles, Table2, X } from "lucide-react";
 import { PreferenceGroup, PreferenceRow } from "./PreferenceGroup";
 
 export function AiSettings() {
@@ -104,10 +104,16 @@ export function AiSettings() {
   </fieldset>;
 }
 
-type AssistReply = SqlDraft | { issue: string; detail: string } | { answer: string };
+type CheckedDraft = SqlDraft & { validation?: { context: string[]; readQuery: boolean } };
+export type DraftReceipt = Omit<CheckedDraft, "sql"> & { schema: string; prompt: string };
+type AssistReply = CheckedDraft | { issue: string; detail: string } | { answer: string };
 type InsertDestination = "current" | "new";
 
 interface AssistProps {
+  receipt?: DraftReceipt;
+  onReceipt: (receipt: DraftReceipt) => void;
+  pinned: boolean;
+  onPin: (pin: boolean) => void;
   connectionId: string;
   database: string;
   editor: EditorView;
@@ -135,7 +141,7 @@ function assistTarget(editor: EditorView, kind: Kind) {
   } };
 }
 
-export function SqlAssistant({ connectionId, database, editor, sessionId, schema, kind, tables, focusRequest, prompt, onPromptChange, onNewQuery, onClose }: AssistProps) {
+export function SqlAssistant({ receipt, onReceipt, pinned, onPin, connectionId, database, editor, sessionId, schema, kind, tables, focusRequest, prompt, onPromptChange, onNewQuery, onClose }: AssistProps) {
   const { ai } = useSettings();
   const [target, setTarget] = useState(() => assistTarget(editor, kind));
   const [table, setTable] = useState("");
@@ -204,7 +210,9 @@ export function SqlAssistant({ connectionId, database, editor, sessionId, schema
         if (!await ask(summary, { title: t("Review SQL"), target: schema, preview, okLabel: t("Insert SQL") })) return;
         if (pending.current !== request || changed() || !editor.dom.isConnected || editor.dom.closest("[hidden]")) return;
       }
+      const note = { prompt, schema, validation: result.validation, summary: draft.summary };
       if (destination === "new") {
+        onReceipt(note);
         const sql = (target.edit?.before ?? "") + draft.sql + (target.edit?.after ?? "");
         onNewQuery(standaloneDraft({ ...draft, sql }, kind));
         onClose();
@@ -218,8 +226,14 @@ export function SqlAssistant({ connectionId, database, editor, sessionId, schema
         scrollIntoView: true,
         userEvent: "input.ai",
       });
-      onClose();
-      editor.focus();
+      onReceipt(note);
+      if (pinned) {
+        setTarget(assistTarget(editor, kind));
+        onPromptChange("");
+      } else {
+        onClose();
+        editor.focus();
+      }
     } catch (e) {
       if (pending.current === request) setError(errText(e));
     } finally {
@@ -235,43 +249,67 @@ export function SqlAssistant({ connectionId, database, editor, sessionId, schema
         e.preventDefault(); e.stopPropagation(); if (!e.repeat) void generate(e.shiftKey ? "new" : "current");
       }
     }}>
-    <div className="assist-heading"><strong><Sparkles size={14} aria-hidden="true" />{t("AI assist")}</strong>
+    <div className="panel-heading"><Sparkles size={16} aria-hidden="true" /><strong>{t("AI assist")}</strong>
+      <button type="button" className="link assist-pin" disabled={busy} aria-pressed={pinned} aria-label={t("Keep open after insertion")}
+        title={t("Keep open after insertion")} onClick={() => onPin(!pinned)}><Pin size={16} /></button>
       <button type="button" className="link" aria-label={t("Close")} onClick={() => { onClose(); editor.focus(); }}><X size={14}/></button></div>
-    {target.edit && <details><summary>{t("Selected SQL")}</summary><pre>{target.edit.sql}</pre></details>}
-    <textarea ref={input} rows={2} maxLength={16384} aria-label={t("Request")} readOnly={busy}
-      placeholder={t(target.edit ? "How should this SQL change?" : "What SQL would you like to insert?")}
-      value={prompt} onChange={e => onPromptChange(e.target.value)} />
-    <div className="assist-options">
-      <details><summary>{t("Business glossary")}</summary>
-        <small>{t("Stored locally for this database and schema. Matching terms are sent to your AI provider. Do not enter secrets.")}</small>
-        <textarea aria-label={t("Business glossary")} rows={3} disabled={busy} value={terms}
-          placeholder={t("Books = Book\nPaid = orders.status = paid")} onChange={e => setTerms(e.target.value)} />
-        <button type="button" disabled={busy || savedTerms === terms} onClick={saveTerms}>{t("Save glossary")}</button>
-        {terms !== savedTerms && <button type="button" disabled={busy} onClick={() => {setTerms(savedTerms); setError("");}}>{t("Cancel")}</button>}
-      </details>
-      <label><input type="checkbox" checked={review} disabled={busy} onChange={e => setReview(e.target.checked)} />{t("Review SQL")}</label>
+    <div className="assist-thread">
+      <div className="assist-scope"><Database size={14} />{schema}<span>{ai.model}</span></div>
+      {!receipt && !answer && !error && !busy && <div className="assist-intro">
+        <strong>{t("Draft with your schema")}</strong>
+        <p>{t("Choose a reference table or let AI find one. Review the draft in the editor before running it.")}</p>
+      </div>}
+      {receipt && !busy && !answer && !error && <div className="assist-receipt">
+        <div className="assist-question">{receipt.prompt}</div>
+        <strong><Sparkles size={14} />{t("Last draft")}</strong>
+        <p>{receipt.summary}</p>
+        {!!receipt.validation?.context.length && <div className="assist-check">
+          <Table2 size={14} />{t("Schema context")}<code>{receipt.validation.context.join(", ")}</code>
+        </div>}
+        {receipt.validation && <div className="assist-check">
+          <CircleCheck size={14} />{t("SQL validated")}
+          {receipt.validation.readQuery && <span>{t("Read query")}</span>}
+        </div>}
+      </div>}
+      {busy && <div className="assist-pending" role="status">{t("Generating…")}</div>}
+      {!ai.model.trim() && <small>{t("Choose a model in Settings → AI service.")}</small>}
+      {answer && <div role="status" className="assist-answer">{answer}</div>}
+      {error && <div role="alert" className="assist-error">{error}
+        <button type="button" className="link" onClick={() => void navigator.clipboard.writeText(error.split(/[\r\n]+/).map(line => "-- " + line).join("\n")).catch(e => setError(errText(e)))}>{t("Copy as SQL comment")}</button>
+      </div>}
     </div>
-    <div className="assist-actions">
-      <label className="assist-schema" title={t("AI can choose relevant tables automatically, or use the column names and types of one table or view you select.")}>
-        <span>{t("Reference schema")}</span>
-        <select value={table} disabled={busy} onChange={e => setTable(e.target.value)}>
-          <option value="">{t("Auto-select")}</option>
-          {tables.map(item => <option key={item.name}>{item.name}</option>)}
-        </select>
-      </label>
-      <div className="assist-destinations">
-        <button type="button" aria-keyshortcuts="Meta+Shift+Enter" disabled={!ready} onClick={() => void generate("new")}>
-          {t(generating === "new" ? "Generating…" : "Insert in new query")} <kbd>⇧⌘↵</kbd>
-        </button>
-        <button type="submit" className="primary" aria-keyshortcuts="Meta+Enter" disabled={!ready}>
-          {t(generating === "current" ? "Generating…" : target.edit ? "Replace selection" : "Insert SQL")} <kbd>⌘↵</kbd>
-        </button>
+    <div className="assist-compose">
+      {target.edit && <details><summary>{t("Selected SQL")}</summary><pre>{target.edit.sql}</pre></details>}
+      <textarea ref={input} rows={3} maxLength={16384} aria-label={t("Request")} readOnly={busy}
+        placeholder={t(target.edit ? "How should this SQL change?" : "What SQL would you like to insert?")}
+        value={prompt} onChange={e => onPromptChange(e.target.value)} />
+      <div className="assist-options">
+        <details><summary>{t("Business glossary")}</summary>
+          <small>{t("Stored locally for this database and schema. Matching terms are sent to your AI provider. Do not enter secrets.")}</small>
+          <textarea aria-label={t("Business glossary")} rows={3} disabled={busy} value={terms}
+            placeholder={t("Books = Book\nPaid = orders.status = paid")} onChange={e => setTerms(e.target.value)} />
+          <button type="button" disabled={busy || savedTerms === terms} onClick={saveTerms}>{t("Save glossary")}</button>
+          {terms !== savedTerms && <button type="button" disabled={busy} onClick={() => {setTerms(savedTerms); setError("");}}>{t("Cancel")}</button>}
+        </details>
+        <label><input type="checkbox" checked={review} disabled={busy} onChange={e => setReview(e.target.checked)} />{t("Review SQL")}</label>
+      </div>
+      <div className="assist-actions">
+        <label className="assist-schema" title={t("AI can choose relevant tables automatically, or use the column names and types of one table or view you select.")}>
+          <span>{t("Reference schema")}</span>
+          <select value={table} disabled={busy} onChange={e => setTable(e.target.value)}>
+            <option value="">{t("Auto-select")}</option>
+            {tables.map(item => <option key={item.name}>{item.name}</option>)}
+          </select>
+        </label>
+        <div className="assist-destinations">
+          <button type="button" aria-keyshortcuts="Meta+Shift+Enter" disabled={!ready} onClick={() => void generate("new")}>
+            {t(generating === "new" ? "Generating…" : "Insert in new query")} <kbd>⇧⌘↵</kbd>
+          </button>
+          <button type="submit" className="primary" aria-keyshortcuts="Meta+Enter" disabled={!ready}>
+            {t(generating === "current" ? "Generating…" : target.edit ? "Replace selection" : "Insert SQL")} <kbd>⌘↵</kbd>
+          </button>
+        </div>
       </div>
     </div>
-    {!ai.model.trim() && <small>{t("Choose a model in Settings → AI service.")}</small>}
-    {answer && <div role="status" className="assist-answer">{answer}</div>}
-    {error && <div role="alert" className="assist-error">{error}
-      <button type="button" className="link" onClick={() => void navigator.clipboard.writeText(error.split(/[\r\n]+/).map(line => "-- " + line).join("\n")).catch(e => setError(errText(e)))}>{t("Copy as SQL comment")}</button>
-    </div>}
   </form>;
 }

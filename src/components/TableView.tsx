@@ -421,10 +421,10 @@ export function TableView({ sessionId, kind, schema, table, isView, protection, 
           </>}
           {mode === "structure" && allowTableWrites && <button disabled={busy || structureLoading || pendingCount > 0}
             title={pendingTitle} onClick={() => setOperation("schema")}><Settings2 size={14} />{t("Edit structure")}</button>}
-          {mode === "data" && allowTableWrites && <button disabled={busy || !colNames.length || pendingCount > 0}
+          {mode === "data" && allowTableWrites && <button className="tool-icon" disabled={busy || !colNames.length || pendingCount > 0}
             title={pendingTitle ?? t("Import table data")} onClick={() => setOperation("import")} aria-label={t("Import table data")}><FileUp size={14} /></button>}
-          {mode === "data" && <button disabled={busy} title={t("Export table data")} onClick={() => setOperation("export")} aria-label={t("Export table data")}><FileDown size={14} /></button>}
-          <button onClick={refresh} disabled={busy || (mode === "data" && loading)} title={t("Refresh")} aria-label={t("Refresh")}>
+          {mode === "data" && <button className="tool-icon" disabled={busy} title={t("Export table data")} onClick={() => setOperation("export")} aria-label={t("Export table data")}><FileDown size={14} /></button>}
+          <button className="tool-icon" onClick={refresh} disabled={busy || (mode === "data" && loading)} title={t("Refresh")} aria-label={t("Refresh")}>
             <RefreshCw size={14} />
           </button>
         </div>

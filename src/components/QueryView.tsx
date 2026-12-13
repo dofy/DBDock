@@ -8,10 +8,13 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import CodeMirror, { type ReactCodeMirrorRef } from "@uiw/react-codemirror";
 import { EditorView, keymap, tooltips } from "@codemirror/view";
 import { getCM, Vim } from "@replit/codemirror-vim";
+import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import { tags } from "@lezer/highlight";
 import { EditorSelection, Prec } from "@codemirror/state";
 import { api, errorDiagnostic, errText, type ExecutionPlan, type Kind, type PlanMode, type QueryResult, type SqlProtection, type TableInfo } from "../api";
 import type { CompletionCatalog } from "../sqlCompletionCatalog";
-import { DataGrid, ResultEmpty } from "./DataGrid";
+import { QueryOutput } from "./QueryOutput";
+import { ResultEmpty } from "./DataGrid";
 import { ExecutionPlanView } from "./ExecutionPlanView";
 import { querySqlExtensions } from "../sqlComplete";
 import { clampSqlEditorShare, DEFAULT_SQL_EDITOR_SHARE, MAX_SQL_EDITOR_SHARE, MIN_SQL_EDITOR_SHARE, updateSettings, useSettings } from "../settings";
@@ -19,10 +22,27 @@ import { vimExtension } from "./CodeEditor";
 import { serializeResult, type ExportFormat } from "../sqlResultExport";
 import { confirmSqlWrite } from "../sqlWriteConfirmation";
 import { CommandPalette } from "./CommandPalette";
-import { SqlAssistant } from "./AiSupport";
+import { SqlAssistant, type DraftReceipt } from "./AiSupport";
 import { useToast } from "./Toast";
 
 import { type EditorQueue, QueueCancelled, type QueryJob } from "../editorQueue";
+
+// Keep CodeMirror's light/dark behavior for selections, gutters and popovers
+// while using the workspace palette for SQL tokens.
+function sqlTheme(dark: boolean) {
+  return [
+    EditorView.theme({}, { dark }),
+    syntaxHighlighting(HighlightStyle.define([
+      { tag: tags.keyword, color: "var(--sql-keyword)", fontWeight: "600" },
+      { tag: tags.string, color: "var(--sql-string)" },
+      { tag: [tags.number, tags.bool], color: "var(--num)" },
+      { tag: [tags.comment, tags.null], color: "var(--muted)" },
+      { tag: [tags.standard(tags.name), tags.typeName], color: "var(--focus-ring)" },
+    ])),
+  ];
+}
+const lightSqlTheme = sqlTheme(false);
+const darkSqlTheme = sqlTheme(true);
 
 interface Props {
   queue: EditorQueue;
@@ -77,6 +97,8 @@ export function QueryView({ queue, connectionId, onBusy, sessionId, protection, 
   const [format, setFormat] = useState<ExportFormat>("csv");
   const [exporting, setExporting] = useState(false);
   const [assistPrompt, setAssistPrompt] = useState("");
+  const [receipt, setReceipt] = useState<DraftReceipt>();
+  const [pinned, setPinned] = useState(false);
   const [hasSelection, setHasSelection] = useState(false);
   const [showRunOptions, setShowRunOptions] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
@@ -390,13 +412,14 @@ export function QueryView({ queue, connectionId, onBusy, sessionId, protection, 
 
   return (<>
     {assistOpen && editor && <SqlAssistant key={JSON.stringify([sessionId, schema])}
+      receipt={receipt?.schema === schema ? receipt : undefined} onReceipt={setReceipt} pinned={pinned} onPin={setPinned}
       editor={editor} connectionId={connectionId} database={database} sessionId={sessionId} schema={schema} kind={kind} tables={tables}
       focusRequest={focusRequest} prompt={assistPrompt} onPromptChange={setAssistPrompt} onNewQuery={onNewQuery} onClose={closeAssist} />}
     <div className="query" ref={queryPane} style={{ gridTemplateRows: `minmax(0, ${share}fr) auto auto minmax(0, ${100 - share}fr)` }}>
       <div className="editor" id={editorId}>
         <CodeMirror ref={ref} onCreateEditor={setEditor} value={value} onChange={onChange} onUpdate={(update) => {
           if (update.selectionSet || update.docChanged) setHasSelection(!update.state.selection.main.empty);
-        }} extensions={extensions} theme={dark ? "dark" : "light"} height="100%" basicSetup={{ foldGutter: false }} />
+        }} extensions={extensions} theme={dark ? darkSqlTheme : lightSqlTheme} height="100%" basicSetup={{ foldGutter: false }} />
       </div>
       <div className="query-tooltip-host" ref={setTooltipHost} />
       <div className="toolbar query-toolbar" ref={toolbar}>
@@ -554,12 +577,8 @@ export function QueryView({ queue, connectionId, onBusy, sessionId, protection, 
           </div>
         ) : cur ? (
           <>
-            <DataGrid result={cur} emptyState={!cur.rows.length && !cur.rowsAffected ? emptyResult : undefined} />
+            <QueryOutput result={cur} elapsed={elapsed} emptyState={!cur.rows.length && !cur.rowsAffected ? emptyResult : undefined} />
             <div className="statusbar query-result-status">
-              <span>{cur.columns.length || !cur.rowsAffected ? tf("{count} row(s)", { count: cur.rows.length }) : tf("{count} row(s) affected", { count: cur.rowsAffected })}
-                {cur.truncated && t(" · truncated to 5000 rows")}
-              </span>
-              {elapsed != null && <span className="muted">{elapsed} ms</span>}
               {origin && <button type="button" className={origin.doc !== value ? "stale-sql" : "link"} title={t("Show executed SQL")}
                 onClick={() => void message([connectionName, database, origin.time].filter(Boolean).join(" · "), { title: t("Show executed SQL"), preview: origin.sql })}>
                 {origin.doc !== value ? t("SQL changed · previous result") : origin.time}

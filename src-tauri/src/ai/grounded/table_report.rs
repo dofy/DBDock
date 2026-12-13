@@ -1,4 +1,4 @@
-use super::{CATALOG_ERROR, Draft, INVALID, TOO_LARGE, issue, sql_draft, validate};
+use super::{CATALOG_ERROR, Draft, INVALID, TOO_LARGE, issue, validate, validated_draft};
 use crate::sql::{MAX_ROWS, SqlPool};
 
 #[derive(Clone, Copy)]
@@ -108,7 +108,7 @@ impl Report {
             Self::Nonempty => "List matching tables containing data.",
         };
         match validate(pool, &sql).await {
-            Ok(_) => sql_draft(sql, summary),
+            Ok(_) => validated_draft(pool, sql, None, summary, &[]),
             Err(e) => issue(INVALID, e.to_string()),
         }
     }
