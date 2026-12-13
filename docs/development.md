@@ -66,6 +66,11 @@ The test checks the read-only validation and exact name in
 requests and compares every seeded row before and after the run.
 A missing model or failed request fails the test.
 
+Run `pnpm test:ai:d1 mock` with Ollama to draft five synthetic users. The
+source D1 binding accepts only schema reads and query plans. The runner
+checks that it stayed unchanged, then runs the planned INSERT on a separate
+temporary binding and verifies five users and no related records.
+
 Use `pnpm test:ai:d1 chat` to test a four-turn conversation against a
 local D1 database with 11 tables. The model must identify `Book.displayTitle`,
 resolve a follow-up about its type to `TEXT`, direct a row count question to

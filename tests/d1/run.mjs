@@ -14,11 +14,12 @@ const { Miniflare } = await import("miniflare").catch(error => {
 
 const mode = process.argv[2] ?? "books";
 const tests = {
+  mock: "ai::grounded::scenarios::local_ollama_d1_mock_users",
   chat: "ai::grounded::chat::tests::local_ollama_d1_chat",
   books: "ai::grounded::scenarios::local_ollama_d1_book_counts",
   catalog: "ai::grounded::tests::d1_uses_catalog_names_and_rejects_missing_fields_without_running_drafts",
 };
-assert.ok(Object.hasOwn(tests, mode) && process.argv.length <= 3, "Usage: pnpm test:ai:d1 [books|chat|catalog]");
+assert.ok(Object.hasOwn(tests, mode) && process.argv.length <= 3, "Usage: pnpm test:ai:d1 [books|chat|catalog|mock]");
 const host = "127.0.0.1";
 const others = [
   "Account", "AnalyticsDaily", "Chapter", "ChapterBody", "Entitlement",
@@ -33,6 +34,15 @@ const seeds = mode !== "books"
     };
 
 async function seed(db, name, books) {
+  if (mode === "mock") {
+    await db.exec(`CREATE TABLE team (id INTEGER PRIMARY KEY);
+CREATE TABLE "user" (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, emailVerified INTEGER NOT NULL DEFAULT 0, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL, teamId INTEGER REFERENCES team(id));
+CREATE TABLE "session" (id TEXT PRIMARY KEY, userId TEXT NOT NULL REFERENCES "user"(id));
+CREATE TABLE account (id TEXT PRIMARY KEY, userId TEXT NOT NULL REFERENCES "user"(id));
+CREATE TABLE oauthClient (id TEXT PRIMARY KEY, userId TEXT REFERENCES "user"(id));
+CREATE TABLE oauthAccessToken (id TEXT PRIMARY KEY, sessionId TEXT REFERENCES "session"(id), userId TEXT REFERENCES "user"(id));`);
+    return;
+  }
   if (mode === "chat" || name !== "grounded") {
     for (const table of others) {
       await db.prepare(`CREATE TABLE "${table}" (id INTEGER PRIMARY KEY)`).run();
@@ -60,11 +70,13 @@ async function snapshot(db) {
 }
 
 const mf = new Miniflare({
-  host, port: 0, modules: true, d1Databases: Object.keys(seeds), d1Persist: false,
+  host, port: 0, modules: true, d1Databases: mode === "mock" ? ["grounded", "scratch"] : Object.keys(seeds), d1Persist: false,
   script: 'export default { fetch() { return new Response(null, { status: 404 }) } }',
 });
 const fixtures = new Map();
-const allowed = mode === "chat"
+const allowed = mode === "mock"
+  ? /^(SELECT [^;]* FROM sqlite_master\b|PRAGMA (table_info|foreign_key_list)\(|EXPLAIN QUERY PLAN )/i
+  : mode === "chat"
   ? /^(SELECT [^;]* FROM sqlite_master\b|PRAGMA (table_info|foreign_key_list|index_list|index_info)\()/i
   : /^\s*(SELECT|PRAGMA table_info|EXPLAIN QUERY PLAN)\b/i;
 const server = createServer(async (req, res) => {
@@ -118,7 +130,20 @@ try {
     // Only the test may execute the validated count. Drafting must stop at EXPLAIN.
     const counts = calls.filter(sql => /^\s*SELECT\s+COUNT\s*\(/i.test(sql));
     assert.equal(counts.length, seeds[name].counts, `Unexpected count executions in ${name}`);
-    if (mode === "chat") {
+    if (mode === "mock") {
+      assert.ok(calls.some(sql => /^PRAGMA foreign_key_list/i.test(sql)), "Missing foreign-key lookup");
+      const plan = calls.findLast(sql => /^EXPLAIN QUERY PLAN /i.test(sql));
+      assert.match(plan, /^EXPLAIN QUERY PLAN INSERT INTO ["\x60]user["\x60]/i);
+      // Only this test executes the compiled draft, in a separate empty binding.
+      const scratch = await mf.getD1Database("scratch");
+      await seed(scratch);
+      await scratch.prepare(plan.slice("EXPLAIN QUERY PLAN ".length)).run();
+      const rows = await snapshot(scratch);
+      assert.equal(rows.user.length, 5);
+      assert.ok(rows.user.every(row => row[6] === null));
+      assert.ok(Object.entries(rows).every(([name, data]) => name === "user" || !data.length));
+      console.log("scratch · 5 mock users · no related rows");
+    } else if (mode === "chat") {
       assert.ok(calls.filter(sql => /^PRAGMA table_info/i.test(sql)).length >= 2, "Missing fresh chat metadata");
     } else if (name === "missing") {
       assert.ok(calls.every(sql => sql.includes("sqlite_master")), "Unexpected draft on a missing table");

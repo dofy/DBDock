@@ -8,6 +8,7 @@ use sqlx::{AssertSqlSafe, Connection, Executor, SqlSafeStr, Statement};
 pub(super) mod chat;
 mod checks;
 pub(crate) mod glossary;
+pub(super) mod mock;
 mod related;
 mod table_report;
 use crate::sql::{SqlPool, TableInfo};
@@ -209,10 +210,10 @@ pub(super) fn stage_title(system: &str) -> &'static str {
         chat::PICK => "Select chat context",
         chat::ANSWER => "Answer database question",
         INTERPRET => "Classify intent",
-        SELECT_TOOL | SELECT_EDIT_TABLES | SELECT_FAMILY => "Select schema context",
+        SELECT_TOOL | SELECT_EDIT_TABLES | SELECT_FAMILY | mock::PICK => "Select schema context",
         EDIT_SQL => "Edit SQL",
         EXPLAIN_SQL => "Explain SQL",
-        WRITE_SQL => "Draft SQL",
+        WRITE_SQL | mock::ROWS => "Draft SQL",
         _ => "Test model",
     }
 }
@@ -418,6 +419,9 @@ where
 {
     if schema.is_empty() {
         return Ok(issue(CATALOG_ERROR, ""));
+    }
+    if edit.is_none() && let Some(count) = mock::requested_count(prompt) {
+        return mock::draft(pool, schema, selected, prompt, count, ask).await;
     }
     let dialect = dialect(pool);
     let input = json!({"task": prompt, "dialect": dialect, "schema": schema, "hasSelectedSql": edit.is_some()});

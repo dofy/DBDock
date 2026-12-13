@@ -302,7 +302,14 @@ fn messages(profile: &Profile, system: &str, content: String) -> Value {
                 body["format"] = json!(schemars::schema_for!(grounded::Intent));
             } else if system == grounded::chat::PICK {
                 body["format"] = json!(schemars::schema_for!(grounded::chat::Pick));
-            } else if matches!(system, grounded::SELECT_TOOL | grounded::SELECT_EDIT_TABLES | grounded::SELECT_FAMILY) {
+            } else if matches!(
+                system,
+                grounded::SELECT_TOOL
+                    | grounded::SELECT_EDIT_TABLES
+                    | grounded::SELECT_FAMILY
+                    | grounded::mock::PICK
+                    | grounded::mock::ROWS
+            ) {
                 body["format"] = json!("json");
             }
         }
@@ -491,7 +498,7 @@ pub(crate) async fn generate_sql_draft(
                 |system, content| model.ask(system, content),
             )
             .await?;
-            let draft = grounded::glossary::verify(pool, &terms, draft);
+            let draft = grounded::glossary::verify(pool, &workspace.schema, &terms, draft);
             let ticket = state.log.begin("Local", || {
                 (
                     "Verify SQL draft".into(),

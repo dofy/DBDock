@@ -75,10 +75,14 @@ pub(crate) async fn expand(
     Ok(prompt)
 }
 
-pub(crate) fn verify(pool: &SqlPool, terms: &[Term], draft: Draft) -> Draft {
+pub(crate) fn verify(pool: &SqlPool, schema: &str, terms: &[Term], draft: Draft) -> Draft {
     if let Draft::Sql { sql, .. } = &draft {
         for term in terms {
-            if !reads_named_relation(sql, pool.dialect(), &term.table) {
+            // A mock INSERT has a destination and no FROM clause. Match only
+            // the exact quoted target. Filter mappings still need verification.
+            let target = format!("INSERT INTO {} (", pool.table_ref(schema, &term.table));
+            if !sql.starts_with(&target) && !reads_named_relation(sql, pool.dialect(), &term.table)
+            {
                 return issue(CONFLICT, &term.table);
             }
             if let (Some(field), Some(value)) = (&term.column, &term.value)
@@ -114,7 +118,7 @@ async fn glossary_uses_current_schema_and_cannot_drop_a_stored_value() {
     ] {
         assert_eq!(
             matches!(
-                verify(&db, &terms, super::sql_draft(sql.into(), "")),
+                verify(&db, "main", &terms, super::sql_draft(sql.into(), "")),
                 Draft::Sql { .. }
             ),
             ok
@@ -122,6 +126,26 @@ async fn glossary_uses_current_schema_and_cannot_drop_a_stored_value() {
     }
     terms[0].column = Some("ISBN".into());
     assert!(expand(&db, "main", None, "看书名", &terms).await.is_err());
+    let mock = || {
+        super::sql_draft(
+            r#"INSERT INTO "main"."Book" ("displayTitle") VALUES ('A')"#.into(),
+            "",
+        )
+    };
+    assert!(matches!(
+        verify(&db, "main", &terms, mock()),
+        Draft::Issue { .. }
+    ));
+    terms[0].column = None;
+    terms[0].value = None;
+    assert!(matches!(
+        verify(&db, "main", &terms, mock()),
+        Draft::Sql { .. }
+    ));
+    assert!(matches!(
+        verify(&db, "other", &terms, mock()),
+        Draft::Issue { .. }
+    ));
 }
 
 #[tokio::test]
@@ -154,7 +178,7 @@ async fn local_ollama_glossary_counts() {
         })
         .await
         .unwrap();
-        let draft = verify(&pool, &terms, draft);
+        let draft = verify(&pool, "main", &terms, draft);
         println!("{task} -> {draft:?}");
         let Draft::Sql { sql, .. } = draft else {
             panic!("expected a verified count")

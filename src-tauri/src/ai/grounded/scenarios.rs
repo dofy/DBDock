@@ -688,6 +688,37 @@ async fn local_ollama_book_counts() {
     assert!(failed.is_empty(), "{failed:?}");
 }
 
+#[tokio::test]
+#[ignore = "run pnpm test:ai:d1 mock with local Ollama and Miniflare"]
+async fn local_ollama_d1_mock_users() {
+    let local = crate::ai::tests::LocalOllama::new();
+    let model = local.model();
+    let pool = super::tests::local_d1("grounded");
+    let task = "mock 5 条用户数据, 注意表结构, 注意外键关联";
+    let start = std::time::Instant::now();
+    let draft = generate(&pool, "main", None, task, None, |stage, input| {
+        model.ask(stage, input)
+    })
+    .await
+    .unwrap();
+    println!(
+        "{} · {task} · {draft:?} · {:?}",
+        model.profile.model,
+        start.elapsed()
+    );
+    let Draft::Sql {
+        sql,
+        validation: Some(check),
+        ..
+    } = draft
+    else {
+        panic!("Expected an INSERT draft");
+    };
+    assert!(!check.read_query);
+    assert_eq!(check.context, ["user"]);
+    assert!(sql.starts_with(r#"INSERT INTO "user" "#));
+}
+
 /// Uses the real local model, no reference table and no glossary hint.
 /// Repeat the multi-table case to catch inconsistent table selection.
 #[tokio::test]
@@ -721,7 +752,7 @@ async fn local_ollama_d1_book_counts() {
             .await
             .unwrap();
             assert!(asked, "{database}: no request to Ollama");
-            let draft = glossary::verify(&pool, &[], draft);
+            let draft = glossary::verify(&pool, "main", &[], draft);
             println!(
                 "{database} {run}/{runs} · {task} · {draft:?} · {:?}",
                 start.elapsed()

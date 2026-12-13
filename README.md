@@ -166,6 +166,8 @@ AI first classifies your request, distinguishing table counts from row counts an
 
 To inspect a draft, choose **Debug → Debug Mode**, then generate it again. The separate console lists requests in time order and filters by category and status. Reopen it with **Debug → Open Debug Console**. Open the AI request to see the model, final system and user prompts, request JSON, and model reply. The log stays in memory and clears when you turn debugging off or quit DBDock.
 
+In SQL draft, try `mock 5 users`. DBDock checks the target table and its foreign keys, then drafts one `INSERT` with five rows. It does not read existing records or create related rows. For a required foreign key, provide an existing value such as `teamId=8` or `teamId='demo'`. Check unique values and parent IDs before running the draft.
+
 ### Database chat
 
 Press ⇧⌘A, switch from SQL draft to Chat and send a question with ⌘↵. Try “What tables and views are here?”, “Which fields does Book have?” and then “Which one is its primary key?”. Expand Schema context under an answer to check the actual field names, types, declared foreign keys and index names. Stop cancels the current request and keeps your question.
