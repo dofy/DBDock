@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "../invoke";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { BookOpen, Braces, ChevronLeft, ChevronRight, Info, CircuitBoard, ExternalLink, Globe, Keyboard, Plug, RefreshCw, Settings2, SquareTerminal, X } from "lucide-react";
+import { BookOpen, Braces, ChevronLeft, ChevronRight, Info, CircuitBoard, ExternalLink, Globe, Keyboard, RefreshCw, Settings, SquareTerminal, X } from "lucide-react";
 import { AiSettings } from "./AiSupport";
 import { AboutBrand } from "./AboutBrand";
 import { PreferenceGroup, PreferenceRow } from "./PreferenceGroup";
@@ -13,9 +13,9 @@ import { useWindowUpdates } from "../settingsWindow";
 import "./settings.css";
 
 const pages = [
-  { id: "general", title: "General", icon: Settings2 },
+  { id: "general", title: "General", icon: Settings },
   { id: "ai", title: "AI service", icon: CircuitBoard },
-  { id: "mcp", title: "MCP", icon: Plug },
+  { id: "mcp", title: "MCP", icon: SquareTerminal },
   { id: "about", title: "About", icon: Info },
 ] as const;
 
@@ -29,7 +29,9 @@ export function SettingsDialog({ onClose }: { onClose?: () => void }) {
   const [history, setHistory] = useState<{ pages: Page[]; index: number }>({ pages: ["general"], index: 0 });
   const page = history.pages[history.index];
   const title = t(pages.find(item => item.id === page)!.title);
+  const nav = useRef<HTMLElement>(null);
   const content = useRef<HTMLDivElement>(null);
+  const [windowFocused, setWindowFocused] = useState(() => document.hasFocus());
   const [version, setVersion] = useState("");
   const [visitedAi, setVisitedAi] = useState(false);
   function choose(next: Page) {
@@ -39,7 +41,12 @@ export function SettingsDialog({ onClose }: { onClose?: () => void }) {
   function move(offset: number) {
     setHistory(h => ({ ...h, index: Math.max(0, Math.min(h.pages.length - 1, h.index + offset)) }));
   }
-  useEffect(() => { if (content.current) content.current.scrollTop = 0; }, [page]);
+  useLayoutEffect(() => {
+    if (content.current) content.current.scrollTop = 0;
+    const current = nav.current?.querySelector<HTMLButtonElement>('[aria-current="page"]');
+    if (nav.current?.contains(document.activeElement)) current?.focus();
+    current?.scrollIntoView({ block: "nearest" });
+  }, [page]);
   useEffect(() => { getVersion().then(setVersion).catch(() => {}); }, []);
   useEffect(() => {
     if (onClose) return;
@@ -50,31 +57,63 @@ export function SettingsDialog({ onClose }: { onClose?: () => void }) {
     void getCurrentWindow().setTitle(name).catch(() => {});
   }, [locale, dark, onClose]);
   function close() { if (onClose) onClose(); else void getCurrentWindow().close(); }
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const focus = () => setWindowFocused(true);
+    const blur = () => setWindowFocused(false);
     const keydown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229 || document.querySelector("dialog[open]")) return;
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || document.querySelector("dialog[open]")) return;
+      if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === "[" || e.key === "]")) {
+        e.preventDefault();
+        move(e.key === "[" ? -1 : 1);
+      }
       if (e.key === "Escape") { e.preventDefault(); if (onClose) onClose(); else void getCurrentWindow().close(); }
     };
+    window.addEventListener("focus", focus);
+    window.addEventListener("blur", blur);
     window.addEventListener("keydown", keydown);
-    return () => window.removeEventListener("keydown", keydown);
+    return () => {
+      window.removeEventListener("focus", focus);
+      window.removeEventListener("blur", blur);
+      window.removeEventListener("keydown", keydown);
+    };
   }, [onClose]);
   const toggle = (label: string, checked: boolean, change: (value: boolean) => void) =>
     <span className="switch"><input type="checkbox" aria-label={label} checked={checked} onChange={e => change(e.target.checked)} /><span /></span>;
 
   return <div className={onClose ? "modal-backdrop settings-backdrop" : "settings-window"}>
     <div className="preferences" role={onClose ? "dialog" : undefined} aria-label={t("Settings")} aria-modal={onClose ? true : undefined}>
-      <aside className="preference-sidebar">
+      <aside className="preference-sidebar" data-active={windowFocused}>
         <div className="preference-drag" data-tauri-drag-region />
-        <nav aria-label={t("Settings")}>{pages.map(({ id, title: label, icon: Icon }) =>
-          <button type="button" key={id} aria-current={page === id ? "page" : undefined} onClick={() => choose(id)}>
-            <Icon size={18} aria-hidden="true" />{t(label)}
-          </button>)}</nav>
+        <nav ref={nav} aria-label={t("Settings")} onKeyDown={e => {
+          if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+          const index = pages.findIndex(item => item.id === page);
+          let next: number;
+          switch (e.key) {
+            case "ArrowUp": next = index - 1; break;
+            case "ArrowDown": next = index + 1; break;
+            case "Home": next = 0; break;
+            case "End": next = pages.length - 1; break;
+            default: return;
+          }
+          e.preventDefault();
+          if (pages[next]) choose(pages[next].id);
+        }}>
+          {pages.map(({ id, title: label, icon: Icon }) =>
+            <button type="button" key={id} aria-current={page === id ? "page" : undefined}
+              tabIndex={page === id ? 0 : -1} onClick={e => {
+                // WebKit doesn't focus a button on mouse click.
+                e.currentTarget.focus();
+                choose(id);
+              }}>
+              <Icon size={20} strokeWidth={1.8} aria-hidden="true" /><span>{t(label)}</span>
+            </button>)}
+        </nav>
       </aside>
       <div className="preference-main">
         <header className="preference-header" data-tauri-drag-region>
           <div className="preference-history">
-            <button aria-label={t("Back")} disabled={!history.index} onClick={() => move(-1)}><ChevronLeft size={18}/></button>
-            <button aria-label={t("Forward")} disabled={history.index + 1 === history.pages.length} onClick={() => move(1)}><ChevronRight size={18}/></button>
+            <button aria-label={t("Back")} aria-keyshortcuts="Meta+[" title={t("Back") + " ⌘["} disabled={!history.index} onClick={() => move(-1)}><ChevronLeft size={18}/></button>
+            <button aria-label={t("Forward")} aria-keyshortcuts="Meta+]" title={t("Forward") + " ⌘]"} disabled={history.index + 1 === history.pages.length} onClick={() => move(1)}><ChevronRight size={18}/></button>
           </div>
           <h1 data-tauri-drag-region>{title}</h1>
           {onClose && <button className="preference-close" aria-label={t("Close")} onClick={close}><X size={16}/></button>}

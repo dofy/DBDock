@@ -103,7 +103,7 @@ const messages: Record<string, readonly [string, string, string]> = {
   "Restart DBDock? Open connections will close and unsaved edits will be lost.": ["要重启 DBDock 吗？打开的连接将断开，未保存的编辑将丢失。", "要重新啟動 DBDock 嗎？開啟的連線將中斷，未儲存的編輯將遺失。", "DBDock を再起動しますか？開いている接続が閉じられ、保存されていない編集内容が失われます。"],
   "Wait for the commit to finish before restarting.": ["请等待提交完成后再重启。", "請等待提交完成後再重新啟動。", "コミットが完了してから再起動してください。"],
   "Vim mode": ["Vim 模式", "Vim 模式", "Vim モード"],
-  "About": ["关于", "關於", "このアプリについて"],
+  "About": ["关于", "關於", "情報"],
   "I knew you'd find me.": ["我就知道你会找过来。", "我就知道你會找過來。", "見つけてくれると思ってたよ。"],
   "Close": ["关闭", "關閉", "閉じる"],
   "Help": ["帮助", "說明", "ヘルプ"],

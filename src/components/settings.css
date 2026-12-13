@@ -1,13 +1,40 @@
 .settings-window, .preferences { width: 100%; height: 100%; }
 .settings-backdrop .preferences { width: min(810px, calc(100% - 32px)); height: min(580px, calc(100% - 32px)); border: 1px solid var(--line); border-radius: 16px; }
-.preferences { display: grid; grid-template-columns: 174px minmax(0, 1fr); overflow: hidden; color: var(--fg); background: var(--bg); font: 14px/1.45 var(--ui); }
-.preference-sidebar { min-height: 0; overflow-y: auto; background: var(--bg2); border-right: 1px solid var(--line); }
-:root[data-theme="dark"] .preference-sidebar { background: color-mix(in srgb, var(--bg3) 65%, var(--bg2)); }
-.preference-drag { height: 56px; }
-.preference-sidebar nav { display: grid; gap: 4px; padding: 0 12px 16px; }
-.preference-sidebar button { width: 100%; justify-content: flex-start; gap: 12px; padding: 8px 12px; min-height: 38px; border: 0; border-radius: 8px; box-shadow: none; background: transparent; text-align: start; font-size: 14px; font-weight: 500; }
-.preference-sidebar button:hover { background: var(--bg3); }
-.preference-sidebar button[aria-current="page"] { background: color-mix(in srgb, var(--accent) 17%, transparent); font-weight: 600; }
+.preferences { display: grid; grid-template-columns: 169px minmax(0, 1fr); overflow: hidden; color: var(--fg); background: var(--bg); font: 14px/1.45 var(--ui); }
+.preference-sidebar {
+  --control-shadow: none;
+  --selection-tint: 24%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg);
+  border-right: 1px solid var(--line);
+}
+.preference-sidebar[data-active="false"] { --selection-tint: 16%; }
+.preference-drag { flex: none; height: 56px; }
+.preference-sidebar nav {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  padding: 1px 14px 16px;
+  overflow-y: auto;
+}
+.preference-sidebar button {
+  justify-content: flex-start;
+  height: 38px;
+  gap: 10px;
+  padding: 0 10px;
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  font: 500 14px/1.4 -apple-system, BlinkMacSystemFont, sans-serif;
+  text-align: start;
+}
+.preference-sidebar button span { overflow: hidden; text-overflow: ellipsis; }
+:root[data-theme] .preference-sidebar button:enabled:hover { filter: none; }
+.preference-sidebar button:hover { background: color-mix(in srgb, var(--fg) 5%, transparent); }
+.preference-sidebar button[aria-current="page"] { background: color-mix(in srgb, var(--accent) var(--selection-tint), transparent); }
+.preference-sidebar button:focus-visible { outline-offset: -2px; }
 .preference-symbol, .preference-sidebar button svg { flex: none; color: var(--accent); }
 :root[data-theme="dark"] .preferences { --accent: #82b5ff; }
 .preference-main { display: flex; min-height: 0; min-width: 0; flex-direction: column; }
@@ -55,6 +82,8 @@
 .preference-theme input:checked ~ span:last-child { font-weight: 600; }
 @media (max-width: 700px) {
   .preferences { grid-template-columns: 150px minmax(0, 1fr); }
+  .preference-sidebar nav { padding-inline: 10px; }
+  .preference-sidebar button { gap: 8px; padding-inline: 8px; }
   .preference-header { margin-inline: 16px; }
   .preference-content { padding-inline: 16px; }
   .preference-card { padding-inline: 12px; }

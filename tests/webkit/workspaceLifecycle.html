@@ -551,9 +551,50 @@
     const forward = prefs.querySelector('button[aria-label="Forward"]');
     assert(nav.querySelectorAll("button").length === 4 && page() === "General" && back.disabled && forward.disabled, "Initial sidebar or history is incorrect");
     assert(!buttonWithText(nav, "Appearance") && !buttonWithText(nav, "Editor"), "Sparse settings pages remain");
+    const rows = [...nav.querySelectorAll("button")];
+    const selected = () => nav.querySelector('[aria-current="page"]');
+    const computed = element => doc.defaultView.getComputedStyle(element);
+    const checkSidebar = () => {
+      assert(computed(nav.parentElement).backgroundColor === computed(prefs).backgroundColor, "Sidebar must match the settings canvas");
+      assert(rows.every(row => computed(row).boxShadow === "none" && computed(row).borderWidth === "0px"),
+        "Global button styling leaked into the settings list");
+      assert(rows.every(row => row.tabIndex === (row === selected() ? 0 : -1)), "Only the selected page should be a tab stop");
+      assert(rows.every(row => row.querySelector("span").scrollWidth <= row.querySelector("span").clientWidth + 1),
+        "Settings category label does not fit");
+      assert(selected().textContent === page() && computed(selected()).backgroundColor !== computed(rows.find(row => row !== selected())).backgroundColor,
+        "The selected row should match the page and have a distinct tint");
+    };
+    checkSidebar();
+    const setActive = async active => {
+      doc.defaultView.dispatchEvent(new doc.defaultView.Event(active ? "focus" : "blur"));
+      await changed(() => nav.parentElement.dataset.active === String(active), "Missing sidebar activation state: " + active);
+      return computed(selected()).backgroundColor;
+    };
+    const activeTint = await setActive(true);
+    assert(await setActive(false) !== activeTint && selected() === rows[0], "Inactive sidebar should keep a softer selection");
+    const [firstRow, secondRow] = rows.map(row => row.getBoundingClientRect());
+    assert(firstRow.width === 140 && firstRow.height === 38 && secondRow.y - firstRow.y === 40, "Unexpected sidebar row geometry");
+    const pressKey = (key, options = {}) => !doc.activeElement.dispatchEvent(new doc.defaultView.KeyboardEvent("keydown", {
+      key, bubbles: true, cancelable: true, ...options,
+    }));
+    const navigate = async (keyName, label, options) => {
+      assert(pressKey(keyName, options), "Navigation key not handled: " + keyName);
+      await changed(() => page() === label && doc.activeElement === selected(), "Selection or focus lost on " + keyName);
+      checkSidebar();
+    };
+    await go("General");
+    assert(!pressKey("ArrowDown", { isComposing: true }), "IME candidate navigation must not switch pages");
+    await navigate("ArrowUp", "General");
+    await navigate("ArrowDown", "AI service");
+    await navigate("End", "About");
+    await navigate("[", "AI service", { metaKey: true });
+    await navigate("]", "About", { metaKey: true });
+    await navigate("ArrowUp", "MCP");
+    await navigate("Home", "General");
     const themes = [...prefs.querySelectorAll("input[name=theme]")];
     click(themes[2]);
     await changed(() => doc.documentElement.dataset.theme === "dark" && document.documentElement.dataset.theme === "dark", "Appearance did not sync to both windows");
+    checkSidebar();
     click(themes[1]);
     await changed(() => doc.documentElement.dataset.theme === "light" && document.documentElement.dataset.theme === "light", "Light appearance did not sync");
     click(prefs.querySelector('input[aria-label="Vim mode"]'));
@@ -637,6 +678,12 @@
     const frame = find("#settings-fixture");
     frame.style.width = "650px";
     frame.style.height = "440px";
+    for (const locale of ["ja", "zh-CN", "en", "zh-TW"]) {
+      language.value = locale;
+      language.dispatchEvent(new doc.defaultView.Event("change", { bubbles: true }));
+      await changed(() => doc.documentElement.lang === locale, "Language did not reach settings");
+      checkSidebar();
+    }
     for (const button of nav.querySelectorAll("button")) {
       await go(button.textContent.trim());
       const main = prefs.querySelector(".preference-content");
