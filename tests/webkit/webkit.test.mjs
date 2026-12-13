@@ -56,6 +56,7 @@ for (const [fixture, name] of [
   ["quit-guard", "confirms quitting with open work and blocks it during commits"],
   ["app-update", "can disable automatic checks and still manually check, install and restart"],
   ["external-drafts", "applies AI assistance to the current query and keeps MCP drafts separate"],
+  ["assist-chat", "grounds follow-up chat in the original tab without modifying or executing SQL"],
   ["assist-pin", "keeps pinned AI assist open across query tabs without sharing prompts"],
   ["assist-background", "retains background AI replies on their source query and cancels on close"],
   ["assist-review", "defers background AI review and isolates concurrent replies"],

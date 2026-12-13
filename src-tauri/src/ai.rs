@@ -1,4 +1,4 @@
-//! User-initiated SQL drafting. Secrets stay in Keychain and only travel to their saved endpoint.
+//! User-initiated database chat and SQL drafting. Secrets stay in Keychain and only travel to their saved endpoint.
 use std::{collections::BTreeSet, time::Duration};
 
 use anyhow::{Context, Result, ensure};
@@ -300,6 +300,8 @@ fn messages(profile: &Profile, system: &str, content: String) -> Value {
             body["options"] = json!({"temperature": 0});
             if system == grounded::INTERPRET {
                 body["format"] = json!(schemars::schema_for!(grounded::Intent));
+            } else if system == grounded::chat::PICK {
+                body["format"] = json!(schemars::schema_for!(grounded::chat::Pick));
             } else if matches!(system, grounded::SELECT_TOOL | grounded::SELECT_EDIT_TABLES | grounded::SELECT_FAMILY) {
                 body["format"] = json!("json");
             }
@@ -412,6 +414,33 @@ pub(crate) async fn test_ai_model(
     }
     .await
     .map_err(err)
+}
+
+#[tauri::command]
+pub(crate) async fn ask_database(
+    state: tauri::State<'_, AppState>,
+    profile: Profile,
+    workspace: DraftWorkspace,
+    table: Option<String>,
+    question: String,
+    history: Vec<grounded::chat::Turn>,
+    request_id: String,
+) -> CmdResult<grounded::chat::Reply> {
+    crate::commands::sql::browser::browser_request(&state, &request_id, async {
+        let session = state.sessions.sql(&workspace.session_id)?;
+        let model = Model::new(&profile, &state.log).map_err(err)?;
+        grounded::chat::answer(
+            browser_pool(&session),
+            &workspace.schema,
+            table.as_deref(),
+            &question,
+            &history,
+            |stage, content| model.ask(stage, content),
+        )
+        .await
+        .map_err(err)
+    })
+    .await
 }
 
 #[tauri::command]

@@ -148,6 +148,14 @@
           debugState.entries = [];
           return Promise.resolve(structuredClone(debugState));
         case "debug_log_detail": return Promise.resolve({ request: JSON.stringify(debugBody), output: "SELECT 42" });
+        case "ask_database": {
+          const reply = { answer: args.question === "How many rows?" ? null : "The table has an id column.", tableCount: 2, viewCount: 0,
+            sources: [{ table: "first", columns: [{ column: "id", type: "integer", key: "PRI" }],
+              indexes: [{ index: "idx_id" }], foreignKeys: [] }] };
+          if (args.question === "Wait") return new Promise(resolve => { finishAiDraft = () => resolve(reply); });
+          if (args.question === "Error") return Promise.reject("The reference disappeared");
+          return Promise.resolve(reply);
+        }
         case "generate_sql_draft": {
           if (scenario === "workbench") return Promise.resolve({ sql: "SELECT category, n FROM first", summary: "Show counts.",
             validation: { context: ["first"], readQuery: true } });
@@ -897,6 +905,91 @@
     assert(ipc("sql_execute").length === 0, "Holding the generation shortcut ran SQL");
   }
 
+  async function assistantChat() {
+    await openWorkspace();
+    const panel = () => find(".database-chat");
+    const field = () => panel()?.querySelector("textarea");
+    const submit = () => panel().querySelector("button[type=submit]");
+    const ask = text => { fillTextarea(field(), text); click(submit()); };
+    const chat = () => click(find(".assist-modes button:last-child"));
+    const reply = () => panel()?.querySelector(".assist-answer");
+    const request = () => ipc("ask_database").at(-1);
+    const first = editor();
+    first.dispatch({ changes: { from: 0, insert: "SELECT 'editor only'" }, selection: { anchor: 0, head: 20 } });
+    menuAction("ai-draft");
+    await waitFor(() => find(".assist-modes"), "AI modes missing");
+    chat();
+    click(find(".chat-suggestion"));
+    assert(field().value && !ipc("ask_database").length, "Suggestion should only fill the input");
+    ask("Wait");
+    const finish = await waitFor(() => finishAiDraft, "Chat did not start");
+    assert(request().workspace.schema === "public" && !request().history.length && !request().table, "Incorrect chat scope");
+    assert(!JSON.stringify(request()).includes("editor only"), "Editor contents leaked to chat");
+    click(find('.sql-tab-bar button[aria-label="New query"]'));
+    await waitFor(() => editor() !== first, "No second editor");
+    finish();
+    menuAction("ai-draft");
+    await waitFor(() => find(".assist-modes"), "Second panel missing");
+    chat();
+    assert(!reply() && !field().value, "Another query inherited chat");
+    selectTab("Query 1");
+    await waitFor(reply, "Background answer was lost");
+    assert(find(".chat-evidence").textContent.includes("idx_id"), "Verified schema not shown");
+    fillTextarea(field(), "What type?");
+    const enter = composing => flushSync(() => field().dispatchEvent(new KeyboardEvent("keydown", {
+      key: "Enter", metaKey: true, bubbles: true, cancelable: true, isComposing: composing,
+    })));
+    enter(true);
+    assert(!find(".assist-pending"), "IME confirmation submitted a question");
+    enter(false);
+    await waitFor(() => panel().querySelectorAll("article").length === 2, "Follow-up missing");
+    assert(JSON.stringify(request().history) === JSON.stringify([{ question: "Wait", answer: reply().textContent }]),
+      "History must contain only the previous question and answer");
+    click(panel().querySelector('button[aria-label="Close"]'));
+    menuAction("ai-draft");
+    await waitFor(reply, "Reopening this tab lost the chat");
+    ask("How many rows?");
+    await waitFor(() => panel().querySelectorAll("article").length === 3, "Row count request missing");
+    const last = panel().querySelector("article:last-of-type");
+    assert(last.querySelector(".assist-answer").textContent.includes("SQL draft"), "Query handoff missing");
+    click(last.querySelector(".chat-tools button:last-child"));
+    assert(!panel() && find(".sql-assist textarea").value === "How many rows?" && find(".assist-schema select").value === "first",
+      "Draft handoff lost the question or the verified table");
+    chat();
+    assert(reply(), "Switching modes lost chat");
+    assert(!panel().querySelector(".chat-tools button:nth-child(2)"), "A question could overwrite a pending draft");
+    fillTextarea(field(), "Only this table");
+    const reference = panel().querySelector(".assist-schema select");
+    flushSync(() => {
+      reference.value = "first";
+      reference.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    assert(!reply() && field().value === "Only this table", "Changing reference should clear history but keep the unsent question");
+    click(submit());
+    await waitFor(reply, "No answer with a selected reference");
+    assert(request().table === "first" && !request().history.length, "Unrelated chat crossed reference scopes");
+    click(find(".chat-scope button"));
+    assert(!reply(), "Clear did not remove the conversation");
+    ask("Error");
+    await waitFor(() => panel().querySelector("[role=alert]"), "Missing chat error");
+    assert(!request().history.length && field().value === "Error", "Failed question or cleared history handled incorrectly");
+    finishAiDraft = null;
+    ask("Wait");
+    const late = await waitFor(() => finishAiDraft, "No pending request to cancel");
+    const id = request().requestId;
+    click(find(".chat-actions button"));
+    await waitFor(() => ipc("cancel_browser_request").some(c => c.requestId === id), "Stop cancelled the wrong request");
+    late();
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    assert(!reply() && field().value === "Wait", "A stopped reply leaked or cleared the question");
+    ask("Before model change");
+    await waitFor(reply, "Chat could not recover after stop");
+    flushSync(() => updateSettings({ ai: { ...defaultAiProfile, model: "another" } }));
+    assert(!reply() && !field().value, "Changed provider inherited a chat");
+    assert(first.state.doc.toString() === "SELECT 'editor only'" && !ipc("sql_execute").length && !ipc("generate_sql_draft").length,
+      "Chat edited SQL, generated a draft or ran a statement");
+  }
+
   async function assistantTabs() {
     await openWorkspace();
     await waitFor(() => activePane()?.querySelector(".cm-editor"), "Missing query editor");
@@ -1537,7 +1630,7 @@
     }
     const root = createRoot(find("#root"));
     flushSync(() => root.render(createElement(App)));
-    const cases = { "assist-pin": assistantTabs, "assist-background": assistantTabs, "assist-review": assistantTabs, workbench, "toolbar-geometry": toolbarGeometry, "catalog-pages": catalogPages, "sql-preferences": sqlPreferences, "query-ownership": queryOwnership, "settings-layout": settingsLayout, "draft-shortcuts": draftShortcuts, "request-log": requestLog, "statement-highlight": statementHighlight, "external-drafts": externalDrafts, "card-badge": cardBadge, reconnect, "reconnect-table": reconnectAfterTableReadFailure, "table-pagination": tablePagination, "close-table": closeTable, "switch-tabs": switchTabs, "menu-shortcuts": menuAndShortcuts,
+    const cases = { "assist-chat": assistantChat, "assist-pin": assistantTabs, "assist-background": assistantTabs, "assist-review": assistantTabs, workbench, "toolbar-geometry": toolbarGeometry, "catalog-pages": catalogPages, "sql-preferences": sqlPreferences, "query-ownership": queryOwnership, "settings-layout": settingsLayout, "draft-shortcuts": draftShortcuts, "request-log": requestLog, "statement-highlight": statementHighlight, "external-drafts": externalDrafts, "card-badge": cardBadge, reconnect, "reconnect-table": reconnectAfterTableReadFailure, "table-pagination": tablePagination, "close-table": closeTable, "switch-tabs": switchTabs, "menu-shortcuts": menuAndShortcuts,
       "palettes-focus": palettesAndFocus, "save-reload": saveConnectionAndReload, "quit-guard": quitGuard, "app-update": appUpdate,
       "no-import-replay": failureDoesNotReopenImport, "new-url": newConnectionFromUrl, "assist-document-snapshot": assistantDocumentSnapshot };
     await cases[scenario](root);

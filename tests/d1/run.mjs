@@ -14,16 +14,17 @@ const { Miniflare } = await import("miniflare").catch(error => {
 
 const mode = process.argv[2] ?? "books";
 const tests = {
+  chat: "ai::grounded::chat::tests::local_ollama_d1_chat",
   books: "ai::grounded::scenarios::local_ollama_d1_book_counts",
   catalog: "ai::grounded::tests::d1_uses_catalog_names_and_rejects_missing_fields_without_running_drafts",
 };
-assert.ok(Object.hasOwn(tests, mode) && process.argv.length <= 3, "Usage: pnpm test:ai:d1 [books|catalog]");
+assert.ok(Object.hasOwn(tests, mode) && process.argv.length <= 3, "Usage: pnpm test:ai:d1 [books|chat|catalog]");
 const host = "127.0.0.1";
 const others = [
   "Account", "AnalyticsDaily", "Chapter", "ChapterBody", "Entitlement",
   "Order", "Session", "User", "VerificationToken", "d1_migrations",
 ];
-const seeds = mode === "catalog"
+const seeds = mode !== "books"
   ? { grounded: { books: 1, counts: 0 } }
   : {
       grounded: { books: 1, counts: 1 },
@@ -32,7 +33,7 @@ const seeds = mode === "catalog"
     };
 
 async function seed(db, name, books) {
-  if (name !== "grounded") {
+  if (mode === "chat" || name !== "grounded") {
     for (const table of others) {
       await db.prepare(`CREATE TABLE "${table}" (id INTEGER PRIMARY KEY)`).run();
       await db.prepare(`INSERT INTO "${table}" VALUES (11), (21)`).run();
@@ -63,7 +64,9 @@ const mf = new Miniflare({
   script: 'export default { fetch() { return new Response(null, { status: 404 }) } }',
 });
 const fixtures = new Map();
-const allowed = /^\s*(SELECT|PRAGMA table_info|EXPLAIN QUERY PLAN)\b/i;
+const allowed = mode === "chat"
+  ? /^(SELECT [^;]* FROM sqlite_master\b|PRAGMA (table_info|foreign_key_list|index_list|index_info)\()/i
+  : /^\s*(SELECT|PRAGMA table_info|EXPLAIN QUERY PLAN)\b/i;
 const server = createServer(async (req, res) => {
   const fixture = fixtures.get(req.url);
   if (!fixture || req.method !== "POST") return res.writeHead(404).end();
@@ -115,7 +118,9 @@ try {
     // Only the test may execute the validated count. Drafting must stop at EXPLAIN.
     const counts = calls.filter(sql => /^\s*SELECT\s+COUNT\s*\(/i.test(sql));
     assert.equal(counts.length, seeds[name].counts, `Unexpected count executions in ${name}`);
-    if (name === "missing") {
+    if (mode === "chat") {
+      assert.ok(calls.filter(sql => /^PRAGMA table_info/i.test(sql)).length >= 2, "Missing fresh chat metadata");
+    } else if (name === "missing") {
       assert.ok(calls.every(sql => sql.includes("sqlite_master")), "Unexpected draft on a missing table");
     } else {
       const plans = calls.filter(sql => /^EXPLAIN QUERY PLAN/i.test(sql));

@@ -146,7 +146,7 @@ Press ⇧⌘A to open AI assist. Pin it to keep it open across query and table t
 
 If Book has a category column, run `SELECT category, COUNT(*) AS n FROM Book GROUP BY category`. Choose Chart and select a label and numeric column. Switching views uses the current result and plots up to the first 100 rows in order. Shares appear for complete nonnegative series with no missing values and a positive sum. Export still uses the table data.
 
-## MCP and AI SQL drafts
+## MCP and AI assist
 
 In the connection editor, choose **MCP access** for each SQL connection you want to share. Existing and imported connections start with access off. Keep DBDock running and select the installed Codex or Claude Code agent in **Settings → MCP** and copy its registration command, or choose JSON for other clients. For an installation in `/Applications`, register it with Codex using this command.
 
@@ -163,6 +163,14 @@ In the SQL editor, press ⇧⌘A to open AI assist. Press ⌘↵ to insert SQL i
 AI first classifies your request, distinguishing table counts from row counts and SQL edits from explanations. A schema-wide table count includes all matching objects even when you select a reference table. DBDock shares relevant schema metadata and you can limit it to one table. You can also ask for empty tables, exact row counts per matching table, the largest tables including ties, or a table’s column definitions. For analytical queries, AI can use declared foreign keys between the tables it inspects. When a status or business metric has a specific meaning, include its stored value or definition in the request. Run the query when ready.
 
 To inspect a draft, choose **Debug → Debug Mode**, then generate it again. The separate console lists requests in time order and filters by category and status. Reopen it with **Debug → Open Debug Console**. Open the AI request to see the model, final system and user prompts, request JSON, and model reply. The log stays in memory and clears when you turn debugging off or quit DBDock.
+
+### Database chat
+
+Press ⇧⌘A, switch from SQL draft to Chat and send a question with ⌘↵. Try “What tables and views are here?”, “Which fields does Book have?” and then “Which one is its primary key?”. Expand Schema context under an answer to check the actual field names, types, declared foreign keys and index names. Stop cancels the current request and keeps your question.
+
+Chat sends the question, recent conversation and schema metadata to the configured AI provider. Auto-select shares the current schema’s object names and inspects up to four objects per turn. For schemas with more than 500 objects, select a reference table or view. Chat never sends editor contents or data rows automatically and cannot run SQL. To count records, use “Use question in SQL draft” when the draft prompt is empty, review the prompt and generate the SQL yourself.
+
+The last 24 exchanges stay in memory per tab. Up to six recent exchanges within 16 KiB accompany a follow-up. Closing the panel preserves them. Clear chat, closing the tab or changing the schema, reference, service endpoint or model resets the chat. Debug Mode can record the requests and replies.
 
 ### Checking drafts and results
 

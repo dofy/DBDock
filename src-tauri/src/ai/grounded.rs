@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Connection, Executor, SqlSafeStr, Statement};
 
+pub(super) mod chat;
 mod checks;
 pub(crate) mod glossary;
 mod related;
@@ -205,6 +206,8 @@ const EDIT_SQL: &str = r#"Edit the selected SQL according to the user's free-for
 
 pub(super) fn stage_title(system: &str) -> &'static str {
     match system {
+        chat::PICK => "Select chat context",
+        chat::ANSWER => "Answer database question",
         INTERPRET => "Classify intent",
         SELECT_TOOL | SELECT_EDIT_TABLES | SELECT_FAMILY => "Select schema context",
         EDIT_SQL => "Edit SQL",
@@ -390,6 +393,18 @@ const NO_MATCH: &str = "Could not match the request to the schema.";
 const TOO_LARGE: &str = "The schema is too large. Select a specific table or narrow the request.";
 const INVALID: &str = "Could not verify the SQL draft.";
 
+fn dialect(pool: &SqlPool) -> &'static str {
+    if matches!(pool, SqlPool::D1(_)) {
+        "d1 (SQLite)"
+    } else {
+        match pool.dialect() {
+            crate::store::Kind::Postgres => "postgres",
+            crate::store::Kind::Mysql => "mysql",
+            _ => "sqlite",
+        }
+    }
+}
+
 pub(super) async fn generate<F>(
     pool: &SqlPool,
     schema: &str,
@@ -404,15 +419,7 @@ where
     if schema.is_empty() {
         return Ok(issue(CATALOG_ERROR, ""));
     }
-    let dialect = if matches!(pool, SqlPool::D1(_)) {
-        "d1 (SQLite)"
-    } else {
-        match pool.dialect() {
-            crate::store::Kind::Postgres => "postgres",
-            crate::store::Kind::Mysql => "mysql",
-            _ => "sqlite",
-        }
-    };
+    let dialect = dialect(pool);
     let input = json!({"task": prompt, "dialect": dialect, "schema": schema, "hasSelectedSql": edit.is_some()});
     let reply = ask(INTERPRET, input.to_string()).await?;
     let Ok(intent) = serde_json::from_str::<Intent>(&reply) else {

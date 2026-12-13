@@ -10,8 +10,9 @@ import { selectedOrCurrentStatement } from "../sqlStatement";
 import { aiPresets, validServiceUrl, type AiProfile } from "../aiProfile";
 import { t, tf } from "../i18n";
 import { updateSettings, useSettings } from "../settings";
-import { Cable, CircleCheck, Database, KeyRound, List, Network, Pin, SlidersHorizontal, Sparkles, Table2, X } from "lucide-react";
+import { Cable, CircleCheck, Database, KeyRound, List, Network, SlidersHorizontal, Sparkles, Table2 } from "lucide-react";
 import { PreferenceGroup, PreferenceRow } from "./PreferenceGroup";
+import { AssistHeader, DatabaseChat, ReferencePicker } from "./DatabaseChat";
 
 export function AiSettings() {
   const profile = useSettings().ai;
@@ -105,7 +106,7 @@ export function AiSettings() {
 }
 
 type CheckedDraft = SqlDraft & { validation?: { context: string[]; readQuery: boolean } };
-type DraftReceipt = Omit<CheckedDraft, "sql"> & { schema: string; prompt: string };
+type DraftReceipt = Omit<CheckedDraft, "sql"> & { prompt: string };
 type AssistReply = CheckedDraft | { issue: string; detail: string } | { answer: string };
 type InsertDestination = "current" | "new";
 
@@ -142,32 +143,58 @@ function assistTarget(editor: EditorView, kind: Kind) {
   } };
 }
 
-// Each pane owns its draft. Dismissing the form keeps the prompt and receipt,
-// while closing its tab destroys the entire session, including pending work.
-export function SqlAssistant(props: AssistProps & { editor?: EditorView }) {
+type PaneProps = AssistProps & { editor?: EditorView };
+
+// Scope both conversations and SQL drafts to this tab and database.
+export function SqlAssistant(props: PaneProps) {
+  const scope = [props.connectionId, props.sessionId, props.database, props.schema];
+  return <AssistantSession key={JSON.stringify(scope)} {...props} />;
+}
+
+function AssistantSession(props: PaneProps) {
+  const { ai } = useSettings();
   const [prompt, setPrompt] = useState("");
   const [receipt, setReceipt] = useState<DraftReceipt>();
   const [visited, setVisited] = useState(false);
+  const [chat, setChat] = useState(false);
+  const [sqlTable, setSqlTable] = useState(props.referenceTable ?? "");
   useEffect(() => { if (props.open) setVisited(true); }, [props.open]);
-  if (!props.open && !(props.pinned && visited)) return null;
-  return <AssistantForm {...props} key={JSON.stringify([props.sessionId, props.schema])}
-    prompt={prompt} onPromptChange={setPrompt}
-    receipt={receipt?.schema === props.schema ? receipt : undefined} onReceipt={setReceipt} />;
+  const chatScope = JSON.stringify([ai.protocol, ai.baseUrl, ai.model]);
+  // Replacing the chat also cancels its old in-flight request.
+  useLayoutEffect(() => {
+    if (chat && props.open) props.onStatus("ready");
+  }, [chatScope]);
+  if (!props.open && !visited) return null;
+  return <>
+    {(props.open || props.pinned) && <AssistantForm {...props} visible={props.visible && !chat}
+      prompt={prompt} onPromptChange={setPrompt} receipt={receipt} onReceipt={setReceipt}
+      table={sqlTable} onTable={setSqlTable} onChat={() => setChat(true)} />}
+    <DatabaseChat {...props} key={chatScope} visible={props.visible && chat} profile={ai}
+      onSql={() => setChat(false)}
+      onDraft={prompt.trim() ? undefined : (question, table) => {
+        setSqlTable(table);
+        setPrompt(question);
+        setChat(false);
+      }} />
+  </>;
 }
 
 interface FormProps extends AssistProps {
   editor?: EditorView;
   prompt: string;
   onPromptChange: (value: string) => void;
+  table: string;
+  onTable: (table: string) => void;
+  onChat: () => void;
   receipt?: DraftReceipt;
   onReceipt: (receipt: DraftReceipt) => void;
 }
 
 function AssistantForm({ visible, onStatus, receipt, onReceipt, pinned, onPin, connectionId, database, editor,
-  sessionId, schema, kind, tables, referenceTable, focusRequest, prompt, onPromptChange, onNewQuery, onClose }: FormProps) {
+  sessionId, schema, kind, tables, referenceTable, focusRequest, prompt, onPromptChange, onNewQuery, onClose,
+  table, onTable, onChat }: FormProps) {
   const { ai } = useSettings();
   const [target, setTarget] = useState(() => editor ? assistTarget(editor, kind) : null);
-  const [table, setTable] = useState(referenceTable ?? "");
   const { ask } = useFeedbackDialog();
   const key = "dbdock.terms." + JSON.stringify([connectionId, database, schema]);
   const [savedTerms, setSavedTerms] = useState(() => localStorage.getItem(key) ?? "");
@@ -271,7 +298,7 @@ function AssistantForm({ visible, onStatus, receipt, onReceipt, pinned, onPin, c
         if (!await ask(summary, { title: t("Review SQL"), target: schema, preview, okLabel: t("Insert SQL") })) return;
         if (!isCurrent() || queryChanged()) return;
       }
-      const note = { prompt, schema, validation: result.validation, summary: draft.summary };
+      const note = { prompt, validation: result.validation, summary: draft.summary };
       const keepOpen = panel.current.pinned || request.background;
       if (destination === "new" || !editor || !target) {
         onReceipt(note);
@@ -320,10 +347,8 @@ function AssistantForm({ visible, onStatus, receipt, onReceipt, pinned, onPin, c
         e.preventDefault(); e.stopPropagation(); if (!e.repeat) void generate(e.shiftKey ? "new" : primary);
       }
     }}>
-    <div className="panel-heading"><Sparkles size={16} aria-hidden="true" /><strong>{t("AI assist")}</strong>
-      <button type="button" className="link assist-pin" aria-pressed={pinned} aria-label={t("Pin AI assist across tabs")}
-        title={t("Pin AI assist across tabs")} onClick={() => onPin(!pinned)}><Pin size={16} fill={pinned ? "currentColor" : "none"} /></button>
-      <button type="button" className="link" aria-label={t("Close")} onClick={() => { onClose(); editor?.focus(); }}><X size={14}/></button></div>
+    <AssistHeader chat={false} onSwitch={onChat} busy={busy} pinned={pinned} onPin={onPin}
+      onClose={() => { onClose(); editor?.focus(); }} />
     <div className="assist-thread">
       <div className="assist-scope"><Database size={14} />{schema}<span>{ai.model}</span></div>
       {!receipt && !answer && !error && !busy && <div className="assist-intro">
@@ -365,14 +390,7 @@ function AssistantForm({ visible, onStatus, receipt, onReceipt, pinned, onPin, c
         <label><input type="checkbox" checked={review} disabled={busy} onChange={e => setReview(e.target.checked)} />{t("Review SQL")}</label>
       </div>
       <div className="assist-actions">
-        <label className="assist-schema" title={t("AI can choose relevant tables automatically, or use the column names and types of one table or view you select.")}>
-          <span>{t("Reference schema")}</span>
-          <select value={table} disabled={busy} onChange={e => setTable(e.target.value)}>
-            <option value="">{t("Auto-select")}</option>
-            {table && !tables.some(item => item.name === table) && <option value={table}>{table}</option>}
-            {tables.map(item => <option key={item.name}>{item.name}</option>)}
-          </select>
-        </label>
+        <ReferencePicker table={table} onTable={onTable} tables={tables} busy={busy} />
         <div className="assist-destinations">
           {editor && <button type="button" aria-keyshortcuts="Meta+Shift+Enter" disabled={!ready} onClick={() => void generate("new")}>
             {t(generating === "new" ? "Generating…" : "Insert in new query")} <kbd>⇧⌘↵</kbd>

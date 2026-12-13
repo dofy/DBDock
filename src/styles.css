@@ -1056,6 +1056,9 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); box-s
 .sidebar .object-column { min-height: 28px; gap: 4px; font-family: var(--ui); }
 .sidebar .object-column code { font-size: 11px; max-width: 35%; }
 .sql-assist { order: 1; overflow: auto; }
+.assist-modes { display: flex; gap: 2px; padding: 2px; background: var(--bg3); border-radius: 7px; margin-right: auto; }
+.assist-modes button { height: 24px; padding: 0 10px; font-size: 12px; border: 0; background: transparent; color: var(--muted); }
+.assist-modes button[aria-pressed=true] { background: var(--bg); color: var(--fg); box-shadow: 0 1px 2px rgb(0 0 0 / .1); }
 .assist-thread { flex: 1; min-height: 80px; overflow: auto; padding: 16px; font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; user-select: text; }
 .assist-scope, .assist-check, .assist-receipt strong, .assist-schema { display: flex; align-items: center; gap: 8px; }
 .assist-scope, .assist-schema { color: var(--muted); font-size: 12px; }
@@ -1087,6 +1090,31 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); box-s
 .assist-options textarea { margin-block: 4px; font: 12px var(--mono); }
 .assist-destinations { display: flex; gap: 4px; }
 .assist-destinations button { flex: 1 0 auto; appearance: none; height: 30px; padding: 0 4px; font-size: 12px; gap: 4px; }
+.database-chat .chat-scope { margin: 0; padding: 8px 12px 8px 16px; min-height: 38px; flex: none; }
+.chat-scope :is(span, code) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.chat-scope :is(svg, button) { flex: none; }
+.chat-scope button, .chat-tools button { font-size: 12px; height: 22px; }
+.database-chat .assist-thread { background: var(--bg); border-block: 1px solid var(--line); }
+.database-chat .assist-intro p { font-size: 13px; margin-bottom: 16px; }
+.database-chat .chat-suggestion { display: flex; height: auto; text-align: left; justify-content: flex-start; white-space: normal; padding: 6px 0; }
+.database-chat .assist-question { margin-bottom: 12px; padding: 8px 12px; }
+.database-chat article + article, .database-chat article + .assist-question { margin-top: 20px; }
+.database-chat .assist-answer code { background: var(--bg2); border-radius: 3px; padding: 1px 3px; font: 13px var(--mono); }
+.chat-catalog, .chat-evidence { margin-top: 10px; font-size: 12px; color: var(--muted); }
+.chat-catalog { display: flex; gap: 6px; align-items: center; }
+.chat-evidence[open] { background: var(--bg2); padding: 8px 10px; border-radius: 6px; }
+.chat-source { display: grid; gap: 3px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.chat-source :is(strong, code) { color: var(--fg); font-family: var(--mono); }
+.chat-source > div, .chat-tools, .chat-actions { display: flex; align-items: center; gap: 6px; justify-content: space-between; }
+.chat-source span { text-align: right; }
+.chat-source small { font-size: inherit; }
+.chat-tools { margin-top: 6px; justify-content: flex-start; flex-wrap: wrap; }
+.chat-tools button.link { gap: 4px; padding: 0; margin-right: 8px; }
+.database-chat .assist-compose { padding-top: 10px; gap: 8px; }
+.database-chat .assist-compose textarea { min-height: 60px; }
+.chat-actions small { color: var(--muted); font-size: 12px; }
+.chat-actions button { height: 30px; }
+.chat-actions kbd { font: 12px var(--ui); opacity: .85; }
 .assist-actions kbd { font: inherit; opacity: .8; }
 @media (max-width: 1100px) {
   .assist-destinations button { letter-spacing: -.2px; }

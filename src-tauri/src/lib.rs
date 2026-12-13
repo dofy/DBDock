@@ -117,6 +117,7 @@ pub fn run() {
             ai::save_ai_key,
             ai::ai_models,
             ai::test_ai_model,
+            ai::ask_database,
             ai::generate_sql_draft,
             mcp::clients::mcp_client_configurations,
             mcp::mcp_draft_pending,

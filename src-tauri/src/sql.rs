@@ -740,9 +740,22 @@ impl SqlPool {
                 conditions.join(" AND ")
             )
         };
-        let rows = self
-            .strings(format!("{sql} LIMIT {limit} OFFSET {offset}"))
-            .await?;
+        self.table_entries(format!("{sql} LIMIT {limit} OFFSET {offset}")).await
+    }
+
+    // An explicit reference may be beyond the first page of substring matches.
+    pub(crate) async fn named_table(&self, schema: &str, name: &str) -> Result<Option<TableInfo>> {
+        anyhow::ensure!(!name.is_empty() && name.len() <= 1024 && !name.contains('\0'), "Invalid table name");
+        let sql = format!(
+            "SELECT name, kind FROM ({}) AS objects WHERE name = {}",
+            self.tables_sql(schema), self.quote_lit(name)
+        );
+        // Some server collations also match names that only differ in case.
+        Ok(self.table_entries(sql).await?.into_iter().find(|table| table.name == name))
+    }
+
+    async fn table_entries(&self, sql: String) -> Result<Vec<TableInfo>> {
+        let rows = self.strings(sql).await?;
         Ok(rows
             .into_iter()
             .map(|row| {

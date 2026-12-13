@@ -66,6 +66,12 @@ The test checks the read-only validation and exact name in
 requests and compares every seeded row before and after the run.
 A missing model or failed request fails the test.
 
+Use `pnpm test:ai:d1 chat` to test a four-turn conversation against a
+local D1 database with 11 tables. The model must identify `Book.displayTitle`,
+resolve a follow-up about its type to `TEXT`, direct a row count question to
+SQL drafting and answer a table count from the catalog. The fixture accepts
+metadata reads only and verifies that the seeded rows stay unchanged.
+
 Use `pnpm test:ai:d1 catalog` for the separate deterministic test. It supplies
 fixed model replies to exercise invalid fields, invalid tables, multiple
 statements and write validation without executing the drafts.
