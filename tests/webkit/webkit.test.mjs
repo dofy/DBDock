@@ -110,6 +110,9 @@ test("WebKit confirms quitting with open work and blocks it during commits", mac
 test("WebKit can disable automatic checks and still manually check, install and restart", macOSOnly, () => runFixture("workspaceLifecycle.html?case=app-update"));
 
 test("WebKit applies AI assistance to the current query and keeps MCP drafts separate", macOSOnly, () => runFixture("workspaceLifecycle.html?case=external-drafts"));
+test("WebKit keeps pinned AI assist open across query tabs without sharing prompts", macOSOnly, () => runFixture("workspaceLifecycle.html?case=assist-pin"));
+test("WebKit retains background AI replies on their source query and cancels on close", macOSOnly, () => runFixture("workspaceLifecycle.html?case=assist-background"));
+test("WebKit defers background AI review and isolates concurrent replies", macOSOnly, () => runFixture("workspaceLifecycle.html?case=assist-review"));
 test("WebKit inserts an AI draft into an unchanged empty Query after editor updates", macOSOnly, () => runFixture("workspaceLifecycle.html?case=assist-document-snapshot"));
 
 test("WebKit filters the independent debug console and inspects AI prompts and completed IPC outcomes", macOSOnly, () => runFixture("workspaceLifecycle.html?case=request-log"));

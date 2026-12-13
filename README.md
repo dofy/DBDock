@@ -142,7 +142,7 @@ document edit / insert / delete by `_id`, and indexes. The Shell tab runs
 
 Use the arrow beside a table or view to see its columns without loading rows. Object details next to AI assist shows fields, outgoing foreign keys and indexes. Its picker follows the loaded sidebar list. Filter or load more to find other objects.
 
-Press ⇧⌘A and pin AI assist to keep it open after inserting into the current query. The last draft can show the tables supplied for context. SQL validated means the database resolved that statement at generation time. Review its meaning and any edits before running it.
+Press ⇧⌘A to open AI assist. Pin it to keep it open across query and table tabs in this connection. Table tabs use the current table as a reference and put SQL in a new query. Even without a pin, you can switch tabs while AI works and return to the original tab for the reply or review. Closing the assistant or its tab cancels the request. The last draft can show the tables supplied for context. SQL validated means the database resolved that statement at generation time. Review its meaning and any edits before running it.
 
 If Book has a category column, run `SELECT category, COUNT(*) AS n FROM Book GROUP BY category`. Choose Chart and select a label and numeric column. Switching views uses the current result and plots up to the first 100 rows in order. Shares appear for complete nonnegative series with no missing values and a positive sum. Export still uses the table data.
 

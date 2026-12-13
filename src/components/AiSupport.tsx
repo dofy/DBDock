@@ -105,26 +105,27 @@ export function AiSettings() {
 }
 
 type CheckedDraft = SqlDraft & { validation?: { context: string[]; readQuery: boolean } };
-export type DraftReceipt = Omit<CheckedDraft, "sql"> & { schema: string; prompt: string };
+type DraftReceipt = Omit<CheckedDraft, "sql"> & { schema: string; prompt: string };
 type AssistReply = CheckedDraft | { issue: string; detail: string } | { answer: string };
 type InsertDestination = "current" | "new";
 
-interface AssistProps {
-  receipt?: DraftReceipt;
-  onReceipt: (receipt: DraftReceipt) => void;
+export type AssistStatus = "pending" | "ready";
+
+export interface AssistProps {
+  visible: boolean;
+  onStatus: (status: AssistStatus) => void;
+  open: boolean;
+  referenceTable?: string;
   pinned: boolean;
   onPin: (pin: boolean) => void;
   connectionId: string;
   database: string;
-  editor: EditorView;
   sessionId: string;
   schema: string;
   kind: Kind;
   tables: TableInfo[];
-  focusRequest: number;
-  prompt: string;
-  onPromptChange: (value: string) => void;
-  onNewQuery: (sql: string) => void;
+  focusRequest: number | null;
+  onNewQuery: (sql: string, activate: boolean) => void;
   onClose: () => void;
 }
 
@@ -141,19 +142,48 @@ function assistTarget(editor: EditorView, kind: Kind) {
   } };
 }
 
-export function SqlAssistant({ receipt, onReceipt, pinned, onPin, connectionId, database, editor, sessionId, schema, kind, tables, focusRequest, prompt, onPromptChange, onNewQuery, onClose }: AssistProps) {
+// Each pane owns its draft. Dismissing the form keeps the prompt and receipt,
+// while closing its tab destroys the entire session, including pending work.
+export function SqlAssistant(props: AssistProps & { editor?: EditorView }) {
+  const [prompt, setPrompt] = useState("");
+  const [receipt, setReceipt] = useState<DraftReceipt>();
+  const [visited, setVisited] = useState(false);
+  useEffect(() => { if (props.open) setVisited(true); }, [props.open]);
+  if (!props.open && !(props.pinned && visited)) return null;
+  return <AssistantForm {...props} key={JSON.stringify([props.sessionId, props.schema])}
+    prompt={prompt} onPromptChange={setPrompt}
+    receipt={receipt?.schema === props.schema ? receipt : undefined} onReceipt={setReceipt} />;
+}
+
+interface FormProps extends AssistProps {
+  editor?: EditorView;
+  prompt: string;
+  onPromptChange: (value: string) => void;
+  receipt?: DraftReceipt;
+  onReceipt: (receipt: DraftReceipt) => void;
+}
+
+function AssistantForm({ visible, onStatus, receipt, onReceipt, pinned, onPin, connectionId, database, editor,
+  sessionId, schema, kind, tables, referenceTable, focusRequest, prompt, onPromptChange, onNewQuery, onClose }: FormProps) {
   const { ai } = useSettings();
-  const [target, setTarget] = useState(() => assistTarget(editor, kind));
-  const [table, setTable] = useState("");
+  const [target, setTarget] = useState(() => editor ? assistTarget(editor, kind) : null);
+  const [table, setTable] = useState(referenceTable ?? "");
   const { ask } = useFeedbackDialog();
   const key = "dbdock.terms." + JSON.stringify([connectionId, database, schema]);
   const [savedTerms, setSavedTerms] = useState(() => localStorage.getItem(key) ?? "");
   const [terms, setTerms] = useState(savedTerms);
   const [review, setReview] = useState(false);
+  useEffect(() => {
+    if (!visible) return;
+    // A different tab can save terms for this schema while this pane is hidden.
+    const latest = localStorage.getItem(key) ?? "";
+    setSavedTerms(latest);
+    setTerms(previous => previous === savedTerms ? latest : previous);
+  }, [key, visible]);
   const saveTerms = () => {
     const parsed = parseTerms(terms);
     if (!parsed) { setError(t("Check the glossary format and remove duplicate terms.")); return; }
-    const missing = parsed.find(term => !tables.some(item => item.name === term.table));
+    const missing = parsed.find(term => term.table !== referenceTable && !tables.some(item => item.name === term.table));
     if (missing) { setError(t("Unknown table") + " · " + missing.table); return; }
     try {
       if (terms.trim()) localStorage.setItem(key, terms); else localStorage.removeItem(key);
@@ -166,56 +196,88 @@ export function SqlAssistant({ receipt, onReceipt, pinned, onPin, connectionId, 
   const [error, setError] = useState("");
   const [answer, setAnswer] = useState("");
   const input = useRef<HTMLTextAreaElement>(null);
-  const pending = useRef<{ cancel: () => void } | null>(null);
+  const pending = useRef<{ cancel: () => void; background: boolean } | null>(null);
+  const panel = useRef({ visible, pinned });
+  const resumeReview = useRef<(() => void) | null>(null);
   useLayoutEffect(() => {
+    panel.current = { visible, pinned };
+    if (!visible && pending.current) pending.current.background = true;
+    if (visible) resumeReview.current?.();
+  }, [visible, pinned]);
+  useLayoutEffect(() => () => {
+    pending.current?.cancel();
+    pending.current = null;
+    resumeReview.current?.();
+  }, []);
+
+  // Only an explicit invocation or a fresh prompt can retarget the selection.
+  // Cycling tabs must leave an in-flight edit bound to its original snapshot.
+  const refreshTarget = () => {
+    if (!editor || !target || pending.current) return;
     const { doc, selection } = editor.state;
     if (!doc.eq(target.doc) || selection.main.from !== target.from || selection.main.to !== target.to) {
-      pending.current?.cancel();
-      pending.current = null;
       setTarget(assistTarget(editor, kind));
-      setGenerating(null);
       setError("");
       setAnswer("");
     }
+  };
+  useLayoutEffect(() => {
+    if (!visible || focusRequest === null) return;
+    refreshTarget();
     input.current?.focus();
-  }, [editor, kind, focusRequest, target]);
-  useLayoutEffect(() => () => { pending.current?.cancel(); pending.current = null; }, []);
+  }, [editor, focusRequest, visible]);
   const ready = !busy && !!prompt.trim() && !!schema && !!ai.model.trim();
-  const changed = () => !editor.state.doc.eq(target.doc);
+  const queryChanged = () => {
+    if (!editor || !target || editor.state.doc.eq(target.doc)) return false;
+    setError(t("The query changed. Reopen AI assist at the intended selection."));
+    return true;
+  };
   async function generate(destination: InsertDestination) {
     if (!ready || pending.current) return;
     if (terms !== savedTerms) { setError(t("Save or revert your glossary edits first.")); return; }
-    if (changed()) { setError(t("The query changed. Reopen AI assist at the intended selection.")); return; }
+    if (queryChanged()) return;
+    onStatus("pending");
     setGenerating(destination);
     setError("");
     setAnswer("");
-    const request = cancellableBrowserRequest(id => invoke<AssistReply>("generate_sql_draft", {
-      profile: ai, prompt, terms: target.edit ? [] : matchingTerms(savedTerms, prompt), table: table || null, edit: target.edit, workspace: { sessionId, schema }, requestId: id,
+    const task = cancellableBrowserRequest(id => invoke<AssistReply>("generate_sql_draft", {
+      profile: ai, prompt, terms: target?.edit ? [] : matchingTerms(savedTerms, prompt), table: table || null, edit: target?.edit ?? null, workspace: { sessionId, schema }, requestId: id,
     }));
+    const request = { ...task, background: false };
     pending.current = request;
+    const isCurrent = () => pending.current === request && (!editor || editor.dom.isConnected);
+    let closeAfterInsert = false;
     try {
       const result = await request.promise;
-      if (pending.current !== request || !editor.dom.isConnected || editor.dom.closest("[hidden]")) return;
+      if (!isCurrent()) return;
       if (!("sql" in result)) {
         if ("answer" in result) setAnswer(result.answer);
         else setError([t(result.issue), result.detail].filter(Boolean).join("\n"));
         return;
       }
-      if (changed()) { setError(t("The query changed. Reopen AI assist at the intended selection.")); return; }
-      const draft = { sql: editor.state.toText(result.sql).toString(), summary: t(result.summary) };
+      if (queryChanged()) return;
+      const draft = { sql: editor?.state.toText(result.sql).toString() ?? result.sql, summary: t(result.summary) };
       if (review) {
-        const preview = (target.edit?.before ?? "") + draft.sql + (target.edit?.after ?? "");
+        // The review dialog is shared by the whole window. Show it only on
+        // the source tab, even if a different tab is now generating its own SQL.
+        while (!panel.current.visible && pending.current === request) {
+          await new Promise<void>(resolve => { resumeReview.current = resolve; });
+          resumeReview.current = null;
+        }
+        if (!isCurrent() || queryChanged()) return;
+        const preview = (target?.edit?.before ?? "") + draft.sql + (target?.edit?.after ?? "");
         const clauses = reviewClauses(preview, kind);
         const summary = clauses.length > 1 ? [draft.summary, "", ...clauses].join("\n") : draft.summary;
         if (!await ask(summary, { title: t("Review SQL"), target: schema, preview, okLabel: t("Insert SQL") })) return;
-        if (pending.current !== request || changed() || !editor.dom.isConnected || editor.dom.closest("[hidden]")) return;
+        if (!isCurrent() || queryChanged()) return;
       }
       const note = { prompt, schema, validation: result.validation, summary: draft.summary };
-      if (destination === "new") {
+      const keepOpen = panel.current.pinned || request.background;
+      if (destination === "new" || !editor || !target) {
         onReceipt(note);
-        const sql = (target.edit?.before ?? "") + draft.sql + (target.edit?.after ?? "");
-        onNewQuery(standaloneDraft({ ...draft, sql }, kind));
-        onClose();
+        const sql = (target?.edit?.before ?? "") + draft.sql + (target?.edit?.after ?? "");
+        onNewQuery(standaloneDraft({ ...draft, sql }, kind), panel.current.visible);
+        closeAfterInsert = !keepOpen;
         return;
       }
       const insertion = currentQueryInsertion(target.doc, kind, target, draft);
@@ -227,32 +289,41 @@ export function SqlAssistant({ receipt, onReceipt, pinned, onPin, connectionId, 
         userEvent: "input.ai",
       });
       onReceipt(note);
-      if (pinned) {
+      if (keepOpen) {
         setTarget(assistTarget(editor, kind));
-        onPromptChange("");
+        if (panel.current.pinned) onPromptChange("");
       } else {
-        onClose();
+        closeAfterInsert = true;
         editor.focus();
       }
     } catch (e) {
       if (pending.current === request) setError(errText(e));
     } finally {
-      if (pending.current === request) { pending.current = null; setGenerating(null); }
+      if (pending.current === request) {
+        pending.current = null;
+        setGenerating(null);
+        if (closeAfterInsert) onClose();
+        else onStatus("ready");
+      }
     }
   }
 
-  return <form className="sql-assist" aria-label={t("AI assist")} onSubmit={e => { e.preventDefault(); void generate("current"); }}
+  // Hidden panes retain their state without rendering a duplicate table catalog.
+  if (!visible) return null;
+  const primary = editor ? "current" : "new";
+  const insertLabel = !editor ? "Insert in new query" : target?.edit ? "Replace selection" : "Insert SQL";
+  return <form className="sql-assist" aria-label={t("AI assist")} onSubmit={e => { e.preventDefault(); void generate(primary); }}
     onKeyDown={e => {
       if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
-      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onClose(); editor.focus(); }
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onClose(); editor?.focus(); }
       if (e.target === input.current && e.key === "Enter" && e.metaKey && !e.ctrlKey && !e.altKey) {
-        e.preventDefault(); e.stopPropagation(); if (!e.repeat) void generate(e.shiftKey ? "new" : "current");
+        e.preventDefault(); e.stopPropagation(); if (!e.repeat) void generate(e.shiftKey ? "new" : primary);
       }
     }}>
     <div className="panel-heading"><Sparkles size={16} aria-hidden="true" /><strong>{t("AI assist")}</strong>
-      <button type="button" className="link assist-pin" disabled={busy} aria-pressed={pinned} aria-label={t("Keep open after insertion")}
-        title={t("Keep open after insertion")} onClick={() => onPin(!pinned)}><Pin size={16} /></button>
-      <button type="button" className="link" aria-label={t("Close")} onClick={() => { onClose(); editor.focus(); }}><X size={14}/></button></div>
+      <button type="button" className="link assist-pin" aria-pressed={pinned} aria-label={t("Pin AI assist across tabs")}
+        title={t("Pin AI assist across tabs")} onClick={() => onPin(!pinned)}><Pin size={16} fill={pinned ? "currentColor" : "none"} /></button>
+      <button type="button" className="link" aria-label={t("Close")} onClick={() => { onClose(); editor?.focus(); }}><X size={14}/></button></div>
     <div className="assist-thread">
       <div className="assist-scope"><Database size={14} />{schema}<span>{ai.model}</span></div>
       {!receipt && !answer && !error && !busy && <div className="assist-intro">
@@ -279,10 +350,10 @@ export function SqlAssistant({ receipt, onReceipt, pinned, onPin, connectionId, 
       </div>}
     </div>
     <div className="assist-compose">
-      {target.edit && <details><summary>{t("Selected SQL")}</summary><pre>{target.edit.sql}</pre></details>}
+      {target?.edit && <details><summary>{t("Selected SQL")}</summary><pre>{target?.edit.sql}</pre></details>}
       <textarea ref={input} rows={3} maxLength={16384} aria-label={t("Request")} readOnly={busy}
-        placeholder={t(target.edit ? "How should this SQL change?" : "What SQL would you like to insert?")}
-        value={prompt} onChange={e => onPromptChange(e.target.value)} />
+        placeholder={t(target?.edit ? "How should this SQL change?" : "What SQL would you like to insert?")}
+        value={prompt} onFocus={refreshTarget} onChange={e => onPromptChange(e.target.value)} />
       <div className="assist-options">
         <details><summary>{t("Business glossary")}</summary>
           <small>{t("Stored locally for this database and schema. Matching terms are sent to your AI provider. Do not enter secrets.")}</small>
@@ -298,15 +369,16 @@ export function SqlAssistant({ receipt, onReceipt, pinned, onPin, connectionId, 
           <span>{t("Reference schema")}</span>
           <select value={table} disabled={busy} onChange={e => setTable(e.target.value)}>
             <option value="">{t("Auto-select")}</option>
+            {table && !tables.some(item => item.name === table) && <option value={table}>{table}</option>}
             {tables.map(item => <option key={item.name}>{item.name}</option>)}
           </select>
         </label>
         <div className="assist-destinations">
-          <button type="button" aria-keyshortcuts="Meta+Shift+Enter" disabled={!ready} onClick={() => void generate("new")}>
+          {editor && <button type="button" aria-keyshortcuts="Meta+Shift+Enter" disabled={!ready} onClick={() => void generate("new")}>
             {t(generating === "new" ? "Generating…" : "Insert in new query")} <kbd>⇧⌘↵</kbd>
-          </button>
+          </button>}
           <button type="submit" className="primary" aria-keyshortcuts="Meta+Enter" disabled={!ready}>
-            {t(generating === "current" ? "Generating…" : target.edit ? "Replace selection" : "Insert SQL")} <kbd>⌘↵</kbd>
+            {t(generating === primary ? "Generating…" : insertLabel)} <kbd>⌘↵</kbd>
           </button>
         </div>
       </div>

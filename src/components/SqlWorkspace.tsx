@@ -8,6 +8,7 @@ import { createCompletionCatalog } from "../sqlCompletionCatalog";
 import { ObjectColumns, ObjectInspector, useObjectRead, type CatalogObject } from "./ObjectInspector";
 import { TableView } from "./TableView";
 import { QueryView } from "./QueryView";
+import { SqlAssistant, type AssistProps, type AssistStatus } from "./AiSupport";
 import { ResultEmpty } from "./DataGrid";
 import { ChevronDown, ChevronRight, Database, Eye, FileCode, LockKeyhole, PanelLeft, PanelRight, Plus, RefreshCw, RotateCcw, Save, Search, ShieldAlert, Sparkles, Table2, X } from "lucide-react";
 import { useFeedbackDialog } from "./FeedbackDialog";
@@ -215,9 +216,26 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
     return () => { tableRequest.current++; };
   }, [loadTables]);
 
+  // The pin belongs to this workspace. Each tab owns its request and reply,
+  // even when another query or another connection is in the foreground.
+  const [pinned, setPinned] = useState(false);
   const [assistTab, setAssistTab] = useState<string | null>(null);
+  const [compact, setCompact] = useState(() => window.matchMedia("(max-width: 1050px)").matches);
+  const [showCompactTree, setShowCompactTree] = useState(false);
+  useEffect(() => setShowCompactTree(false), [active, compact]);
+  const [assistStatus, setAssistStatus] = useState<Record<string, AssistStatus>>({});
+  const activeTab = tabs.find(tab => tab.id === active);
+  const assistantVisible = !inspector && !showCompactTree && !!activeTab && (pinned || assistTab === active || !!assistStatus[activeTab.id]);
+  const forgetAssist = (id: string) => {
+    setAssistStatus(current => {
+      if (!current[id]) return current;
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
+  };
   const [directory, setDirectory] = useState<{ base: Catalog; items: TableInfo[] }>();
-  const needAll = tableState.schema === schema && tableState.more && (showQuick || assistTab !== null);
+  const needAll = tableState.schema === schema && tableState.more && (showQuick || assistantVisible);
   useEffect(() => {
     if (!needAll || directory?.base === tableState) return;
     let stopped = false;
@@ -254,6 +272,11 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
     navigationEpoch.current++;
     setObject(undefined);
     setExpanded(false);
+    if (tableActions.current.schema !== name) {
+      // Query editors follow the schema picker. Table tabs keep their own schema.
+      const ids = new Set(tableActions.current.tabs.filter(tab => tab.type === "table").map(tab => tab.id));
+      setAssistStatus(current => Object.fromEntries(Object.entries(current).filter(([id]) => ids.has(id))));
+    }
     setSchema(name);
     setFilter("");
   }, []);
@@ -267,12 +290,12 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
     setActive(tab.id);
   };
 
-  const activeQueryId = tabs.find((tab) => tab.id === active && tab.type === "query")?.id;
+  const activeQueryId = activeTab?.type === "query" ? activeTab.id : undefined;
   useEffect(() => {
     if (activeQueryId) lastQueryId.current = activeQueryId;
   }, [activeQueryId]);
 
-  const activeTable = tabs.find((tab) => tab.id === active && tab.type === "table");
+  const activeTable = activeTab?.type === "table" ? activeTab : undefined;
   useEffect(() => {
     if (visible && activeTable?.type === "table") {
       onVisit({ type: "table", connectionId, database, schema: activeTable.schema, table: activeTable.table });
@@ -284,8 +307,8 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
     if (activeTable?.type !== "table") return;
     setObject({ schema: activeTable.schema, name: activeTable.table, kind: activeTable.isView ? "view" : "table" });
   }, [activeTable]);
-  const tableActions = useRef({ openTable, tableState, tabs, schemas, schemasStatus });
-  tableActions.current = { openTable, tableState, tabs, schemas, schemasStatus };
+  const tableActions = useRef({ openTable, tableState, tabs, schema, schemas, schemasStatus });
+  tableActions.current = { openTable, tableState, tabs, schema, schemas, schemasStatus };
   useEffect(() => {
     if (!navigationRequest) return;
     const { target } = navigationRequest;
@@ -350,13 +373,13 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
     });
   }, [showQuick, isPostgres, postgresDatabases, isMysql, schemas, schema, tables, databaseStatus, schemasStatus, schemaError, onCatalog, connectionId, database, sid]);
 
-  const newQuery = (sql = "") => {
-    navigationEpoch.current++;
-    if (!tabs.some(item => item.type === "query")) nextQuery.current = 1;
+  const newQuery = (sql = "", activate = true) => {
+    if (activate) navigationEpoch.current++;
+    if (!tableActions.current.tabs.some(item => item.type === "query")) nextQuery.current = 1;
     const n = nextQuery.current++;
     const tab: Tab = { id: newId(), type: "query", title: `Query ${n}`, sql };
     setTabs((ts) => [...ts, tab]);
-    setActive(tab.id);
+    if (activate) setActive(tab.id);
     return tab.id;
   };
 
@@ -375,7 +398,8 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
 
   const openAssistant = () => {
     navigationEpoch.current++;
-    const target = queryToFocus() ?? newQuery();
+    const target = activeTab && (assistantVisible || pinned || assistStatus[activeTab.id]) ? activeTab.id : queryToFocus() ?? newQuery();
+    setShowCompactTree(false);
     selectTab(target);
     setInspector(false);
     setAssistTab(target);
@@ -384,6 +408,12 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
   useEffect(() => {
     if (!visible || assistTab !== active) setAssistTab(null);
   }, [active, assistTab, visible]);
+
+  const closeAssist = (id: string) => {
+    forgetAssist(id);
+    setAssistTab(null);
+    setPinned(false);
+  };
 
   const focusSqlEditor = () => {
     const target = queryToFocus();
@@ -407,6 +437,7 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
     }
     if (state === "busy") { await message(t("Wait for the commit to finish before closing this tab."), { kind: "warning" }); return; }
     if (state === "dirty" && !(await ask(t("Discard uncommitted changes in this tab?"), { title: t("Discard changes"), kind: "warning", okLabel: t("Discard") }))) return;
+    forgetAssist(id);
     setTabs((ts) => {
       const i = ts.findIndex((t) => t.id === id);
       const next = ts.filter((t) => t.id !== id);
@@ -436,9 +467,7 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
   const shown = tableState.schema === schema ? list.items : [];
   const listStatus = tableListStatus(schema, schemasStatus, tableState.schema, tableState.status, tables.length, shown.length);
   const currentSchema = activeTable?.type === "table" ? activeTable.schema : schema;
-  const assistantVisible = assistTab !== null && assistTab === active;
   const rightOpen = inspector || assistantVisible;
-  const [compact, setCompact] = useState(() => window.matchMedia("(max-width: 1050px)").matches);
   useEffect(() => {
     const media = window.matchMedia("(max-width: 1050px)");
     const update = () => setCompact(media.matches);
@@ -449,14 +478,35 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
   const columns = useObjectRead(sid, visible && (inspector || (expanded && showTree)) ? object : undefined, objectRevision);
   const toggleInspector = () => {
     setAssistTab(null);
+    setShowCompactTree(false);
     setInspector(!inspector);
   };
   const toggleTree = () => {
     if (compact && rightOpen) {
+      // The catalog temporarily occupies the panel space. Keep the pin and
+      // any in-flight request intact until the user explicitly closes AI.
+      setShowCompactTree(true);
       setAssistTab(null);
       setInspector(false);
+    } else {
+      setShowCompactTree(false);
     }
     setSidebar(!showTree);
+  };
+  const assistantFor = (tab: Tab): AssistProps => {
+    const selected = active === tab.id;
+    const scope = tab.type === "table" ? tab.schema : schema;
+    return {
+      connectionId, database, sessionId: sid, kind: session.kind, schema: scope,
+      tables: scope === schema ? tables : [],
+      referenceTable: tab.type === "table" ? tab.table : undefined,
+      open: !!assistStatus[tab.id] || (selected && assistantVisible),
+      visible: visible && selected && assistantVisible,
+      focusRequest: selected && assistTab === tab.id && !inspector ? focusRequest : null,
+      pinned, onPin: pin => { setPinned(pin); if (!pin) setAssistTab(tab.id); },
+      onStatus: status => setAssistStatus(current => ({ ...current, [tab.id]: status })),
+      onNewQuery: newQuery, onClose: () => closeAssist(tab.id),
+    };
   };
   const tableNameCounts = new Map<string, number>();
   for (const tab of tabs) {
@@ -553,7 +603,8 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
               return <div key={tab.id} className={`tab sql-workspace-tab ${tab.id === active ? "on" : ""}`}>
                 <button type="button" className="link sql-tab-select" aria-label={fullName} aria-pressed={tab.id === active}
                   title={fullName} onClick={() => { navigationEpoch.current++; selectTab(tab.id); }}>
-                  {tab.type === "table" ? <Table2 size={14} /> : <FileCode size={14} />}
+                  {assistStatus[tab.id] === "pending" ? <Sparkles className="tab-generating" size={14} aria-label={t("Generating…")} />
+                    : tab.type === "table" ? <Table2 size={14} /> : <FileCode size={14} />}
                   {qualified && <span className="sql-tab-schema" aria-hidden="true">{tab.schema}.</span>}
                   <span className="sql-tab-name">{tab.type === "table" ? tab.table : tab.title}</span>
                   {showTabNumbers && index < 9 && <kbd className="tab-number" aria-hidden="true">{index + 1}</kbd>}
@@ -580,13 +631,14 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
           <button type="button" className="tab-add inspector-trigger" aria-expanded={inspector} aria-label={t("Object details")}
             title={t("Object details")} onClick={toggleInspector}><PanelRight size={16} /></button>
           <button type="button" className="sql-assist-trigger" aria-expanded={assistantVisible}
-            onClick={() => assistantVisible ? setAssistTab(null) : openAssistant()} title={`${t("AI assist")} (⇧⌘A)`}>
+            onClick={() => assistantVisible ? closeAssist(activeTab.id) : openAssistant()} title={`${t("AI assist")} (⇧⌘A)`}>
             <Sparkles size={16} aria-hidden="true" />{t("AI assist")}
           </button>
         </div>
         <div className="tab-body">
           {tabs.map((t) => (
             <div key={t.id} className="tab-pane" hidden={t.id !== active}>
+              {t.type === "table" && <SqlAssistant {...assistantFor(t)} />}
               {t.type === "table" ? (
                 <TableView
                   sessionId={sid}
@@ -609,7 +661,6 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
               ) : (
                 <QueryView
                   queue={queue}
-                  connectionId={connectionId}
                   onBusy={busy => {
                     const states = dirtyTabs.current.get(sid) ?? new Map<string, "dirty" | "busy" | "query">();
                     if (busy) states.set(t.id, "query"); else states.delete(t.id);
@@ -620,11 +671,7 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
                   history={history.get(connectionId, database)}
                   visible={visible && t.id === active}
                   focusRequest={focusRequest}
-                  assistOpen={visible && t.id === active && t.id === assistTab}
-                  closeAssist={() => setAssistTab(null)}
-                  onNewQuery={newQuery}
-                  schema={schema}
-                  tables={tables}
+                  assistant={assistantFor(t)}
                   protection={session.sqlProtection}
                   connectionName={connectionName}
                   database={database}

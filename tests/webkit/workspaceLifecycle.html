@@ -154,7 +154,7 @@
           const draft = { sql: "SELECT 42", summary: "Return a constant." };
           if (args.prompt === "Missing book table") return Promise.resolve({issue: "Could not match the request to the schema.", detail: "Missing Book\rSELECT 1;\nDROP TABLE Book"});
           if (args.prompt === "Explain this") return Promise.resolve({answer: "This returns one row."});
-          if (args.prompt === "Wait" || scenario === "draft-shortcuts") return new Promise(resolve => { finishAiDraft = () => resolve(draft); });
+          if (args.prompt === "Wait" || scenario === "draft-shortcuts") return new Promise(resolve => { finishAiDraft = (reply = draft) => resolve(reply); });
           if (debugState.enabled) {
             debugBody = { model: "fixture", system: "Generate a SQL draft.", messages: [
               { role: "user", content: JSON.stringify({ dialect: args.dialect, task: args.prompt, schema: args.schema }) },
@@ -875,6 +875,132 @@
     assert(ipc("sql_execute").length === 0, "Holding the generation shortcut ran SQL");
   }
 
+  async function assistantTabs() {
+    await openWorkspace();
+    await waitFor(() => activePane()?.querySelector(".cm-editor"), "Missing query editor");
+    const panel = () => activePane()?.querySelector(".sql-assist");
+    const field = () => panel()?.querySelector("textarea");
+    const pin = () => panel()?.querySelector(".assist-pin");
+    const add = () => click(find('.sql-tab-bar button[aria-label="New query"]'));
+    const fill = text => flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(field(), text);
+      field().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const start = async () => {
+      finishAiDraft = null;
+      fill("Wait");
+      click(panel().querySelector("button[type=submit]"));
+      return waitFor(() => finishAiDraft, "AI request did not start");
+    };
+    const first = editor();
+    menuAction("ai-draft");
+    await waitFor(field, "Missing AI assist");
+    if (scenario === "assist-pin") {
+      click(pin());
+      fill("Keep this prompt in Query 1");
+      add();
+      await waitFor(() => activePane()?.querySelector(".cm-editor"), "Missing new editor");
+      assert(pin()?.getAttribute("aria-pressed") === "true", "New query dropped the pinned AI panel");
+      assert(field().value === "", "A new query inherited a private prompt");
+      await waitFor(() => document.activeElement === editor().contentDOM, "The pinned panel stole focus from the new editor");
+      const second = editor();
+      const finish = await start();
+      const tree = find(".sidebar-toggle");
+      click(tree);
+      assert(!panel() && !find(".sidebar").hidden, "The compact catalog did not temporarily replace the assistant");
+      click(tree);
+      assert(panel()?.querySelector(".assist-pending") && pin()?.getAttribute("aria-pressed") === "true", "Opening the catalog cancelled AI or changed the pin");
+      menuAction("prev-database-tab");
+      assert(editor() === first && field()?.value === "Keep this prompt in Query 1", "Switching tabs lost the pinned prompt");
+      assert(!panel().querySelector(".assist-pending"), "A pending request leaked to another tab");
+      finish();
+      await waitFor(() => second.state.doc.toString().includes("SELECT 42"), "Pinned request did not finish on its own tab");
+      assert(!first.state.doc.length && editor() === first, "Background insertion changed the active editor");
+      selectTab("Query 2");
+      assert(panel()?.querySelector(".assist-receipt")?.textContent.includes("Return a constant."), "Missing background receipt");
+      await openTable("first");
+      assert(pin()?.getAttribute("aria-pressed") === "true" && panel().querySelector("select").value === "first", "Table lost the pin or its reference");
+      assert(!field().value && panel().querySelector('button[type="submit"]').textContent.includes("Insert in new query"), "Table inherited an editor or prompt");
+      const tableDraft = await start();
+      assert(ipc("generate_sql_draft").at(-1).table === "first", "Table draft lost its reference");
+      tableDraft();
+      await waitFor(() => activePane()?.querySelector(".cm-editor") && editor().state.doc.toString().includes("SELECT 42"), "Table draft did not open a query");
+      assert(find('.sql-tab-select[aria-label="Query 3"][aria-pressed=true]') && pin()?.getAttribute("aria-pressed") === "true", "Table draft overwrote an editor or unpinned the assistant");
+      click(pin());
+      add();
+      assert(!panel(), "Unpinning still opened AI on a new query");
+    } else if (scenario === "assist-review") {
+      click(panel().querySelector(".assist-options input"));
+      const review = await start();
+      add();
+      menuAction("ai-draft");
+      await waitFor(field, "Cannot open a second assistant");
+      const failure = await start();
+      assert(document.querySelectorAll(".tab-generating").length === 2, "Only one request survived");
+      review();
+      failure({ issue: "Could not match the request to the schema.", detail: "Missing Book" });
+      await waitFor(() => panel()?.querySelector("[role=alert]")?.textContent.includes("Missing Book"), "Second request lost its own error");
+      assert(!find(".feedback-dialog[open]") && !first.state.doc.length, "A background review disturbed another tab");
+      selectTab("Query 1");
+      const dialog = await waitFor(() => find(".feedback-dialog[open]"), "Returning to the query did not restore review");
+      assert(dialog.textContent.includes("SELECT 42") && !first.state.doc.length, "Review used wrong SQL or inserted before confirmation");
+      click([...dialog.querySelectorAll("button")].find(button => button.textContent === "Insert SQL"));
+      await waitFor(() => first.state.doc.toString().includes("SELECT 42"), "Review did not apply to its original editor");
+      selectTab("Query 2");
+      assert(panel()?.querySelector("[role=alert]")?.textContent.includes("Missing Book") && !editor().state.doc.length, "The reviewed draft overwrote a separate error");
+    } else {
+      const finish = await start();
+      const requestId = ipc("generate_sql_draft").at(-1).requestId;
+      add();
+      await waitFor(() => activePane()?.querySelector(".cm-editor") && document.activeElement === editor().contentDOM, "Missing focused new editor");
+      const second = editor();
+      assert(!panel() && !ipc("cancel_browser_request").some(c => c.requestId === requestId), "Changing tabs cancelled an unpinned AI request");
+      selectTab("Query 1");
+      assert(panel()?.querySelector(".assist-pending"), "Returning before the reply lost the pending request");
+      selectTab("Query 2");
+      finish();
+      await waitFor(() => first.state.doc.toString().includes("SELECT 42"), "Background SQL draft was discarded");
+      assert(!second.state.doc.length && editor() === second && !panel(), "Background AI changed the active query");
+      selectTab("Query 1");
+      await waitFor(() => panel()?.querySelector(".assist-receipt"), "Returning lost the AI result");
+      const explain = await start();
+      menuAction("session-slot-1");
+      assert(find(".top-tab.home.on") && !panel(), "An assistant leaked out of the hidden connection");
+      explain({ answer: "Background explanation" });
+      await waitFor(() => !find(".tab-generating"), "Background explanation did not finish");
+      menuAction("session-slot-2");
+      assert(panel().querySelector(".assist-answer")?.textContent === "Background explanation", "Explanation was lost on return");
+      const stale = await start();
+      selectTab("Query 2");
+      selectTab("Query 1");
+      first.dispatch({ changes: { from: 0, insert: "-- new work\n" } });
+      const edited = first.state.doc.toString();
+      selectTab("Query 2");
+      stale();
+      await waitFor(() => !find(".tab-generating"), "Stale draft did not finish");
+      selectTab("Query 1");
+      assert(first.state.doc.toString() === edited && panel()?.querySelector("[role=alert]")?.textContent.includes("query changed"), "Returning retargeted a stale background insertion");
+      menuAction("ai-draft");
+      const dismissed = await start();
+      const dismissedId = ipc("generate_sql_draft").at(-1).requestId;
+      click(panel().querySelector('button[aria-label="Close"]'));
+      await waitFor(() => ipc("cancel_browser_request").some(c => c.requestId === dismissedId), "Explicitly closing the assistant did not cancel it");
+      menuAction("ai-draft");
+      const late = await start();
+      dismissed();
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      assert(panel()?.querySelector(".assist-pending") && first.state.doc.toString() === edited, "A dismissed request overwrote its replacement");
+      const closing = ipc("generate_sql_draft").at(-1).requestId;
+      selectTab("Query 2");
+      click(find('button[aria-label="Close tab Query 1"]'));
+      await waitFor(() => ipc("cancel_browser_request").some(c => c.requestId === closing), "Closing a query did not cancel its AI request");
+      late();
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      assert(editor() === second && !second.state.doc.length && !panel(), "A late result escaped a closed tab");
+    }
+    assert(!ipc("sql_execute").length, "AI drafts ran SQL");
+  }
+
   async function assistantDocumentSnapshot() {
     await openWorkspace();
     flushSync(() => updateSettings({ vim: true }));
@@ -1023,13 +1149,17 @@
     await waitFor(() => finishAiDraft, "Second pending edit did not start");
     selectTab("MCP draft");
     finishAiDraft();
-    await waitFor(() => !find(".sql-assist"), "Switching tabs did not dismiss assistant");
-    assert(editor().state.doc.toString() === "DELETE FROM fixtures", "Late response was applied to another tab");
+    await waitFor(() => tabCount() === initialCount + 1, "New-query draft did not open in the background");
+    assert(!activePane().querySelector(".sql-assist") && editor().state.doc.toString() === "DELETE FROM fixtures", "Late response changed the active MCP tab");
     open();
-    assert(find(".sql-assist textarea").value === "", "Another tab inherited the prompt");
+    assert(activePane().querySelector(".sql-assist textarea").value === "", "Another tab inherited the prompt");
+    selectTab("Query 2");
+    await waitFor(() => activePane().querySelector(".cm-editor"), "New draft editor missing");
+    assert(editor().state.doc.toString().includes("SELECT 42"), "Background query lost the generated SQL");
     selectTab("Query 1");
-    assert(view.state.doc.toString() === "-- edited concurrently\n" + prefix + selected + suffix, "Cancelled request changed original text");
-    assert(!ipc("sql_execute").length && tabCount() === initialCount, "AI ran SQL or created a tab");
+    assert(view.state.doc.toString() === "-- edited concurrently\n" + prefix + selected + suffix, "New-query draft changed original text");
+    assert(!ipc("sql_execute").length && tabCount() === initialCount + 1, "AI ran SQL or created duplicate tabs");
+    click(find('button[aria-label="Close tab Query 2"]'));
 
     // Invoking from a table returns to the most recently used Query.
     click(find(".sql-object button"));
@@ -1405,7 +1535,7 @@
     }
     const root = createRoot(find("#root"));
     flushSync(() => root.render(createElement(App)));
-    const cases = { workbench, "toolbar-geometry": toolbarGeometry, "catalog-pages": catalogPages, "sql-preferences": sqlPreferences, "query-ownership": queryOwnership, "settings-layout": settingsLayout, "draft-shortcuts": draftShortcuts, "request-log": requestLog, "statement-highlight": statementHighlight, "external-drafts": externalDrafts, "card-badge": cardBadge, reconnect, "reconnect-table": reconnectAfterTableReadFailure, "table-pagination": tablePagination, "close-table": closeTable, "switch-tabs": switchTabs, "menu-shortcuts": menuAndShortcuts,
+    const cases = { "assist-pin": assistantTabs, "assist-background": assistantTabs, "assist-review": assistantTabs, workbench, "toolbar-geometry": toolbarGeometry, "catalog-pages": catalogPages, "sql-preferences": sqlPreferences, "query-ownership": queryOwnership, "settings-layout": settingsLayout, "draft-shortcuts": draftShortcuts, "request-log": requestLog, "statement-highlight": statementHighlight, "external-drafts": externalDrafts, "card-badge": cardBadge, reconnect, "reconnect-table": reconnectAfterTableReadFailure, "table-pagination": tablePagination, "close-table": closeTable, "switch-tabs": switchTabs, "menu-shortcuts": menuAndShortcuts,
       "palettes-focus": palettesAndFocus, "save-reload": saveConnectionAndReload, "quit-guard": quitGuard, "app-update": appUpdate,
       "no-import-replay": failureDoesNotReopenImport, "new-url": newConnectionFromUrl, "assist-document-snapshot": assistantDocumentSnapshot };
     await cases[scenario](root);

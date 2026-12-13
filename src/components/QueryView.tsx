@@ -11,7 +11,7 @@ import { getCM, Vim } from "@replit/codemirror-vim";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 import { EditorSelection, Prec } from "@codemirror/state";
-import { api, errorDiagnostic, errText, type ExecutionPlan, type Kind, type PlanMode, type QueryResult, type SqlProtection, type TableInfo } from "../api";
+import { api, errorDiagnostic, errText, type ExecutionPlan, type Kind, type PlanMode, type QueryResult, type SqlProtection } from "../api";
 import type { CompletionCatalog } from "../sqlCompletionCatalog";
 import { QueryOutput } from "./QueryOutput";
 import { ResultEmpty } from "./DataGrid";
@@ -22,7 +22,7 @@ import { vimExtension } from "./CodeEditor";
 import { serializeResult, type ExportFormat } from "../sqlResultExport";
 import { confirmSqlWrite } from "../sqlWriteConfirmation";
 import { CommandPalette } from "./CommandPalette";
-import { SqlAssistant, type DraftReceipt } from "./AiSupport";
+import { SqlAssistant, type AssistProps } from "./AiSupport";
 import { useToast } from "./Toast";
 
 import { type EditorQueue, QueueCancelled, type QueryJob } from "../editorQueue";
@@ -46,7 +46,6 @@ const darkSqlTheme = sqlTheme(true);
 
 interface Props {
   queue: EditorQueue;
-  connectionId: string;
   onBusy: (busy: boolean) => void;
   sessionId: string;
   protection: SqlProtection;
@@ -57,11 +56,7 @@ interface Props {
   history: string[];
   visible: boolean;
   focusRequest: number;
-  assistOpen: boolean;
-  closeAssist: () => void;
-  onNewQuery: (sql: string) => void;
-  schema: string;
-  tables: TableInfo[];
+  assistant: AssistProps;
   onExecuted: (sql: string) => void;
   value: string;
   onChange: (v: string) => void;
@@ -76,7 +71,7 @@ type PlanState =
   | { mode: PlanMode; status: "ready"; plan: ExecutionPlan }
   | { mode: PlanMode; status: "error"; error: string };
 
-export function QueryView({ queue, connectionId, onBusy, sessionId, protection, connectionName, database, env, kind, history, visible, focusRequest, assistOpen, closeAssist, onNewQuery, schema, tables, onExecuted, value, onChange, completionCatalog, completionRevision, onCompletionChanged, dark }: Props) {
+export function QueryView({ queue, onBusy, sessionId, protection, connectionName, database, env, kind, history, visible, focusRequest, assistant, onExecuted, value, onChange, completionCatalog, completionRevision, onCompletionChanged, dark }: Props) {
   const [results, setResults] = useState<QueryResult[]>([]);
   const [plan, setPlan] = useState<PlanState | null>(null);
   const [showPlan, setShowPlan] = useState(false);
@@ -96,9 +91,7 @@ export function QueryView({ queue, connectionId, onBusy, sessionId, protection, 
   const [elapsed, setElapsed] = useState<number | null>(null);
   const [format, setFormat] = useState<ExportFormat>("csv");
   const [exporting, setExporting] = useState(false);
-  const [assistPrompt, setAssistPrompt] = useState("");
-  const [receipt, setReceipt] = useState<DraftReceipt>();
-  const [pinned, setPinned] = useState(false);
+  const assistFocus = assistant?.focusRequest != null;
   const [hasSelection, setHasSelection] = useState(false);
   const [showRunOptions, setShowRunOptions] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
@@ -119,7 +112,7 @@ export function QueryView({ queue, connectionId, onBusy, sessionId, protection, 
   const [pendingShare, setPendingShare] = useState<number | null>(null);
 
   useEffect(() => {
-    if (!visible || assistOpen) return;
+    if (!visible || assistFocus) return;
     const frame = requestAnimationFrame(() => {
       const view = ref.current?.view;
       if (!view || view.dom.closest("[hidden]")) return;
@@ -136,7 +129,7 @@ export function QueryView({ queue, connectionId, onBusy, sessionId, protection, 
       }
     });
     return () => cancelAnimationFrame(frame);
-  }, [visible, focusRequest, assistOpen]);
+  }, [visible, focusRequest, assistFocus]);
 
   const sqlTarget = (all = false) => {
     const view = ref.current?.view;
@@ -411,10 +404,7 @@ export function QueryView({ queue, connectionId, onBusy, sessionId, protection, 
   };
 
   return (<>
-    {assistOpen && editor && <SqlAssistant key={JSON.stringify([sessionId, schema])}
-      receipt={receipt?.schema === schema ? receipt : undefined} onReceipt={setReceipt} pinned={pinned} onPin={setPinned}
-      editor={editor} connectionId={connectionId} database={database} sessionId={sessionId} schema={schema} kind={kind} tables={tables}
-      focusRequest={focusRequest} prompt={assistPrompt} onPromptChange={setAssistPrompt} onNewQuery={onNewQuery} onClose={closeAssist} />}
+    {editor && assistant && <SqlAssistant {...assistant} editor={editor} />}
     <div className="query" ref={queryPane} style={{ gridTemplateRows: `minmax(0, ${share}fr) auto auto minmax(0, ${100 - share}fr)` }}>
       <div className="editor" id={editorId}>
         <CodeMirror ref={ref} onCreateEditor={setEditor} value={value} onChange={onChange} onUpdate={(update) => {

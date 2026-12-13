@@ -13,7 +13,7 @@ export const extraMessages: Record<string, readonly [string, string, string]> = 
   "Label column": ["标签列","標籤欄","ラベル列"],
   "First {count} rows only": ["仅展示前 {count} 行","僅顯示前 {count} 列","先頭 {count} 行のみ"],
   "Share of displayed total": ["占当前结果总和的比例","佔目前結果總和的比例","表示結果の合計に対する割合"],
-  "Keep open after insertion": ["插入后保持打开","插入後保持開啟","挿入後も開いたままにする"],
+  "Pin AI assist across tabs": ["切换标签时保持 AI 辅助打开","切換分頁時保持 AI 輔助開啟","タブを切り替えても AI アシストを固定する"],
   "Draft with your schema": ["根据表结构生成 SQL","根據資料表結構產生 SQL","スキーマを使って SQL を作成"],
   "Choose a reference table or let AI find one. Review the draft in the editor before running it.": ["可以指定参考表，也可以让 AI 自动选择。草稿只会插入编辑器，确认后再运行。","可指定參考資料表，或讓 AI 自動選擇。草稿只會插入編輯器，確認後再執行。","参照するテーブルを選ぶか AI に任せます。下書きはエディタに挿入され、確認後に手動で実行できます。"],
   "Last draft": ["上次生成的草稿","上次產生的草稿","前回の下書き"],
