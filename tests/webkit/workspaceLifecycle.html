@@ -255,6 +255,10 @@
     assert(element && !element.disabled, "Expected an enabled control");
     flushSync(() => element.click());
   };
+  const fillTextarea = (field, text) => flushSync(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(field, text);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  });
   const selectTab = (name) => click(find(`.sql-tab-select[aria-label="${name}"]`));
   const activePane = () => find(".session:not([hidden]) .tab-pane:not([hidden])");
   const editor = () => EditorView.findFromDOM(activePane().querySelector(".cm-editor"));
@@ -776,10 +780,7 @@
     assert(log.textContent.includes("Enable Debug Mode"), "Idle console did not explain how to start recording");
     changeMode(true);
     const field = find(".sql-assist textarea");
-    flushSync(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(field, "哪些表有数据");
-      field.dispatchEvent(new Event("input", { bubbles: true }));
-    });
+    fillTextarea(field, "哪些表有数据");
     click(find(".sql-assist button[type=submit]"));
     await waitFor(() => !find(".sql-assist"), "AI assist did not finish");
     const entry = await waitFor(() => row("/v1/messages"), "AI request missing in the independent console");
@@ -848,11 +849,8 @@
     assert(insertInNew().querySelector("kbd")?.textContent === "⇧⌘↵", "Missing new Query shortcut");
     press(field, "Enter");
     press(field, "Enter", { shiftKey: true });
-    flushSync(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(field, "列出非空表");
-      field.dispatchEvent(new Event("input", { bubbles: true }));
-      updateSettings({ ai: { ...defaultAiProfile, model: "" } });
-    });
+    fillTextarea(field, "列出非空表");
+    flushSync(() => updateSettings({ ai: { ...defaultAiProfile, model: "" } }));
     press(field, "Enter");
     flushSync(() => updateSettings({ ai: { ...defaultAiProfile, model: "fixture" } }));
     assert(!press(field, "Enter", { metaKey: false }), "Plain Enter was intercepted");
@@ -906,13 +904,9 @@
     const field = () => panel()?.querySelector("textarea");
     const pin = () => panel()?.querySelector(".assist-pin");
     const add = () => click(find('.sql-tab-bar button[aria-label="New query"]'));
-    const fill = text => flushSync(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(field(), text);
-      field().dispatchEvent(new Event("input", { bubbles: true }));
-    });
     const start = async () => {
       finishAiDraft = null;
-      fill("Wait");
+      fillTextarea(field(), "Wait");
       click(panel().querySelector("button[type=submit]"));
       return waitFor(() => finishAiDraft, "AI request did not start");
     };
@@ -921,7 +915,7 @@
     await waitFor(field, "Missing AI assist");
     if (scenario === "assist-pin") {
       click(pin());
-      fill("Keep this prompt in Query 1");
+      fillTextarea(field(), "Keep this prompt in Query 1");
       add();
       await waitFor(() => activePane()?.querySelector(".cm-editor"), "Missing new editor");
       assert(pin()?.getAttribute("aria-pressed") === "true", "New query dropped the pinned AI panel");
@@ -1040,10 +1034,7 @@
       });
       assert(view.state.doc !== before && view.state.doc.length === 0, "Expected a fresh empty document snapshot");
     };
-    flushSync(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(field, "Wait");
-      field.dispatchEvent(new Event("input", { bubbles: true }));
-    });
+    fillTextarea(field, "Wait");
     rebuildEmptyDocument();
     click(await waitFor(() => find(".sql-assist button[type=submit]:enabled"), "AI insert button did not become ready after typing"));
     await waitFor(() => finishAiDraft || find(".sql-assist [role=alert]"), "No response to the insert command");
@@ -1088,13 +1079,7 @@
     const tabCount = () => document.querySelectorAll(".sql-tab-select").length;
     const initialCount = tabCount();
     const open = () => menuAction("ai-draft");
-    const typePrompt = prompt => {
-      const field = find(".sql-assist textarea");
-      flushSync(() => {
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(field, prompt);
-        field.dispatchEvent(new Event("input", { bubbles: true }));
-      });
-    };
+    const typePrompt = prompt => fillTextarea(activePane().querySelector(".sql-assist textarea"), prompt);
     const submit = prompt => {
       typePrompt(prompt);
       click(find(".sql-assist button[type=submit]"));
@@ -1362,10 +1347,7 @@
     const field = await waitFor(() => find(".sql-assist textarea"), "AI panel missing");
     assert(!find(".object-inspector") && editor() === view, "AI and inspector must share space without replacing the editor");
     click(find(".assist-pin"));
-    flushSync(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(field, "Show counts");
-      field.dispatchEvent(new Event("input", { bubbles: true }));
-    });
+    fillTextarea(field, "Show counts");
     click(find(".sql-assist button[type=submit]"));
     await waitFor(() => find(".assist-receipt")?.textContent.includes("SQL validated"), "Missing AI validation");
     assert(find(".assist-check code").textContent === "first" && !ipc("sql_execute").length, "Draft context missing or generated SQL executed");
@@ -1456,15 +1438,11 @@
     assert(!storageKey() && editor().state.doc.toString().includes("local draft"), "Disabling retained data should not clear the editor");
     menuAction("ai-draft");
     const prompt = await waitFor(() => find(".sql-assist textarea"), "Assistant did not open");
-    const fill = (element, text) => flushSync(() => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(element, text);
-      element.dispatchEvent(new Event("input", { bubbles: true }));
-    });
     click(find(".assist-options summary"));
-    fill(find(".assist-options textarea"), "books = first\npaid = second.status = paid");
+    fillTextarea(find(".assist-options textarea"), "books = first\npaid = second.status = paid");
     click(find(".assist-options button"));
     click(find(".assist-options input"));
-    fill(prompt, "Count books");
+    fillTextarea(prompt, "Count books");
     click(find(".sql-assist button[type=submit]"));
     const review = await waitFor(dialog, "Review before insertion was skipped");
     const request = ipc("generate_sql_draft").at(-1);

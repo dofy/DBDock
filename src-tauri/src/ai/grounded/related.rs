@@ -422,7 +422,6 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a local Ollama model"]
     async fn local_ollama_distinguishes_family_activity_from_filtered_participation() {
-        use crate::ai::{Model, client};
         let db = database().await;
         for prefix in ["one", "two"] {
             let ddl = format!(
@@ -437,14 +436,8 @@ mod tests {
                 .unwrap();
         }
         let pool = SqlPool::Lite(db);
-        let profile = super::super::tests::local_model_profile();
-        let log = crate::debug_log::RequestLog::default();
-        let model = Model {
-            profile: &profile,
-            log: &log,
-            client: client().unwrap(),
-            key: String::new(),
-        };
+        let local = crate::ai::tests::LocalOllama::new();
+        let model = local.model();
         for (task, expected) in [
             (
                 "数据库中 message 表对应聊天内容，不同的 message 表对应不同的玩法，统计一下每个玩法的独立用户数",

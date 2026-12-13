@@ -1483,10 +1483,10 @@ mod tests {
         assert_eq!(result[0].rows[0][0], Value::from(1));
     }
 
-    // Set DBDOCK_TEST_POSTGRES_URL to an isolated disposable PostgreSQL instance.
     #[tokio::test]
+    #[ignore = "requires DBDOCK_TEST_POSTGRES_URL for a disposable PostgreSQL"]
     async fn postgres_browser_is_independent_and_recovers_after_timeout() {
-        let Ok(url) = std::env::var("DBDOCK_TEST_POSTGRES_URL") else { return };
+        let url = std::env::var("DBDOCK_TEST_POSTGRES_URL").unwrap();
         let editor = PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
         let browser = PgPoolOptions::new().max_connections(1).acquire_timeout(Duration::from_millis(100)).connect(&url).await.unwrap();
         let mut editor_conn = editor.acquire().await.unwrap();

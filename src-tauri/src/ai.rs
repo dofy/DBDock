@@ -495,6 +495,37 @@ pub(crate) async fn generate_sql_draft(
 mod tests {
     use super::*;
 
+    // Use the production protocol without touching saved provider credentials.
+    pub(super) struct LocalOllama {
+        profile: Profile,
+        log: RequestLog,
+    }
+
+    impl LocalOllama {
+        pub(super) fn new() -> Self {
+            let model = std::env::var("DBDOCK_TEST_OLLAMA_MODEL")
+                .or_else(|_| std::env::var("DBDOCK_OLLAMA_TEST_MODEL"))
+                .expect("set DBDOCK_TEST_OLLAMA_MODEL to an installed local model");
+            Self {
+                profile: Profile {
+                    protocol: Protocol::Ollama,
+                    base_url: "http://127.0.0.1:11434".into(),
+                    model,
+                },
+                log: RequestLog::default(),
+            }
+        }
+
+        pub(super) fn model(&self) -> Model<'_> {
+            Model {
+                profile: &self.profile,
+                log: &self.log,
+                client: client().unwrap(),
+                key: String::new(),
+            }
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires DBDOCK_MCP_TEST_PG_PORT for a disposable PostgreSQL"]
     async fn postgres_nonempty_draft_checks_visible_rows_in_the_selected_schema() {
@@ -642,26 +673,18 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires a running local Ollama and DBDOCK_OLLAMA_TEST_MODEL"]
+    #[ignore = "requires a running local Ollama and DBDOCK_TEST_OLLAMA_MODEL"]
     async fn local_ollama_generates_a_draft() {
-        let log = RequestLog::default();
-        log.enable(true);
-        let profile = Profile {
-            protocol: Protocol::Ollama,
-            base_url: "http://127.0.0.1:11434".into(),
-            model: std::env::var("DBDOCK_OLLAMA_TEST_MODEL").unwrap(),
-        };
+        let local = LocalOllama::new();
+        local.log.enable(true);
+        let model = local.model();
+        let profile = model.profile;
         let list = response(
-            &log,
+            model.log,
             profile.protocol,
             "List models",
             profile
-                .request(
-                    &client().unwrap(),
-                    profile.endpoint(true).unwrap(),
-                    true,
-                    "",
-                )
+                .request(&model.client, profile.endpoint(true).unwrap(), true, "")
                 .unwrap(),
             "",
         )
@@ -674,49 +697,17 @@ mod tests {
                 .iter()
                 .any(|m| m["name"] == profile.model)
         );
-        let request = profile
-            .request(
-                &client().unwrap(),
-                profile.endpoint(false).unwrap(),
-                false,
-                "",
-            )
-            .unwrap()
-            .json(&messages(&profile, TEST_MODEL, "Test model".into()));
-        let text = draft(
-            profile.protocol,
-            response(&log, profile.protocol, "Test model", request, "")
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let text = model.ask(TEST_MODEL, "Test model".into()).await.unwrap();
         assert!(text.to_ascii_uppercase().contains("SELECT 1"));
 
-        let expected_body = messages(
-            &profile, grounded::INTERPRET,
-            json!({"dialect":"postgres","task":"想看看哪些表有数据","schema":"public","hasSelectedSql":false}).to_string(),
-        );
-        let request = profile
-            .request(
-                &client().unwrap(),
-                profile.endpoint(false).unwrap(),
-                false,
-                "",
-            )
-            .unwrap()
-            .json(&expected_body);
-        let text = draft(
-            profile.protocol,
-            response(&log, profile.protocol, "Classify intent", request, "")
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let task = json!({"dialect":"postgres","task":"想看看哪些表有数据","schema":"public","hasSelectedSql":false}).to_string();
+        let expected_body = messages(profile, grounded::INTERPRET, task.clone());
+        let text = model.ask(grounded::INTERPRET, task).await.unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&text).unwrap()["action"],
             "nonempty_tables"
         );
-        let entry = log.detail(3).unwrap();
+        let entry = model.log.detail(3).unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&entry.request.unwrap()).unwrap(),
             expected_body

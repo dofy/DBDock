@@ -1382,26 +1382,18 @@ mod tests {
         assert!(matches!(result, Draft::Answer { answer } if answer == "Explanation only"));
     }
 
-    pub(super) fn local_model_profile() -> super::super::Profile {
-        super::super::Profile {
-            protocol: super::super::Protocol::Ollama,
-            base_url: "http://127.0.0.1:11434".into(),
-            model: std::env::var("DBDOCK_TEST_OLLAMA_MODEL").unwrap(),
-        }
+    pub(super) fn local_d1(database: &str) -> SqlPool {
+        SqlPool::D1(
+            crate::d1::D1Client::new("dbdock-local-fixture", database, Some("fixture".into()))
+                .unwrap(),
+        )
     }
 
     #[tokio::test]
     #[ignore = "requires DBDOCK_TEST_OLLAMA_MODEL on loopback"]
     async fn local_ollama_classifies_database_tasks() {
-        use super::super::{Model, client};
-        let profile = local_model_profile();
-        let log = crate::debug_log::RequestLog::default();
-        let model = Model {
-            profile: &profile,
-            log: &log,
-            client: client().unwrap(),
-            key: String::new(),
-        };
+        let local = crate::ai::tests::LocalOllama::new();
+        let model = local.model();
         let mut failures = Vec::new();
         for (task, expected, selected) in [
             ("一共有多少张表?", "count_objects:tables", false),
@@ -1484,15 +1476,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires loopback PostgreSQL (PGPORT, PGDATABASE) and DBDOCK_TEST_OLLAMA_MODEL"]
     async fn local_ollama_counts_postgres_tables_with_and_without_a_reference() {
-        use super::super::{Model, client};
-        let profile = local_model_profile();
-        let log = crate::debug_log::RequestLog::default();
-        let model = Model {
-            profile: &profile,
-            log: &log,
-            client: client().unwrap(),
-            key: String::new(),
-        };
+        let local = crate::ai::tests::LocalOllama::new();
+        let model = local.model();
         let options = sqlx::postgres::PgConnectOptions::new()
             .host("127.0.0.1")
             .options([("default_transaction_read_only", "on")]);
@@ -1530,15 +1515,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires DBDOCK_TEST_OLLAMA_MODEL on loopback"]
     async fn local_ollama_edits_sql_on_a_disposable_sqlite_database() {
-        use super::super::{Model, client};
-        let profile = local_model_profile();
-        let log = crate::debug_log::RequestLog::default();
-        let model = Model {
-            profile: &profile,
-            log: &log,
-            client: client().unwrap(),
-            key: String::new(),
-        };
+        let local = crate::ai::tests::LocalOllama::new();
+        let model = local.model();
         let pool = books().await;
         for (source, task) in [
             (
@@ -1686,43 +1664,31 @@ mod tests {
     #[tokio::test]
     async fn explicitly_requested_missing_field_stops_before_sql_generation() {
         let pool = books().await;
-        let result = generate(
-            &pool,
-            "main",
-            Some("Book"),
-            "列出每本书的 ISBN",
-            None,
-            |stage, _| {
-                assert_eq!(stage, INTERPRET);
-                ready(Ok(r#"{"action":"draft","fields":["ISBN"]}"#.into()))
-            },
-        )
-        .await
-        .unwrap();
-        assert!(matches!(result, Draft::Issue { detail, .. } if detail == "ISBN"));
-    }
-
-    #[tokio::test]
-    async fn a_misclassified_field_request_cannot_return_a_row_count() {
-        let pool = books().await;
-        for reply in [
-            r#"{"action":"count_rows","names":["Book"]}"#,
-            r#"{"action":"draft","fields":[]}"#,
-        ] {
-            let result = generate(
-                &pool,
-                "main",
-                Some("Book"),
+        // An incorrect intent or omitted fields must not hide the missing ISBN.
+        for (task, reply) in [
+            (
+                "列出每本书的 ISBN",
+                r#"{"action":"draft","fields":["ISBN"]}"#,
+            ),
+            (
                 "列出每本书的 ISBN 字段",
-                None,
-                |stage, _| {
-                    assert_eq!(stage, INTERPRET);
-                    ready(Ok(reply.into()))
-                },
-            )
+                r#"{"action":"count_rows","names":["Book"]}"#,
+            ),
+            (
+                "列出每本书的 ISBN 字段",
+                r#"{"action":"draft","fields":[]}"#,
+            ),
+        ] {
+            let result = generate(&pool, "main", Some("Book"), task, None, |stage, _| {
+                assert_eq!(stage, INTERPRET, "{task}: {reply}");
+                ready(Ok(reply.into()))
+            })
             .await
             .unwrap();
-            assert!(matches!(result, Draft::Issue { detail, .. } if detail == "ISBN"));
+            assert!(
+                matches!(&result, Draft::Issue { detail, .. } if detail == "ISBN"),
+                "{task}: {reply} returned {result:?}"
+            );
         }
     }
 
@@ -1763,10 +1729,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the loopback D1 REST fixture with a Book(displayTitle) table"]
     async fn d1_uses_catalog_names_and_rejects_missing_fields_without_running_drafts() {
-        let pool = SqlPool::D1(
-            crate::d1::D1Client::new("dbdock-local-fixture", "grounded", Some("fixture".into()))
-                .unwrap(),
-        );
+        let pool = local_d1("grounded");
         let result = generate(&pool, "main", None, "有多少本书", None, |_, input| {
             assert_eq!(
                 serde_json::from_str::<Value>(&input).unwrap()["task"],

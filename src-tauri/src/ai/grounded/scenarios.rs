@@ -4,22 +4,11 @@
 //! loopback database named dbdock_scenarios and supply its DBDOCK_SCENARIO_PG_PORT
 //! or DBDOCK_SCENARIO_MY_PORT. Server tests only open read-only sessions.
 use super::*;
-use crate::ai::{Model, client};
 use sqlx::{Column, Executor, Statement};
 
 async fn scenario_pool() -> (SqlPool, &'static str) {
     if std::env::var_os("DBDOCK_IT_D1_PORT").is_some() {
-        return (
-            SqlPool::D1(
-                crate::d1::D1Client::new(
-                    "dbdock-local-fixture",
-                    "scenarios",
-                    Some("fixture".into()),
-                )
-                .unwrap(),
-            ),
-            "main",
-        );
+        return (super::tests::local_d1("scenarios"), "main");
     }
     if let Ok(port) = std::env::var("DBDOCK_SCENARIO_PG_PORT") {
         let opts = sqlx::postgres::PgConnectOptions::new()
@@ -236,14 +225,8 @@ fn matches_rows(actual: &[Vec<Value>], expected: &Value) -> bool {
 #[ignore = "requires a local Ollama model; optional loopback fixture servers"]
 async fn local_ollama_query_scenarios() {
     let (pool, schema) = scenario_pool().await;
-    let profile = super::tests::local_model_profile();
-    let log = crate::debug_log::RequestLog::default();
-    let model = Model {
-        profile: &profile,
-        log: &log,
-        client: client().unwrap(),
-        key: String::new(),
-    };
+    let local = crate::ai::tests::LocalOllama::new();
+    let model = local.model();
     let mut failures = Vec::new();
     let cases = cases();
     let selection = std::env::var("DBDOCK_SCENARIO_CASES").ok().map(|ids| {
@@ -646,14 +629,8 @@ async fn scalar_queries_need_no_application_tables() {
 #[tokio::test]
 #[ignore = "requires a local Ollama model"]
 async fn local_ollama_book_counts() {
-    let profile = super::tests::local_model_profile();
-    let log = crate::debug_log::RequestLog::default();
-    let model = Model {
-        profile: &profile,
-        log: &log,
-        client: client().unwrap(),
-        key: String::new(),
-    };
+    let local = crate::ai::tests::LocalOllama::new();
+    let model = local.model();
     let mut failed = Vec::new();
     for present in [true, false] {
         let db = sqlx::sqlite::SqlitePoolOptions::new()
@@ -709,4 +686,72 @@ async fn local_ollama_book_counts() {
         }
     }
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Uses the real local model, no reference table and no glossary hint.
+/// Repeat the multi-table case to catch inconsistent table selection.
+#[tokio::test]
+#[ignore = "run pnpm test:ai:d1 with local Ollama and Miniflare"]
+async fn local_ollama_d1_book_counts() {
+    let local = crate::ai::tests::LocalOllama::new();
+    let model = local.model();
+    let task = "有多少本书";
+    for (database, expected, runs) in [
+        ("grounded", Some(1), 1),
+        ("library", Some(7), 3),
+        ("missing", None, 1),
+    ] {
+        let pool = super::tests::local_d1(database);
+        for run in 1..=runs {
+            let start = std::time::Instant::now();
+            let prompt = glossary::expand(&pool, "main", None, task, &[])
+                .await
+                .unwrap();
+            assert_eq!(prompt, task);
+            let mut asked = false;
+            let draft = generate(&pool, "main", None, &prompt, None, |stage, input| {
+                asked = true;
+                let model = &model;
+                async move {
+                    let reply = model.ask(stage, input).await?;
+                    println!("{} · {} · {reply}", model.profile.model, stage_title(stage));
+                    Ok(reply)
+                }
+            })
+            .await
+            .unwrap();
+            assert!(asked, "{database}: no request to Ollama");
+            let draft = glossary::verify(&pool, &[], draft);
+            println!(
+                "{database} {run}/{runs} · {task} · {draft:?} · {:?}",
+                start.elapsed()
+            );
+            match (expected, &draft) {
+                (
+                    Some(count),
+                    Draft::Sql {
+                        sql,
+                        validation: Some(check),
+                        ..
+                    },
+                ) => {
+                    assert!(check.read_query);
+                    assert_eq!(check.context, ["Book"]);
+                    assert_eq!(sql, r#"SELECT COUNT(*) FROM "Book";"#);
+                    let results = pool.execute(sql.clone()).await.unwrap();
+                    assert_eq!(results.len(), 1);
+                    assert_eq!(results[0].rows, [[json!(count)]], "{database}: {sql}");
+                    println!("{database} · {sql} → {count}");
+                }
+                (
+                    None,
+                    Draft::Issue {
+                        issue: "No table matches the requested count." | NO_MATCH,
+                        ..
+                    },
+                ) => {}
+                _ => panic!("{database} {run}/{runs}: expected {expected:?}, got {draft:?}"),
+            }
+        }
+    }
 }

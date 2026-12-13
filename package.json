@@ -5,6 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test": "pnpm run test:ui && cargo test --locked --manifest-path src-tauri/Cargo.toml",
+    "test:ui": "node --test tests/*.test.mjs tests/webkit/webkit.test.mjs",
+    "test:ai:d1": "node tests/d1/run.mjs",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",

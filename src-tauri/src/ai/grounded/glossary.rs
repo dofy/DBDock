@@ -127,15 +127,8 @@ async fn glossary_uses_current_schema_and_cannot_drop_a_stored_value() {
 #[tokio::test]
 #[ignore = "requires a local Ollama model"]
 async fn local_ollama_glossary_counts() {
-    use crate::ai::{Model, client};
-    let profile = super::tests::local_model_profile();
-    let log = crate::debug_log::RequestLog::default();
-    let model = Model {
-        profile: &profile,
-        log: &log,
-        client: client().unwrap(),
-        key: String::new(),
-    };
+    let local = crate::ai::tests::LocalOllama::new();
+    let model = local.model();
     let pool = super::tests::books().await;
     pool.execute("CREATE TABLE orders(id INTEGER PRIMARY KEY,status TEXT); INSERT INTO orders VALUES (1,'paid'),(2,'paid'),(3,'pending'); PRAGMA query_only=ON;".into()).await.unwrap();
     for (task, phrase, table, column, value, expected) in [

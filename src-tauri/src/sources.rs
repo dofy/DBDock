@@ -374,12 +374,23 @@ mod tests {
         row.insert("Driver".into(), "PostgreSQL".into());
         row.insert("ConnectionName".into(), "Demo".into());
         row.insert("DatabaseHost".into(), "localhost".into());
+        row.insert("Enviroment".into(), "prod".into());
+        row.insert("isOverSSH".into(), true.into());
+        row.insert("ServerAddress".into(), "bastion".into());
         items.push(plist::Value::Dictionary(row));
         plist::Value::Array(items).to_file_xml(&file).unwrap();
+        let (items, skipped, _) = crate::import::read_tableplus_file(&file).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(skipped.is_empty());
+        let c = &items[0];
+        assert_eq!(c.kind, Kind::Postgres);
         assert_eq!(
-            crate::import::read_tableplus_file(&file).unwrap().0.len(),
-            1
+            (c.name.as_str(), c.host.as_str(), c.port),
+            ("Demo", "localhost", 5432)
         );
+        assert_eq!(c.env, "production");
+        assert!(c.ssh.enabled);
+        assert_eq!(c.ssh.host, "bastion");
         std::fs::remove_file(file).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }

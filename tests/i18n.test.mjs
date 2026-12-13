@@ -6,7 +6,11 @@ const store = new Map();
 globalThis.localStorage = { getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, value) };
 globalThis.window = Object.assign(new EventTarget(), { matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) });
 Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { languages: ['en-US'] } });
-const vite = await createServer({ server: { middlewareMode: true }, appType: 'custom' });
+const vite = await createServer({
+  server: { middlewareMode: true, hmr: false, ws: false },
+  appType: 'custom',
+  optimizeDeps: { noDiscovery: true },
+});
 after(() => vite.close());
 const { updateSettings, getSettings, clampSqlEditorShare } = await vite.ssrLoadModule('/src/settings.ts');
 const { t, tf, localizeError, backendErrorSummary } = await vite.ssrLoadModule('/src/i18n.ts');

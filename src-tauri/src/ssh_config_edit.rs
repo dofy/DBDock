@@ -323,12 +323,14 @@ mod tests {
 
     /// Read-only: saving every Host unchanged must reproduce the real file exactly.
     #[test]
+    #[ignore = "requires a local SSH config with at least one editable host"]
     fn real_config_roundtrip() {
         let text = read().unwrap();
-        for h in list().unwrap().into_iter().filter(|h| !h.pattern) {
+        let hosts = list().unwrap();
+        assert!(hosts.iter().any(|h| !h.pattern), "No editable SSH hosts");
+        for h in hosts.iter().filter(|h| !h.pattern) {
             let out = apply_save(&text, Some(&h.form.alias), &h.form).unwrap();
-            println!("{:<14} other={} comments={} identical={}", h.form.alias, h.other.len(), h.comments.len(), out == text);
-            assert_eq!(out, text, "round-trip changed {}", h.form.alias);
+            assert!(out == text, "SSH config changed on round-trip");
         }
     }
 
@@ -336,6 +338,7 @@ mod tests {
     fn list_and_edit_preserve_other_lines() {
         let f = HostForm { alias: "bastion".into(), host_name: "10.0.0.9".into(), user: "".into(), port: "2222".into(), identity_file: "~/.ssh/id rsa".into(), proxy_jump: "".into() };
         let out = apply_save(CFG, Some("bastion"), &f).unwrap();
+        assert_eq!(apply_save(&out, Some("bastion"), &f).unwrap(), out);
         assert!(out.contains("\tHostName 10.0.0.9\n"), "{out}");
         assert!(!out.contains("User deploy"), "cleared user removed");
         // Other lines kept; new keys go after the last directive, before the block's trailing comment.

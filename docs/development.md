@@ -24,9 +24,56 @@ App icon: `branding/dbdock-icon.svg` (regenerate with `pnpm tauri icon branding/
 pnpm tauri dev
 ```
 
-Tests (`src-tauri`): `cargo test` runs the unit tests. Live tests against throwaway Docker
-servers (`dbdock-test-{mysql,pg,redis,ssh,mongo}`) and Cloudflare D1 are ignored by
-default in `src-tauri/src/lib.rs`, module `it`. Run only against disposable databases:
+## Tests
+
+Use Node 22.18+ and run `pnpm install` at the repository root first.
+
+| Command | Coverage |
+| --- | --- |
+| `pnpm test` | Frontend, macOS WebKit and default Rust tests. No database server or model required. |
+| `pnpm test:ui` | Frontend and WebKit only. WebKit cases share a Vite server and compile the Swift runner once. Each case starts a separate process with a fresh, nonpersistent data store. |
+| `cargo test --locked --manifest-path src-tauri/Cargo.toml` | Default Rust tests only. |
+| `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- --ignored --list` | List opt-in tests without running them. |
+
+WebKit tests require macOS and the Swift compiler. Other platforms skip those cases.
+The runner uses a windowless WKWebView and prohibits foreground activation.
+Keyboard tests target the web view directly. Hidden pages use timers for frame
+callbacks because WebKit pauses animation frames without a visible window.
+To run just the pinned assistant case, use `node --test --test-name-pattern "pinned AI assist" tests/webkit/webkit.test.mjs`.
+
+### Local D1 and Ollama
+
+Install the pinned Miniflare test dependency once, separately from the app.
+Use a local Ollama server at `127.0.0.1:11434` with `qwen3.5:9b` installed.
+Set `DBDOCK_TEST_OLLAMA_MODEL` to select another installed local model.
+
+```bash
+pnpm --dir tests/d1 install --frozen-lockfile --ignore-scripts
+pnpm test:ai:d1
+```
+
+The runner starts disposable D1 bindings in Miniflare and exposes DBDock's
+`/raw` endpoint on a random loopback port. It needs no Cloudflare credentials.
+It asks **有多少本书** without a selected table or glossary hints and prints
+the model replies, drafts, timings and results.
+
+- A single `Book` table must yield 1.
+- A catalog of 11 tables including `Book`, `Chapter` and `Order` must yield 7 on three consecutive runs.
+- With only the other ten tables, the assistant must report a missing match and produce no SQL.
+
+The test checks the read-only validation and exact name in
+`SELECT COUNT(*) FROM "Book";` before executing it. The runner checks the D1
+requests and compares every seeded row before and after the run.
+A missing model or failed request fails the test.
+
+Use `pnpm test:ai:d1 catalog` for the separate deterministic test. It supplies
+fixed model replies to exercise invalid fields, invalid tables, multiple
+statements and write validation without executing the drafts.
+
+### Other opt-in tests
+
+Live tests against throwaway Docker servers (`dbdock-test-{mysql,pg,redis,ssh,mongo}`)
+and Cloudflare D1 are ignored by default. Run only against disposable databases.
 
 ```bash
 cd src-tauri
@@ -38,11 +85,15 @@ DBDOCK_IT=1 cargo test it::edit -- --ignored --nocapture
 The `it::d1` test uses explicitly configured scratch databases. A loopback REST fixture can be used in test builds by setting `DBDOCK_D1_ACCOUNT=dbdock-local-fixture` and `DBDOCK_IT_D1_PORT` to its port.
 `rediss://` imports are rejected until Redis TLS is supported.
 
-Run frontend and macOS WebKit tests with `node --test tests/*.test.mjs tests/webkit/webkit.test.mjs` (Node 22.18+). For isolated SSH fixtures, set `DBDOCK_IT_KNOWN_HOSTS` to the pinned test host key file and `DBDOCK_IT_KEY` to the test identity. Set `DBDOCK_IT_SQLITE` to the disposable SQLite file.
+The PostgreSQL browser timeout test requires `DBDOCK_TEST_POSTGRES_URL` and
+`--ignored`. The read-only `ssh_config_edit::tests::real_config_roundtrip` test
+uses `$HOME/.ssh/config` and requires an editable host. It is also opt-in.
+
+For isolated SSH fixtures, set `DBDOCK_IT_KNOWN_HOSTS` to the pinned test host key file and `DBDOCK_IT_KEY` to the test identity. Set `DBDOCK_IT_SQLITE` to the disposable SQLite file.
 
 ### AI query scenarios
 
-The AI query scenario suite runs the configured local Ollama model through the normal assistant pipeline and compares executed results against a seeded dataset. SQLite runs in memory. The same cases run on read-only sessions against disposable PostgreSQL or MySQL databases named `dbdock_scenarios`: load [the SQL fixture](../src-tauri/src/ai/grounded/scenarios.sql) first and set `DBDOCK_SCENARIO_PG_PORT` or `DBDOCK_SCENARIO_MY_PORT`. For the D1 REST adapter, run `python3 tests/fixtures/ai_d1_scenarios.py` and set `DBDOCK_IT_D1_PORT` to its printed loopback port. Set one fixture port at a time.
+The AI query scenario suite runs the configured local Ollama model through the normal assistant pipeline and compares executed results against a seeded dataset. SQLite runs in memory. The same cases run on read-only sessions against disposable PostgreSQL or MySQL databases named `dbdock_scenarios`: load [the SQL fixture](../src-tauri/src/ai/grounded/scenarios.sql) first and set `DBDOCK_SCENARIO_PG_PORT` or `DBDOCK_SCENARIO_MY_PORT`. For this larger dataset, the lightweight D1 REST fixture uses in-memory SQLite. Run `python3 tests/fixtures/ai_d1_scenarios.py` and set `DBDOCK_IT_D1_PORT` to its printed loopback port. Set one fixture port at a time.
 
 ```bash
 DBDOCK_TEST_OLLAMA_MODEL=qwen3.5:9b cargo test --manifest-path src-tauri/Cargo.toml --lib local_ollama_query_scenarios -- --ignored --nocapture

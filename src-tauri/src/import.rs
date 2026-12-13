@@ -247,22 +247,4 @@ mod tests {
         );
         assert_eq!(split_redis_url("10.0.0.1"), None);
     }
-
-    /// Prints the mapping of the real TablePlus file (no secrets live there).
-    #[test]
-    fn real_file() {
-        if std::env::var("DBDOCK_IT").is_err() {
-            return;
-        }
-        let (items, skipped, src) = read_tableplus_file(&tableplus_file().unwrap()).unwrap();
-        println!("{src}: {} items, skipped {skipped:?}", items.len());
-        for c in items {
-            println!(
-                "{:?} [{}] {} | {}@{}:{} db={} file={} rdb={} | ssh={} {}@{}:{} {:?} key={}",
-                c.kind, c.group, c.name, c.user, c.host, c.port, c.database, c.file, c.redis_db,
-                c.ssh.enabled, c.ssh.user, c.ssh.host, c.ssh.port, c.ssh.auth, c.ssh.key_path
-            );
-        }
-    }
 }
-
