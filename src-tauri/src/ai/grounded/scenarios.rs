@@ -642,3 +642,71 @@ async fn scalar_queries_need_no_application_tables() {
     };
     assert_eq!(pool.execute(sql).await.unwrap()[0].rows[0][0], 42);
 }
+
+#[tokio::test]
+#[ignore = "requires a local Ollama model"]
+async fn local_ollama_book_counts() {
+    let profile = super::tests::local_model_profile();
+    let log = crate::debug_log::RequestLog::default();
+    let model = Model {
+        profile: &profile,
+        log: &log,
+        client: client().unwrap(),
+        key: String::new(),
+    };
+    let mut failed = Vec::new();
+    for present in [true, false] {
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql("CREATE TABLE Chapter(id INTEGER PRIMARY KEY,displayTitle TEXT);INSERT INTO Chapter VALUES(1,'a');CREATE TABLE Account(id INTEGER);CREATE TABLE User(id INTEGER);").execute(&db).await.unwrap();
+        if present {
+            sqlx::raw_sql("CREATE TABLE Book(id INTEGER PRIMARY KEY, displayTitle TEXT); INSERT INTO Book VALUES(1,'A'),(2,'B');").execute(&db).await.unwrap();
+        }
+        db.execute("PRAGMA query_only=ON").await.unwrap();
+        let pool = SqlPool::Lite(db);
+        for (task, selected) in [
+            ("查询有多少本书", None),
+            ("有多少本书？", None),
+            ("Book 表有多少条记录？", None),
+            ("查询有多少本书", Some("Book")),
+            ("查询有多少本书", Some("Chapter")),
+            ("列出 Book 表的 ISBN 字段。", None),
+            ("列出 Book 表中 ISBN 字段的所有值。", None),
+        ] {
+            if !present && (selected.is_some() || task.contains("ISBN")) {
+                continue;
+            }
+            let start = std::time::Instant::now();
+            let draft = generate(&pool, "main", selected, task, None, |stage, input| {
+                model.ask(stage, input)
+            })
+            .await
+            .unwrap();
+            let count = present && !task.contains("ISBN") && selected != Some("Chapter");
+            let ok = match &draft {
+                Draft::Sql { sql, .. } if count => {
+                    sql.contains("\"Book\"")
+                        && matches_rows(
+                            &pool.execute(sql.clone()).await.unwrap()[0].rows,
+                            &json!([[2]]),
+                        )
+                }
+                Draft::Issue { detail, .. } if !count => {
+                    !task.contains("ISBN") || detail.contains("ISBN")
+                }
+                _ => false,
+            };
+            println!(
+                "book={present} {selected:?} {task} {draft:?} pass={ok} {:?}",
+                start.elapsed()
+            );
+            if !ok {
+                failed.push(task);
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}

@@ -1,5 +1,6 @@
 import { t, tf } from "../i18n";
 import { tableListStatus } from "../tableListStatus";
+import { EditorQueue } from "../editorQueue";
 import { SqlHistory } from "../sqlHistory";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, errText, type SessionInfo, type TableInfo } from "../api";
@@ -7,7 +8,7 @@ import { createCompletionCatalog } from "../sqlCompletionCatalog";
 import { TableView } from "./TableView";
 import { QueryView } from "./QueryView";
 import { ResultEmpty } from "./DataGrid";
-import { Database, FileCode, LockKeyhole, Plus, RefreshCw, ShieldAlert, Sparkles, X } from "lucide-react";
+import { RotateCcw, Save, Database, FileCode, LockKeyhole, Plus, RefreshCw, ShieldAlert, Sparkles, X } from "lucide-react";
 import { useFeedbackDialog } from "./FeedbackDialog";
 import { SchemaEditor } from "./SchemaEditor";
 import { EnvBadge } from "./Home";
@@ -37,7 +38,44 @@ interface Props {
   onVisit: (target: NavigationTarget) => void;
   showTabNumbers: boolean;
   dark: boolean;
-  dirtyTabs: React.MutableRefObject<Map<string, Map<string, "dirty" | "busy">>>;
+  dirtyTabs: React.MutableRefObject<Map<string, Map<string, "dirty" | "busy" | "query">>>;
+}
+
+const PAGE = 250;
+type Catalog = { schema: string; status: "loading" | "ready" | "error"; items: TableInfo[]; more?: boolean; error?: string };
+
+function useTableList(sid: string, catalog: Catalog, filter: string) {
+  const search = filter.trim();
+  const [page, setPage] = useState<{ base: Catalog; search: string; items: TableInfo[]; more: boolean; loading?: boolean; error?: string }>();
+  const current = page?.base === catalog && page.search === search ? page : undefined;
+  const local = useMemo(() => {
+    if (!search) return catalog.items;
+    if (catalog.more) return [];
+    const words = search.toLowerCase().split(/\s+/);
+    return catalog.items.filter(item => words.every(word => item.name.toLowerCase().includes(word)));
+  }, [catalog, search]);
+
+  // Keep small catalogs entirely local. On large catalogs a new filter starts
+  // at offset zero and an old page can never append to the new search.
+  const pending = catalog.more && (current ? current.loading : !!search);
+  useEffect(() => {
+    if (!pending) return;
+    let stopped = false;
+    const items = current?.items ?? [];
+    const timer = window.setTimeout(() => {
+      api.tables(sid, catalog.schema, { search, offset: items.length }).then(rows => {
+        if (!stopped) setPage({ base: catalog, search, items: [...items, ...rows.slice(0, PAGE)], more: rows.length > PAGE });
+      }).catch(e => {
+        if (!stopped) setPage({ base: catalog, search, items, error: errText(e), more: true });
+      });
+    }, items.length ? 0 : 180);
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [sid, catalog, current, search, pending]);
+  const items = current?.items ?? local;
+  return {
+    items, pending, more: current?.more ?? catalog.more, error: current?.error,
+    loadMore: () => setPage({ base: catalog, search, items, more: true, loading: true }),
+  };
 }
 
 let seq = 0;
@@ -54,7 +92,7 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
   const [schema, setSchema] = useState(session.defaultSchema || "");
   const [postgresDatabases, setPostgresDatabases] = useState<string[]>([]);
   const [databaseStatus, setDatabaseStatus] = useState<{ loading: boolean; error: string | null }>({ loading: false, error: null });
-  const [tableState, setTableState] = useState<{ schema: string; status: "loading" | "ready" | "error"; items: TableInfo[]; error?: string }>({ schema: "", status: "loading", items: [] });
+  const [tableState, setTableState] = useState<Catalog>({ schema: "", status: "loading", items: [] });
   const [schemasStatus, setSchemasStatus] = useState<"loading" | "ready" | "error">("loading");
   const [schemaError, setSchemaError] = useState<string | null>(null);
   const [schemaReload, setSchemaReload] = useState(0);
@@ -62,7 +100,51 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
   const navigationEpoch = useRef(0);
   const [filter, setFilter] = useState("");
   const [creating, setCreating] = useState(false);
-  const [tabs, setTabs] = useState<Tab[]>(() => [{ id: newId(), type: "query", title: "Query 1", sql: "" }]);
+  const queue = useMemo(() => new EditorQueue(), [sid]);
+  const draftKey = "dbdock.openSql." + JSON.stringify([connectionId, database]);
+  const [remember, setRemember] = useState(() => localStorage.getItem(draftKey) !== null);
+  const [tabs, setTabs] = useState<Tab[]>(() => {
+    if (remember) {
+      try {
+        const stored = JSON.parse(localStorage.getItem(draftKey) ?? "[]");
+        if (Array.isArray(stored) && stored.length && stored.every(v => typeof v === "string")) {
+          return stored.map((sql, i) => ({ id: newId(), type: "query", title: `Query ${i+1}`, sql }));
+        }
+      } catch { /* Recover with a blank editor. */ }
+    }
+    return [{ id: newId(), type: "query", title: "Query 1", sql: "" }];
+  });
+  const nextQuery = useRef(tabs.length + 1);
+  const [closed, setClosed] = useState<string[]>([]);
+  // Flush the latest draft on a quick disconnect as well as page exit. An
+  // explicit opt-out clears the pending write before removing the stored copy.
+  const pendingWrite = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    const flush = () => pendingWrite.current?.();
+    window.addEventListener("pagehide", flush);
+    return () => { window.removeEventListener("pagehide", flush); flush(); };
+  }, []);
+  useEffect(() => {
+    if (!remember) return;
+    const write = () => {
+      if (pendingWrite.current !== write) return;
+      try {
+        localStorage.setItem(draftKey, JSON.stringify(tabs.flatMap(tab => tab.type === "query" && tab.sql.trim() ? [tab.sql] : [])));
+        pendingWrite.current = null;
+      } catch { toast("error", t("Could not save SQL drafts.")); }
+    };
+    pendingWrite.current = write;
+    const timer = window.setTimeout(write, 350);
+    return () => clearTimeout(timer);
+  }, [tabs, remember, draftKey, toast]);
+  const toggleRemember = async () => {
+    if (remember) {
+      if (!await ask(t("Remove the local draft copy? Open tabs will stay open."))) return;
+      pendingWrite.current = null;
+      localStorage.removeItem(draftKey);
+    } else if (!await ask(t("Save open SQL text locally for this database? SQL can contain sensitive values. Results are excluded."))) return;
+    setRemember(!remember);
+  };
   const [active, setActive] = useState<string | null>(() => tabs[0].id);
   const [focusRequest, setFocusRequest] = useState(0);
   const tabStrip = useRef<HTMLDivElement>(null);
@@ -107,8 +189,8 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
     if (!schema) return;
     const request = ++tableRequest.current;
     setTableState({ schema, status: "loading", items: [] });
-    api.tables(sid, schema).then((items) => {
-      if (request === tableRequest.current) setTableState({ schema, status: "ready", items });
+    api.tables(sid, schema, { search: "", offset: 0 }).then((items) => {
+      if (request === tableRequest.current) setTableState({ schema, status: "ready", items: items.slice(0, PAGE), more: items.length > PAGE });
     }).catch((e) => {
       if (request === tableRequest.current) setTableState({ schema, status: "error", items: [], error: errText(e) });
     });
@@ -125,7 +207,19 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
     return () => { tableRequest.current++; };
   }, [loadTables]);
 
-  const tables = useMemo(() => tableState.schema === schema ? tableState.items : [], [tableState, schema]);
+  const [assistTab, setAssistTab] = useState<string | null>(null);
+  const [directory, setDirectory] = useState<{ base: Catalog; items: TableInfo[] }>();
+  const needAll = tableState.schema === schema && tableState.more && (showQuick || assistTab !== null);
+  useEffect(() => {
+    if (!needAll || directory?.base === tableState) return;
+    let stopped = false;
+    api.tables(sid, schema).then(items => {
+      if (!stopped) setDirectory({ base: tableState, items });
+    }).catch(e => { if (!stopped) toast("error", errText(e)); });
+    return () => { stopped = true; };
+  }, [needAll, directory, tableState, sid, schema, toast]);
+  const tables = useMemo(() => tableState.schema !== schema ? [] :
+    directory?.base === tableState ? directory.items : tableState.items, [tableState, directory, schema]);
   const tableError = tableState.schema === schema && tableState.status === "error" ? tableState.error : null;
 
   useEffect(() => {
@@ -198,7 +292,7 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
         setActive(existing.id);
         return;
       }
-      const items = state.schema === target.schema && state.status === "ready" ? state.items : await api.tables(sid, target.schema);
+      const items = state.schema === target.schema && state.status === "ready" && !state.more ? state.items : await api.tables(sid, target.schema);
       if (!stillCurrent()) return;
       const table = items.find(({ name }) => name === target.table);
       if (!table) {
@@ -241,10 +335,10 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
     });
   }, [showQuick, isPostgres, postgresDatabases, isMysql, schemas, schema, tables, databaseStatus, schemasStatus, schemaError, onCatalog, connectionId, database, sid]);
 
-  const [assistTab, setAssistTab] = useState<string | null>(null);
   const newQuery = (sql = "") => {
     navigationEpoch.current++;
-    const n = tabs.filter((t) => t.type === "query").length + 1;
+    if (!tabs.some(item => item.type === "query")) nextQuery.current = 1;
+    const n = nextQuery.current++;
     const tab: Tab = { id: newId(), type: "query", title: `Query ${n}`, sql };
     setTabs((ts) => [...ts, tab]);
     setActive(tab.id);
@@ -286,6 +380,15 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
 
   const closeTab = async (id: string) => {
     const state = dirtyTabs.current.get(sid)?.get(id);
+    const current = tabs.find(tab => tab.id === id);
+    if (state === "query") {
+      await message(t("Cancel or finish the query before closing this tab."), { kind: "warning" });
+      return;
+    }
+    if (current?.type === "query" && current.sql.trim()) {
+      setClosed(prev => [current.sql, ...prev].slice(0, 10));
+      toast("ok", t("Query closed. Use Reopen closed query to restore it."));
+    }
     if (state === "busy") { await message(t("Wait for the commit to finish before closing this tab."), { kind: "warning" }); return; }
     if (state === "dirty" && !(await ask(t("Discard uncommitted changes in this tab?"), { title: t("Discard changes"), kind: "warning", okLabel: t("Discard") }))) return;
     setTabs((ts) => {
@@ -313,7 +416,8 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
     return () => window.removeEventListener("dbdock:database-action", onAction);
   });
 
-  const shown = tables.filter((t) => t.name.toLowerCase().includes(filter.toLowerCase()));
+  const list = useTableList(sid, tableState, filter);
+  const shown = tableState.schema === schema ? list.items : [];
   const listStatus = tableListStatus(schema, schemasStatus, tableState.schema, tableState.status, tables.length, shown.length);
   const tableNameCounts = new Map<string, number>();
   for (const tab of tabs) {
@@ -338,7 +442,7 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
           ))}
         </select>
         <div className="row">
-          <input className="search" placeholder={t("Filter tables")} value={filter} onChange={(e) => setFilter(e.target.value)} />
+          <input className="search" maxLength={256} placeholder={t("Filter tables")} value={filter} onChange={(e) => setFilter(e.target.value)} />
           <button onClick={() => { setSchemaReload((n) => n + 1); refreshTables(); }} title={t("Reload")}>
             <RefreshCw size={14} />
           </button>
@@ -360,10 +464,12 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
               </li>
             );
           })}
-          {listStatus === "loading" && <li className="muted loading-status" role="status"><span className="loading-spinner" aria-hidden="true" />{t("Loading tables…")}</li>}
+          {list.error && <li className="status bad">{list.error}</li>}
+          {list.more && !list.pending && <li><button type="button" onClick={list.loadMore}>{t("Load more…")}</button></li>}
+          {(listStatus === "loading" || list.pending) && <li className="muted loading-status" role="status"><span className="loading-spinner" aria-hidden="true" />{t("Loading tables…")}</li>}
           {listStatus === "no-schemas" && <li className="muted">{t(isMysql && schemas.length ? "Choose database" : "No schemas")}</li>}
           {listStatus === "no-tables" && <li className="muted">{t("No tables")}</li>}
-          {listStatus === "no-matches" && <li className="muted">{t("No matching tables")}</li>}
+          {listStatus === "no-matches" && !list.pending && !list.error && <li className="muted">{t("No matching tables")}</li>}
         </ul>
       </aside>
 
@@ -405,6 +511,10 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
             aria-label={t("New query")} title={`${t("New query")} (⌘T)`}>
             <Plus size={15} aria-hidden="true" />
           </button>
+          {closed.length > 0 && <button type="button" className="tab-add" aria-label={t("Reopen closed query")} title={t("Reopen closed query")}
+            onClick={() => { selectTab(newQuery(closed[0])); setClosed(prev => prev.slice(1)); }}><RotateCcw size={14} /></button>}
+          <button type="button" className="tab-add" aria-pressed={remember} aria-label={t("Restore SQL drafts on reconnect")} title={t("Restore SQL drafts on reconnect")}
+            onClick={() => void toggleRemember()}><Save size={14} /></button>
           <button type="button" className="sql-assist-trigger" onClick={openAssistant} title={`${t("AI assist")} (⇧⌘A)`}>
             <Sparkles size={14} aria-hidden="true" />{t("AI assist")}
           </button>
@@ -426,13 +536,20 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
                   onSchemaChanged={() => refreshTables(t.schema)}
                   onReconnected={() => refreshCompletion(true)}
                   onDirtyChange={(dirty, busy) => {
-                    const tabs = dirtyTabs.current.get(sid) ?? new Map<string, "dirty" | "busy">();
+                    const tabs = dirtyTabs.current.get(sid) ?? new Map<string, "dirty" | "busy" | "query">();
                     if (busy) tabs.set(t.id, "busy"); else if (dirty) tabs.set(t.id, "dirty"); else tabs.delete(t.id);
                     if (tabs.size) dirtyTabs.current.set(sid, tabs); else dirtyTabs.current.delete(sid);
                   }}
                 />
               ) : (
                 <QueryView
+                  queue={queue}
+                  connectionId={connectionId}
+                  onBusy={busy => {
+                    const states = dirtyTabs.current.get(sid) ?? new Map<string, "dirty" | "busy" | "query">();
+                    if (busy) states.set(t.id, "query"); else states.delete(t.id);
+                    if (states.size) dirtyTabs.current.set(sid, states); else dirtyTabs.current.delete(sid);
+                  }}
                   sessionId={sid}
                   kind={session.kind}
                   history={history.get(connectionId, database)}
@@ -472,7 +589,7 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
         {creating && <SchemaEditor sessionId={sid} schema={schema} connectionName={connectionName} env={env} kind={session.kind} protection={session.sqlProtection}
           onClose={() => setCreating(false)}
           onBusy={(busy) => {
-            const states = dirtyTabs.current.get(sid) ?? new Map<string, "dirty" | "busy">();
+            const states = dirtyTabs.current.get(sid) ?? new Map<string, "dirty" | "busy" | "query">();
             if (busy) states.set("create-table", "busy");
             else states.delete("create-table");
             if (states.size) dirtyTabs.current.set(sid, states);

@@ -271,3 +271,70 @@ async fn edit() {
     lite.file = std::env::var("DBDOCK_IT_SQLITE").unwrap_or_else(|_| "/tmp/dbdock-test.sqlite".into());
     edit_and_cancel(&lite, Secrets::default(), "main", "").await;
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and MySQL on loopback"]
+async fn editor_cancellation_ownership() {
+    for (kind, var, user, delay) in [
+        (
+            Kind::Postgres,
+            "DBDOCK_SCENARIO_PG_PORT",
+            "postgres",
+            "pg_sleep",
+        ),
+        (Kind::Mysql, "DBDOCK_SCENARIO_MY_PORT", "root", "sleep"),
+    ] {
+        let port = std::env::var(var).unwrap().parse().unwrap();
+        let config = cfg(kind, "127.0.0.1", port, user, "dbdock_scenarios");
+        let conn = crate::sql::connect(&config, "127.0.0.1", port, None, false)
+            .await
+            .unwrap();
+        let schema = if kind == Kind::Mysql {
+            "dbdock_scenarios"
+        } else {
+            "public"
+        };
+        let objects = conn
+            .pool
+            .table_page(schema, "ORD ers", 0, 251)
+            .await
+            .unwrap();
+        assert!(objects.iter().any(|obj| obj.name == "orders"));
+        let empty = conn
+            .pool
+            .editor_results("SELECT id AS named_column FROM orders WHERE 0=1")
+            .await
+            .unwrap();
+        assert_eq!(empty[0].columns, ["named_column"]);
+        for (request, seconds) in [("B", 0.6), ("A", 5.0)] {
+            let work = conn.editor.run("A".to_owned(), async {
+                // A bare MySQL SLEEP reports cancellation as a result value.
+                let sql = if kind == Kind::Mysql {
+                    format!("SELECT 1 WHERE SLEEP({seconds})=0")
+                } else {
+                    format!("SELECT {delay}({seconds})")
+                };
+                conn.pool.editor_results(&sql).await.map_err(err)
+            });
+            let cancel = async {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                conn.editor.cancel(request, conn.cancel()).await
+            };
+            let (res, stopped) = tokio::join!(work, cancel);
+            println!(
+                "{kind:?} cancel {request} accepted={} A succeeded={}",
+                stopped.is_ok(),
+                res.is_ok()
+            );
+            assert_eq!(stopped.is_ok(), request == "A");
+            assert_eq!(res.is_ok(), request == "B", "{res:?}");
+            assert!(conn.editor.cancel("A", conn.cancel()).await.is_err());
+            let empty = conn
+                .pool
+                .editor_results("SELECT 1 AS col WHERE 1=0;")
+                .await
+                .unwrap();
+            assert_eq!(empty[0].columns, ["col"]);
+        }
+    }
+}

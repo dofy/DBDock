@@ -177,6 +177,32 @@ impl SqlPool {
         identifier(schema)?;
         identifier(table)?;
         let sql = format!("SELECT * FROM {}", self.table_ref(schema, table));
+        self.export_rows(sql, path, format, Some((schema, table)), |_| {})
+            .await
+    }
+
+    pub(crate) async fn export_query(
+        &self,
+        sql: String,
+        path: &Path,
+        format: ExportFormat,
+        progress: impl FnMut(u64),
+    ) -> Result<u64> {
+        ensure!(
+            self.exportable(&sql),
+            "Only a single ordinary read can be exported."
+        );
+        self.export_rows(sql, path, format, None, progress).await
+    }
+
+    async fn export_rows(
+        &self,
+        sql: String,
+        path: &Path,
+        format: ExportFormat,
+        table: Option<(&str, &str)>,
+        mut progress: impl FnMut(u64),
+    ) -> Result<u64> {
         let mut output = TableWriter::new(path, format).await?;
         macro_rules! stream {
             ($pool:expr, $decode:ident) => {{
@@ -217,6 +243,9 @@ impl SqlPool {
                         })
                         .collect::<Result<Vec<_>>>()?;
                     output.row(&values).await?;
+                    if output.rows.is_multiple_of(1000) {
+                        progress(output.rows);
+                    }
                 }
             }};
         }
@@ -225,6 +254,7 @@ impl SqlPool {
             Self::Pg(p) | Self::BrowserPg(p) => stream!(p, decode_pg),
             Self::Lite(p) => stream!(p, decode_lite),
             Self::D1(c) => {
+                let (schema, table) = table.context("Streaming export is unavailable for D1")?;
                 let result = c
                     .export_data(&format!("{sql} LIMIT {}", MAX_ROWS + 1))
                     .await?
@@ -251,6 +281,7 @@ impl SqlPool {
                 }
             }
         }
+        progress(output.rows);
         output.finish(path).await
     }
 }
@@ -488,6 +519,50 @@ mod tests {
             .await
             .unwrap();
         exercise(SqlPool::Lite(pool), "main").await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_query_export_preserves_the_destination_and_removes_partial_data() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let db = SqlPool::Lite(pool);
+        let dir = temp_dir();
+        let path = dir.join("result.json");
+        std::fs::write(&path, "previous result").unwrap();
+        db.execute(
+            "CREATE TABLE amounts(n INTEGER); \
+             WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM nums WHERE n<5001) \
+             INSERT INTO amounts SELECT n FROM nums".into(),
+        )
+        .await
+        .unwrap();
+        let sql = "SELECT n FROM amounts ORDER BY n";
+        // Like cancel_browser_request, drop the export future after it has
+        // produced data, before the completed file replaces the destination.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::select! {
+            biased;
+            progress = rx.recv() => assert_eq!(progress, Some(1000)),
+            result = db.export_query(sql.into(), &path, ExportFormat::Json, |n| {
+                tx.send(n).unwrap();
+            }) => panic!("export finished before cancellation: {result:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous result");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let rows = db
+            .export_query(sql.into(), &path, ExportFormat::Json, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(rows, 5001);
+        let output: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(output["columns"], serde_json::json!(["n"]));
+        assert_eq!(output["rows"].as_array().unwrap().len(), 5001);
+        assert_eq!(output["rows"][5000][0], 5001);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[tokio::test]

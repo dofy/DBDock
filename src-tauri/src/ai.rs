@@ -421,6 +421,7 @@ pub(crate) async fn generate_sql_draft(
     prompt: String,
     workspace: DraftWorkspace,
     table: Option<String>,
+    terms: Option<Vec<grounded::glossary::Term>>,
     edit: Option<grounded::SqlEdit>,
     request_id: String,
 ) -> CmdResult<grounded::Draft> {
@@ -438,6 +439,20 @@ pub(crate) async fn generate_sql_draft(
                 );
             }
             let model = Model::new(&profile, &state.log)?;
+            let terms = terms.unwrap_or_default();
+            let pool = browser_pool(&session);
+            let prompt = match grounded::glossary::expand(
+                pool,
+                &workspace.schema,
+                table.as_deref(),
+                &prompt,
+                &terms,
+            )
+            .await
+            {
+                Ok(prompt) => prompt,
+                Err(issue) => return Ok(issue),
+            };
             let draft = grounded::generate(
                 browser_pool(&session),
                 &workspace.schema,
@@ -447,6 +462,7 @@ pub(crate) async fn generate_sql_draft(
                 |system, content| model.ask(system, content),
             )
             .await?;
+            let draft = grounded::glossary::verify(pool, &terms, draft);
             let ticket = state.log.begin("Local", || {
                 (
                     "Verify SQL draft".into(),

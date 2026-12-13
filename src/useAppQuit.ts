@@ -20,14 +20,15 @@ export function useAppQuit({ opened, connecting, dirtyTabs }: QuitState) {
     if (quitPending.current) return;
     quitPending.current = true;
     try {
-      const busy = [...dirtyTabs.current.values()].some((tabs) => [...tabs.values()].includes("busy"));
+      const queries = [...dirtyTabs.current.values()].some(tabs => [...tabs.values()].includes("query"));
+      const busy = queries || [...dirtyTabs.current.values()].some((tabs) => [...tabs.values()].includes("busy"));
       const overlays = restart ? '.modal-backdrop:not([hidden], .settings-backdrop)' : '.modal-backdrop:not([hidden])';
       const decision = quitDecision(opened.length, connecting.length, !!document.querySelector(overlays), busy);
       if (decision !== "exit" && isTauri() && !document.hasFocus()) {
         await getCurrentWindow().setFocus().catch(() => {});
       }
       if (decision === "blocked") {
-        await message(t(restart ? "Wait for the commit to finish before restarting." : "Wait for the commit to finish before quitting."), { kind: "warning" });
+        await message(queries ? t("Wait for the current operation to finish.") : t(restart ? "Wait for the commit to finish before restarting." : "Wait for the commit to finish before quitting."), { kind: "warning" });
         return;
       }
       if (decision === "confirm") {

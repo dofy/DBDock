@@ -8,6 +8,7 @@
   import { flushSync } from "react-dom";
   import { createRoot } from "react-dom/client";
   import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { EditorQueue } from "../../src/editorQueue";
   import { QueryView } from "../../src/components/QueryView";
   import { ToastProvider } from "../../src/components/Toast";
   import { createCompletionCatalog } from "../../src/sqlCompletionCatalog";
@@ -23,6 +24,7 @@
     const root = createRoot(document.querySelector("#root"));
     flushSync(() => root.render(createElement(FeedbackDialogProvider, null,
       createElement(ToastProvider, null, createElement(QueryView, {
+        queue: new EditorQueue(), connectionId: "fixture", onBusy() {},
         sessionId: "fixture", kind: "postgres", database: "fixture", env: "local",
         connectionName: "Fixture", protection: "automatic", history: [],
         visible: false, focusRequest: 0, dark: false, value: "SELECT 1;",

@@ -44,6 +44,7 @@ final class MarkedTextInput: NSObject, WKScriptMessageHandlerWithReply {
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let configuration = WKWebViewConfiguration()
+configuration.websiteDataStore = .nonPersistent()
 configuration.userContentController.add(ResultReceiver(), name: "result")
 if CommandLine.arguments[1].hasSuffix("/vimInput.html") {
     configuration.userContentController.addScriptMessageHandler(MarkedTextInput(), contentWorld: .page, name: "ime")
@@ -116,3 +117,6 @@ test("WebKit filters the independent debug console and inspects AI prompts and c
 test("WebKit formats SQL with Cmd+I and inserts AI output in the current or a new Query with keyboard shortcuts", macOSOnly, () => runFixture("workspaceLifecycle.html?case=draft-shortcuts"));
 
 test("WebKit settings navigation preserves SQL and syncs themes, language and editor preferences across windows", macOSOnly, () => runFixture("workspaceLifecycle.html?case=settings-layout"));
+test("WebKit queues queries, protects busy tabs and restores SQL without stale results", macOSOnly, () => runFixture("workspaceLifecycle.html?case=query-ownership"));
+test("WebKit keeps draft storage opt-in and reviews matching glossary terms", macOSOnly, () => runFixture("workspaceLifecycle.html?case=sql-preferences"));
+test("WebKit pages and searches the catalog independently from AI references", macOSOnly, () => runFixture("workspaceLifecycle.html?case=catalog-pages"));

@@ -99,6 +99,7 @@ export interface CompletionSession {
 }
 
 interface QueryExecution {
+  canExportAll: boolean;
   results: QueryResult[];
   metadataChanged: boolean;
 }
@@ -241,7 +242,8 @@ export const api = {
 
   databases: (sessionId: string) => invoke<string[]>("sql_databases", { sessionId }),
   schemas: (sessionId: string) => invoke<string[]>("sql_schemas", { sessionId }),
-  tables: (sessionId: string, schema: string) => invoke<TableInfo[]>("sql_tables", { sessionId, schema }),
+  tables: (sessionId: string, schema: string, page?: { search: string; offset: number }) =>
+    invoke<TableInfo[]>("sql_tables", { sessionId, schema, ...page }),
   structure: (sessionId: string, schema: string, table: string, requestId: string) =>
     invoke<QueryResult>("sql_structure", { sessionId, schema, table, requestId }),
   tableMetadata: (sessionId: string, schema: string, table: string, kind: MetadataKind, requestId: string) =>
@@ -263,10 +265,15 @@ export const api = {
     invoke<string>("sql_table_count", args),
   sqlNeedsConfirmation: (sessionId: string, sql: string) =>
     invoke<boolean>("sql_needs_confirmation", { sessionId, sql }),
-  execute: (sessionId: string, sql: string, confirmed: boolean) => invoke<QueryExecution>("sql_execute", { sessionId, sql, confirmed }),
-  executionPlan: (sessionId: string, sql: string, mode: PlanMode, confirmed: boolean) =>
-    invoke<ExecutionPlan>("sql_execution_plan", { sessionId, sql, mode, confirmed }),
-  cancel: (sessionId: string) => invoke<void>("sql_cancel", { sessionId }),
+  execute: (sessionId: string, sql: string, confirmed: boolean, requestId: string) => invoke<QueryExecution>("sql_execute", { sessionId, sql, confirmed, requestId }),
+  executionPlan: (sessionId: string, sql: string, mode: PlanMode, confirmed: boolean, requestId: string) =>
+    invoke<ExecutionPlan>("sql_execution_plan", { sessionId, sql, mode, confirmed, requestId }),
+  cancel: (sessionId: string, requestId: string) => invoke<void>("sql_cancel", { sessionId, requestId }),
+  exportQuery: (sessionId: string, sql: string, path: string, format: "csv" | "json", onProgress: (rows: number) => void) => {
+    const progress = new Channel<number>();
+    progress.onmessage = onProgress;
+    return cancellableBrowserRequest(requestId => invoke<number>("sql_export_query", { sessionId, sql, path, format, progress, requestId, confirmed: true }));
+  },
   completionSession: (sessionId: string) => invoke<CompletionSession>("sql_completion_session", { sessionId }),
   columns: (sessionId: string, schema: string) => invoke<CompletionSchema>("sql_columns", { sessionId, schema }),
   completionForeignKeys: (sessionId: string, schema: string, table: string) =>

@@ -1,3 +1,6 @@
+import { reviewClauses } from "../aiSqlReview";
+import { matchingTerms, parseTerms } from "../aiTerms";
+import { useFeedbackDialog } from "./FeedbackDialog";
 import { invoke } from "../invoke";
 import { currentQueryInsertion, standaloneDraft, type SqlDraft } from "../aiSqlInsertion";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -105,6 +108,8 @@ type AssistReply = SqlDraft | { issue: string; detail: string } | { answer: stri
 type InsertDestination = "current" | "new";
 
 interface AssistProps {
+  connectionId: string;
+  database: string;
   editor: EditorView;
   sessionId: string;
   schema: string;
@@ -130,10 +135,26 @@ function assistTarget(editor: EditorView, kind: Kind) {
   } };
 }
 
-export function SqlAssistant({ editor, sessionId, schema, kind, tables, focusRequest, prompt, onPromptChange, onNewQuery, onClose }: AssistProps) {
+export function SqlAssistant({ connectionId, database, editor, sessionId, schema, kind, tables, focusRequest, prompt, onPromptChange, onNewQuery, onClose }: AssistProps) {
   const { ai } = useSettings();
   const [target, setTarget] = useState(() => assistTarget(editor, kind));
   const [table, setTable] = useState("");
+  const { ask } = useFeedbackDialog();
+  const key = "dbdock.terms." + JSON.stringify([connectionId, database, schema]);
+  const [savedTerms, setSavedTerms] = useState(() => localStorage.getItem(key) ?? "");
+  const [terms, setTerms] = useState(savedTerms);
+  const [review, setReview] = useState(false);
+  const saveTerms = () => {
+    const parsed = parseTerms(terms);
+    if (!parsed) { setError(t("Check the glossary format and remove duplicate terms.")); return; }
+    const missing = parsed.find(term => !tables.some(item => item.name === term.table));
+    if (missing) { setError(t("Unknown table") + " · " + missing.table); return; }
+    try {
+      if (terms.trim()) localStorage.setItem(key, terms); else localStorage.removeItem(key);
+      setSavedTerms(terms);
+      setError("");
+    } catch (e) { setError(errText(e)); }
+  };
   const [generating, setGenerating] = useState<InsertDestination | null>(null);
   const busy = generating !== null;
   const [error, setError] = useState("");
@@ -157,12 +178,13 @@ export function SqlAssistant({ editor, sessionId, schema, kind, tables, focusReq
   const changed = () => !editor.state.doc.eq(target.doc);
   async function generate(destination: InsertDestination) {
     if (!ready || pending.current) return;
+    if (terms !== savedTerms) { setError(t("Save or revert your glossary edits first.")); return; }
     if (changed()) { setError(t("The query changed. Reopen AI assist at the intended selection.")); return; }
     setGenerating(destination);
     setError("");
     setAnswer("");
     const request = cancellableBrowserRequest(id => invoke<AssistReply>("generate_sql_draft", {
-      profile: ai, prompt, table: table || null, edit: target.edit, workspace: { sessionId, schema }, requestId: id,
+      profile: ai, prompt, terms: target.edit ? [] : matchingTerms(savedTerms, prompt), table: table || null, edit: target.edit, workspace: { sessionId, schema }, requestId: id,
     }));
     pending.current = request;
     try {
@@ -175,6 +197,13 @@ export function SqlAssistant({ editor, sessionId, schema, kind, tables, focusReq
       }
       if (changed()) { setError(t("The query changed. Reopen AI assist at the intended selection.")); return; }
       const draft = { sql: editor.state.toText(result.sql).toString(), summary: t(result.summary) };
+      if (review) {
+        const preview = (target.edit?.before ?? "") + draft.sql + (target.edit?.after ?? "");
+        const clauses = reviewClauses(preview, kind);
+        const summary = clauses.length > 1 ? [draft.summary, "", ...clauses].join("\n") : draft.summary;
+        if (!await ask(summary, { title: t("Review SQL"), target: schema, preview, okLabel: t("Insert SQL") })) return;
+        if (pending.current !== request || changed() || !editor.dom.isConnected || editor.dom.closest("[hidden]")) return;
+      }
       if (destination === "new") {
         const sql = (target.edit?.before ?? "") + draft.sql + (target.edit?.after ?? "");
         onNewQuery(standaloneDraft({ ...draft, sql }, kind));
@@ -202,7 +231,7 @@ export function SqlAssistant({ editor, sessionId, schema, kind, tables, focusReq
     onKeyDown={e => {
       if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
       if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onClose(); editor.focus(); }
-      if (e.key === "Enter" && e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (e.target === input.current && e.key === "Enter" && e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault(); e.stopPropagation(); if (!e.repeat) void generate(e.shiftKey ? "new" : "current");
       }
     }}>
@@ -212,6 +241,16 @@ export function SqlAssistant({ editor, sessionId, schema, kind, tables, focusReq
     <textarea ref={input} rows={2} maxLength={16384} aria-label={t("Request")} readOnly={busy}
       placeholder={t(target.edit ? "How should this SQL change?" : "What SQL would you like to insert?")}
       value={prompt} onChange={e => onPromptChange(e.target.value)} />
+    <div className="assist-options">
+      <details><summary>{t("Business glossary")}</summary>
+        <small>{t("Stored locally for this database and schema. Matching terms are sent to your AI provider. Do not enter secrets.")}</small>
+        <textarea aria-label={t("Business glossary")} rows={3} disabled={busy} value={terms}
+          placeholder={t("Books = Book\nPaid = orders.status = paid")} onChange={e => setTerms(e.target.value)} />
+        <button type="button" disabled={busy || savedTerms === terms} onClick={saveTerms}>{t("Save glossary")}</button>
+        {terms !== savedTerms && <button type="button" disabled={busy} onClick={() => {setTerms(savedTerms); setError("");}}>{t("Cancel")}</button>}
+      </details>
+      <label><input type="checkbox" checked={review} disabled={busy} onChange={e => setReview(e.target.checked)} />{t("Review SQL")}</label>
+    </div>
     <div className="assist-actions">
       <label className="assist-schema" title={t("AI can choose relevant tables automatically, or use the column names and types of one table or view you select.")}>
         <span>{t("Reference schema")}</span>
@@ -231,6 +270,8 @@ export function SqlAssistant({ editor, sessionId, schema, kind, tables, focusReq
     </div>
     {!ai.model.trim() && <small>{t("Choose a model in Settings → AI service.")}</small>}
     {answer && <div role="status" className="assist-answer">{answer}</div>}
-    {error && <div role="alert" className="assist-error">{error}</div>}
+    {error && <div role="alert" className="assist-error">{error}
+      <button type="button" className="link" onClick={() => void navigator.clipboard.writeText(error.split(/[\r\n]+/).map(line => "-- " + line).join("\n")).catch(e => setError(errText(e)))}>{t("Copy as SQL comment")}</button>
+    </div>}
   </form>;
 }

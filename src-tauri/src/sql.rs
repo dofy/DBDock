@@ -35,6 +35,7 @@ pub struct QueryResult {
 pub struct QueryExecution {
     pub results: Vec<QueryResult>,
     pub metadata_changed: bool,
+    pub can_export_all: bool,
 }
 
 #[derive(Serialize, Debug)]
@@ -97,6 +98,55 @@ pub struct SqlConn {
     pub pool: SqlPool,
     pub browser: Option<SqlPool>,
     cancel: Canceller,
+    pub(crate) editor: EditorTasks,
+}
+
+// The editor has one physical connection. Keep a late server-side cancellation
+// from reaching a subsequent query even if the first one just finished.
+#[derive(Default)]
+pub(crate) struct EditorTasks {
+    active: std::sync::Mutex<Option<String>>,
+    transition: tokio::sync::Mutex<()>,
+}
+
+struct EditorLease<'a>(&'a EditorTasks);
+impl Drop for EditorLease<'_> {
+    fn drop(&mut self) {
+        self.0.active.lock().unwrap().take();
+    }
+}
+
+impl EditorTasks {
+    pub(crate) async fn run<T>(
+        &self,
+        id: String,
+        job: impl Future<Output = crate::CmdResult<T>>,
+    ) -> crate::CmdResult<T> {
+        let gate = self.transition.lock().await;
+        {
+            let mut active = self.active.lock().unwrap();
+            if active.is_some() || id.is_empty() {
+                return Err("The editor session is busy.".into());
+            }
+            *active = Some(id);
+        }
+        let _lease = EditorLease(self);
+        drop(gate);
+        job.await
+    }
+
+    pub(crate) async fn cancel(
+        &self,
+        id: &str,
+        stop: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
+        let _gate = self.transition.lock().await;
+        anyhow::ensure!(
+            self.active.lock().unwrap().as_deref() == Some(id),
+            "This query is no longer running."
+        );
+        stop.await
+    }
 }
 
 impl SqlConn {
@@ -112,9 +162,11 @@ impl SqlConn {
             }
             Canceller::Pg(o, id) => {
                 let mut c = PgConnection::connect_with(o).await?;
-                sqlx::raw_sql(AssertSqlSafe(format!("SELECT pg_cancel_backend({})", id.load(Ordering::SeqCst))))
-                    .execute(&mut c)
+                let stopped: bool = sqlx::query_scalar("SELECT pg_cancel_backend($1)")
+                    .bind(id.load(Ordering::SeqCst) as i32)
+                    .fetch_one(&mut c)
                     .await?;
+                anyhow::ensure!(stopped, "This query is no longer running.");
                 let _ = c.close().await;
             }
             Canceller::Unsupported => anyhow::bail!("this database does not support cancelling a running query"),
@@ -163,7 +215,17 @@ pub async fn connect(cfg: &ConnectionConfig, host: &str, port: u16, password: Op
                 })
                 .connect_with(o.clone())
                 .await?;
-            SqlConn { pool: SqlPool::My(pool), browser: Some(SqlPool::BrowserMy(MySqlPoolOptions::new().max_connections(2).acquire_timeout(timeout).connect_lazy_with(o.clone()))), cancel: Canceller::My(o, id) }
+            SqlConn {
+                editor: EditorTasks::default(),
+                pool: SqlPool::My(pool),
+                browser: Some(SqlPool::BrowserMy(
+                    MySqlPoolOptions::new()
+                        .max_connections(2)
+                        .acquire_timeout(timeout)
+                        .connect_lazy_with(o.clone()),
+                )),
+                cancel: Canceller::My(o, id),
+            }
         }
         Kind::Postgres => {
             let db = if cfg.database.is_empty() { "postgres" } else { &cfg.database };
@@ -188,7 +250,17 @@ pub async fn connect(cfg: &ConnectionConfig, host: &str, port: u16, password: Op
                 })
                 .connect_with(o.clone())
                 .await?;
-            SqlConn { pool: SqlPool::Pg(pool), browser: Some(SqlPool::BrowserPg(PgPoolOptions::new().max_connections(2).acquire_timeout(timeout).connect_lazy_with(o.clone()))), cancel: Canceller::Pg(o, id) }
+            SqlConn {
+                editor: EditorTasks::default(),
+                pool: SqlPool::Pg(pool),
+                browser: Some(SqlPool::BrowserPg(
+                    PgPoolOptions::new()
+                        .max_connections(2)
+                        .acquire_timeout(timeout)
+                        .connect_lazy_with(o.clone()),
+                )),
+                cancel: Canceller::Pg(o, id),
+            }
         }
         Kind::Sqlite => {
             let o = SqliteConnectOptions::new()
@@ -201,11 +273,22 @@ pub async fn connect(cfg: &ConnectionConfig, host: &str, port: u16, password: Op
                 .connect_with(o)
                 .await
                 .with_context(|| format!("open {}", cfg.file))?;
-            SqlConn { pool: SqlPool::Lite(pool), browser: None, cancel: Canceller::Unsupported }
+            SqlConn {
+                editor: EditorTasks::default(),
+                pool: SqlPool::Lite(pool),
+                browser: None,
+                cancel: Canceller::Unsupported,
+            }
         }
         Kind::D1 => {
-            let client = crate::d1::D1Client::new(&cfg.cf_account_id, &cfg.database, Some(pw.clone()))?;
-            SqlConn { pool: SqlPool::D1(client), browser: None, cancel: Canceller::Unsupported }
+            let client =
+                crate::d1::D1Client::new(&cfg.cf_account_id, &cfg.database, Some(pw.clone()))?;
+            SqlConn {
+                editor: EditorTasks::default(),
+                pool: SqlPool::D1(client),
+                browser: None,
+                cancel: Canceller::Unsupported,
+            }
         }
         Kind::Redis | Kind::Mongodb => unreachable!("handled elsewhere"),
     };
@@ -450,6 +533,47 @@ impl SqlPool {
         }
     }
 
+    pub(crate) fn exportable(&self, sql: &str) -> bool {
+        !matches!(self, Self::D1(_))
+            && crate::sql_protection::mcp_select(
+                sql.trim().strip_suffix(';').unwrap_or(sql.trim()),
+                self.dialect(),
+            )
+    }
+
+    /// Only bound a single ordinary SELECT. Existing limits, scripts, locks and
+    /// statements with unrecognised syntax keep their original execution semantics.
+    pub(crate) async fn editor_results(&self, sql: &str) -> Result<Vec<QueryResult>> {
+        let single = sql.trim().strip_suffix(';').unwrap_or(sql.trim());
+        let read = crate::sql_protection::mcp_select(single, self.dialect());
+        let query = if read && crate::sql_protection::can_append_limit(single, self.dialect()) {
+            format!("{single}\nLIMIT {}", MAX_ROWS + 1)
+        } else {
+            sql.to_owned()
+        };
+        let mut results = self.execute(query).await?;
+        if read && results.len() == 1 && results[0].columns.is_empty() {
+            // sqlx raw_sql does not expose a row description when no row was returned.
+            // Preparing a single read recovers its column names without re-executing it.
+            use sqlx::{Executor, SqlSafeStr, Statement};
+            macro_rules! headers {
+                ($p:expr) => {{
+                    if let Ok(st) = $p.prepare(AssertSqlSafe(single).into_sql_str()).await {
+                        results[0].columns =
+                            st.columns().iter().map(|c| c.name().to_owned()).collect();
+                    }
+                }};
+            }
+            match self {
+                Self::Lite(p) => headers!(p),
+                Self::My(p) => headers!(p),
+                Self::Pg(p) => headers!(p),
+                _ => {}
+            }
+        }
+        Ok(results)
+    }
+
     pub async fn execute(&self, sql: String) -> Result<Vec<QueryResult>> {
         self.query_rows(sql, MAX_ROWS).await
     }
@@ -585,20 +709,71 @@ impl SqlPool {
         }
     }
 
-    pub async fn tables(&self, schema: &str) -> Result<Vec<TableInfo>> {
+    pub(crate) async fn table_page(
+        &self,
+        schema: &str,
+        search: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<TableInfo>> {
+        anyhow::ensure!(
+            limit <= 1000 && search.len() <= 1024 && !search.contains('\0'),
+            "Invalid catalog page"
+        );
         let sql = self.tables_sql(schema);
-        Ok(self
-            .strings(sql)
-            .await?
+        // Substring search treats %, _ and backslashes in names literally.
+        let conditions = search
+            .split_whitespace()
+            .map(|part| {
+                let lit = self.quote_lit(part);
+                match self.dialect() {
+                    Kind::Postgres => format!("strpos(lower(name), lower({lit})) > 0"),
+                    _ => format!("instr(lower(name), lower({lit})) > 0"),
+                }
+            })
+            .collect::<Vec<_>>();
+        let sql = if conditions.is_empty() {
+            sql
+        } else {
+            format!(
+                "SELECT name, kind FROM ({sql}) AS objects WHERE {} ORDER BY name",
+                conditions.join(" AND ")
+            )
+        };
+        let rows = self
+            .strings(format!("{sql} LIMIT {limit} OFFSET {offset}"))
+            .await?;
+        Ok(rows
             .into_iter()
-            .map(|r| {
-                let mut it = r.into_iter();
-                let name = it.next().unwrap_or_default();
-                let kind = it.next().unwrap_or_default().to_lowercase();
-                let kind = if kind.contains("view") { "view" } else { "table" };
-                TableInfo { name, kind: kind.into() }
+            .map(|row| {
+                let mut values = row.into_iter();
+                let name = values.next().unwrap_or_default();
+                let view = values
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .contains("view");
+                TableInfo {
+                    name,
+                    kind: if view { "view" } else { "table" }.into(),
+                }
             })
             .collect())
+    }
+
+    // Only consumers that need the entire catalog (AI and quick navigation)
+    // should walk every page. The sidebar reads one bounded page at a time.
+    pub async fn tables(&self, schema: &str) -> Result<Vec<TableInfo>> {
+        let mut objects = Vec::new();
+        const PAGE: usize = 1000;
+        loop {
+            let rows = self.table_page(schema, "", objects.len(), PAGE).await?;
+            let last = rows.len() < PAGE;
+            objects.extend(rows);
+            if last {
+                return Ok(objects);
+            }
+        }
     }
 
     pub(crate) fn structure_sql(&self, schema: &str, table: &str) -> String {
@@ -1472,5 +1647,86 @@ mod tests {
         assert!(indexes.rows.iter().flatten().any(|value| value == "idx_items_value"));
         let foreign_keys = db.metadata("main", "items", TableMetadata::ForeignKeys).await.unwrap();
         assert!(foreign_keys.rows.iter().flatten().any(|value| value == "parents"));
+    }
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::*;
+    #[tokio::test]
+    async fn catalog_preview_and_full_export_are_independent() {
+        let lite = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let db = SqlPool::Lite(lite);
+        let ddl = (0..5001)
+            .map(|n| format!("CREATE TABLE t{n:05}(id INTEGER);"))
+            .collect::<String>();
+        db.execute(ddl).await.unwrap();
+        let all = db.tables("main").await.unwrap();
+        assert_eq!(all.len(), 5001);
+        assert_eq!(all[5000].name, "t05000");
+        let found = db.table_page("main", "T0 5000", 0, 251).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "t05000");
+        assert!(
+            db.table_page("main", "%_'", 0, 251)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.table_page("main", "", 250, 251).await.unwrap()[0].name,
+            "t00250"
+        );
+        let empty = db
+            .editor_results("SELECT id AS named_column FROM t00000 WHERE 0;")
+            .await
+            .unwrap();
+        assert_eq!(empty[0].columns, ["named_column"]);
+        let sql = "SELECT name FROM sqlite_master ORDER BY name;";
+        let preview = db.editor_results(sql).await.unwrap();
+        assert!(preview[0].truncated);
+        assert_eq!(preview[0].rows.len(), MAX_ROWS);
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut progress = vec![];
+        let count = db
+            .export_query(
+                sql.to_owned(),
+                &path,
+                crate::sql_transfer::ExportFormat::Csv,
+                |n| progress.push(n),
+            )
+            .await
+            .unwrap();
+        assert_eq!(count, 5001);
+        assert_eq!(progress.last(), Some(&count));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap().lines().count(),
+            5002
+        );
+        std::fs::remove_file(path).unwrap();
+        let script = "SELECT 1; INSERT INTO t00000 VALUES(9); SELECT id FROM t00000";
+        assert!(!db.exportable(script));
+        assert!(!db.exportable("DELETE FROM t00000"));
+        assert_eq!(
+            db.editor_results(script)
+                .await
+                .unwrap()
+                .last()
+                .unwrap()
+                .rows[0][0],
+            9
+        );
+        assert_eq!(
+            db.editor_results("SELECT name FROM sqlite_master LIMIT 6;")
+                .await
+                .unwrap()[0]
+                .rows
+                .len(),
+            6
+        );
     }
 }

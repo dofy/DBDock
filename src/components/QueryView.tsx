@@ -22,7 +22,12 @@ import { CommandPalette } from "./CommandPalette";
 import { SqlAssistant } from "./AiSupport";
 import { useToast } from "./Toast";
 
+import { type EditorQueue, QueueCancelled, type QueryJob } from "../editorQueue";
+
 interface Props {
+  queue: EditorQueue;
+  connectionId: string;
+  onBusy: (busy: boolean) => void;
   sessionId: string;
   protection: SqlProtection;
   connectionName: string;
@@ -51,13 +56,23 @@ type PlanState =
   | { mode: PlanMode; status: "ready"; plan: ExecutionPlan }
   | { mode: PlanMode; status: "error"; error: string };
 
-export function QueryView({ sessionId, protection, connectionName, database, env, kind, history, visible, focusRequest, assistOpen, closeAssist, onNewQuery, schema, tables, onExecuted, value, onChange, completionCatalog, completionRevision, onCompletionChanged, dark }: Props) {
+export function QueryView({ queue, connectionId, onBusy, sessionId, protection, connectionName, database, env, kind, history, visible, focusRequest, assistOpen, closeAssist, onNewQuery, schema, tables, onExecuted, value, onChange, completionCatalog, completionRevision, onCompletionChanged, dark }: Props) {
   const [results, setResults] = useState<QueryResult[]>([]);
   const [plan, setPlan] = useState<PlanState | null>(null);
   const [showPlan, setShowPlan] = useState(false);
   const [active, setActive] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
+  const [queued, setQueued] = useState(false);
+  const [origin, setOrigin] = useState<{ sql: string; doc: string; time: string; all: boolean }>();
+  const [progress, setProgress] = useState<number | null>(null);
+  const job = useRef<QueryJob | null>(null);
+  const submit = async <T,>(work: (id: string) => Promise<T>, stop = (id: string) => api.cancel(sessionId, id)) => {
+    const item = queue.submit(work, stop, setQueued);
+    job.current = item;
+    try { return await item.promise; }
+    finally { job.current = null; setQueued(false); }
+  };
   const [elapsed, setElapsed] = useState<number | null>(null);
   const [format, setFormat] = useState<ExportFormat>("csv");
   const [exporting, setExporting] = useState(false);
@@ -112,7 +127,7 @@ export function QueryView({ sessionId, protection, connectionName, database, env
   };
   const run = async (all = false) => {
     setShowRunOptions(false);
-    if (executing.current || protection === "browseOnly") return;
+    if (executing.current || exporting || protection === "browseOnly") return;
     const current = sqlTarget(all);
     if (current === "ambiguous") {
       toast("warning", t("Select the SQL you want to run, or use Run all"));
@@ -121,7 +136,9 @@ export function QueryView({ sessionId, protection, connectionName, database, env
     if (current === "empty" || !current.text.trim()) return;
     const { text, view, range } = current;
     const selected = view?.state.selection.main.empty === false;
+    const doc = view?.state.doc.toString() ?? value;
     executing.current = true;
+    onBusy(true);
     view?.dispatch({ effects: executingStatement.of(range) });
     let t0: number | undefined;
     let metadataChanged = true;
@@ -135,20 +152,26 @@ export function QueryView({ sessionId, protection, connectionName, database, env
       setRunning(true);
       setShowPlan(false);
       setError(null);
-      onExecuted(text);
-      t0 = performance.now();
-      const { results: r, metadataChanged: changed } = await api.execute(sessionId, text, confirmed);
+      const { results: r, metadataChanged: changed, canExportAll } = await submit(id => {
+        onExecuted(text);
+        t0 = performance.now();
+        return api.execute(sessionId, text, confirmed, id);
+      });
+      setOrigin({ sql: text, doc, time: new Date().toLocaleTimeString(), all: canExportAll });
       metadataChanged = changed;
       setResults(r);
       // Show the last result that has rows, like most clients.
       const idx = r.map((x) => x.columns.length > 0).lastIndexOf(true);
       setActive(idx >= 0 ? idx : Math.max(0, r.length - 1));
     } catch (e) {
+      if (e instanceof QueueCancelled) return;
       setError(errorDiagnostic(e));
       setResults([]);
+      setOrigin(undefined);
     } finally {
       if (view && ref.current?.view === view) view.dispatch({ effects: executingStatement.of(null) });
       executing.current = false;
+      onBusy(false);
       if (t0 !== undefined) {
         setElapsed(Math.round(performance.now() - t0));
         onCompletionChanged(metadataChanged);
@@ -158,7 +181,7 @@ export function QueryView({ sessionId, protection, connectionName, database, env
   };
   const explain = async (mode: PlanMode) => {
     setShowRunOptions(false);
-    if (executing.current || protection === "browseOnly") return;
+    if (executing.current || exporting || protection === "browseOnly") return;
     const current = sqlTarget();
     if (typeof current === "string") {
       if (current === "ambiguous") toast("warning", t("Select one statement for the execution plan"));
@@ -166,6 +189,7 @@ export function QueryView({ sessionId, protection, connectionName, database, env
     }
     const { text, view, range } = current;
     executing.current = true;
+    onBusy(true);
     view?.dispatch({ effects: executingStatement.of(range) });
     let submitted = false;
     try {
@@ -177,16 +201,20 @@ export function QueryView({ sessionId, protection, connectionName, database, env
       }))) return;
       setRunning(true);
       setShowPlan(true);
-      setPlan({ mode, status: "running" });
-      submitted = true;
-      const plan = await api.executionPlan(sessionId, text, mode, analyze);
+      const plan = await submit(id => {
+        setPlan({ mode, status: "running" });
+        submitted = true;
+        return api.executionPlan(sessionId, text, mode, analyze, id);
+      });
       setPlan({ mode, status: "ready", plan });
     } catch (e) {
+      if (e instanceof QueueCancelled) { setShowPlan(false); return; }
       setPlan({ mode, status: "error", error: errorDiagnostic(e) });
     } finally {
       if (view && ref.current?.view === view) view.dispatch({ effects: executingStatement.of(null) });
       if (submitted && mode === "analyze") onCompletionChanged(true);
       executing.current = false;
+      onBusy(false);
       setRunning(false);
     }
   };
@@ -253,7 +281,7 @@ export function QueryView({ sessionId, protection, connectionName, database, env
   }, [visible, sessionId]);
 
   const cancel = () => {
-    api.cancel(sessionId).catch((e) => toast("error", errText(e)));
+    job.current?.cancel().catch((e) => toast("error", errText(e)));
   };
   const saveRef = useRef(saveFile);
   saveRef.current = saveFile;
@@ -325,23 +353,44 @@ export function QueryView({ sessionId, protection, connectionName, database, env
       toast("error", t("Could not copy the error details"));
     }
   };
-  const exportResult = async () => {
+  const exportResult = async (all = false) => {
     if (!cur?.columns.length || exporting) return;
+    if (executing.current) return;
+    onBusy(true);
     setExporting(true);
     try {
+      if (all && (!origin?.all || !(await ask(t("Run the original query again? The data or session may have changed."), { title: t("Export all rows"), preview: origin.sql, target: connectionName, okLabel: t("Export all rows") })))) return;
+      if (!all && origin && origin.doc !== value && !(await ask(t("Export the previous result? The editor has changed."), { preview: origin.sql }))) return;
       const path = await save({ defaultPath: `result-${active + 1}.${format}`, filters: [{ name: format.toUpperCase(), extensions: [format] }] });
-      if (path) await api.writeSqlFile(path, serializeResult(cur, format));
+      if (!path) return;
+      if (!all || !origin) { await api.writeSqlFile(path, serializeResult(cur, format)); return; }
+      let request: ReturnType<typeof api.exportQuery> | undefined;
+      let cancelled = false;
+      let complete = false;
+      setProgress(0);
+      try {
+        const count = await submit(() => {
+          request = api.exportQuery(sessionId, origin.sql, path, format, rows => {
+            if (!complete) setProgress(rows);
+          });
+          return request.promise;
+        }, async () => { cancelled = true; request?.cancel(); });
+        toast("ok", tf("{count} row(s)", { count }));
+      } catch (error) {
+        if (!cancelled && !(error instanceof QueueCancelled)) throw error;
+      } finally { complete = true; setProgress(null); }
     } catch (e) {
       // Preserve the result when the save is unsuccessful.
       await message(errText(e), { kind: "error", title: t("Export result") });
     } finally {
+      onBusy(false);
       setExporting(false);
     }
   };
 
   return (<>
     {assistOpen && editor && <SqlAssistant key={JSON.stringify([sessionId, schema])}
-      editor={editor} sessionId={sessionId} schema={schema} kind={kind} tables={tables}
+      editor={editor} connectionId={connectionId} database={database} sessionId={sessionId} schema={schema} kind={kind} tables={tables}
       focusRequest={focusRequest} prompt={assistPrompt} onPromptChange={setAssistPrompt} onNewQuery={onNewQuery} onClose={closeAssist} />}
     <div className="query" ref={queryPane} style={{ gridTemplateRows: `minmax(0, ${share}fr) auto auto minmax(0, ${100 - share}fr)` }}>
       <div className="editor" id={editorId}>
@@ -352,7 +401,7 @@ export function QueryView({ sessionId, protection, connectionName, database, env
       <div className="query-tooltip-host" ref={setTooltipHost} />
       <div className="toolbar query-toolbar" ref={toolbar}>
         {running ? (
-          <button className="danger" onClick={cancel} disabled={kind === "sqlite" || kind === "d1"} title={kind === "sqlite" || kind === "d1" ? t("This database cannot cancel a running query") : t("Cancel the running query")}>
+          <button className="danger" onClick={cancel} disabled={!queued && (kind === "sqlite" || kind === "d1")} title={!queued && (kind === "sqlite" || kind === "d1") ? t("This database cannot cancel a running query") : t("Cancel the running query")}>
             <Square size={13} />
              {t("Cancel")} </button>
         ) : (
@@ -368,11 +417,11 @@ export function QueryView({ sessionId, protection, connectionName, database, env
               setShowRunOptions(false);
             }
           }}>
-            <button className="primary" title={`${runScope} (⌘↵)`} aria-label={`${t("Run")} · ${runScope}`} disabled={protection === "browseOnly"} onClick={() => void run(false)}>
+            <button className="primary" title={`${runScope} (⌘↵)`} aria-label={`${t("Run")} · ${runScope}`} disabled={exporting || protection === "browseOnly"} onClick={() => void run(false)}>
               <Play size={13} />{t("Run")}
             </button>
             <button ref={runOptionsButton} className="primary query-run-toggle" aria-label={t("Run options")} aria-expanded={showRunOptions}
-              disabled={protection === "browseOnly"} onClick={(event) => {
+              disabled={exporting || protection === "browseOnly"} onClick={(event) => {
                 event.currentTarget.focus();
                 setShowRunOptions(!showRunOptions);
               }} onKeyDown={(event) => {
@@ -395,7 +444,7 @@ export function QueryView({ sessionId, protection, connectionName, database, env
             </div>}
           </div>
         )}
-        <button type="button" disabled={running || protection === "browseOnly" || !value.trim()} onClick={() => void explain("explain")}
+        <button type="button" disabled={running || exporting || protection === "browseOnly" || !value.trim()} onClick={() => void explain("explain")}
           title={t("Explain the selected SQL or current statement")}>
           <ListTree size={14} aria-hidden="true" />{t("Explain")}
         </button>
@@ -410,7 +459,7 @@ export function QueryView({ sessionId, protection, connectionName, database, env
         </div>
         {vimOn && <span className="vim-badge static">VIM</span>}
         {protection !== "browseOnly" && <span className="muted query-hint" title={runScope}>
-          {running ? t("Running…") : runScope}
+          {queued ? t("Queued") : running ? t("Running…") : runScope}
         </span>}
       </div>
       <div
@@ -511,7 +560,13 @@ export function QueryView({ sessionId, protection, connectionName, database, env
                 {cur.truncated && t(" · truncated to 5000 rows")}
               </span>
               {elapsed != null && <span className="muted">{elapsed} ms</span>}
+              {origin && <button type="button" className={origin.doc !== value ? "stale-sql" : "link"} title={t("Show executed SQL")}
+                onClick={() => void message([connectionName, database, origin.time].filter(Boolean).join(" · "), { title: t("Show executed SQL"), preview: origin.sql })}>
+                {origin.doc !== value ? t("SQL changed · previous result") : origin.time}
+              </button>}
               {cur.columns.length > 0 && <div className="export-result">
+                {progress !== null ? <button className="danger" onClick={cancel}>{queued ? t("Queued") : progress} · {t("Cancel")}</button> :
+                  cur.truncated && origin?.all && <button disabled={running || exporting} onClick={() => void exportResult(true)}>{t("Export all rows")}</button>}
                 <select aria-label={t("Export format")} disabled={exporting} value={format} onChange={(e) => setFormat(e.target.value as ExportFormat)}>
                   <option value="csv">CSV</option>
                   <option value="json">JSON</option>
@@ -524,7 +579,7 @@ export function QueryView({ sessionId, protection, connectionName, database, env
           </>
         ) : (
           <div className="query-feedback">
-            {running ? <ResultEmpty title={t("Running…")} /> : elapsed !== null ? emptyResult : protection === "browseOnly"
+            {running ? <ResultEmpty title={queued ? t("Queued") : t("Running…")} /> : elapsed !== null ? emptyResult : protection === "browseOnly"
               ? <ResultEmpty title={t("This connection is in browse-only mode")} detail={t("Open a table from the sidebar to view data.")} />
               : <ResultEmpty illustrated title={t("Run SQL to see results")} />}
           </div>

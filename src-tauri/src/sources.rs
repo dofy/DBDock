@@ -57,10 +57,15 @@ fn label(f: Format) -> &'static str {
 
 pub fn detect(path: &Path) -> Result<Detected> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_ascii_lowercase();
-    if name.ends_with(".plist") || crate::import::is_tableplus_plist(path) {
-        if crate::import::is_tableplus_plist(path) {
-            return Ok(Detected { format: Format::Tableplus, label: label(Format::Tableplus), encrypted: false, count: None });
-        }
+    if let Some(count) = crate::import::tableplus_count(path) {
+        return Ok(Detected {
+            format: Format::Tableplus,
+            label: label(Format::Tableplus),
+            encrypted: false,
+            count: Some(count),
+        });
+    }
+    if name.ends_with(".plist") {
         bail!("this plist is not a TablePlus Connections.plist");
     }
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
@@ -277,7 +282,19 @@ pub fn import_file(store: &Store, path: &Path, passphrase: Option<String>) -> Re
         }
         Format::Tableplus => {
             let (items, skipped, _) = crate::import::read_tableplus_file(path)?;
-            upsert(store, items.into_iter().map(|c| (c, None)).collect(), source, skipped, true)
+            if items.is_empty() && skipped.is_empty() {
+                return Ok(Report {
+                    source,
+                    ..Default::default()
+                });
+            }
+            upsert(
+                store,
+                items.into_iter().map(|c| (c, None)).collect(),
+                source,
+                skipped,
+                true,
+            )
         }
         Format::Dbeaver => {
             let v: Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
@@ -336,12 +353,35 @@ mod tests {
     }
 
     #[test]
-    fn detects_real_tableplus() {
-        let Some(f) = crate::import::tableplus_file() else { return };
-        let d = detect(&f).unwrap();
-        assert_eq!(d.format, Format::Tableplus);
-        let (items, _, _) = crate::import::read_tableplus_file(&f).unwrap();
-        assert!(!items.is_empty());
+    fn detects_empty_and_populated_tableplus_files() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("Connections.plist");
+        let mut items = Vec::new();
+        plist::Value::Array(items.clone())
+            .to_file_xml(&file)
+            .unwrap();
+        let detected = detect(&file).unwrap();
+        assert_eq!(detected.format, Format::Tableplus);
+        assert_eq!(detected.count, Some(0));
+        assert!(
+            crate::import::read_tableplus_file(&file)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        let mut row = plist::Dictionary::new();
+        row.insert("Driver".into(), "PostgreSQL".into());
+        row.insert("ConnectionName".into(), "Demo".into());
+        row.insert("DatabaseHost".into(), "localhost".into());
+        items.push(plist::Value::Dictionary(row));
+        plist::Value::Array(items).to_file_xml(&file).unwrap();
+        assert_eq!(
+            crate::import::read_tableplus_file(&file).unwrap().0.len(),
+            1
+        );
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

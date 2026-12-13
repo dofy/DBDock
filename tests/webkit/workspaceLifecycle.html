@@ -171,7 +171,15 @@
         case "sql_apply_changes": return new Promise(resolve => { finishCommit = () => resolve(1); });
         case "sql_schemas": return Promise.resolve(["public"]);
         case "sql_databases": return Promise.resolve(["fixture"]);
-        case "sql_tables": return Promise.resolve(["first", "second"].map(name => ({ name, kind: "table" })));
+        case "sql_tables": {
+          const tables = scenario === "catalog-pages"
+            ? Array.from({ length: 501 }, (_, n) => "table" + n)
+            : ["first", "second"];
+          const names = args.offset == null ? tables : tables
+            .filter(name => args.search.split(/\s+/).every(part => name.includes(part)))
+            .slice(args.offset, args.offset + 251);
+          return Promise.resolve(names.map(name => ({ name, kind: "table" })));
+        }
         case "sql_completion_session": return Promise.resolve({ schemas: ["public"], searchPath: ["public"] });
         case "sql_columns": return Promise.resolve({});
         case "sql_structure": return Promise.resolve(result(["name", "type", "key"], [["id", "integer", "PRI"], ["name", "text", ""]]));
@@ -199,6 +207,10 @@
           return Promise.resolve();
         case "sql_execute": {
           const response = { results: [result(["name"], [["query result"]])], metadataChanged: false };
+          if (scenario === "query-ownership") {
+            response.results = [result(["n"], Array.from({length: 5000}, (_, i) => [i+1]))];
+            return new Promise(resolve => { finishStatement = () => resolve(response); });
+          }
           if (scenario === "statement-highlight") return new Promise(resolve => { finishStatement = () => resolve(response); });
           return Promise.resolve(response);
         }
@@ -469,7 +481,10 @@
       return button && !button.disabled && button;
     }, "The table did not become editable");
     click(add);
-    click(buttonWithText(find(".pending-bar"), "Commit ⌘S"));
+    click(await waitFor(() => {
+      const commit = find(".pending-bar") && buttonWithText(find(".pending-bar"), "Commit ⌘S");
+      return commit && !commit.disabled && commit;
+    }, "The pending edit did not become committable"));
     await waitFor(() => add.disabled && finishCommit, "Commit did not start");
     menuAction("quit-app");
     const busy = await waitFor(dialog, "Quit should report a commit in progress");
@@ -853,6 +868,7 @@
   async function assistantDocumentSnapshot() {
     await openWorkspace();
     flushSync(() => updateSettings({ vim: true }));
+    await waitFor(() => activePane()?.querySelector(".cm-editor") && find('button.link[title="first"]'), "No editor or catalog");
     const view = editor();
     menuAction("ai-draft");
     const field = await waitFor(() => find(".sql-assist textarea"), "AI did not open on the empty Query");
@@ -869,7 +885,7 @@
       field.dispatchEvent(new Event("input", { bubbles: true }));
     });
     rebuildEmptyDocument();
-    click(await waitFor(() => find(".sql-assist button[type=submit]:enabled"), "AI insert button did not become ready"));
+    click(await waitFor(() => find(".sql-assist button[type=submit]:enabled"), "AI insert button did not become ready after typing"));
     await waitFor(() => finishAiDraft || find(".sql-assist [role=alert]"), "No response to the insert command");
     assert(finishAiDraft, "An unchanged empty Query was rejected before generation");
     rebuildEmptyDocument();
@@ -878,9 +894,13 @@
     assert(view.state.doc.toString() === "-- Return a constant.\nSELECT 42;", "An unchanged Query was rejected after generation");
     assert(ipc("generate_sql_draft").length === 1 && !ipc("sql_execute").length, "Expected one draft and no execution");
 
+    // Let CodeMirror finish its focus and measurement pass after the insert.
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     menuAction("ai-draft");
     finishAiDraft = null;
-    click(await waitFor(() => find(".sql-assist button[type=submit]:enabled"), "AI insert button did not become ready"));
+    const reopened = await waitFor(() => find(".sql-assist textarea"), "AI panel did not reopen");
+    assert(reopened.value === "Wait", "Reopening lost the original prompt");
+    click(await waitFor(() => find(".sql-assist button[type=submit]:enabled"), "AI insert button did not become ready after reopening"));
     await waitFor(() => finishAiDraft, "Second request did not start");
     const number = view.state.doc.toString().indexOf("42");
     view.dispatch({ changes: { from: number, to: number + 2, insert: "43" } });
@@ -1138,6 +1158,108 @@
     });
   }
 
+  async function catalogPages() {
+    await openWorkspace();
+    const names = () => [...document.querySelectorAll(".sidebar .sql-object-name")].map(item => item.textContent);
+    const more = () => buttonWithText(find(".sidebar"), "Load more…");
+    await waitFor(() => names().length === 250, "Missing first page");
+    assert(ipc("sql_tables").every(call => call.offset === 0), "Opening the sidebar scanned the catalog");
+    click(more());
+    await waitFor(() => names().length === 500, "Missing second page");
+    assert(names()[250] === "table250" && ipc("sql_tables").at(-1).offset === 250, "Repeated a page boundary");
+    const search = find(".sidebar input.search");
+    const enter = text => flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(search, text);
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    enter("table 500");
+    await waitFor(() => names().length === 1 && names()[0] === "table500", "Missing last table");
+    assert(ipc("sql_tables").at(-1).search === "table 500", "Filter was not sent to the database");
+    enter("");
+    await waitFor(() => names().length === 250 && names()[0] === "table0", "Reset filter did not reset pagination");
+    menuAction("ai-draft");
+    await waitFor(() => find('.sql-assist select')?.options.length === 502, "AI reference list only had one page");
+  }
+
+  async function sqlPreferences() {
+    await openWorkspace();
+    await waitFor(() => activePane()?.querySelector(".cm-editor") && find('button.link[title="first"]'), "Workspace not ready");
+    const storageKey = () => Object.keys(localStorage).find(key => key.startsWith("dbdock.openSql."));
+    const confirm = async () => {
+      const modal = await waitFor(dialog, "Missing opt-in dialog");
+      click(modal.querySelector("button.primary"));
+    };
+    enterSql("SELECT 'local draft';");
+    const remember = find('button[aria-label="Restore SQL drafts on reconnect"]');
+    assert(!storageKey() && remember.getAttribute("aria-pressed") === "false", "Draft retention should be opt-in");
+    click(remember);
+    await confirm();
+    await waitFor(() => storageKey(), "The draft was not saved");
+    assert(JSON.stringify(JSON.parse(localStorage.getItem(storageKey()))) === JSON.stringify(["SELECT 'local draft';"]), "Unexpected draft payload");
+    click(remember);
+    await confirm();
+    assert(!storageKey() && editor().state.doc.toString().includes("local draft"), "Disabling retained data should not clear the editor");
+    menuAction("ai-draft");
+    const prompt = await waitFor(() => find(".sql-assist textarea"), "Assistant did not open");
+    const fill = (element, text) => flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(element, text);
+      element.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    click(find(".assist-options summary"));
+    fill(find(".assist-options textarea"), "books = first\npaid = second.status = paid");
+    click(find(".assist-options button"));
+    click(find(".assist-options input"));
+    fill(prompt, "Count books");
+    click(find(".sql-assist button[type=submit]"));
+    const review = await waitFor(dialog, "Review before insertion was skipped");
+    const request = ipc("generate_sql_draft").at(-1);
+    assert(request.terms.length === 1 && request.terms[0].table === "first", "Unrelated glossary terms left the editor");
+    assert(review.textContent.includes("SELECT 42") && !editor().state.doc.toString().includes("42"), "SQL was inserted before review");
+    click(buttonWithText(review,"Cancel"));
+    assert(!ipc("sql_execute").length, "Review should never execute a query");
+  }
+
+  async function queryOwnership() {
+    await openWorkspace();
+    const run = () => click(activePane().querySelector('.query-run button[aria-label^="Run ·"]'));
+    const add = () => click(find('.sql-tab-bar button[aria-label="New query"]'));
+    const close = name => click(find(`button[aria-label="Close tab ${name}"]`));
+    await waitFor(() => activePane()?.querySelector(".cm-editor"), "First query not mounted");
+    enterSql("SELECT 1;");
+    run();
+    await waitFor(() => finishStatement, "No first query");
+    assert(ipc("sql_execute")[0].requestId, "Missing query ID");
+    add();
+    await waitFor(() => activePane()?.querySelector(".cm-editor"), "Second query not mounted");
+    enterSql("SELECT 2;");
+    run();
+    await waitFor(() => activePane().textContent.includes("Queued"), "Second tab never queued");
+    click(activePane().querySelector(".query-toolbar .danger"));
+    await waitFor(() => activePane().querySelector(".query-run"), "Queued job not removed");
+    assert(!ipc("sql_cancel").length && ipc("sql_execute").length === 1, "Queued cancellation reached the server");
+    selectTab("Query 1");
+    close("Query 1");
+    const block = await waitFor(() => find(".feedback-dialog[open]"), "Busy query was closed");
+    click(block.querySelector("button.primary"));
+    finishStatement();
+    const grid = await waitFor(() => activePane()?.querySelector(".grid-scroll"), "First result lost");
+    assert(grid.querySelectorAll("tbody tr").length < 200, "Rendered the full grid");
+    grid.scrollTop = grid.scrollHeight;
+    const last = await waitFor(() => grid.querySelector('tr[aria-rowindex="5001"] td:last-child'), "Last row not reachable");
+    assert(last.textContent === "5000", "Virtual grid row offset is incorrect");
+    click(last);
+    assert(activePane().querySelector(".cell-detail"), "Virtualized cell cannot be selected");
+    enterSql("SELECT 3;");
+    await waitFor(() => activePane().querySelector(".stale-sql"), "Missing stale result warning");
+    assert(ipc("sql_execute").length === 1, "Cancelled query ran after its predecessor finished");
+    close("Query 1");
+    add();
+    assert(find('.sql-tab-select[aria-label="Query 3"]'), "New query duplicated the second tab");
+    click(find('button[aria-label="Reopen closed query"]'));
+    await waitFor(() => editor()?.state.doc.toString() === "SELECT 3;", "Closed draft was lost");
+    assert(!activePane().querySelector(".grid-windowed"), "Reopening a draft should restore text only");
+  }
+
   async function switchTabs() {
     await openWorkspace();
     await waitFor(() => activePane()?.querySelector(".cm-editor"), "The first editor did not mount");
@@ -1182,7 +1304,7 @@
     }
     const root = createRoot(find("#root"));
     flushSync(() => root.render(createElement(App)));
-    const cases = { "settings-layout": settingsLayout, "draft-shortcuts": draftShortcuts, "request-log": requestLog, "statement-highlight": statementHighlight, "external-drafts": externalDrafts, "card-badge": cardBadge, reconnect, "reconnect-table": reconnectAfterTableReadFailure, "table-pagination": tablePagination, "close-table": closeTable, "switch-tabs": switchTabs, "menu-shortcuts": menuAndShortcuts,
+    const cases = { "catalog-pages": catalogPages, "sql-preferences": sqlPreferences, "query-ownership": queryOwnership, "settings-layout": settingsLayout, "draft-shortcuts": draftShortcuts, "request-log": requestLog, "statement-highlight": statementHighlight, "external-drafts": externalDrafts, "card-badge": cardBadge, reconnect, "reconnect-table": reconnectAfterTableReadFailure, "table-pagination": tablePagination, "close-table": closeTable, "switch-tabs": switchTabs, "menu-shortcuts": menuAndShortcuts,
       "palettes-focus": palettesAndFocus, "save-reload": saveConnectionAndReload, "quit-guard": quitGuard, "app-update": appUpdate,
       "no-import-replay": failureDoesNotReopenImport, "new-url": newConnectionFromUrl, "assist-document-snapshot": assistantDocumentSnapshot };
     await cases[scenario](root);

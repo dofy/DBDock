@@ -113,12 +113,17 @@ pub fn tableplus_file() -> Option<PathBuf> {
     data_dirs().into_iter().map(|d| d.join("Connections.plist")).find(|f| f.exists())
 }
 
-/// True when the plist looks like TablePlus's Connections.plist.
-pub fn is_tableplus_plist(path: &std::path::Path) -> bool {
-    Value::from_file(path)
-        .ok()
-        .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_dictionary).any(|d| d.contains_key("Driver") && d.contains_key("ConnectionName"))))
-        .unwrap_or(false)
+/// An empty array only identifies TablePlus when it has the expected file name.
+pub fn tableplus_count(path: &std::path::Path) -> Option<usize> {
+    let root = Value::from_file(path).ok()?;
+    let items = root.as_array()?;
+    let count = items
+        .iter()
+        .filter_map(Value::as_dictionary)
+        .filter(|d| d.contains_key("Driver") && d.contains_key("ConnectionName"))
+        .count();
+    (count > 0 || (items.is_empty() && path.file_name().is_some_and(|n| n == "Connections.plist")))
+        .then_some(count)
 }
 
 /// Read a TablePlus Connections.plist; ConnectionGroups.plist next to it supplies folders.

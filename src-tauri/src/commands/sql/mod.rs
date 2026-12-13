@@ -35,6 +35,7 @@ pub(crate) async fn sql_execute(
     session_id: String,
     sql: String,
     confirmed: bool,
+    request_id: String,
 ) -> CmdResult<QueryExecution> {
     let s = state.sessions.sql(&session_id)?;
     let pool = &sql_connection(&s).pool;
@@ -43,12 +44,21 @@ pub(crate) async fn sql_execute(
         s.sql_protection.check_execution(confirmed).map_err(err)?;
     }
     let ticket = state.log.begin("SQL", || ("Run SQL".into(), Some(safe_text(&sql))));
-    let results = pool.execute(sql).await.map_err(err);
-    state.log.finish(ticket, results.is_ok(), None, || results.as_ref().err().map(|error| safe_text(error)));
+    let can_export_all = pool.exportable(&sql);
+    let results = sql_connection(&s)
+        .editor
+        .run(request_id, async {
+            pool.editor_results(&sql).await.map_err(err)
+        })
+        .await;
+    state.log.finish(ticket, results.is_ok(), None, || {
+        results.as_ref().err().map(|error| safe_text(error))
+    });
     let results = results?;
     Ok(QueryExecution {
         results,
         metadata_changed,
+        can_export_all,
     })
 }
 
@@ -59,23 +69,32 @@ pub(crate) async fn sql_execution_plan(
     sql: String,
     mode: PlanMode,
     confirmed: bool,
+    request_id: String,
 ) -> CmdResult<ExecutionPlan> {
     let s = state.sessions.sql(&session_id)?;
     let title = match mode { PlanMode::Explain => "Explain SQL", PlanMode::Analyze => "Analyze SQL" };
     let ticket = state.log.begin("SQL", || (title.into(), Some(safe_text(&sql))));
-    let result = sql_connection(&s)
+    let result = sql_connection(&s).editor.run(request_id,async { sql_connection(&s)
         .pool
         .execution_plan(&sql, mode, s.sql_protection, confirmed)
         .await
-        .map_err(err);
+        .map_err(err) }).await;
     state.log.finish(ticket, result.is_ok(), None, || result.as_ref().err().map(|error| safe_text(error)));
     result
 }
 
 #[tauri::command]
-pub(crate) async fn sql_cancel(state: State<'_, AppState>, session_id: String) -> CmdResult<()> {
+pub(crate) async fn sql_cancel(
+    state: State<'_, AppState>,
+    session_id: String,
+    request_id: String,
+) -> CmdResult<()> {
     let s = state.sessions.sql(&session_id)?;
-    sql_connection(&s).cancel().await.map_err(err)
+    let conn = sql_connection(&s);
+    conn.editor
+        .cancel(&request_id, conn.cancel())
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]

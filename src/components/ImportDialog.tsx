@@ -71,6 +71,7 @@ export function ImportDialog({ onClose, onDone }: Props) {
     if (typeof p !== "string") return;
     try {
       const info = await invoke<Detected>("detect_import_file", { path: p });
+      if (info.format === "tableplus" && info.count === 0) return setError(t("TablePlus has no saved connections."));
       if (info.encrypted) return setFile({ path: p, info });
       await run(() => invoke<ImportReport>("import_file", { path: p }));
     } catch (e) {

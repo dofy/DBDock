@@ -100,9 +100,19 @@ pub(crate) async fn sql_tables(
     state: State<'_, AppState>,
     session_id: String,
     schema: String,
+    search: Option<String>,
+    offset: Option<usize>,
 ) -> CmdResult<Vec<TableInfo>> {
     let s = state.sessions.sql(&session_id)?;
-    browser_pool(&s).tables(&schema).await.map_err(err)
+    let pool = browser_pool(&s);
+    if let Some(offset) = offset {
+        // Read one extra name to signal that the next page exists.
+        return pool
+            .table_page(&schema, search.as_deref().unwrap_or_default(), offset, 251)
+            .await
+            .map_err(err);
+    }
+    pool.tables(&schema).await.map_err(err)
 }
 
 #[tauri::command]
@@ -285,6 +295,39 @@ pub(crate) async fn sql_import_rows(
         .import_rows(&schema, &table, columns, rows)
         .await
         .map_err(err)
+}
+
+#[tauri::command]
+pub(crate) async fn sql_export_query(
+    state: State<'_, AppState>,
+    session_id: String,
+    sql: String,
+    path: String,
+    format: ExportFormat,
+    request_id: String,
+    progress: tauri::ipc::Channel<u64>,
+    confirmed: bool,
+) -> CmdResult<u64> {
+    browser_request(&state, &request_id, async {
+        let s = state.sessions.sql(&session_id)?;
+        s.sql_protection.check_execution(confirmed).map_err(err)?;
+        if !confirmed {
+            return Err("Confirm the query before exporting.".into());
+        }
+        // Preserve the transaction, search path and temporary objects of the editor.
+        let conn = sql_connection(&s);
+        conn.editor
+            .run(request_id.clone(), async {
+                conn.pool
+                    .export_query(sql, std::path::Path::new(&path), format, |n| {
+                        let _ = progress.send(n);
+                    })
+                    .await
+                    .map_err(err)
+            })
+            .await
+    })
+    .await
 }
 
 #[tauri::command]

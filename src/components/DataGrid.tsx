@@ -1,5 +1,5 @@
 import { t, tf } from "../i18n";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { Cell, QueryResult } from "../api";
 import { Copy } from "lucide-react";
 import emptyResultsArt from "../assets/empty-results.webp";
@@ -109,6 +109,30 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
   const revealCell = useRef(false);
   const columns = result.columns.length ? result.columns : (fallbackColumns ?? []);
 
+  const viewport = useRef<HTMLDivElement>(null);
+  const windowed = result.rows.length > 250 && !editing;
+  const rowHeight = 24;
+  const [windowRows, setWindowRows] = useState({ start: 0, count: 48 });
+  const measure = (el: HTMLDivElement) => {
+    const start = Math.max(0, Math.floor(el.scrollTop / rowHeight) - 12);
+    const count = Math.ceil(el.clientHeight / rowHeight) + 26;
+    setWindowRows(old => old.start === start && old.count === count ? old : { start, count });
+  };
+  useLayoutEffect(() => {
+    const el = viewport.current;
+    if (!el) return;
+    el.scrollTop = 0;
+    if (!windowed) return;
+    measure(el);
+    const observer = new ResizeObserver(() => measure(el));
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [windowed, resetKey ?? result]);
+  const firstRow = windowed ? Math.min(windowRows.start, result.rows.length) : 0;
+  const endRow = windowed ? Math.min(firstRow + windowRows.count, result.rows.length) : result.rows.length;
+  const spacer = (count: number) => count > 0 && <tr aria-hidden="true"><td colSpan={columns.length + 1}
+    style={{ height: count * rowHeight, padding: 0, border: 0 }} /></tr>;
+
   const setSel = (s: Selection | null) => {
     setSelState(s);
     onSelect?.(s);
@@ -131,10 +155,15 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
       gridBody.current?.focus({ preventScroll: true });
     }
     if (revealCell.current) {
+      if (windowed && sel && !selectedCell.current && viewport.current) {
+        viewport.current.scrollTop = sel.r * rowHeight;
+        measure(viewport.current);
+        return;
+      }
       revealCell.current = false;
       selectedCell.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
-  }, [editCell, sel]);
+  }, [editCell, sel, firstRow, endRow, windowed]);
 
   const valueAt = (r: number, c: number): Cell | undefined => {
     const p = editing?.pending(r, c);
@@ -167,15 +196,17 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
     <div className="grid-wrap">
       <div
         className="grid-scroll"
+        ref={viewport}
+        onScroll={windowed ? e => measure(e.currentTarget) : undefined}
         role="region"
         aria-label={t("Data grid")}
       >
-        <table className="grid">
+        <table className={windowed ? "grid grid-windowed" : "grid"} aria-rowcount={result.rows.length + 1}>
           <thead>
             <tr>
               <th className="rownum">#</th>
-              {columns.map((c) => (
-                <th key={c} className={onSort ? "sortable" : ""}
+              {columns.map((c, i) => (
+                <th key={i} className={onSort ? "sortable" : ""}
                   aria-sort={orderBy === c ? (orderDesc ? "descending" : "ascending") : undefined}>
                   {onSort ? <button type="button" className="link grid-sort" onClick={() => onSort(c)}>
                     <span>{c}</span>
@@ -215,10 +246,12 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
               }
             }}
           >
-            {result.rows.map((row, r) => {
+            {spacer(firstRow)}
+            {result.rows.slice(firstRow, endRow).map((row, index) => {
+              const r = firstRow + index;
               const state = editing?.rowState(r);
               return (
-                <tr key={r} className={`${sel?.r === r ? "sel-row" : ""} ${state ? `row-${state}` : ""}`}>
+                <tr key={r} aria-rowindex={r+2} className={`${sel?.r === r ? "sel-row" : ""} ${state ? `row-${state}` : ""}`}>
                   <td className="rownum">{state === "inserted" ? "+" : rowOffset + r + 1}</td>
                   {row.map((_, c) => {
                     const v = valueAt(r, c);
@@ -257,6 +290,7 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
                 </tr>
               );
             })}
+            {spacer(result.rows.length - endRow)}
           </tbody>
         </table>
         {!result.rows.length && (emptyState ?? <div className="grid-empty">{t("0 rows")}</div>)}

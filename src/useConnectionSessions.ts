@@ -44,7 +44,7 @@ export function useConnectionSessions() {
   const [connecting, setConnecting] = useState<PendingConnection[]>([]);
   const connectingIds = useRef(new Map<string, { attemptId: string; conn: ConnectionConfig; target?: ObjectTarget; drafts: ((sid?: string) => void)[] }>());
   const [navigationRequest, setNavigationRequest] = useState<{ sessionId: string; target: ObjectTarget }>();
-  const dirtyTabs = useRef(new Map<string, Map<string, "dirty" | "busy">>());
+  const dirtyTabs = useRef(new Map<string, Map<string, "dirty" | "busy" | "query">>());
   const closingSessions = useRef(new Set<string>());
 
   const cancelPending = (key: string) => {
@@ -126,6 +126,7 @@ export function useConnectionSessions() {
     closingSessions.current.add(sessionId);
     try {
       const tabs = dirtyTabs.current.get(sessionId);
+      if (tabs && [...tabs.values()].includes("query")) { await message(t("Wait for the current operation to finish."), { kind: "warning" }); return; }
       if (tabs && [...tabs.values()].includes("busy")) { await message(t("Wait for the commit to finish before closing this connection."), { kind: "warning" }); return; }
       if (confirmClose) {
         const item = opened.find((entry) => entry.session.sessionId === sessionId);

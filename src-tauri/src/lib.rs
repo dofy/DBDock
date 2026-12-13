@@ -184,6 +184,7 @@ pub fn run() {
             commands::sql::browser::sql_apply_schema,
             commands::sql::browser::sql_import_rows,
             commands::sql::browser::sql_export_table,
+            commands::sql::browser::sql_export_query,
             commands::redis::redis_scan,
             commands::redis::redis_get,
             commands::redis::redis_delete,

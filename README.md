@@ -156,6 +156,16 @@ AI first classifies your request, distinguishing table counts from row counts an
 
 To inspect a draft, choose **Debug → Debug Mode**, then generate it again. The separate console lists requests in time order and filters by category and status. Reopen it with **Debug → Open Debug Console**. Open the AI request to see the model, final system and user prompts, request JSON, and model reply. The log stays in memory and clears when you turn debugging off or quit DBDock.
 
+### Checking drafts and results
+
+Open AI assist (⇧⌘A) and expand Business glossary. Enter one mapping per line, such as `Books = Book` or `Paid = orders.status = paid`. Save the glossary. Mappings belong to the current connection, database and schema. Only matching entries accompany new requests to your AI provider. Keep secrets out of this local text. Remove a mapping by deleting the line and saving.
+
+Use exact table names and simple text equality values without quotes. The app checks referenced objects against the catalog. For a conflict, change the reference table or clarify the question. Copy as SQL comment copies the explanation without executable SQL. Enable Review SQL to check joins, grouping and result limits before insertion. Catalog checks cannot guarantee the business meaning of a query.
+
+Editor tabs share one transaction session. A queued query can be removed without interrupting the active one. Running queries support cancellation on PostgreSQL and MySQL. Click the result time to inspect the submitted SQL. Editing the text marks the previous result. Reopen closed query restores up to ten recent tabs during this session. Restore SQL drafts on reconnect is off by default and saves open SQL text locally without results.
+
+Search all table names with space-separated terms, or load more entries. The grid displays at most 5,000 rows per result. Simple unrestricted reads can use a 5,001-row probe. Export result saves the displayed rows. For eligible truncated single reads on MySQL, PostgreSQL and SQLite, Export all rows reruns the original query after confirmation and streams CSV or JSON. Data and session settings can change. Cancel before completion to discard the temporary output. D1 and multi-statement scripts do not offer this option.
+
 ## Data
 
 | What | Where |

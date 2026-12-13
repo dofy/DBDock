@@ -3,13 +3,13 @@
 use crate::store::Kind;
 
 #[derive(Debug, PartialEq, Eq)]
-enum Token<'a> {
+pub(crate) enum Token<'a> {
     Word(&'a str),
     Quoted(&'a str),
     Symbol(u8),
 }
 
-fn tokens(sql: &str, dialect: Kind) -> Option<Vec<Token<'_>>> {
+pub(crate) fn tokens(sql: &str, dialect: Kind) -> Option<Vec<Token<'_>>> {
     let bytes = sql.as_bytes();
     let mut result = Vec::new();
     let mut i = 0;
@@ -321,6 +321,14 @@ pub(crate) fn is_single_read(sql: &str, dialect: Kind) -> bool {
     tokens(sql, dialect).is_some_and(|tokens| {
         !tokens.contains(&Token::Symbol(b';')) && ordinary_read(&tokens)
     })
+}
+
+pub(crate) fn can_append_limit(sql: &str, dialect: Kind) -> bool {
+    let Some(ts) = tokens(sql, dialect) else {
+        return false;
+    };
+    matches!(ts.first(), Some(Token::Word(w)) if w.eq_ignore_ascii_case("SELECT"))
+        && !ts.iter().any(|t|matches!(t,Token::Word(w) if ["LIMIT","OFFSET","FETCH","FOR","INTO","PROCEDURE","SQL_CALC_FOUND_ROWS"].iter().any(|k|w.eq_ignore_ascii_case(k))))
 }
 
 pub(crate) fn mcp_select(sql: &str, dialect: Kind) -> bool {
