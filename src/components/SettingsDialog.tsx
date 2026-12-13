@@ -4,6 +4,7 @@ import { invoke } from "../invoke";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { BookOpen, Braces, ChevronLeft, ChevronRight, Info, CircuitBoard, ExternalLink, Globe, Keyboard, Plug, RefreshCw, Settings2, SquareTerminal, X } from "lucide-react";
 import { AiSettings } from "./AiSupport";
+import { AboutBrand } from "./AboutBrand";
 import { PreferenceGroup, PreferenceRow } from "./PreferenceGroup";
 import { McpSettings } from "./McpSettings";
 import { t, resolveLocale } from "../i18n";
@@ -113,8 +114,7 @@ export function SettingsDialog({ onClose }: { onClose?: () => void }) {
           {visitedAi && <div hidden={page !== "ai"}><AiSettings /></div>}
           <McpSettings active={page === "mcp"} />
           {page === "about" && <>
-            <div className="preference-brand"><img src="/dbdock-icon.svg" alt="" width={72} height={72}/>
-              <div><h2>DBDock</h2><p>{t("Version")} {version}</p><small>© 2026 phpz.org · MIT License</small></div></div>
+            <AboutBrand version={version} />
             <PreferenceGroup title={t("Resources")}>
               <PreferenceRow icon={BookOpen} title={t("DBDock Help")}><button aria-label={t("Help")} onClick={() => void invoke("open_help")}><ExternalLink size={15}/></button></PreferenceRow>
               <PreferenceRow icon={Braces} title="GitHub" detail="dofy/DBDock"><button aria-label="GitHub" onClick={() => void invoke("open_github")}><ExternalLink size={15}/></button></PreferenceRow>

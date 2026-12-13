@@ -104,6 +104,7 @@ const messages: Record<string, readonly [string, string, string]> = {
   "Wait for the commit to finish before restarting.": ["请等待提交完成后再重启。", "請等待提交完成後再重新啟動。", "コミットが完了してから再起動してください。"],
   "Vim mode": ["Vim 模式", "Vim 模式", "Vim モード"],
   "About": ["关于", "關於", "このアプリについて"],
+  "I knew you'd find me.": ["我就知道你会找过来。", "我就知道你會找過來。", "見つけてくれると思ってたよ。"],
   "Close": ["关闭", "關閉", "閉じる"],
   "Help": ["帮助", "說明", "ヘルプ"],
   "Connections": ["连接", "連線", "接続"],

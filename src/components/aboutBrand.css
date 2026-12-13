@@ -1,0 +1,77 @@
+.preference-brand { position: relative; }
+.preference-brand .dock-icon {
+  --control-shadow: none;
+  position: relative;
+  flex: none;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 20px;
+  user-select: none;
+}
+.dock-icon:active { transform: scale(.96); }
+.dock-wave {
+  position: absolute;
+  top: 46px;
+  left: 12px;
+  width: 48px;
+  background: #ff674d;
+}
+.paper-boat {
+  position: absolute;
+  width: 72px;
+  top: 20px;
+  left: calc(100% - 148px);
+  pointer-events: none;
+}
+.preference-brand[data-boat] { overflow: hidden; }
+.preference-brand[data-boat] .dock-icon { left: calc(100% - 72px); }
+.preference-brand[data-boat] .dock-version { opacity: 0; pointer-events: none; }
+.boat-result {
+  position: absolute;
+  pointer-events: none;
+  left: 0;
+  top: 0;
+  width: min(360px, 100% - 158px);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  overflow: hidden;
+  font: 12px/1.4 var(--mono);
+}
+.boat-result code, .boat-result footer { display: block; padding: 4px 10px; font-family: inherit; }
+.boat-result b { color: var(--sql-keyword); }
+.boat-result table { border-collapse: collapse; width: 100%; text-align: left; }
+.boat-result :is(th, td) { padding: 2px 9px; border-block: 1px solid var(--line); }
+.boat-result :is(th, td) + :is(th, td) { border-left: 1px solid var(--line); }
+.boat-result th { background: var(--bg2); color: var(--muted); font-weight: 500; }
+.boat-result td:first-child { color: var(--num); }
+.boat-result td:last-child { font-family: var(--ui); }
+.boat-result footer { font-size: 11px; color: var(--ok-text); }
+
+/* Make room for the boat, then reveal the row in its wake. */
+@media (prefers-reduced-motion: no-preference) {
+  .preference-brand[data-boat] .dock-version { animation: dock-version .25s; }
+  .preference-brand[data-boat] .dock-icon { animation: dock-shift .8s .2s backwards; }
+  .dock-wave { animation: dock-wave 1s ease-in-out 3; }
+  .paper-boat { animation: boat-arrive 1.65s .5s backwards, boat-bob 1.25s ease-in-out 2; }
+  .boat-result { animation: boat-reveal .35s 2s backwards; }
+}
+@keyframes dock-version {
+  from { opacity: 1; }
+}
+@keyframes dock-shift {
+  from { left: 0; }
+}
+@keyframes dock-wave {
+  50% { transform: scaleY(.5); }
+}
+@keyframes boat-arrive {
+  from { left: -72px; }
+}
+@keyframes boat-bob {
+  25% { transform: translateY(1px) rotate(2deg); }
+  75% { transform: translateY(-2px) rotate(-3deg); }
+}
+@keyframes boat-reveal {
+  from { transform: translateY(6px); opacity: 0; }
+}

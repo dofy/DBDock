@@ -592,6 +592,30 @@
     assert(!buttonWithText(nav, "Request log"), "Debug console is still embedded in settings");
     await go("About");
     assert(prefs.querySelector(".preference-brand")?.textContent.includes("1.1.1"), "About did not display the actual version");
+    const dock = prefs.querySelector(".dock-icon");
+    const executions = ipc("sql_execute").length;
+    for (let i = 0; i < 6; ++i) click(dock);
+    await Promise.resolve();
+    assert(!prefs.querySelector(".boat-result"), "Boat arrived before the seventh click");
+    click(dock);
+    const result = await changed(() => prefs.querySelector(".boat-result"), "Paper boat did not arrive");
+    assert(result.querySelector("code").textContent === "SELECT * FROM lost_thoughts;" &&
+      result.querySelector("tbody").textContent.includes("Inkflit") && result.textContent.includes("1 boat affected · 0.007s"),
+      "Unexpected paper boat result");
+    const brand = dock.closest(".preference-brand");
+    for (const animation of brand.getAnimations({ subtree: true })) animation.finish();
+    const style = element => doc.defaultView.getComputedStyle(element);
+    assert(style(result).opacity === "1" && style(brand.querySelector(".paper-boat")).opacity === "1" &&
+      style(brand.querySelector(".dock-version")).opacity === "0", "The result must stay visible after docking");
+    click(dock);
+    await changed(() => !prefs.querySelector(".boat-result"), "Clicking the icon again did not dismiss the result");
+    assert(style(brand.querySelector(".dock-version")).opacity === "1", "Dismissal must restore the version");
+    for (let i = 0; i < 7; ++i) click(dock);
+    await changed(() => prefs.querySelector(".boat-result"), "Could not replay the paper boat");
+    assert(ipc("sql_execute").length === executions, "The paper boat must not execute SQL");
+    await go("General");
+    await go("About");
+    assert(!prefs.querySelector(".boat-result"), "The paper boat survived navigation");
     await go("General");
     const language = prefs.querySelector('select[aria-label="Language"]');
     language.value = "zh-TW";
