@@ -7,7 +7,9 @@
   --line: #dcdce0;
   --fg: #1d1d1f;
   --muted: #66666e;
-  --accent: #0068d7;
+  --accent-light: #0068d7;
+  --accent-dark: #b4aeff;
+  --accent: var(--accent-light);
   --accent-fill: var(--accent);
   --accent-fg: #ffffff;
   --focus-ring: #005bbf;
@@ -52,7 +54,7 @@
     --line: #313131;
     --fg: #ecebef;
     --muted: #aaaab2;
-    --accent: #b4aeff;
+    --accent: var(--accent-dark);
     --accent-fill: var(--accent);
     --accent-fg: #181818;
     --focus-ring: #c5abff;

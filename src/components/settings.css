@@ -36,7 +36,6 @@
 .preference-sidebar button[aria-current="page"] { background: color-mix(in srgb, var(--accent) var(--selection-tint), transparent); }
 .preference-sidebar button:focus-visible { outline-offset: -2px; }
 .preference-symbol, .preference-sidebar button svg { flex: none; color: var(--accent); }
-:root[data-theme="dark"] .preferences { --accent: #82b5ff; }
 .preference-main { display: flex; min-height: 0; min-width: 0; flex-direction: column; }
 .preference-header { display: flex; align-items: center; gap: 12px; flex: none; min-height: 56px; margin: 0 24px; border-bottom: 1px solid var(--line); }
 .preference-header h1 { margin: 0; font-size: 22px; font-weight: 650; letter-spacing: -0.025em; }
@@ -73,7 +72,9 @@
 .theme-sample { position: relative; display: grid; align-content: center; gap: 5px; padding: 12px 10% 12px 35%; height: 58px; margin-bottom: 8px; background: #f5f5f7; border: 1px solid #c7c7cc; border-radius: 8px; overflow: hidden; }
 .theme-sample::before { content: ""; position: absolute; inset: 0 74% 0 0; background: #dedee3; }
 .theme-sample i { display: block; height: 3px; border-radius: 2px; background: #a5a5ab; }
-.theme-sample i:nth-child(2) { width: 67%; background: #6d9cd7; }
+.theme-sample i:nth-child(2) { width: 67%; background: var(--accent-light); }
+.sample-dark i:nth-child(2) { background: var(--accent-dark); }
+.sample-system i:nth-child(2) { background: linear-gradient(110deg, var(--accent-light) 40%, var(--accent-dark) 40%); }
 .sample-dark { background: #28282b; border-color: #54545a; }
 .sample-dark::before { background: #414146; }
 .sample-system { background: linear-gradient(110deg,#f5f5f7 50%,#28282b 50%); }

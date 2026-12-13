@@ -592,11 +592,20 @@
     await navigate("ArrowUp", "MCP");
     await navigate("Home", "General");
     const themes = [...prefs.querySelectorAll("input[name=theme]")];
+    const checkAccent = theme => {
+      const workspaceAccent = getComputedStyle(find(".sql-workspace-tab.on .sql-tab-select svg")).color;
+      const sidebarAccent = computed(selected().querySelector("svg")).color;
+      assert(sidebarAccent === workspaceAccent, `Settings icon is ${sidebarAccent}, workspace icon is ${workspaceAccent} in ${theme} mode`);
+      const preview = prefs.querySelector(`.sample-${theme} i:nth-child(2)`);
+      assert(computed(preview).backgroundColor === workspaceAccent, `The ${theme} preview should show its workspace accent`);
+    };
     click(themes[2]);
     await changed(() => doc.documentElement.dataset.theme === "dark" && document.documentElement.dataset.theme === "dark", "Appearance did not sync to both windows");
+    checkAccent("dark");
     checkSidebar();
     click(themes[1]);
     await changed(() => doc.documentElement.dataset.theme === "light" && document.documentElement.dataset.theme === "light", "Light appearance did not sync");
+    checkAccent("light");
     click(prefs.querySelector('input[aria-label="Vim mode"]'));
     await changed(() => before.dom.querySelector(".cm-vim-panel") || find(".vim-badge.static"), "Editor preferences did not reach the workspace");
     assert(!prefs.querySelector("kbd") && !prefs.textContent.includes("⌘I"), "General still lists static shortcuts");
