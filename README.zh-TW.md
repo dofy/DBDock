@@ -2,7 +2,7 @@
 
 <h1 align="center">DBDock</h1>
 
-<p align="center"><strong>為資料庫打造順手的工作空間。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.4.0</p>
+<p align="center"><strong>為資料庫打造順手的工作空間。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.4.1</p>
 
 <p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · 繁體中文 · <a href="README.ja.md">日本語</a><br />
 <a href="https://dbdock.phpz.org/zh-Hant/">官網</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/releases">下載與版本說明</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
@@ -26,7 +26,7 @@ DBDock 是桌面資料庫用戶端，支援 **MySQL、PostgreSQL、SQLite、Redi
 ## 功能
 
 - **命令面板**（⇧⌘P）：搜尋並執行新增連線、群組、查詢、連線資料庫，以及切換主題、語言或 Vim 模式等操作；使用上下方向鍵和 Enter 選擇。
-- **連線管理**：卡片檢視與巢狀群組；點擊卡片可選取或取消選取，並支援多選。將滑鼠移至卡片後，可將把手拖到左側群組。使用環境標籤區分本機、開發、測試、預發布及正式環境。
+- **連線管理**：卡片檢視與巢狀群組；點擊卡片可選取或取消選取，並支援多選。編輯連線時可變更群組。拖曳群組會一併移動子群組與連線。多選拖曳時，預覽會顯示總數與前 3 個連線名稱。使用環境標籤區分本機、開發、測試、預發布及正式環境。
 - **批次健康檢查**：檢查目前清單或所選連線的必填項目，最多同時測試 4 個連線。停止會取消等待中的檢查，已開始的檢查會繼續完成；卡片顯示上次結果。編輯後返回檢查結果，儲存時只清除該連線的舊結果。SQLite 檔案不存在時不會自動建立。
 - **從 URL 新增連線**（⇧⌘I）：將單條 URL 填入表單，儲存後建立連線。
 - **匯入與匯出**：支援 DBDock、TablePlus、DBeaver 和連線 URL。密碼儲存於 macOS 鑰匙圈；匯出可使用 AES-256-GCM 和 Argon2id 加密。未設定密語的匯出為明文，請妥善保管。`rediss://` 尚未支援，匯入時會被拒絕。
@@ -40,7 +40,7 @@ DBDock 是桌面資料庫用戶端，支援 **MySQL、PostgreSQL、SQLite、Redi
 
   資料分頁預設每頁 100 列。在底部輸入 1–1,000 的整數並按 Enter 套用。底部顯示目前範圍與篩選後的總數（如可統計）。PostgreSQL 或 MySQL 斷線後，按「重新連線並重新整理」可在原分頁重新載入資料表，並保留已開啟的分頁和 SQL 草稿。
 
-  MySQL 與 PostgreSQL 支援取消查詢，資料表瀏覽使用獨立連線，僅顯示已提交的資料。
+  MySQL 與 PostgreSQL 支援取消查詢（Supabase 交易集區除外），資料表瀏覽使用獨立連線，僅顯示已提交的資料。
 
   可在應用程式中建立資料表、調整欄位，執行前可預覽 SQL。資料表支援 CSV 和 JSON 匯入匯出，匯入前可預覽並對應欄位，也可匯出整張資料表。
 
@@ -98,7 +98,7 @@ AI 會先判斷你要統計資料表、統計資料列、產生 SQL，還是編�
 
 請使用實際資料表名稱，等值條件使用不加引號的簡單文字。程式會依目前的結構核對資料表與欄位。遇到衝突時可改選參考資料表或補充提問，亦可將錯誤說明複製為 SQL 註解。勾選「插入前核對 SQL」可檢查關聯、分組與回傳數量。請另行核對業務含義。
 
-同一連線的查詢分頁共用交易工作階段。取消排隊任務不會中斷目前查詢。PostgreSQL 和 MySQL 支援取消執行中的查詢。按結果時間可查看已提交的 SQL。編輯後會標出上次結果。「重新開啟已關閉的查詢」可復原最近關閉的 10 份草稿。「重新連線時復原 SQL 草稿」預設關閉，開啟後僅在本機儲存開啟的 SQL 文字，不儲存結果。
+同一連線的查詢分頁共用交易工作階段。取消排隊任務不會中斷目前查詢。PostgreSQL 和 MySQL 支援取消執行中的查詢，Supabase 交易集區連線除外。如需取消查詢，請使用 Supabase 連線集區的 5432 連接埠進入工作階段模式。按結果時間可查看已提交的 SQL。編輯後會標出上次結果。「重新開啟已關閉的查詢」可復原最近關閉的 10 份草稿。「重新連線時復原 SQL 草稿」預設關閉，開啟後僅在本機儲存開啟的 SQL 文字，不儲存結果。
 
 側欄可用空格分隔多個詞搜尋所有資料表。每個結果最多預覽 5,000 列，適用的無限制查詢會讀取最多 5,001 列。「匯出結果」儲存目前預覽。MySQL、PostgreSQL 和 SQLite 中符合條件且已截斷的單一唯讀查詢可按「匯出全部列」，確認後重新執行原 SQL，串流寫入 CSV 或 JSON。資料和工作階段可能改變，完成前取消會捨棄暫存輸出。D1 和多語句指令碼不提供此選項。
 

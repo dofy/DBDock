@@ -2,7 +2,7 @@
 
 <h1 align="center">DBDock</h1>
 
-<p align="center"><strong>给数据库找个顺手的家。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.4.0</p>
+<p align="center"><strong>给数据库找个顺手的家。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.4.1</p>
 
 <p align="center"><a href="README.md">English</a> · 简体中文 · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a><br />
 <a href="https://dbdock.phpz.org/zh-Hans/">官网</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/releases">下载与更新说明</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
@@ -26,7 +26,7 @@ DBDock 是一款桌面数据库客户端，支持 **MySQL、PostgreSQL、SQLite�
 ## 功能
 
 - **命令面板**（⇧⌘P）：搜索并执行新建连接、分组、查询、连接数据库和切换主题、语言或 Vim 模式等操作；使用上下方向键和回车选择。
-- **连接管理**：卡片视图和嵌套分组；点击卡片可选中或取消选中，支持多选。悬停卡片后可将手柄拖到左侧分组。使用环境标签区分本地、开发、测试、预发布和生产环境。
+- **连接管理**：卡片视图和嵌套分组；点击卡片可选中或取消选中，支持多选。编辑连接时可以更改分组。拖动分组可连同子分组和连接一起移动。多选拖动时，预览会显示总数和前 3 个连接名称。使用环境标签区分本地、开发、测试、预发布和生产环境。
 - **批量健康检查**：检查当前列表或所选连接的必填项，并最多同时测试 4 个连接。停止会取消等待中的检查，已开始的检查会继续完成；卡片显示上次结果。编辑后返回检查结果，保存时仅清除该连接的旧结果。SQLite 文件不存在时不会自动创建。
 - **从 URL 新增连接**（⇧⌘I）：将单条 URL 填入表单，保存后创建连接。
 - **导入与导出**：支持 DBDock、TablePlus、DBeaver 和连接 URL。密码保存在 macOS 钥匙串；可使用 AES-256-GCM 和 Argon2id 加密导出。未加口令的导出为明文，请妥善保管。`rediss://` 暂不支持，导入时会被拒绝。
@@ -40,7 +40,7 @@ DBDock 是一款桌面数据库客户端，支持 **MySQL、PostgreSQL、SQLite�
 
   数据页默认每页 100 行。在底部输入 1–1,000 的整数并按 Enter 应用。底部显示当前范围和筛选后的总数（如可统计）。PostgreSQL 或 MySQL 断线后，点击「重新连接并刷新」可在原标签页重载表格，并保留已打开的标签页和 SQL 草稿。
 
-  MySQL 和 PostgreSQL 支持取消查询，表格浏览使用独立连接，仅显示已提交的数据。
+  MySQL 和 PostgreSQL 支持取消查询（Supabase 事务池除外），表格浏览使用独立连接，仅显示已提交的数据。
 
   可在应用中建表、调整列，并在执行前预览 SQL。表数据支持 CSV 和 JSON 导入导出，导入前可预览并映射列，导出可保存整张表。
 
@@ -98,7 +98,7 @@ AI 先判断你要统计表、统计行、生成 SQL，还是编辑或解释选�
 
 表名使用实际拼写，等值条件使用不带引号的简单文本值。程序会按当前结构检查表和列。遇到冲突时可改选参考表或补充问题，也可将错误说明复制为 SQL 注释。勾选「插入前核对 SQL」可检查关联、分组与返回数量。表和字段存在仍需结合业务含义核对结果。
 
-同一连接下的查询标签共享事务会话。取消排队任务不会中断当前查询。PostgreSQL 和 MySQL 支持取消正在执行的查询。点击结果时间可查看提交的 SQL。修改编辑器后会标出上次结果。用「重新打开已关闭的查询」可依次恢复本次会话最近关闭的 10 份草稿。「重连时恢复 SQL 草稿」默认关闭，开启后只在本机保存打开的 SQL 文本，不保存结果。
+同一连接下的查询标签共享事务会话。取消排队任务不会中断当前查询。PostgreSQL 和 MySQL 支持取消正在执行的查询，Supabase 事务池连接除外。如需取消查询，请使用 Supabase 连接池的 5432 端口进入会话模式。点击结果时间可查看提交的 SQL。修改编辑器后会标出上次结果。用「重新打开已关闭的查询」可依次恢复本次会话最近关闭的 10 份草稿。「重连时恢复 SQL 草稿」默认关闭，开启后只在本机保存打开的 SQL 文本，不保存结果。
 
 侧栏可用空格分隔多个词搜索全部表名，也可加载更多。每个查询结果最多预览 5,000 行，适用的无限制单条查询会读取最多 5,001 行以判断是否截断。「导出结果」保存当前预览。MySQL、PostgreSQL 和 SQLite 中符合条件且已截断的单条只读查询可点「导出全部行」，确认后重新执行原 SQL，流式写入 CSV 或 JSON。数据和会话状态可能改变，完成前取消会丢弃临时输出。D1 和多语句脚本不提供此选项。
 

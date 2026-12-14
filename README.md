@@ -2,7 +2,7 @@
 
 <h1 align="center">DBDock</h1>
 
-<p align="center"><strong>A desktop home for your databases.</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.4.0</p>
+<p align="center"><strong>A desktop home for your databases.</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.4.1</p>
 
 <p align="center">English · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a><br />
 <a href="https://dbdock.phpz.org/">Website</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/releases">Download &amp; release notes</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
@@ -28,9 +28,10 @@ A desktop database client for **MySQL, PostgreSQL, SQLite, Redis, MongoDB and Cl
 
 ### Connections
 
-- Card grid with a **group tree** (nested paths like `Acme / AI`): create, rename / move,
-  delete (pick where the connections inside go), hover a card and drag its handle onto a group, multi-select
-  (click a card or its selection badge) for bulk move / export / delete.
+- Use the **group tree** to organize connections. Choose a group when editing a connection,
+  or drag a folder into another group to move its entire subtree. When deleting a group, choose
+  where its connections go. Select multiple cards to move, export or delete them together.
+  Dragging a selection shows up to three connection names and the total count.
 - **Environment tags** (local / dev / test / staging / production) as badges in the list
   and on session tabs, with filter chips; production connections are outlined in red.
 - **Batch health checks** for the current list or selected connections: find missing settings
@@ -78,7 +79,7 @@ A desktop database client for **MySQL, PostgreSQL, SQLite, Redis, MongoDB and Cl
   or the full statement under the cursor. ⇧⌘↵ runs the whole script. The toolbar saves and loads
   SQL files. Search, preview and load submitted SQL from query history, which stays in memory
   per connection and session database until the app exits. Tab accepts a suggestion. Cancel stops
-  a running MySQL or PostgreSQL query. ⌃1–9 select top-level tabs and ⌘1–9 select database tabs. Hold
+  a running MySQL or PostgreSQL query except on Supabase transaction poolers. ⌃1–9 select top-level tabs and ⌘1–9 select database tabs. Hold
   the modifier to show their numbers. ⌥⌘←/→ and ⌃⇧Tab / ⌃Tab cycle tabs.
 - **Context-aware SQL completion** suggests tables and columns for CTEs,
   subqueries and other schemas, and follows the editor session’s current database or
@@ -182,7 +183,7 @@ Open AI assist (⇧⌘A) and expand Business glossary. Enter one mapping per lin
 
 Use exact table names and simple text equality values without quotes. The app checks referenced objects against the catalog. For a conflict, change the reference table or clarify the question. Copy as SQL comment copies the explanation without executable SQL. Enable Review SQL to check joins, grouping and result limits before insertion. Catalog checks cannot guarantee the business meaning of a query.
 
-Editor tabs share one transaction session. A queued query can be removed without interrupting the active one. Running queries support cancellation on PostgreSQL and MySQL. Click the result time to inspect the submitted SQL. Editing the text marks the previous result. Reopen closed query restores up to ten recent tabs during this session. Restore SQL drafts on reconnect is off by default and saves open SQL text locally without results.
+Editor tabs share one transaction session. A queued query can be removed without interrupting the active one. MySQL and PostgreSQL support cancelling a running query, except on Supabase transaction poolers. Use port 5432 on the Supabase pooler for session mode and query cancellation. Click the result time to inspect the submitted SQL. Editing the text marks the previous result. Reopen closed query restores up to ten recent tabs during this session. Restore SQL drafts on reconnect is off by default and saves open SQL text locally without results.
 
 Search all table names with space-separated terms, or load more entries. The grid displays at most 5,000 rows per result. Simple unrestricted reads can use a 5,001-row probe. Export result saves the displayed rows. For eligible truncated single reads on MySQL, PostgreSQL and SQLite, Export all rows reruns the original query after confirmation and streams CSV or JSON. Data and session settings can change. Cancel before completion to discard the temporary output. D1 and multi-statement scripts do not offer this option.
 
