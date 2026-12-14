@@ -58,6 +58,7 @@ export interface SessionInfo {
   serverVersion: string;
   defaultSchema: string;
   sqlProtection: SqlProtection;
+  canCancelQuery: boolean;
 }
 
 export type Cell = string | number | boolean | null;

@@ -152,6 +152,7 @@ impl Sessions {
             }
             let session_id = uuid::Uuid::new_v4().to_string();
             let sql_protection = session.sql_protection;
+            let can_cancel_query = matches!(&session.conn, Conn::Sql(c) if c.can_cancel_query());
             self.active.lock().unwrap().insert(
                 session_id.clone(),
                 ActiveSession {
@@ -165,6 +166,7 @@ impl Sessions {
                 server_version,
                 default_schema,
                 sql_protection,
+                can_cancel_query,
             })
         }
         .await;
@@ -239,6 +241,7 @@ pub(crate) struct SessionInfo {
     /// SQL: current database/schema. Redis: selected db index.
     default_schema: String,
     sql_protection: SqlProtection,
+    can_cancel_query: bool,
 }
 
 pub(crate) async fn open_session(

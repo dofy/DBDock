@@ -45,7 +45,7 @@ configuration.userContentController.addUserScript(WKUserScript(source: """
     }
     """, injectionTime: .atDocumentStart, forMainFrameOnly: false))
 configuration.userContentController.add(ResultReceiver(), name: "result")
-if CommandLine.arguments[1].hasSuffix("/vimInput.html") {
+if CommandLine.arguments[1].hasSuffix("/vimInput.html") || CommandLine.arguments[1].hasSuffix("?case=group-ime") {
     configuration.userContentController.addScriptMessageHandler(MarkedTextInput(), contentWorld: .page, name: "ime")
 }
 let frame = NSRect(x: 0, y: 0, width: 800, height: 500)

@@ -40,6 +40,10 @@
     assert(doc().includes("中文"), "Insert mode dropped Chinese text");
     await key("Escape","Escape");
     assert(!content.isContentEditable, "Escape left the composition target enabled");
+    const committed = view.state.selection.main.head;
+    assert(doc()[committed] === "文", "Escape after native input should select the last committed character");
+    await key("i","KeyI"); await key("Escape","Escape");
+    assert(view.state.selection.main.head === committed, "An empty insert moved off the last committed character");
     const prior = doc();
     await key("x","KeyX");
     assert(doc().length === prior.length - 1, "Vim's normal-mode edit was blocked");

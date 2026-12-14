@@ -1,6 +1,6 @@
 import { errText } from "../api";
 import { t } from "../i18n";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { inEditor } from "../settings";
 
 interface PromptProps {
@@ -24,15 +24,18 @@ export function PromptDialog({ title, label, initial = "", placeholder, hint, op
   const [v, setV] = useState(initial);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const composing = useRef(false);
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !inEditor(e) && onClose();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !composing.current && !e.isComposing && e.keyCode !== 229 && !inEditor(e)) onClose();
+    };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
   const submit = async () => {
-    if (!allowEmpty && !v.trim()) return;
+    if (busy || (!allowEmpty && !v.trim())) return;
     setBusy(true);
     try {
       await onSubmit(v.trim());
@@ -53,8 +56,15 @@ export function PromptDialog({ title, label, initial = "", placeholder, hint, op
           autoFocus
           value={v}
           placeholder={placeholder}
-          onChange={(e) => setV(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && void submit()}
+          onChange={(e) => { setV(e.target.value); setError(null); }}
+          onCompositionStart={() => { composing.current = true; }}
+          onCompositionEnd={() => { composing.current = false; }}
+          onKeyDown={(e) => {
+            // WebKit can fire compositionend before the IME's confirming keydown.
+            if (e.key !== "Enter" || composing.current || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+            e.preventDefault();
+            if (!e.repeat) void submit();
+          }}
           spellCheck={false}
           style={{ width: "100%" }}
         />

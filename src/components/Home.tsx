@@ -1,4 +1,5 @@
 import { t, tf } from "../i18n";
+import { updateSettings, useSettings } from "../settings";
 import type { MenuAction } from "../useAppMenu";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useFeedbackDialog } from "./FeedbackDialog";
@@ -17,10 +18,20 @@ import { Activity, AlertCircle, Check, CheckCircle2, Database, FileUp, Folder, F
 const SEP = " / ";
 /** null = all connections, "" = ungrouped, otherwise a group path (includes subgroups). */
 type GroupSel = string | null;
+type DragItem = { kind: "group"; path: string } | { kind: "connections"; ids: string[] };
 
 const within = (g: string, root: string) => g === root || g.startsWith(root + SEP);
 const leaf = (g: string) => g.split(SEP).pop() ?? g;
 const depth = (g: string) => g.split(SEP).length - 1;
+
+// All connections is the root for folders. Ungrouped only accepts connections.
+function dropPath(item: DragItem | null, target: GroupSel): string | null {
+  if (!item) return null;
+  if (item.kind === "connections") return target;
+  if (target === "" || (target && within(target, item.path))) return null;
+  const next = target ? target + SEP + leaf(item.path) : leaf(item.path);
+  return next === item.path ? null : next;
+}
 
 export function EnvBadge({ env }: { env: string }) {
   if (!env) return null;
@@ -57,6 +68,7 @@ interface Props {
 
 export function Home({ conns, groups, reload, connecting, onConnect, onEdit, action, onActionHandled }: Props) {
   const toast = useToast();
+  const { groupDragTipDismissed } = useSettings();
   const { ask } = useFeedbackDialog();
   const health = useSyncExternalStore(subscribeHealth, healthSnapshot);
   const [query, setQuery] = useState("");
@@ -66,10 +78,10 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [menu, setMenu] = useState<{ id: string; x: number; y: number } | { group: string; x: number; y: number } | null>(null);
   const [dialog, setDialog] = useState<Dialog | null>(null);
-  const [dropTarget, setDropTarget] = useState<string | null>(null);
-  const [dragging, setDragging] = useState(false);
-  const draggedIds = useRef<string[] | null>(null);
+  const [hover, setHover] = useState<{ target: GroupSel; conflict: boolean }>();
+  const [dragging, setDragging] = useState<DragItem | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const dragPreview = useRef<HTMLDivElement>(null);
   const healthSequence = useRef(0);
   const openHealth = (connections: ConnectionConfig[]) => setDialog({ kind: "health", connections, sequence: ++healthSequence.current });
 
@@ -167,38 +179,70 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
     setPicked(new Set());
   };
 
-  const dropProps = (group: string) => ({
-    onDragOver: (e: React.DragEvent) => {
-      if (draggedIds.current?.length) {
+  const startDrag = (e: React.DragEvent, item: DragItem) => {
+    // Keep names, paths and connection IDs out of the system drag payload.
+    e.dataTransfer.setData("text/plain", item.kind === "group" ? "DBDock group" : "DBDock connections");
+    e.dataTransfer.effectAllowed = "move";
+    if (item.kind === "connections" && item.ids.length > 1 && dragPreview.current) {
+      e.dataTransfer.setDragImage(dragPreview.current, 0, 0);
+    }
+    setMenu(null);
+    setDragging(item);
+  };
+
+  const endDrag = () => {
+    setDragging(null);
+    setHover(undefined);
+  };
+
+  const relocateGroup = async (from: string, to: string) => {
+    const count = await api.renameGroup(from, to);
+    const remap = (path: string) => within(path, from) ? to + path.slice(from.length) : path;
+    const selected = sel && within(sel, from) ? remap(sel) : to;
+    await reload();
+    setCollapsed(current => new Set([...current].map(remap).filter(path => path === selected || !within(selected, path))));
+    setSel(selected);
+    return count;
+  };
+
+  const moveItem = async (item: DragItem, path: string) => {
+    if (item.kind === "group") {
+      await relocateGroup(item.path, path);
+      toast("ok", tf("Moved group to {path}", { path }));
+    } else {
+      const moved = await api.moveConnections(item.ids, path);
+      await reload();
+      setPicked(new Set());
+      toast("ok", tf("Moved {count} to {group}", { count: moved, group: path || t("Ungrouped") }));
+    }
+  };
+
+  const dropProps = (target: GroupSel) => {
+    const path = dropPath(dragging, target);
+    const conflict = dragging?.kind === "group" && path !== null && groups.includes(path);
+    const highlight = hover?.target === target ? (conflict ? "drop-conflict" : "drop") : "";
+    return {
+      className: `tree-row ${sel === target ? "on" : ""} ${highlight}`,
+      onDragOver: (e: React.DragEvent) => {
+        if (path === null) return;
+        if (hover?.target !== target) setHover({ target, conflict });
+        if (conflict) return;
         e.preventDefault();
         e.dataTransfer.dropEffect = "move";
-        setDropTarget(group);
-      }
-    },
-    onDragLeave: (e: React.DragEvent) => {
-      if (e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget)) return;
-      setDropTarget((t) => (t === group ? null : t));
-    },
-    onDrop: (e: React.DragEvent) => {
-      const ids = draggedIds.current;
-      if (!ids?.length) return;
-      e.preventDefault();
-      e.stopPropagation();
-      draggedIds.current = null;
-      setDragging(false);
-      setDropTarget(null);
-      void (async () => {
-        try {
-          const moved = await api.moveConnections(ids, group);
-          await reload();
-          setPicked(new Set());
-          toast("ok", tf("Moved {count} to {group}", { count: moved, group: group || t("Ungrouped") }));
-        } catch (error) {
-          toast("error", errText(error));
-        }
-      })();
-    },
-  });
+      },
+      onDragLeave: (e: React.DragEvent) => {
+        if (e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget)) return;
+        setHover(current => current?.target === target ? undefined : current);
+      },
+      onDrop: (e: React.DragEvent) => {
+        if (!dragging || path === null || conflict) return;
+        e.preventDefault();
+        e.stopPropagation();
+        endDrag();
+        void moveItem(dragging, path).catch(error => toast("error", errText(error)));
+      },
+    };
+  };
 
   const imported = (r: ImportReport) => {
     setDialog(null);
@@ -214,9 +258,41 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
 
   const title = sel === null ? t("All connections") : sel === "" ? t("Ungrouped") : sel;
   const pickedIds = [...picked];
+  // Keep selection order, including connections hidden by the current filter.
+  const previewConnections = pickedIds.slice(0, 3)
+    .map(id => conns.find(c => c.id === id))
+    .filter(c => c !== undefined);
+  const remaining = picked.size - previewConnections.length;
+  const dragCount = dragging?.kind === "connections" ? dragging.ids.length : 0;
+  const dropLabel = dragCount > 1 ? tf("Move {count} here", { count: dragCount }) : t("Drop here");
+  const dropMark = (target: GroupSel) => (
+    <span className="drop-mark" aria-hidden="true">
+      {hover?.target === target && hover.conflict ? t("Name taken") : target === null ? t("Top level") : dropLabel}
+    </span>
+  );
+  const dragStatus = !hover
+    ? dragCount > 1 ? tf("Move {count} connection(s)", { count: dragCount }) : ""
+    : hover.conflict && dragging?.kind === "group"
+      ? tf("A group named “{name}” already exists here.", { name: leaf(dragging.path) })
+      : tf("Release to move to {group}", { group: hover.target === null ? t("Top level") : hover.target || t("Ungrouped") });
 
   return (
-    <div className={`home-view ${dragging ? "drag-active" : ""}`}>
+    <div className={`home-view ${dragging ? "drag-active" : ""} ${dragCount > 1 ? "drag-multiple" : ""}`}>
+      {/* WebKit needs a rendered element before dragstart takes its snapshot. */}
+      {picked.size > 1 && (
+        <div ref={dragPreview} className="connection-drag-preview" aria-hidden="true">
+          <div className="drag-stack" data-more={picked.size > 2}>
+            <div className="drag-stack-heading">{t("Connections")}<b>{picked.size}</b></div>
+            {previewConnections.map(c => (
+              <div className="drag-stack-item" key={c.id}>
+                <DbIcon kind={c.kind} size={18} />
+                <span className="drag-stack-name" dir="auto">{c.name}</span>
+              </div>
+            ))}
+            {remaining > 0 && <div className="drag-stack-more">{tf("and {count} more", { count: remaining })}</div>}
+          </div>
+        </div>
+      )}
       <aside className="home-side">
         <div className="search-box">
           <input ref={searchRef} className="search" placeholder={t("Search  ⌘F")} value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === "Escape" && setQuery("")} />
@@ -227,10 +303,11 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
           )}
         </div>
         <ul className="tree">
-          <li className={`tree-row ${sel === null ? "on" : ""}`} onClick={() => setSel(null)}>
+          <li {...dropProps(null)} onClick={() => setSel(null)}>
             <span className="tree-icon"><Database size={14} aria-hidden="true" /></span>
             <span className="tree-name">{t("All connections")}</span>
             <span className="count">{conns.length}</span>
+            {dropMark(null)}
           </li>
           <li className="tree-head">
             <span>{t("Groups")}</span>
@@ -241,7 +318,9 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
           {treeRows.map((g) => (
             <li
               key={g}
-              className={`tree-row drop-zone ${sel === g ? "on" : ""} ${dropTarget === g ? "drop" : ""}`}
+              draggable
+              onDragStart={(e) => startDrag(e, { kind: "group", path: g })}
+              onDragEnd={endDrag}
               style={{ paddingLeft: 8 + depth(g) * 14 }}
               onClick={() => setSel(g)}
               onContextMenu={(e) => {
@@ -269,7 +348,7 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
                 {leaf(g)}
               </span>
               <span className="count">{groupCount(g)}</span>
-              <span className="drop-mark" aria-hidden="true">{t("Drop here")}</span>
+              {dropMark(g)}
               <button
                 className="icon-btn more"
                 title={t("Group actions")}
@@ -282,15 +361,28 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
               </button>
             </li>
           ))}
-          <li className={`tree-row drop-zone ${sel === "" ? "on" : ""} ${dropTarget === "" ? "drop" : ""}`} onClick={() => setSel("")} {...dropProps("")}>
+          <li onClick={() => setSel("")} {...dropProps("")}>
             <span className="caret none" />
             <span className="tree-icon"><Inbox size={14} aria-hidden="true" /></span>
             <span className="tree-name muted">{t("Ungrouped")}</span>
             <span className="count">{ungrouped}</span>
-            <span className="drop-mark" aria-hidden="true">{t("Drop here")}</span>
+            {dropMark("")}
           </li>
         </ul>
-        <p className="hint side-hint" aria-live="polite">{dropTarget === null ? t("Drag connections onto a group to move them. Right-click a group for more.") : tf("Release to move to {group}", { group: dropTarget || t("Ungrouped") })}</p>
+        <span className="drag-announcement" role="status">{dragStatus}</span>
+        {groups.length > 0 && !groupDragTipDismissed && (
+          <div className="side-hint" role="note">
+            <div className="side-hint-head">
+              <FolderInput size={16} aria-hidden="true" />
+              <strong>{t("Drag to organize")}</strong>
+              <button type="button" className="icon-btn" aria-label={t("Don't show this tip again")} title={t("Don't show this tip again")}
+                onClick={() => updateSettings({ groupDragTipDismissed: true })}>
+                <X size={14} aria-hidden="true" />
+              </button>
+            </div>
+            <p>{t("Drag a card or group to a folder. Release when it highlights.")}</p>
+          </div>
+        )}
       </aside>
 
       <section className="home-main">
@@ -364,15 +456,8 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
                     key={c.id}
                     className={`card ${c.env === "production" ? "is-prod" : ""} ${picked.has(c.id) ? "picked" : ""} ${picked.size ? "picking" : ""}`}
                     draggable
-                    onDragStart={(e) => {
-                      const ids = picked.has(c.id) ? pickedIds : [c.id];
-                      draggedIds.current = ids;
-                      setDragging(true);
-                      // WebKit accepts text/plain reliably; IDs remain in memory only.
-                      e.dataTransfer.setData("text/plain", "DBDock connections");
-                      e.dataTransfer.effectAllowed = "move";
-                    }}
-                    onDragEnd={() => { draggedIds.current = null; setDragging(false); setDropTarget(null); }}
+                    onDragStart={(e) => startDrag(e, { kind: "connections", ids: picked.has(c.id) ? pickedIds : [c.id] })}
+                    onDragEnd={endDrag}
                     onClick={() => togglePick(c.id)}
                     onDoubleClick={() => !picked.size && onConnect(c)}
                     onContextMenu={(e) => {
@@ -536,11 +621,10 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
           confirm={t("Rename")}
           onClose={() => setDialog(null)}
           onSubmit={async (v) => {
-            const n = await api.renameGroup(dialog.path, v);
+            const path = v.split("/").map(s => s.trim()).filter(Boolean).join(SEP);
+            const n = await relocateGroup(dialog.path, path);
             setDialog(null);
-            await reload();
-            setSel(v.split("/").map((s) => s.trim()).filter(Boolean).join(SEP));
-            toast("ok", tf("Renamed to {name} ({count} connections)", { name: v, count: n }));
+            toast("ok", tf("Renamed to {name} ({count} connections)", { name: path, count: n }));
           }}
         />
       )}

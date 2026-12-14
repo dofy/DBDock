@@ -4,6 +4,7 @@
 <body>
 <div id="root"></div>
 <script type="module">
+  import { completionStatus, startCompletion } from "@codemirror/autocomplete";
   import { EditorView } from "@codemirror/view";
   import { createElement } from "react";
   import { flushSync } from "react-dom";
@@ -23,6 +24,7 @@
   };
   const session = (sessionId) => ({
     sessionId, kind: connection.kind, serverVersion: sessionId, defaultSchema: "public", sqlProtection: scenario === "row-details" ? "confirm" : "automatic",
+    canCancelQuery: scenario !== "transaction-pooler",
   });
   const result = (columns, rows) => ({ columns, rows, rowsAffected: null, truncated: false, elapsedMs: 1 });
   const tableData = (table) => ({
@@ -65,6 +67,8 @@
   let refreshed = false;
   const pendingCounts = [];
   const scenario = new URLSearchParams(location.search).get("case");
+  let groupPaths = ["Imported", "Imported / Child", "Team", "Team / Other", "Archive", "Archive / Imported"];
+  if (scenario === "drag-group") connection.group = "Imported / Child";
   if (scenario === "settings-layout") window.isTauri = true;
   if (scenario === "app-update") {
     window.BroadcastChannel = undefined;
@@ -114,10 +118,29 @@
             resolve: () => { tableReadError = undefined; refreshed = true; resolve(); },
           };
         });
-        case "list_connections": return Promise.resolve([savedConnection ?? connection]);
+        case "list_connections": return Promise.resolve(scenario === "drag-multiple"
+          ? [
+            connection,
+            { ...connection, id: "second", name: "Reports" },
+            { ...connection, id: "third", name: "Warehouse" },
+            { ...connection, id: "fourth", name: "Warehouse read replica with a very long name" },
+            { ...connection, id: "fifth", name: "Workspace" },
+          ]
+          : [savedConnection ?? connection]);
         case "list_groups":
+          if (["drag-group", "drag-multiple", "edit-group", "group-ime"].includes(scenario)) return Promise.resolve(groupPaths);
           if (savedConnection) return new Promise(resolve => { finishGroupReload = () => resolve(["Imported", savedConnection.group]); });
           return Promise.resolve(["Imported"]);
+        case "rename_group": {
+          const remap = path => path === args.from || path.startsWith(args.from + " / ") ? args.to + path.slice(args.from.length) : path;
+          groupPaths = groupPaths.map(remap);
+          savedConnection = { ...connection, group: remap((savedConnection ?? connection).group) };
+          return Promise.resolve(1);
+        }
+        case "move_connections":
+          if (scenario === "drag-multiple") return Promise.resolve(args.ids.length);
+          savedConnection = { ...connection, group: args.group };
+          return Promise.resolve(1);
         case "tableplus_file": return Promise.resolve(null);
         case "ssh_config_hosts": return Promise.resolve([]);
         case "parse_connection_url":
@@ -242,7 +265,7 @@
             response.results = [result(["n"], Array.from({length: 5000}, (_, i) => [i+1]))];
             return new Promise(resolve => { finishStatement = () => resolve(response); });
           }
-          if (scenario === "statement-highlight") return new Promise(resolve => { finishStatement = () => resolve(response); });
+          if (scenario === "statement-highlight" || scenario === "transaction-pooler") return new Promise(resolve => { finishStatement = () => resolve(response); });
           return Promise.resolve(response);
         }
         default:
@@ -465,6 +488,179 @@
     assert(editor().state.doc.toString() === draft, "Reconnection lost the SQL draft");
   }
 
+  const chooseGroup = (select, path) => flushSync(() => {
+    select.value = path;
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+
+  async function editGroup() {
+    for (const [from, to] of [["Imported", "Team / Other"], ["Team / Other", ""]]) {
+      click(await waitFor(() => find('.card button[aria-label="Edit"]'), "Missing Edit"));
+      const select = await waitFor(() => find(".connection-form select.connection-group"), "Missing group selector");
+      assert(select.value === from, "The selector lost the saved group");
+      const style = getComputedStyle(select);
+      assert(parseFloat(style.paddingRight) >= 28 && /9px|100% - 9px/.test(style.backgroundPosition), "Group arrow is too close to the text or right edge");
+      chooseGroup(select, to);
+      assert(select.value === to, "The chosen group did not stay selected");
+      click(buttonWithText(find(".connection-form"), "Save"));
+      await waitFor(() => !find(".connection-form") && find(".section-title")?.textContent.trim() === (to || "Ungrouped"), "Group change did not reach the card");
+      const saved = ipc("save_connection").at(-1);
+      assert(saved.config.id === connection.id && saved.config.group === to && !Object.keys(saved.secrets).length, "Editing the group changed identity or credentials");
+    }
+  }
+
+  const groupRow = path => find(`.tree-name[title="${path}"]`)?.closest(".tree-row");
+  async function groupTip() {
+    await waitFor(() => groupRow("Imported"), "Missing group");
+    if (sessionStorage.getItem("tipDismissed")) {
+      assert(!find(".side-hint"), "The dismissed tip returned after reloading");
+      return;
+    }
+    for (const [language, theme] of [["en", "light"], ["ja", "dark"], ["zh-CN", "dark"], ["zh-TW", "light"]]) {
+      flushSync(() => updateSettings({ language, theme }));
+      const tip = find(".home-side .side-hint");
+      assert(tip && !tip.textContent.includes(find(".tree-row .tree-name").textContent), "Tip suggested dropping on All connections");
+      assert(tip.scrollWidth <= tip.clientWidth && tip.getBoundingClientRect().bottom <= innerHeight, "Group tip clipped");
+      const close = tip.querySelector("button[aria-label]");
+      assert(close?.offsetWidth >= 24 && close.offsetHeight >= 24, "Missing or undersized close button");
+    }
+    click(find(".side-hint button"));
+    assert(!find(".side-hint"), "Closing the tip did not hide it");
+    sessionStorage.setItem("tipDismissed", "1");
+    location.reload();
+    await new Promise(() => {}); // Only the reloaded page should report success.
+  }
+
+  async function dragGroup() {
+    await waitFor(() => groupRow("Team / Other"), "Missing group hierarchy");
+    click(find(".side-hint button"));
+    const root = find(".tree-row");
+    const ungrouped = find(".tree-row:last-child");
+    const drag = async (source, target, allowed = true, conflict = false) => {
+      assert(source?.draggable && target, "Missing draggable source or target");
+      const height = target.offsetHeight;
+      const dataTransfer = new DataTransfer();
+      const send = (el, type) => {
+        const event = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer });
+        flushSync(() => el.dispatchEvent(event));
+        return event.defaultPrevented;
+      };
+      send(source, "dragstart");
+      assert(send(target, "dragover") === allowed, "Incorrect drop eligibility");
+      await waitFor(() => target.classList.contains("drop") === allowed, "Incorrect highlight on " + target.textContent);
+      assert(!find(".side-hint"), "Dragging brought back the dismissed tip");
+      if (conflict) {
+        await waitFor(() => target.classList.contains("drop-conflict"), "Missing inline conflict");
+        assert(target.querySelector(".drop-mark").offsetWidth > 0 && find(".drag-announcement").textContent.includes("already exists"),
+          "Name conflict should still be visible and announced after closing the tip");
+      }
+      assert(target.offsetHeight === height, "Hovering moved the drop target");
+      assert([...document.querySelectorAll(".tree-row")].every(row => getComputedStyle(row).outlineStyle === "none"),
+        "Drag outlines overlap adjacent groups or get clipped by the sidebar");
+      if (allowed) assert(document.querySelectorAll(".tree-row.drop").length === 1 &&
+        getComputedStyle(target.querySelector(".drop-mark")).display !== "none", "Expected one highlighted drop target");
+      send(target, "drop");
+      send(source, "dragend");
+      assert(!find(".drag-active") && !find(".tree-row.drop, .tree-row.drop-conflict"), "Stale drop state");
+    };
+    const source = groupRow("Imported");
+    for (const invalid of [source, groupRow("Imported / Child"), root, ungrouped]) await drag(source, invalid, false);
+    await drag(source, groupRow("Archive"), false, true);
+    assert(!ipc("rename_group").length && !ipc("move_connections").length, "Invalid drop changed groups");
+    click(groupRow("Imported / Child"));
+    click(groupRow("Team").querySelector(".caret"));
+    await drag(source, groupRow("Team"));
+    await waitFor(() => groupRow("Team / Imported / Child")?.classList.contains("on"), "Moved child not visible or selected");
+    assert(savedConnection.group === "Team / Imported / Child" && !groupRow("Imported"), "Lost the nested connection");
+    await drag(groupRow("Team / Imported"), groupRow("Team"), false);
+    await drag(groupRow("Team / Imported"), root);
+    await waitFor(() => groupRow("Imported / Child")?.classList.contains("on"), "Could not move back to root");
+    assert(ipc("rename_group").length === 2 && !ipc("move_connections").length, "Folder drag used connection IPC");
+    await drag(find(".card"), root, false);
+    await drag(find(".card"), ungrouped);
+    assert(ipc("move_connections").length === 1 && ipc("move_connections")[0].group === "" && ipc("move_connections")[0].ids[0] === connection.id, "Ungrouping a card failed");
+  }
+
+  async function dragMultiple() {
+    await waitFor(() => find(".card") && groupRow("Team"), "Missing cards or drop targets");
+    const cards = [...document.querySelectorAll(".card")];
+    const [first, second, third, fourth, fifth] = cards;
+    const target = groupRow("Team");
+    const drag = (source, count, drop = false) => {
+      const dataTransfer = new DataTransfer();
+      let image;
+      dataTransfer.setDragImage = element => { image = element; };
+      const send = (el, type) => flushSync(() => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer })));
+      send(source, "dragstart");
+      assert(dataTransfer.getData("text/plain") === "DBDock connections", "Unexpected system drag payload");
+      if (count > 1) {
+        assert(image?.isConnected && image.offsetWidth && image.offsetHeight, "Drag started without a rendered preview");
+        assert(image.querySelector("b").textContent === String(count), "Drag image has the wrong count");
+        const names = [...image.querySelectorAll(".drag-stack-name")];
+        const expected = ["Fixture", "Reports", "Warehouse read replica with a very long name"].slice(0, count);
+        assert(names.map(node => node.textContent).join("|") === expected.join("|"), "Expected the first three names in selection order");
+        assert((image.querySelector(".drag-stack-more")?.textContent ?? "") === (count > 3 ? `and ${count - 3} more` : ""),
+          "Incorrect overflow summary");
+        if (count >= 3) assert(names[2].scrollWidth > names[2].clientWidth && getComputedStyle(names[2]).textOverflow === "ellipsis",
+          "Long names should not expand the drag preview");
+        assert(cards.filter(card => getComputedStyle(card).opacity < 1).length === count,
+          "Source feedback did not match the dragged selection");
+      } else {
+        assert(!image && !find(".drag-multiple"), "Single card drag picked up the other selections");
+      }
+      send(target, "dragover");
+      assert(target.querySelector(".drop-mark").textContent === (count > 1 ? `Move ${count} here` : "Drop here"),
+        "The drop label did not match the drag");
+      if (drop) send(target, "drop");
+      send(source, "dragend");
+      assert(!find(".drag-multiple, .tree-row.drop") && getComputedStyle(first).opacity === "1", "Stale drag feedback");
+    };
+    click(first);
+    drag(first, 1);
+    click(second);
+    drag(third, 1);
+    drag(first, 2);
+    click(fourth);
+    drag(fourth, 3);
+    click(third);
+    drag(third, 4);
+    click(fifth);
+    drag(fifth, 5);
+    click(fifth);
+    click(third);
+    click(fourth);
+    drag(second, 2, true);
+    await waitFor(() => !find(".connection-drag-preview"), "Selection was not cleared after moving");
+    const [move] = ipc("move_connections");
+    assert(ipc("move_connections").length === 1 && move.group === "Team" && move.ids.join(",") === "fixture,second",
+      "Dropped connections did not match the preview");
+  }
+
+  async function groupIme() {
+    const row = await waitFor(() => groupRow("Imported"), "Missing group");
+    click(row.querySelector(".more"));
+    click(buttonWithText(find(".menu"), "Rename / move…"));
+    const input = await waitFor(() => find(".modal.small input"), "Missing rename field");
+    input.focus();
+    input.select();
+    const press = (key, keyCode, isComposing = false) => {
+      const event = new KeyboardEvent("keydown", { key, isComposing, bubbles: true, cancelable: true });
+      Object.defineProperty(event, "keyCode", { value: keyCode });
+      flushSync(() => input.dispatchEvent(event));
+      return event.defaultPrevented;
+    };
+    const ime = window.webkit.messageHandlers.ime;
+    await ime.postMessage({ action: "mark", text: "Analytics" });
+    assert(!press("Enter", 13, true), "IME Enter was consumed");
+    await ime.postMessage({ action: "commit", text: "Analytics" });
+    await waitFor(() => input.value === "Analytics", "WebKit did not commit the English text");
+    assert(!press("Enter", 229) && !press("Escape", 229), "WebKit IME keys were consumed");
+    assert(!ipc("rename_group").length && input.isConnected, "Confirming composition submitted or closed the dialog");
+    assert(press("Enter", 13), "Ordinary Enter did not submit");
+    await waitFor(() => groupRow("Analytics / Child") && !input.isConnected, "Rename did not complete");
+    assert(ipc("rename_group").length === 1 && ipc("rename_group")[0].to === "Analytics", "Wrong rename payload or duplicate submission");
+  }
+
   async function saveConnectionAndReload() {
     await waitFor(() => find('.tree-name[title="Imported"]') && find('.card-title b[title="Fixture"]'),
       "The connection and group lists did not load");
@@ -472,7 +668,10 @@
     assert(find(".card-health"), "The fixture should have a saved health result");
     click(find('button[aria-label="Edit"]'));
     const form = await waitFor(() => find(".connection-form"), "Edit connection did not open");
-    for (const [field, value] of [[form.querySelector('input[value="Fixture"]'), "Updated fixture"], [form.querySelector('input[list="group-options"]'), "New group"]]) {
+    const select = form.querySelector("select.connection-group");
+    chooseGroup(select, select.options[select.options.length - 1].value);
+    assert(buttonWithText(form, "Save").disabled, "An empty new path must not silently ungroup a connection");
+    for (const [field, value] of [[form.querySelector('input[value="Fixture"]'), "Updated fixture"], [form.querySelector('input[placeholder="Work / Staging"]'), "New group"]]) {
       flushSync(() => {
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(field, value);
         field.dispatchEvent(new Event("input", { bubbles: true }));
@@ -890,6 +1089,51 @@
     await waitFor(() => log.textContent.includes("Enable Debug Mode"), "Menu and console recording state did not sync");
     assert(ipc("sql_execute").length === 0, "Inspecting logs executed SQL");
 
+  }
+
+  async function vimInsertCursor() {
+    await openWorkspace();
+    const view = editor();
+    const sql = "SELECT 1;\nSELECT name FROM users;";
+    const start = sql.indexOf("name");
+    const cursor = () => view.state.selection.main.head;
+    const key = async (key, code) => {
+      view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key, code, bubbles: true, cancelable: true }));
+      await Promise.resolve();
+    };
+    view.dispatch({ changes: { from: 0, insert: sql }, selection: { anchor: start } });
+    flushSync(() => updateSettings({ vim: true }));
+    view.focus();
+    for (let i = 0; i < 5; i++) {
+      await key("i", "KeyI");
+      assert(view.contentDOM.isContentEditable, "i did not enter insert mode");
+      await key("Escape", "Escape");
+      assert(!view.contentDOM.isContentEditable, "Escape did not leave insert mode");
+      assert(cursor() === start, `Empty i/Esc moved the SQL cursor from ${start} to ${cursor()}`);
+    }
+    await key("a", "KeyA");
+    assert(cursor() === start + 1, "Append did not move past the character");
+    await key("Escape", "Escape");
+    assert(cursor() === start, "Empty append did not restore the original position");
+    await key("i", "KeyI");
+    view.dispatch({ selection: { anchor: start + 3 } });
+    await key("Escape", "Escape");
+    assert(cursor() === start + 2, "Moving the cursor in insert mode should preserve Vim's normal Escape behavior");
+    const keyword = sql.indexOf("SELECT") + 3;
+    view.dispatch({ selection: { anchor: keyword } });
+    await key("i", "KeyI");
+    startCompletion(view);
+    await waitFor(() => completionStatus(view.state) === "active", "SQL completion did not open");
+    await key("Escape", "Escape");
+    assert(cursor() === keyword && !view.contentDOM.isContentEditable && !completionStatus(view.state),
+      "Escape with suggestions should close the list and keep the untouched cursor in normal mode");
+    view.dispatch({ selection: { anchor: start } });
+    await key("i", "KeyI");
+    view.dispatch({ changes: { from: start, insert: "last_" }, selection: { anchor: start + 5 } });
+    await key("Escape", "Escape");
+    assert(cursor() === start + 4, "Escape should land on the last inserted character");
+    assert(view.state.doc.toString() === sql.replace("name", "last_name") && !ipc("sql_execute").length,
+      "Switching Vim modes changed or ran the SQL");
   }
 
   async function draftShortcuts() {
@@ -1623,6 +1867,31 @@
     assert(!ipc("sql_execute").length, "Review should never execute a query");
   }
 
+  async function transactionPooler() {
+    click(await waitFor(() => find('.card button[aria-label="Edit"]'), "Missing Edit action"));
+    const port = await waitFor(() => find(".connection-form input.port"), "Missing port field");
+    const set = (input, value) => flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const hasHint = () => find(".connection-form").textContent.includes("Use port 5432");
+    set(port, "6543");
+    assert(!hasHint(), "Port alone should not identify a Supabase connection");
+    set(port.previousElementSibling, "aws-0-example.pooler.supabase.com");
+    assert(hasHint() && port.value === "6543", "Show guidance without changing the target");
+    set(port, "5432");
+    assert(!hasHint(), "Session pooler should not show transaction guidance");
+    click(buttonWithText(find(".connection-form"), "Cancel"));
+    await openWorkspace();
+    await waitFor(() => activePane()?.querySelector(".cm-editor"), "Missing SQL editor");
+    enterSql("SELECT 1;");
+    click(activePane().querySelector(".query-run button"));
+    const cancel = await waitFor(() => activePane().querySelector(".query-toolbar .danger"), "Missing Cancel");
+    assert(cancel.disabled, "Transaction pooler must not cancel a query by backend PID");
+    finishStatement();
+    await waitFor(() => activePane().querySelector(".query-run"), "Query did not finish");
+  }
+
   async function queryOwnership() {
     await openWorkspace();
     const run = () => click(activePane().querySelector('.query-run button[aria-label^="Run ·"]'));
@@ -1632,6 +1901,7 @@
     enterSql("SELECT 1;");
     run();
     await waitFor(() => finishStatement, "No first query");
+    assert(!activePane().querySelector(".query-toolbar .danger").disabled, "Session cancellation disabled");
     assert(ipc("sql_execute")[0].requestId, "Missing query ID");
     add();
     await waitFor(() => activePane()?.querySelector(".cm-editor"), "Second query not mounted");
@@ -1805,7 +2075,8 @@
     const root = createRoot(find("#root"));
     flushSync(() => root.render(createElement(App)));
     const cases = { "assist-chat": assistantChat, "assist-pin": assistantTabs, "assist-background": assistantTabs, "assist-review": assistantTabs, workbench, "toolbar-geometry": toolbarGeometry, "catalog-pages": catalogPages, "sql-preferences": sqlPreferences, "query-ownership": queryOwnership, "settings-layout": settingsLayout, "draft-shortcuts": draftShortcuts, "request-log": requestLog, "statement-highlight": statementHighlight, "external-drafts": externalDrafts, "card-badge": cardBadge, reconnect, "reconnect-table": reconnectAfterTableReadFailure, "table-pagination": tablePagination, "row-details": rowDetails, "close-table": closeTable, "switch-tabs": switchTabs, "menu-shortcuts": menuAndShortcuts,
-      "palettes-focus": palettesAndFocus, "save-reload": saveConnectionAndReload, "quit-guard": quitGuard, "app-update": appUpdate,
+      "edit-group": editGroup, "drag-group": dragGroup, "drag-multiple": dragMultiple, "group-tip": groupTip, "group-ime": groupIme, "vim-insert-cursor": vimInsertCursor,
+      "transaction-pooler": transactionPooler, "palettes-focus": palettesAndFocus, "save-reload": saveConnectionAndReload, "quit-guard": quitGuard, "app-update": appUpdate,
       "no-import-replay": failureDoesNotReopenImport, "new-url": newConnectionFromUrl, "assist-document-snapshot": assistantDocumentSnapshot };
     await cases[scenario](root);
     assert(unexpected.length === 0, `Unexpected IPC commands: ${unexpected.join(", ")}`);

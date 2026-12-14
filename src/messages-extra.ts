@@ -1,5 +1,10 @@
 /** Additional UI messages. Placeholders are interpolated only after translation. */
 export const extraMessages: Record<string, readonly [string, string, string]> = {
+  "Supabase uses transaction pooling on port 6543. Use port 5432 for session settings, prepared statements and query cancellation.": [
+    "Supabase 的 6543 端口使用事务连接池。如需保留会话设置、使用预编译语句或取消正在执行的查询，请改用 5432 端口。",
+    "Supabase 的 6543 連接埠使用交易連線池。如需保留工作階段設定、使用預備陳述式或取消執行中的查詢，請改用 5432 連接埠。",
+    "Supabase のポート 6543 はトランザクションプーリング用です。セッション設定の保持、プリペアドステートメント、実行中のクエリのキャンセルにはポート 5432 を使用してください。",
+  ],
   "Clear filter": ["清除筛选","清除篩選","フィルターをクリア"],
   "Tables and views": ["表和视图","資料表與檢視表","テーブルとビュー"],
   "Fields of {name}": ["{name} 的字段","{name} 的欄位","{name} の列"],
@@ -403,6 +408,8 @@ export const extraMessages: Record<string, readonly [string, string, string]> = 
   'Connection health': ['连接健康检查', '連線健康檢查', '接続のヘルスチェック'],
   'No connections to check': ['没有可检查的连接', '沒有可檢查的連線', 'チェックする接続はありません'],
   'Drop here': ['放到这里', '放到這裡', 'ここに移動'],
+  'Move {count} here': ['移入 {count} 个连接', '移入 {count} 個連線', '{count} 件を移動'],
+  'and {count} more': ['另有 {count} 个连接', '另有 {count} 個連線', 'ほか {count} 件'],
   'Release to move to {group}': ['松开后移动到 {group}', '放開後移動至 {group}', '離すと {group} に移動します'],
   'Hover over a connection card, then drag its handle to a group on the left.': ['将鼠标移到连接卡片上，再将手柄拖到左侧分组。', '將滑鼠移至連線卡片上，再將把手拖到左側群組。', '接続カードにマウスを重ね、ハンドルを左側のグループへドラッグします。'],
   'Drag this connection to a group': ['拖动此连接到分组', '拖曳此連線至群組', 'この接続をグループへドラッグ'],

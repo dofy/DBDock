@@ -28,6 +28,8 @@ interface Props {
 }
 
 const KINDS: Kind[] = ["mysql", "postgres", "sqlite", "redis", "mongodb", "d1"];
+// The store normalizes "/" to the empty path, so it cannot be a saved group.
+const NEW_GROUP = "/";
 
 export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups, onClose, onSaved }: Props) {
   const editing = !!initial?.id;
@@ -39,6 +41,9 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
   const [showUrl, setShowUrl] = useState(fromUrl);
   const [url, setUrl] = useState("");
   const urlId = useId();
+  const groupId = useId();
+  const [newGroup, setNewGroup] = useState(false);
+  const missingGroupName = newGroup && !c.group.split("/").some(part => part.trim());
 
   const applyUrl = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -63,7 +68,7 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
   };
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !inEditor(e) && onClose();
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !e.isComposing && e.keyCode !== 229 && !inEditor(e) && onClose();
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
@@ -210,13 +215,23 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
               <option value="browseOnly">{t("Browse only")}</option>
             </select>
           </>}
-          <label>{t("Group")}</label>
-          <input value={c.group} onChange={(e) => set("group", e.target.value)} placeholder={t("Ungrouped — pick or type a new path")} list="group-options" spellCheck={false} />
-          <datalist id="group-options">
-            {groups.map((g) => (
-              <option key={g} value={g} />
-            ))}
-          </datalist>
+          <label htmlFor={groupId}>{t("Group")}</label>
+          <select id={groupId} className="connection-group" value={newGroup ? NEW_GROUP : c.group}
+            onChange={(e) => {
+              const path = e.target.value;
+              setNewGroup(path === NEW_GROUP);
+              set("group", path === NEW_GROUP ? "" : path);
+            }}>
+            <option value="">{t("Ungrouped")}</option>
+            {!newGroup && c.group && !groups.includes(c.group) && <option value={c.group}>{c.group}</option>}
+            {groups.map(path => <option key={path} value={path}>{path}</option>)}
+            <option value={NEW_GROUP}>{t("New group")}…</option>
+          </select>
+          {newGroup && <>
+            <label htmlFor={groupId + "-path"}>{t("Group path")}</label>
+            <input id={groupId + "-path"} autoFocus value={c.group} onChange={(e) => set("group", e.target.value)}
+              placeholder="Work / Staging" spellCheck={false} />
+          </>}
 
           {c.kind === "d1" ? (
             <>
@@ -245,6 +260,9 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
                 />
                 {!mongoUri && <input className="port" type="number" value={c.port || ""} onChange={(e) => set("port", Number(e.target.value))} />}
               </div>
+              {c.kind === "postgres" && c.port === 6543 && /\.pooler\.supabase\.com\.?$/i.test(c.host.trim()) && (
+                <p className="hint">{t("Supabase uses transaction pooling on port 6543. Use port 5432 for session settings, prepared statements and query cancellation.")}</p>
+              )}
               <label>{t("User")}</label>
               <input value={c.user} onChange={(e) => set("user", e.target.value)} placeholder={c.kind === "redis" ? t("default (ACL user, optional)") : ""} />
               <label>{t("Password")}</label>
@@ -393,7 +411,7 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
             <Zap size={14} />{t("Test")} </button>
           <span className="spacer" />
           <button onClick={onClose}>{t("Cancel")}</button>
-          <button className="primary" onClick={save} disabled={busy || !!url.trim() || (c.kind === "sqlite" && !c.file) || (c.kind === "d1" && (!c.cfAccountId || !c.database))}>
+          <button className="primary" onClick={save} disabled={busy || missingGroupName || !!url.trim() || (c.kind === "sqlite" && !c.file) || (c.kind === "d1" && (!c.cfAccountId || !c.database))}>
             <Save size={14} />{t("Save")} </button>
         </div>
       </div>

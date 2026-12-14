@@ -678,6 +678,7 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
                   }}
                   sessionId={sid}
                   kind={session.kind}
+                  canCancelQuery={session.canCancelQuery}
                   history={history.get(connectionId, database)}
                   visible={visible && t.id === active}
                   focusRequest={focusRequest}

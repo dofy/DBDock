@@ -25,7 +25,7 @@
     flushSync(() => root.render(createElement(FeedbackDialogProvider, null,
       createElement(ToastProvider, null, createElement(QueryView, {
         queue: new EditorQueue(), connectionId: "fixture", onBusy() {},
-        sessionId: "fixture", kind: "postgres", database: "fixture", env: "local",
+        sessionId: "fixture", kind: "postgres", canCancelQuery: true, database: "fixture", env: "local",
         connectionName: "Fixture", protection: "automatic", history: [],
         visible: false, focusRequest: 0, dark: false, value: "SELECT 1;",
         onChange() {}, onExecuted() {}, onCompletionChanged() {},

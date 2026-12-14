@@ -150,6 +150,10 @@ impl EditorTasks {
 }
 
 impl SqlConn {
+    pub(crate) fn can_cancel_query(&self) -> bool {
+        !matches!(self.cancel, Canceller::Unsupported)
+    }
+
     pub async fn cancel(&self) -> Result<()> {
         match &self.cancel {
             Canceller::My(o, id) => {
@@ -173,6 +177,40 @@ impl SqlConn {
         }
         Ok(())
     }
+}
+
+fn pg_editor_options(
+    cfg: &ConnectionConfig,
+    options: &PgConnectOptions,
+    timeout: Duration,
+) -> (PgPoolOptions, Canceller) {
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(timeout);
+    // Inspect the saved destination, not the local endpoint of an SSH tunnel.
+    // On Supabase transaction poolers the next query can run on another backend.
+    // Never retain a PID there or prepare a startup query on the shared pooler.
+    let host = cfg.host.trim_end_matches('.').to_ascii_lowercase();
+    if cfg.port == 6543
+        && (host.ends_with(".pooler.supabase.com")
+            || (host.starts_with("db.") && host.ends_with(".supabase.co")))
+    {
+        return (pool, Canceller::Unsupported);
+    }
+
+    let id = Arc::new(AtomicU64::new(0));
+    let hook = id.clone();
+    let pool = pool.after_connect(move |c, _| {
+        let hook = hook.clone();
+        Box::pin(async move {
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *c)
+                .await?;
+            hook.store(pid as u64, Ordering::SeqCst);
+            Ok(())
+        })
+    });
+    (pool, Canceller::Pg(options.clone(), id))
 }
 
 /// The editor uses one session for transactions and session settings. Network SQL
@@ -235,21 +273,8 @@ pub async fn connect(cfg: &ConnectionConfig, host: &str, port: u16, password: Op
                 .username(&cfg.user)
                 .password(&pw)
                 .database(db);
-            let id = Arc::new(AtomicU64::new(0));
-            let hook = id.clone();
-            let pool = PgPoolOptions::new()
-                .max_connections(1)
-                .acquire_timeout(timeout)
-                .after_connect(move |c, _| {
-                    let hook = hook.clone();
-                    Box::pin(async move {
-                        let v: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *c).await?;
-                        hook.store(v as u64, Ordering::SeqCst);
-                        Ok(())
-                    })
-                })
-                .connect_with(o.clone())
-                .await?;
+            let (editor, cancel) = pg_editor_options(cfg, &o, timeout);
+            let pool = editor.connect_with(o.clone()).await?;
             SqlConn {
                 editor: EditorTasks::default(),
                 pool: SqlPool::Pg(pool),
@@ -257,9 +282,9 @@ pub async fn connect(cfg: &ConnectionConfig, host: &str, port: u16, password: Op
                     PgPoolOptions::new()
                         .max_connections(2)
                         .acquire_timeout(timeout)
-                        .connect_lazy_with(o.clone()),
+                        .connect_lazy_with(o),
                 )),
-                cancel: Canceller::Pg(o, id),
+                cancel,
             }
         }
         Kind::Sqlite => {
@@ -1262,6 +1287,52 @@ fn mysql_enum_labels(data_type: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supabase_transaction_poolers_do_not_retain_a_backend_pid() {
+        let (mut cfg, _) = crate::sources::from_url("postgres://localhost/postgres", None).unwrap();
+        let local = PgConnectOptions::new().host("127.0.0.1").port(43210);
+        for (host, port, supports_cancel) in [
+            ("aws-0-example.pooler.supabase.com", 6543, false),
+            ("AWS-1-EXAMPLE.POOLER.SUPABASE.COM.", 6543, false),
+            ("db.example.supabase.co", 6543, false),
+            ("aws-0-example.pooler.supabase.com", 5432, true),
+            ("db.example.supabase.co", 5432, true),
+            ("notpooler.supabase.com", 6543, true),
+            ("aws-0-example.pooler.supabase.com.example.org", 6543, true),
+            ("localhost", 6543, true),
+        ] {
+            cfg.host = host.into();
+            cfg.port = port;
+            let (_, cancel) = pg_editor_options(&cfg, &local, Duration::from_secs(1));
+            assert_eq!(matches!(cancel, Canceller::Pg(..)), supports_cancel, "{host}:{port}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated PostgreSQL test database"]
+    async fn supabase_transaction_startup_uses_no_prepared_statements() {
+        let url = std::env::var("DBDOCK_TEST_POSTGRES_URL").unwrap();
+        let (mut cfg, password) = crate::sources::from_url(&url, None).unwrap();
+        // Route the saved pooler destination to the isolated test server like an SSH tunnel.
+        let upstream = (cfg.host.clone(), cfg.port);
+        cfg.host = "aws-0-example.pooler.supabase.com".into();
+        cfg.port = 6543;
+        let conn = connect(&cfg, &upstream.0, upstream.1, password.clone(), false).await.unwrap();
+        assert!(!conn.can_cancel_query());
+        assert!(conn.cancel().await.is_err());
+        assert!(conn.pool.server_version().await.unwrap().starts_with("PostgreSQL "));
+        assert_eq!(conn.pool.current_schema().await.unwrap(), "public");
+        assert_eq!(conn.pool.scalar("SELECT count(*) FROM pg_prepared_statements").await.unwrap(), "0");
+        assert_eq!(conn.pool.scalar("SELECT 1").await.unwrap(), "1");
+        assert_eq!(conn.browser.as_ref().unwrap().scalar("SELECT 1").await.unwrap(), "1");
+
+        cfg.port = 5432;
+        let session = connect(&cfg, &upstream.0, upstream.1, password, false).await.unwrap();
+        let Canceller::Pg(_, id) = &session.cancel else { panic!("missing session PID") };
+        let pid = session.pool.scalar("SELECT pg_backend_pid()").await.unwrap();
+        assert_eq!(id.load(Ordering::SeqCst).to_string(), pid);
+    }
 
     #[tokio::test]
     async fn completion_columns_include_declared_types_and_nullability() {

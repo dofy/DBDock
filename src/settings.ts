@@ -11,6 +11,7 @@ export interface Settings {
   sshTerminal: "terminal" | "iterm";
   sqlEditorShare: number;
   automaticallyCheckForUpdates: boolean;
+  groupDragTipDismissed: boolean;
 }
 
 export const DEFAULT_SQL_EDITOR_SHARE = 38;
@@ -31,6 +32,7 @@ const DEFAULTS: Settings = {
   sshTerminal: "terminal",
   sqlEditorShare: DEFAULT_SQL_EDITOR_SHARE,
   automaticallyCheckForUpdates: true,
+  groupDragTipDismissed: false,
 };
 
 function load(fallback = DEFAULTS): Settings {
@@ -46,6 +48,7 @@ function load(fallback = DEFAULTS): Settings {
       sshTerminal: saved.sshTerminal === "iterm" ? "iterm" : "terminal",
       sqlEditorShare: clampSqlEditorShare(saved.sqlEditorShare),
       automaticallyCheckForUpdates: saved.automaticallyCheckForUpdates !== false,
+      groupDragTipDismissed: saved.groupDragTipDismissed === true,
     };
   } catch {
     return fallback;

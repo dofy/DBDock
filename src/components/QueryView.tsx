@@ -48,6 +48,7 @@ interface Props {
   queue: EditorQueue;
   onBusy: (busy: boolean) => void;
   sessionId: string;
+  canCancelQuery: boolean;
   protection: SqlProtection;
   connectionName: string;
   database: string;
@@ -71,7 +72,7 @@ type PlanState =
   | { mode: PlanMode; status: "ready"; plan: ExecutionPlan }
   | { mode: PlanMode; status: "error"; error: string };
 
-export function QueryView({ queue, onBusy, sessionId, protection, connectionName, database, env, kind, history, visible, focusRequest, assistant, onExecuted, value, onChange, completionCatalog, completionRevision, onCompletionChanged, dark }: Props) {
+export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection, connectionName, database, env, kind, history, visible, focusRequest, assistant, onExecuted, value, onChange, completionCatalog, completionRevision, onCompletionChanged, dark }: Props) {
   const [results, setResults] = useState<QueryResult[]>([]);
   const [plan, setPlan] = useState<PlanState | null>(null);
   const [showPlan, setShowPlan] = useState(false);
@@ -414,7 +415,7 @@ export function QueryView({ queue, onBusy, sessionId, protection, connectionName
       <div className="query-tooltip-host" ref={setTooltipHost} />
       <div className="toolbar query-toolbar" ref={toolbar}>
         {running ? (
-          <button className="danger" onClick={cancel} disabled={!queued && (kind === "sqlite" || kind === "d1")} title={!queued && (kind === "sqlite" || kind === "d1") ? t("This database cannot cancel a running query") : t("Cancel the running query")}>
+          <button className="danger" onClick={cancel} disabled={!queued && !canCancelQuery} title={!queued && !canCancelQuery ? t("This database cannot cancel a running query") : t("Cancel the running query")}>
             <Square size={13} />
              {t("Cancel")} </button>
         ) : (

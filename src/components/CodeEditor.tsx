@@ -1,9 +1,9 @@
 import { useMemo, useRef } from "react";
 import CodeMirror from "@uiw/react-codemirror";
-import { Vim, getCM, vim } from "@replit/codemirror-vim";
+import { Vim, getCM, vim, type CodeMirrorV } from "@replit/codemirror-vim";
 import { closeCompletion, completionStatus } from "@codemirror/autocomplete";
 import { Prec, StateEffect, StateField, type Extension } from "@codemirror/state";
-import { EditorView, keymap, ViewPlugin } from "@codemirror/view";
+import { EditorView, keymap, ViewPlugin, type ViewUpdate } from "@codemirror/view";
 import { json } from "@codemirror/lang-json";
 import { useDarkMode, useSettings } from "../settings";
 
@@ -26,15 +26,33 @@ const vimTextInput = StateField.define<boolean>({
 const syncVimTextInput = ViewPlugin.define(view => {
   const cm = getCM(view);
   let active = true;
+  let untouchedInsert = false;
   // A mode notification may arrive inside a Vim operation or a view update.
   const sync = () => queueMicrotask(() => {
     if (!active) return;
     const enabled = !!cm?.state.vim?.insertMode;
     if (view.state.field(vimTextInput) !== enabled) view.dispatch({ effects: setTextInput.of(enabled) });
   });
-  cm?.on("vim-mode-change", sync);
+  const modeChanged = () => {
+    const mode = cm?.state.vim;
+    const { selection } = view.state;
+    // Preserve the original character for an empty i/Esc. Append (a) advances
+    // first, so it still needs Vim's normal step back on Escape.
+    untouchedInsert = !!mode?.insertMode && mode.lastEditActionCommand?.keys === "i"
+      && selection.ranges.length === 1 && selection.main.empty;
+    sync();
+  };
+  cm?.on("vim-mode-change", modeChanged);
   sync();
-  return { destroy() { active = false; cm?.off("vim-mode-change", sync); } };
+  return {
+    get untouchedInsert() { return untouchedInsert; },
+    update({ docChanged, selectionSet, startState, state }: ViewUpdate) {
+      if (untouchedInsert && (docChanged || (selectionSet && !state.selection.eq(startState.selection)))) {
+        untouchedInsert = false;
+      }
+    },
+    destroy() { active = false; cm?.off("vim-mode-change", modeChanged); },
+  };
 });
 
 /**
@@ -47,14 +65,15 @@ export function vimExtension(onWrite?: () => void): Extension {
     Prec.highest(
       EditorView.domEventHandlers({
         keydown: (e, view) => {
-          if (e.key === "Escape" && completionStatus(view.state) === "active") {
-            closeCompletion(view);
-            const cm = getCM(view);
-            if (cm) Vim.exitInsertMode(cm as never);
-            e.preventDefault();
-            return true;
-          }
-          return false;
+          if (e.key !== "Escape" || e.isComposing) return false;
+          const keepCursor = view.plugin(syncVimTextInput)?.untouchedInsert;
+          const completing = completionStatus(view.state) === "active";
+          if (!keepCursor && !completing) return false;
+          if (completing) closeCompletion(view);
+          const cm = getCM(view);
+          if (cm?.state.vim?.insertMode) Vim.exitInsertMode(cm as CodeMirrorV, keepCursor);
+          e.stopPropagation();
+          return true;
         },
       }),
     ),

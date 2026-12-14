@@ -120,6 +120,35 @@ mod tests {
     }
 
     #[test]
+    fn moving_a_folder_preserves_empty_descendants_and_saved_connections() {
+        let dir = std::env::temp_dir().join(format!("dbdock-move-{}", uuid::Uuid::new_v4()));
+        let store = Store::new(dir.clone());
+        let groups = Groups::new(dir.clone());
+        let mut config: crate::store::ConnectionConfig = serde_json::from_value(
+            serde_json::json!({"id": "test", "name": "test", "kind": "sqlite"})
+        ).unwrap();
+        let secrets = crate::store::SecretsInput::default();
+        store.save(config.clone(), &secrets).unwrap();
+        config.group = "项目/开发".into();
+        store.save(config, &secrets).unwrap();
+        groups.create("项目 / 空目录").unwrap();
+        groups.create("团队").unwrap();
+        assert_eq!(groups.rename(&store, "项目", "团队 / 项目").unwrap(), 1);
+        let reopened = Store::new(dir.clone());
+        assert_eq!(reopened.get("test").unwrap().group, "团队 / 项目 / 开发");
+        assert!(groups.list(&reopened).unwrap().contains(&"团队 / 项目 / 空目录".into()));
+        assert_eq!(groups.rename(&reopened, "团队 / 项目", "项目").unwrap(), 1);
+        let mut moved = store.get("test").unwrap();
+        assert_eq!(moved.group, "项目 / 开发");
+        assert!(groups.list(&store).unwrap().contains(&"项目 / 空目录".into()));
+        moved.group.clear();
+        store.save(moved, &secrets).unwrap();
+        assert_eq!(reopened.get("test").unwrap().group, "");
+        assert_eq!(reopened.list().unwrap().len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn rename_delete_move() {
         let dir = std::env::temp_dir().join(format!("dbdock-groups-{}", uuid::Uuid::new_v4()));
         let store = Store::new(dir.clone());

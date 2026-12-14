@@ -164,6 +164,7 @@ input:focus, select:focus { outline: 2px solid color-mix(in srgb, var(--accent) 
 .form { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 8px 10px; align-items: center; }
 .form > label { color: var(--muted); text-align: right; }
 .form .port { width: 80px; flex: none; }
+.form .connection-group { width: 100%; text-overflow: ellipsis; }
 .form > * { min-width: 0; }
 fieldset.ssh { border: 1px solid var(--line); border-radius: 8px; margin: 14px 0 0; padding: 8px 12px 12px; }
 fieldset.ssh.off { padding-bottom: 0; }
@@ -406,8 +407,9 @@ pre.value { margin: 0; padding: 10px 12px; flex: 1; overflow: auto; font-family:
 .tree { list-style: none; margin: 0; padding: 0; overflow: auto; flex: 1; }
 .tree-row { display: flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 6px; cursor: pointer; white-space: nowrap; }
 .tree-row:hover { background: var(--bg3); }
+.tree-row[draggable="true"] { min-height: 32px; user-select: none; -webkit-user-select: none; cursor: grab; }
+.tree-row[draggable="true"]:active { cursor: grabbing; }
 .tree-row.on { background: var(--sel); }
-.tree-row.drop { outline: 2px dashed var(--accent); outline-offset: -2px; background: color-mix(in srgb, var(--accent) 10%, transparent); }
 .tree-row .tree-name { flex: 1; overflow: hidden; text-overflow: ellipsis; }
 .tree-row .count { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .tree-row .more { visibility: hidden; }
@@ -419,7 +421,43 @@ pre.value { margin: 0; padding: 10px 12px; flex: 1; overflow: auto; font-family:
 .caret.none { visibility: hidden; }
 .icon-btn { width: 24px; height: 24px; padding: 0; display: inline-grid; place-items: center; border-radius: 6px; background: transparent; border: 1px solid transparent; color: var(--muted); }
 .icon-btn:hover { background: var(--bg3); border-color: var(--line); color: var(--fg); }
-.side-hint { margin: 0; padding: 0 4px; font-size: 11px; }
+.side-hint {
+  --tip-border: color-mix(in srgb, var(--accent) 28%, var(--bg));
+  position: relative;
+  flex: none;
+  margin-top: 6px;
+  padding: 8px 12px 11px;
+  border: 1px solid var(--tip-border);
+  border-radius: 12px;
+  background: var(--sel);
+  box-shadow: 0 2px 5px rgb(0 0 0 / 0.06);
+}
+.side-hint::before {
+  content: "";
+  position: absolute;
+  top: -6px;
+  left: 19px;
+  width: 10px;
+  height: 10px;
+  transform: rotate(45deg);
+  background: inherit;
+  border: solid var(--tip-border);
+  border-width: 1px 0 0 1px;
+}
+.side-hint-head { display: flex; align-items: center; gap: 6px; color: var(--accent); }
+.side-hint-head strong { font-weight: 600; }
+.side-hint-head .icon-btn {
+  margin: 0 -6px 0 auto;
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 50%;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  box-shadow: none;
+}
+.side-hint-head .icon-btn:hover { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+.side-hint p { margin: 3px 0 0; font-size: 12px; line-height: 1.5; text-wrap: balance; }
 
 .home-main { position: relative; isolation: isolate; overflow: clip; flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 14px 20px 0; }
 .home-main:has(.conn-group)::before {
@@ -550,7 +588,7 @@ button.danger-solid { background: #e5484d; color: #fff; border-color: transparen
 button.feedback-danger-action { background: var(--env-production-bg); color: var(--env-production-fg); border-color: transparent; }
 .feedback-dialog :focus-visible, .toast :focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 
-.toast-announcement {
+.toast-announcement, .drag-announcement {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -834,12 +872,14 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); box-s
 .card-health.error { color: var(--danger-text); }
 .card-health-time { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; }
 
-/* Make the destination unmistakable while moving a connection. */
+/* Keep the drag highlight inside its row, including at the edge of the scroll area. */
 .drop-mark { display: none; flex: none; font-size: 11px; font-weight: 600; }
-.tree-row.drop { background: var(--accent); color: var(--accent-fg); outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 1px; }
+.tree-row.drop { background: var(--accent-fill); color: var(--accent-fg); }
 .tree-row.drop .tree-name, .tree-row.drop .tree-icon, .tree-row.drop .caret { color: var(--accent-fg); }
-.tree-row.drop .count, .tree-row.drop .more { display: none; }
-.tree-row.drop .drop-mark { display: inline; }
+.tree-row.drop-conflict { background: color-mix(in srgb, var(--danger) 10%, var(--bg)); }
+.tree-row.drop-conflict .drop-mark { color: var(--danger-text); }
+.tree-row:is(.drop, .drop-conflict) :is(.count, .more) { display: none; }
+.tree-row:is(.drop, .drop-conflict) .drop-mark { display: inline; }
 
 /* Visible drag affordance for moving connections into the sidebar. */
 .drag-instruction { display: flex; align-items: center; gap: 4px; margin: 0 0 10px; color: var(--muted); font-size: 12px; }
@@ -849,7 +889,59 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); box-s
 .card-drag-handle:active { cursor: grabbing; }
 .card:hover .card-icon-slot .db-icon { visibility: hidden; }
 .card:hover .card-drag-handle { display: grid; }
-.drag-active .drop-zone:not(.drop) { background: color-mix(in srgb, var(--accent) 10%, var(--bg2)); outline: 1px dashed color-mix(in srgb, var(--accent) 55%, var(--line)); outline-offset: -1px; }
+.drag-active .tree-row .more { visibility: hidden; }
+.drag-multiple .card.picked { opacity: .55; }
+
+/* Keep the native drag image behind the opaque sidebar until WebKit snapshots it. */
+.connection-drag-preview {
+  position: fixed;
+  top: 80px;
+  left: 0;
+  z-index: -1;
+  pointer-events: none;
+  padding: 10px 22px 22px 10px;
+}
+.drag-stack {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  padding: 8px 11px 11px;
+  width: 214px;
+  color: var(--fg);
+  font-weight: 600;
+  background: var(--bg);
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  box-shadow: 0 2px 5px rgb(0 0 0 / .12);
+}
+.drag-stack::before, .drag-stack[data-more="true"]::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  z-index: -1;
+  transform: translate(5px, 5px);
+  background: var(--sel);
+  border: 1px solid color-mix(in srgb, var(--accent) 65%, var(--bg));
+  border-radius: inherit;
+}
+.drag-stack[data-more="true"]::after { z-index: -2; transform: translate(10px, 10px); }
+.drag-stack-heading, .drag-stack-item { display: flex; align-items: center; gap: 7px; }
+.drag-stack-heading { padding-bottom: 5px; border-bottom: 1px solid var(--line); }
+.drag-stack-item { font-size: 12px; font-weight: 500; }
+.drag-stack-item .db-icon { border-radius: 5px; }
+.drag-stack-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.drag-stack-more { margin-left: 25px; font-size: 12px; color: var(--muted); font-weight: 500; }
+.drag-stack b {
+  margin-left: auto;
+  min-width: 24px;
+  padding: 0 7px;
+  border-radius: 12px;
+  background: var(--accent-fill);
+  color: var(--accent-fg);
+  font: 700 14px/24px var(--ui);
+  text-align: center;
+}
 
 /* Scrollbars. Strips that scroll sideways (tabs, bulk bar) never show a bar; a
    trackpad or shift+wheel still scrolls them. Everything else gets a slim thumb
