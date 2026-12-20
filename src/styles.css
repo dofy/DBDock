@@ -3513,6 +3513,7 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 }
 :is(.editor, .code-editor) > .vim-badge {
   line-height: 1.2;
+  opacity: 1;
 }
 :is(.editor, .code-editor):has(.cm-panels-bottom) > .vim-badge {
   top: 3px;

@@ -50,6 +50,7 @@ function completionLifecycleGuard(): Extension {
       doc.addEventListener("pointerdown", this.onPointerDown, true);
       doc.addEventListener("mousedown", this.onPointerDown, true);
       doc.addEventListener("pointerup", this.onPointerUp, true);
+      doc.addEventListener("pointercancel", this.onPointerUp, true);
       doc.addEventListener("mouseup", this.onPointerUp, true);
       doc.addEventListener("focusin", this.onDocumentFocusIn, true);
       view.dom.addEventListener("focusout", this.onFocusOut);
@@ -126,6 +127,7 @@ function completionLifecycleGuard(): Extension {
       doc.removeEventListener("pointerdown", this.onPointerDown, true);
       doc.removeEventListener("mousedown", this.onPointerDown, true);
       doc.removeEventListener("pointerup", this.onPointerUp, true);
+      doc.removeEventListener("pointercancel", this.onPointerUp, true);
       doc.removeEventListener("mouseup", this.onPointerUp, true);
       doc.removeEventListener("focusin", this.onDocumentFocusIn, true);
       this.view.dom.removeEventListener("focusout", this.onFocusOut);

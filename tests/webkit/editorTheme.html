@@ -118,6 +118,25 @@
     const a = luminance(fg), b = luminance(bg);
     return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
   }
+  function effectiveOpacity(el) {
+    let opacity = 1;
+    for (let cur = el; cur && cur !== document.documentElement; cur = cur.parentElement) {
+      opacity *= Number(getComputedStyle(cur).opacity);
+    }
+    return opacity;
+  }
+  function badgeContrastOver(badgeEl, editorBgCss) {
+    const st = getComputedStyle(badgeEl);
+    const layerOpacity = effectiveOpacity(badgeEl);
+    const [br, bg, bb, ba] = parseRgba(st.backgroundColor);
+    const [fr, fg, fb, fa] = parseRgba(st.color);
+    const base = compositeStack([editorBgCss]);
+    const effBg = compositeStack([`rgb(${base[0]}, ${base[1]}, ${base[2]})`, `rgba(${br}, ${bg}, ${bb}, ${ba * layerOpacity})`]);
+    const inLayerFg = compositeStack([`rgb(${br}, ${bg}, ${bb})`, `rgba(${fr}, ${fg}, ${fb}, ${fa})`]);
+    const effFg = compositeStack([`rgb(${base[0]}, ${base[1]}, ${base[2]})`, `rgba(${inLayerFg[0]}, ${inLayerFg[1]}, ${inLayerFg[2]}, ${layerOpacity})`]);
+    const a = luminance(effFg), b = luminance(effBg);
+    return { ratio: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05), opacity: layerOpacity };
+  }
   function resolveTokenColor(tokenName) {
     const probe = document.createElement("div");
     probe.style.color = `var(${tokenName})`;
@@ -464,6 +483,18 @@
     assert(Math.abs((qEdRect.right - qBadgeRect.right) - (cEdRect.right - cBadgeRect.right)) <= 1, "QueryView and CodeEditor Vim badge right offsets differ");
     assert(Math.abs((qEdRect.bottom - qBadgeRect.bottom) - (cEdRect.bottom - cBadgeRect.bottom)) <= 1, "QueryView and CodeEditor Vim badge bottom offsets differ");
 
+    // Verify layer-opacity-aware 8-bit sRGB contrast >= 4.5 for both Vim badges in Light and Dark
+    for (const [mode, darkFlag] of [["light", false], ["dark", true]]) {
+      flushSync(() => setThemeDark(darkFlag));
+      await waitFor(() => queryView.state.facet(EditorView.darkTheme) === darkFlag, `${mode}: theme switch for Vim badge contrast failed`);
+      const edBg = resolveTokenColor("--editor-bg");
+      for (const [label, badgeEl] of [["QueryView", queryBadge], ["CodeEditor", codeBadge]]) {
+        const { ratio, opacity } = badgeContrastOver(badgeEl, edBg);
+        assert(opacity === 1, `${mode} ${label} .vim-badge opacity expected 1, got ${opacity}`);
+        assert(ratio >= 4.5, `${mode} ${label} .vim-badge effective contrast ${ratio.toFixed(2)} < 4.5`);
+      }
+    }
+
     // Open both search panel AND Vim Ex panel simultaneously and assert zero overlap with .vim-badge
     focusView(queryView);
     queryView.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "f", code: "KeyF", metaKey: true, bubbles: true, cancelable: true }));
@@ -659,6 +690,31 @@
     view.contentDOM.dispatchEvent(acceptTab);
     assert(acceptTab.defaultPrevented, "Open completion did not accept Tab");
     await waitFor(() => view.state.doc.toString() === "user_date", `Tab did not accept user_date (got ${view.state.doc.toString()})`);
+
+    // 6. pointercancel on tooltip resets pointerDownInTooltip so subsequent pending Tab cancels cleanly
+    stage = "pointercancel-then-pending-tab";
+    await resetWhere();
+    focusSql(view);
+    typeUs(view);
+    const cancelMenu = await waitFor(() => document.querySelector(".cm-tooltip-autocomplete"), "Completion menu did not open for pointercancel test");
+    cancelMenu.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
+    cancelMenu.dispatchEvent(new PointerEvent("pointercancel", { bubbles: true, cancelable: true }));
+    view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+    await waitFor(() => document.querySelectorAll(".cm-tooltip-autocomplete").length === 0, "Esc did not close completion after pointercancel");
+    await resetWhere();
+    focusSql(view);
+    typeUs(view);
+    assert(completionStatus(view.state) === "pending", "Expected pending status after pointercancel reset");
+    const postCancelTab = new KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true, cancelable: true });
+    view.contentDOM.dispatchEvent(postCancelTab);
+    assert(!postCancelTab.defaultPrevented, "Pending SqlInput trapped Tab after pointercancel");
+    sortBtn.focus();
+    view.dom.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: sortBtn }));
+    view.contentDOM.dispatchEvent(new FocusEvent("blur", { relatedTarget: sortBtn }));
+    assert(completionStatus(view.state) === null, "Pending completion was not cancelled after pointercancel + Tab");
+    await sleep(480);
+    assert(document.querySelectorAll(".cm-tooltip-autocomplete").length === 0, "Late completion appeared after pointercancel + Tab");
+    assert(view.state.doc.toString() === "us" && controls.getWhere() === "us", "Draft mutated after pointercancel + Tab");
   }
 
   async function runNarrowSearch() {
