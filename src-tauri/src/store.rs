@@ -122,6 +122,10 @@ pub struct ConnectionConfig {
 }
 
 impl ConnectionConfig {
+    fn ssh_auth(&self) -> Option<SshAuth> {
+        (self.ssh.enabled && !matches!(self.kind, Kind::Sqlite | Kind::D1)).then_some(self.ssh.auth)
+    }
+
     pub(crate) fn mcp_enabled(&self) -> bool {
         self.mcp_access != McpAccess::Off && matches!(self.kind, Kind::Mysql | Kind::Postgres | Kind::Sqlite | Kind::D1)
     }
@@ -196,6 +200,28 @@ struct Vault {
 }
 
 impl SecretsInput {
+    /// Only an unchanged, active method may inherit a saved SSH secret.
+    /// On edits use the store's explicit clear so both backends drop stale
+    /// fields, including values hidden by older versions of the form.
+    fn scoped(&self, cfg: &ConnectionConfig, previous: Option<&ConnectionConfig>) -> Self {
+        let auth = cfg.ssh_auth();
+        let old = previous.and_then(ConnectionConfig::ssh_auth);
+        let editing_ssh = previous.is_some() && (old.is_some() || auth.is_some()
+            || self.ssh_password.is_some() || self.ssh_passphrase.is_some());
+        let field = |method, value: &Option<String>| {
+            if auth == Some(method) && (value.is_some() || old == auth) {
+                value.clone()
+            } else {
+                editing_ssh.then(String::new)
+            }
+        };
+        Self {
+            password: self.password.clone(),
+            ssh_password: field(SshAuth::Password, &self.ssh_password),
+            ssh_passphrase: field(SshAuth::Key, &self.ssh_passphrase),
+        }
+    }
+
     fn as_array(&self) -> [&Option<String>; 3] {
         [&self.password, &self.ssh_password, &self.ssh_passphrase]
     }
@@ -208,6 +234,14 @@ impl SecretsInput {
                 *target = (!value.is_empty()).then(|| value.clone());
             }
         }
+    }
+}
+
+impl Secrets {
+    fn retain_active_ssh(&mut self, cfg: &ConnectionConfig) {
+        let auth = cfg.ssh_auth();
+        if auth != Some(SshAuth::Password) { self.ssh_password = None; }
+        if auth != Some(SshAuth::Key) { self.ssh_passphrase = None; }
     }
 }
 
@@ -269,13 +303,17 @@ impl Store {
         self.list_locked()
     }
 
-    fn list_locked(&self) -> Result<Vec<ConnectionConfig>> {
+    fn read_configs(&self) -> Result<Vec<ConnectionConfig>> {
         if !self.path.exists() {
             return Ok(vec![]);
         }
         let text = std::fs::read_to_string(&self.path)
             .with_context(|| format!("read {}", self.path.display()))?;
-        let mut list: Vec<ConnectionConfig> = serde_json::from_str(&text).with_context(|| format!("parse {}", self.path.display()))?;
+        serde_json::from_str(&text).with_context(|| format!("parse {}", self.path.display()))
+    }
+
+    fn list_locked(&self) -> Result<Vec<ConnectionConfig>> {
+        let mut list = self.read_configs()?;
         let mut updates = Vec::new();
         for cfg in &mut list {
             if let Some(password) = strip_mongo_password(cfg)? {
@@ -296,8 +334,10 @@ impl Store {
         Ok(())
     }
 
-    fn vault(&self) -> Result<Option<Vault>> {
-        let (raw, migrate) = match self.credentials.read(VAULT_ACCOUNT)? {
+    /// Read without migrating. A preview needs no writes, and a save must
+    /// apply its edits before publishing a copy of an old recovery vault.
+    fn vault_snapshot(&self) -> Result<Option<(Vault, String, bool)>> {
+        let (raw, legacy) = match self.credentials.read(VAULT_ACCOUNT)? {
             Some(raw) => (raw, false),
             None => match self.credentials.read(OLD_VAULT_ACCOUNT)? {
                 Some(raw) => (raw, true),
@@ -306,7 +346,12 @@ impl Store {
         };
         let vault: Vault = serde_json::from_str(&raw).context("invalid credential vault")?;
         anyhow::ensure!(vault.version == 1, "unsupported credential vault version");
-        if migrate {
+        Ok(Some((vault, raw, legacy)))
+    }
+
+    fn vault(&self) -> Result<Option<Vault>> {
+        let Some((vault, raw, legacy)) = self.vault_snapshot()? else { return Ok(None) };
+        if legacy {
             // Never delete the old item or fall back to stale per-connection secrets.
             self.credentials.write(VAULT_ACCOUNT, Some(&raw)).context("credential vault migration failed")?;
             let verified = self.credentials.read(VAULT_ACCOUNT).and_then(|copy| match copy {
@@ -324,14 +369,20 @@ impl Store {
     }
 
     fn legacy_secrets(&self, id: &str) -> Result<Secrets> {
-        let read = |field| self.credentials.read(&format!("{id}:{field}"));
-        Ok(Secrets { password: read(FIELDS[0])?, ssh_password: read(FIELDS[1])?, ssh_passphrase: read(FIELDS[2])? })
+        self.legacy_fields(id, [true; 3])
+    }
+
+    fn legacy_fields(&self, id: &str, needs: [bool; 3]) -> Result<Secrets> {
+        let read = |i: usize| if needs[i] {
+            self.credentials.read(&format!("{id}:{}", FIELDS[i]))
+        } else { Ok(None) };
+        Ok(Secrets { password: read(0)?, ssh_password: read(1)?, ssh_passphrase: read(2)? })
     }
 
     fn save_vault(&self, vault: &Vault) -> Result<()> {
         let raw = serde_json::to_string(vault)?;
         self.credentials.write(VAULT_ACCOUNT, Some(&raw))?;
-        anyhow::ensure!(self.vault()?.as_ref() == Some(vault), "credential vault verification failed");
+        anyhow::ensure!(self.credentials.read(VAULT_ACCOUNT)? == Some(raw), "credential vault verification failed");
         Ok(())
     }
 
@@ -341,7 +392,9 @@ impl Store {
         let mut changed = false;
         for config in configs.iter().filter(|c| ids.is_none_or(|ids| ids.contains(&c.id))) {
             if !vault.secrets.contains_key(&config.id) {
-                vault.secrets.insert(config.id.clone(), self.legacy_secrets(&config.id)?);
+                let mut saved = self.legacy_secrets(&config.id)?;
+                saved.retain_active_ssh(config);
+                vault.secrets.insert(config.id.clone(), saved);
                 changed = true;
             }
         }
@@ -349,24 +402,35 @@ impl Store {
         Ok(vault)
     }
 
-    pub fn resolve_secrets(&self, id: &str, input: &SecretsInput) -> Result<Secrets> {
+    /// A draft must never clean up or migrate credentials, even when testing fails.
+    pub fn preview_secrets(&self, cfg: &ConnectionConfig, input: &SecretsInput) -> Result<Secrets> {
         let _guard = self.acquire()?;
-        self.resolve_locked(id, input)
+        let previous = if cfg.id.is_empty() { None } else {
+            self.read_configs()?.into_iter().find(|c| c.id == cfg.id)
+        };
+        let input = input.scoped(cfg, previous.as_ref());
+        let mut secrets = Secrets::default();
+        let needs = [
+            input.password.is_none(),
+            cfg.ssh_auth() == Some(SshAuth::Password) && input.ssh_password.is_none(),
+            cfg.ssh_auth() == Some(SshAuth::Key) && input.ssh_passphrase.is_none(),
+        ];
+        if previous.is_some() && needs.contains(&true) {
+            secrets = match self.vault_snapshot()?.and_then(|(mut v, _, _)| v.secrets.remove(&cfg.id)) {
+                Some(saved) => saved,
+                None => self.legacy_fields(&cfg.id, needs)?,
+            };
+        }
+        input.apply(&mut secrets);
+        secrets.retain_active_ssh(cfg);
+        Ok(secrets)
     }
 
-    fn resolve_locked(&self, id: &str, input: &SecretsInput) -> Result<Secrets> {
-        let needs_saved = !id.is_empty() && input.as_array().iter().any(|value| value.is_none());
-        let mut secrets = if !needs_saved { Secrets::default() } else {
-            let mut vault = self.vault()?.unwrap_or_else(|| Vault { version: 1, secrets: BTreeMap::new() });
-            if !vault.secrets.contains_key(id) {
-                let saved = self.legacy_secrets(id)?;
-                vault.secrets.insert(id.to_owned(), saved);
-                self.save_vault(&vault)?;
-            }
-            vault.secrets.get(id).cloned().unwrap_or_default()
-        };
-        input.apply(&mut secrets);
-        Ok(secrets)
+    fn saved_secrets_locked(&self, cfg: &ConnectionConfig) -> Result<Secrets> {
+        let mut vault = self.migrate_vault(std::slice::from_ref(cfg), None)?;
+        let mut saved = vault.secrets.remove(&cfg.id).unwrap_or_default();
+        saved.retain_active_ssh(cfg);
+        Ok(saved)
     }
 
     /// Read the route and its credentials together. A queued attempt may have
@@ -379,7 +443,7 @@ impl Store {
         let secrets = if cfg.kind == Kind::Sqlite { Secrets::default() }
             else {
                 anyhow::ensure!(still_needed(), "connection cancelled");
-                self.resolve_locked(id, &SecretsInput::default())?
+                self.saved_secrets_locked(&cfg)?
             };
         Ok((cfg, secrets))
     }
@@ -392,7 +456,7 @@ impl Store {
         anyhow::ensure!(!query || cfg.mcp_queries(), "Read-only queries are disabled for this connection");
         anyhow::ensure!(!explain || cfg.mcp_plans(), "Estimated plans are disabled for this connection");
         let secrets = if cfg.kind == Kind::Sqlite { Secrets::default() }
-            else { self.resolve_locked(id, &SecretsInput::default())? };
+            else { self.saved_secrets_locked(&cfg)? };
         Ok((cfg, secrets))
     }
 
@@ -400,9 +464,12 @@ impl Store {
     pub fn export_snapshot(&self, include_secrets: bool, ids: Option<&[String]>) -> Result<(Vec<ConnectionConfig>, BTreeMap<String, Secrets>)> {
         let _guard = self.acquire()?;
         let configs = self.list_locked()?;
-        let secrets = if include_secrets { self.migrate_vault(&configs, ids)?.secrets } else { BTreeMap::new() };
+        let mut secrets = if include_secrets { self.migrate_vault(&configs, ids)?.secrets } else { BTreeMap::new() };
         let mut configs = configs;
-        for cfg in &mut configs { cfg.mcp_access = McpAccess::Off; }
+        for cfg in &mut configs {
+            cfg.mcp_access = McpAccess::Off;
+            if let Some(saved) = secrets.get_mut(&cfg.id) { saved.retain_active_ssh(cfg); }
+        }
         Ok((configs, secrets))
     }
 
@@ -410,40 +477,51 @@ impl Store {
         if !updates.iter().any(|(_, input)| input.as_array().iter().any(|value| value.is_some())) {
             return self.write(list);
         }
-        if let Some(mut vault) = self.vault()? {
-            let previous = serde_json::to_string(&vault)?;
-            for (id, input) in updates {
-                if !input.as_array().iter().any(|value| value.is_some()) { continue; }
+        let (mut vault, previous_vault) = match self.vault_snapshot()? {
+            Some((vault, raw, legacy)) => (Some(vault), (!legacy).then_some(raw)),
+            None => (None, None),
+        };
+        let mut fields = BTreeMap::new();
+        for (id, input) in updates {
+            if !input.as_array().iter().any(|value| value.is_some()) { continue; }
+            let config = if input.ssh_password.is_some() || input.ssh_passphrase.is_some() {
+                list.iter().find(|c| c.id == *id)
+            } else { None };
+            if let Some(vault) = &mut vault {
                 if !vault.secrets.contains_key(id) {
                     vault.secrets.insert(id.clone(), self.legacy_secrets(id)?);
                 }
-                input.apply(vault.secrets.entry(id.clone()).or_default());
+                let saved = vault.secrets.entry(id.clone()).or_default();
+                input.apply(saved);
+                if let Some(cfg) = config { saved.retain_active_ssh(cfg); }
             }
-            let result = self.save_vault(&vault).and_then(|()| self.write(list));
-            if let Err(error) = result {
-                if let Err(rollback) = self.credentials.write(VAULT_ACCOUNT, Some(&previous)) {
-                    anyhow::bail!("{error:#}; Keychain rollback failed: {rollback}");
-                }
-                return Err(error);
-            }
-            return Ok(());
-        }
-        let mut previous = Vec::new();
-        for (id, input) in updates {
             for (field, value) in FIELDS.iter().zip(input.as_array()) {
-                let account = format!("{id}:{field}");
-                if value.is_some() && !previous.iter().any(|(a, _): &(String, Option<String>)| *a == account) {
-                    previous.push((account.clone(), self.credentials.read(&account)?));
+                let Some(value) = value else { continue };
+                // Migration can leave per-field copies behind. Only an SSH
+                // clear on the edited profile should also remove such a copy.
+                let clear_copy = value.is_empty() && *field != FIELDS[0] && config.is_some();
+                if vault.is_none() || clear_copy {
+                    fields.insert(format!("{id}:{field}"), (!value.is_empty()).then_some(value.as_str()));
                 }
             }
         }
+        // Read before changing anything. Write replacements before removals,
+        // then commit the config with the existing atomic rename.
+        let mut changes = Vec::new();
+        for (account, value) in fields {
+            let old = self.credentials.read(&account)?;
+            if old.as_deref() != value { changes.push((account, old, value)); }
+        }
+        changes.sort_by_key(|(_, _, value)| value.is_none());
+        let mut previous = Vec::new();
         let result = (|| -> Result<()> {
-            for (id, input) in updates {
-                for (field, value) in FIELDS.iter().zip(input.as_array()) {
-                    if let Some(value) = value {
-                        self.credentials.write(&format!("{id}:{field}"), (!value.is_empty()).then_some(value.as_str()))?;
-                    }
-                }
+            if let Some(vault) = vault {
+                previous.push((VAULT_ACCOUNT.to_owned(), previous_vault));
+                self.save_vault(&vault)?;
+            }
+            for (account, old, value) in changes {
+                self.credentials.write(&account, value)?;
+                previous.push((account, old));
             }
             self.write(list)
         })();
@@ -476,7 +554,9 @@ impl Store {
         if let Some(password) = strip_mongo_password(&mut cfg)? {
             if secrets.password.is_none() { secrets.password = Some(password); }
         }
-        match list.iter_mut().find(|c| c.id == cfg.id) {
+        let previous = list.iter_mut().find(|c| c.id == cfg.id);
+        let secrets = secrets.scoped(&cfg, previous.as_deref());
+        match previous {
             Some(slot) => *slot = cfg.clone(),
             None => list.push(cfg.clone()),
         }
@@ -501,7 +581,7 @@ impl Store {
             if let Some(password) = strip_mongo_password(&mut cfg)? {
                 if secrets.password.is_none() { secrets.password = Some(password); }
             }
-            updates.push((cfg.id.clone(), secrets));
+            updates.push((cfg.id.clone(), secrets.scoped(&cfg, None)));
             match list.iter_mut().find(|c| c.id == cfg.id) {
                 Some(slot) => {
                     *slot = cfg;
@@ -575,8 +655,10 @@ mod tests {
     struct MemoryCredentials {
         values: Mutex<BTreeMap<String, String>>,
         reads: Mutex<Vec<String>>,
+        writes: Mutex<Vec<(String, bool)>>,
         fail_read: Mutex<Option<String>>,
         fail_write: Mutex<bool>,
+        fail_delete: Mutex<Option<String>>,
     }
 
     impl Credentials for Arc<MemoryCredentials> {
@@ -586,6 +668,10 @@ mod tests {
             Ok(self.values.lock().unwrap().get(account).cloned())
         }
         fn write(&self, account: &str, value: Option<&str>) -> Result<()> {
+            self.writes.lock().unwrap().push((account.into(), value.is_some()));
+            if value.is_none() && self.fail_delete.lock().unwrap().as_deref() == Some(account) {
+                anyhow::bail!("delete denied");
+            }
             if *self.fail_write.lock().unwrap() { anyhow::bail!("write denied"); }
             let mut values = self.values.lock().unwrap();
             match value { Some(value) => { values.insert(account.into(), value.into()); }, None => { values.remove(account); } }
@@ -593,11 +679,193 @@ mod tests {
         }
     }
 
+    fn ssh_fixture(vault: bool) -> (Store, Arc<MemoryCredentials>, PathBuf, ConnectionConfig) {
+        let (store, credentials, dir) = memory_store();
+        let cfg = store.get("one").unwrap();
+        credentials.values.lock().unwrap().extend([
+            ("one:ssh_passphrase".into(), "stale".into()),
+            ("two:ssh_password".into(), "other".into()),
+        ]);
+        if vault {
+            let secrets = ["one", "two"].into_iter().map(|id| (id.into(), store.legacy_secrets(id).unwrap())).collect();
+            store.save_vault(&Vault { version: 1, secrets }).unwrap();
+        }
+        credentials.reads.lock().unwrap().clear();
+        credentials.writes.lock().unwrap().clear();
+        (store, credentials, dir, cfg)
+    }
+
+    #[test]
+    fn ssh_preview_scopes_mixed_input_and_saved_values_without_writes() {
+        for vault in [false, true] {
+            let (store, credentials, dir, mut cfg) = ssh_fixture(vault);
+            let before = credentials.values.lock().unwrap().clone();
+            let omitted = SecretsInput::default();
+            let mixed = SecretsInput { ssh_password: Some("p".into()), ssh_passphrase: Some("q".into()), ..Default::default() };
+            let saved = store.preview_secrets(&cfg, &omitted).unwrap();
+            assert!(saved.password.is_some() && saved.ssh_password.is_some() && saved.ssh_passphrase.is_none());
+            assert!(!credentials.reads.lock().unwrap().iter().any(|k| k == "one:ssh_passphrase"));
+            let password = store.preview_secrets(&cfg, &mixed).unwrap();
+            assert!(password.ssh_password == mixed.ssh_password && password.ssh_passphrase.is_none());
+            cfg.ssh.auth = SshAuth::Key;
+            let switched = store.preview_secrets(&cfg, &omitted).unwrap();
+            assert!(switched.ssh_password.is_none() && switched.ssh_passphrase.is_none());
+            for path in ["", "fixture"] {
+                cfg.ssh.key_path = path.into();
+                let key = store.preview_secrets(&cfg, &mixed).unwrap();
+                assert!(key.ssh_password.is_none() && key.ssh_passphrase == mixed.ssh_passphrase);
+                assert!(key.password == saved.password);
+            }
+            cfg.ssh.enabled = false;
+            let off = store.preview_secrets(&cfg, &mixed).unwrap();
+            assert!(off.ssh_password.is_none() && off.ssh_passphrase.is_none() && off.password == saved.password);
+            assert!(store.session_connection(&cfg.id, || false).is_err());
+            assert!(credentials.writes.lock().unwrap().is_empty());
+            assert!(*credentials.values.lock().unwrap() == before);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn ssh_saved_sessions_and_exports_filter_historical_values_without_cleaning_other_profiles() {
+        let (store, credentials, dir, cfg) = ssh_fixture(true);
+        let before = credentials.values.lock().unwrap().clone();
+        let (_, saved) = store.session_connection(&cfg.id, || true).unwrap();
+        assert!(saved.ssh_password.is_some() && saved.ssh_passphrase.is_none());
+        let (_, export) = store.export_snapshot(true, Some(&[cfg.id.clone()])).unwrap();
+        assert!(export[&cfg.id] == saved);
+        assert!(*credentials.values.lock().unwrap() == before);
+        assert!(credentials.writes.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ssh_switch_without_input_never_reactivates_a_hidden_credential() {
+        for vault in [false, true] {
+            let (store, credentials, dir, mut cfg) = ssh_fixture(vault);
+            cfg.ssh.auth = SshAuth::Key;
+            store.save(cfg.clone(), &SecretsInput::default()).unwrap();
+            let (_, saved) = store.session_connection(&cfg.id, || true).unwrap();
+            assert!(saved.password.is_some() && saved.ssh_password.is_none() && saved.ssh_passphrase.is_none());
+            let persisted = store.vault().unwrap().unwrap();
+            assert!(persisted.secrets["one"] == saved);
+            let writes = credentials.writes.lock().unwrap();
+            for field in ["one:ssh_password", "one:ssh_passphrase"] {
+                assert!(writes.contains(&(field.into(), false)));
+                assert!(!writes.contains(&(field.into(), true)));
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn ssh_preview_and_failed_save_leave_recovery_vault_untouched() {
+        let (store, credentials, dir, mut cfg) = ssh_fixture(true);
+        let mut values = credentials.values.lock().unwrap();
+        let old = values.remove(VAULT_ACCOUNT).unwrap();
+        values.insert(OLD_VAULT_ACCOUNT.into(), old);
+        let before = values.clone();
+        drop(values);
+        let preview = store.preview_secrets(&cfg, &SecretsInput::default()).unwrap();
+        assert!(preview.ssh_password.is_some() && preview.ssh_passphrase.is_none());
+        assert!(credentials.writes.lock().unwrap().is_empty());
+        cfg.ssh.enabled = false;
+        *credentials.fail_delete.lock().unwrap() = Some("one:ssh_password".into());
+        assert!(store.save(cfg, &SecretsInput::default()).is_err());
+        assert!(*credentials.values.lock().unwrap() == before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ssh_save_replaces_only_the_edited_profiles_inactive_fields() {
+        for vault in [false, true] {
+            let (store, credentials, dir, mut cfg) = ssh_fixture(vault);
+            let mixed = SecretsInput { ssh_password: Some("p".into()), ssh_passphrase: Some("q".into()), ..Default::default() };
+            let other = store.legacy_secrets("two").unwrap();
+            let db = store.legacy_secrets("one").unwrap().password;
+            for auth in [SshAuth::Key, SshAuth::Password] {
+                cfg.ssh.auth = auth;
+                store.save(cfg.clone(), &mixed).unwrap();
+                store.save(cfg.clone(), &SecretsInput::default()).unwrap();
+                let persisted = if vault { store.vault().unwrap().unwrap().secrets["one"].clone() }
+                    else { store.legacy_secrets("one").unwrap() };
+                assert!(persisted.password == db);
+                if auth == SshAuth::Key {
+                    assert!(persisted.ssh_password.is_none() && persisted.ssh_passphrase == mixed.ssh_passphrase);
+                    assert!(store.legacy_secrets("one").unwrap().ssh_password.is_none());
+                } else {
+                    assert!(persisted.ssh_passphrase.is_none() && persisted.ssh_password == mixed.ssh_password);
+                    assert!(store.legacy_secrets("one").unwrap().ssh_passphrase.is_none());
+                }
+                assert!(store.preview_secrets(&cfg, &SecretsInput::default()).unwrap() == persisted);
+                assert!(store.get("one").unwrap().ssh.auth == auth);
+            }
+            cfg.ssh.enabled = false;
+            store.save(cfg.clone(), &mixed).unwrap();
+            let expected = Secrets { password: db, ..Default::default() };
+            assert!(store.legacy_secrets("one").unwrap() == expected);
+            assert!(store.legacy_secrets("two").unwrap() == other);
+            if vault {
+                let saved = store.vault().unwrap().unwrap();
+                assert!(saved.secrets["one"] == expected && saved.secrets["two"] == other);
+            }
+            assert!(!credentials.writes.lock().unwrap().iter().any(|(k, _)| k.starts_with("two:") || k == "one:password"));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn ssh_new_records_drop_inactive_fields_and_allow_explicit_clears() {
+        for vault in [false, true] {
+            let (store, credentials, dir, mut cfg) = ssh_fixture(vault);
+            let mixed = SecretsInput { password: Some("d".into()), ssh_password: Some("p".into()), ssh_passphrase: Some("q".into()) };
+            for kind in [Kind::Postgres, Kind::D1, Kind::Sqlite] {
+                cfg.kind = kind;
+                cfg.id.clear();
+                let preview = store.preview_secrets(&cfg, &mixed).unwrap();
+                assert!(preview.ssh_password.is_some() == (kind == Kind::Postgres));
+                assert!(preview.ssh_passphrase.is_none() && preview.password == mixed.password);
+                let saved = store.save(cfg.clone(), &mixed).unwrap();
+                let raw = || if vault { store.vault().unwrap().unwrap().secrets[&saved.id].clone() }
+                    else { store.legacy_secrets(&saved.id).unwrap() };
+                assert!(raw() == preview);
+                let clear = SecretsInput { ssh_password: Some(String::new()), ..Default::default() };
+                store.save(saved.clone(), &clear).unwrap();
+                assert!(raw().ssh_password.is_none() && raw().password == mixed.password);
+            }
+            assert!(!credentials.writes.lock().unwrap().iter().any(|(k, _)| k.ends_with(":ssh_passphrase")));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn ssh_failed_cleanup_or_config_write_restores_credentials() {
+        for vault in [false, true] {
+            let (mut store, credentials, dir, mut cfg) = ssh_fixture(vault);
+            let before = credentials.values.lock().unwrap().clone();
+            let input = SecretsInput { ssh_passphrase: Some("new".into()), ..Default::default() };
+            cfg.ssh.auth = SshAuth::Key;
+            *credentials.fail_delete.lock().unwrap() = Some("one:ssh_password".into());
+            assert!(store.save(cfg.clone(), &input).is_err());
+            assert!(store.get("one").unwrap().ssh.auth == SshAuth::Password);
+            assert!(*credentials.values.lock().unwrap() == before);
+            *credentials.fail_delete.lock().unwrap() = None;
+            let scoped = input.scoped(&cfg, Some(&store.get("one").unwrap()));
+            store.path = dir.join("blocked");
+            std::fs::create_dir(&store.path).unwrap();
+            assert!(store.write_with_secrets(&[cfg], &[("one".into(), scoped)]).is_err());
+            assert!(*credentials.values.lock().unwrap() == before);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     fn memory_store() -> (Store, Arc<MemoryCredentials>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("dbdock-vault-{}", uuid::Uuid::new_v4()));
         let credentials = Arc::new(MemoryCredentials::default());
         let store = Store { path: dir.join("connections.json"), lock: Mutex::new(()), credentials: Box::new(credentials.clone()) };
-        let configs = ["one", "two"].into_iter().map(|id| serde_json::from_value(serde_json::json!({"id":id,"name":id,"kind":"postgres"})).unwrap()).collect();
+        let configs = ["one", "two"].into_iter().map(|id| serde_json::from_value(serde_json::json!({
+            "id":id, "name":id, "kind":"postgres", "ssh":{"enabled":true,"auth":"password"}
+        })).unwrap()).collect();
         store.upsert_many(configs).unwrap();
         credentials.values.lock().unwrap().extend([
             ("one:password".into(), "first".into()),
@@ -620,15 +888,19 @@ mod tests {
         assert!(SqlProtection::Automatic.effective("development").check_execution(false).is_ok());
     }
 
+    fn saved_secrets(store: &Store) -> Result<Secrets> {
+        store.session_connection("one", || true).map(|(_, secrets)| secrets)
+    }
+
     #[test]
     fn resolving_legacy_credentials_migrates_only_the_requested_connection() {
         let (store, credentials, dir) = memory_store();
-        let first = store.resolve_secrets("one", &SecretsInput::default()).unwrap();
+        let first = saved_secrets(&store).unwrap();
         assert_eq!(first.password.as_deref(), Some("first"));
         assert_eq!(first.ssh_password.as_deref(), Some("ssh"));
         assert!(!credentials.reads.lock().unwrap().iter().any(|key| key.starts_with("two:")));
         credentials.reads.lock().unwrap().clear();
-        store.resolve_secrets("one", &SecretsInput::default()).unwrap();
+        saved_secrets(&store).unwrap();
         assert!(!credentials.reads.lock().unwrap().iter().any(|key| key.starts_with("one:")));
         assert_eq!(credentials.values.lock().unwrap()["one:password"], "first");
         std::fs::remove_dir_all(dir).unwrap();
@@ -641,12 +913,12 @@ mod tests {
             ("one".into(), Secrets { password: Some("saved".into()), ..Default::default() }),
         ]) }).unwrap();
         credentials.values.lock().unwrap().insert(OLD_VAULT_ACCOUNT.into(), raw.clone());
-        assert_eq!(store.resolve_secrets("one", &SecretsInput::default()).unwrap().password.as_deref(), Some("saved"));
+        assert_eq!(saved_secrets(&store).unwrap().password.as_deref(), Some("saved"));
         assert_eq!(credentials.values.lock().unwrap()[OLD_VAULT_ACCOUNT], raw);
         assert_eq!(credentials.values.lock().unwrap()[VAULT_ACCOUNT], raw);
         credentials.reads.lock().unwrap().clear();
         *credentials.fail_read.lock().unwrap() = Some(OLD_VAULT_ACCOUNT.into());
-        assert_eq!(store.resolve_secrets("one", &SecretsInput::default()).unwrap().password.as_deref(), Some("saved"));
+        assert_eq!(saved_secrets(&store).unwrap().password.as_deref(), Some("saved"));
         assert!(!credentials.reads.lock().unwrap().iter().any(|name| name == OLD_VAULT_ACCOUNT));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -659,14 +931,14 @@ mod tests {
         ]) }).unwrap();
         credentials.values.lock().unwrap().insert(OLD_VAULT_ACCOUNT.into(), raw.clone());
         *credentials.fail_read.lock().unwrap() = Some(OLD_VAULT_ACCOUNT.into());
-        assert!(store.resolve_secrets("one", &SecretsInput::default()).is_err());
+        assert!(saved_secrets(&store).is_err());
         *credentials.fail_read.lock().unwrap() = None;
         *credentials.fail_write.lock().unwrap() = true;
-        assert!(store.resolve_secrets("one", &SecretsInput::default()).is_err());
+        assert!(saved_secrets(&store).is_err());
         assert_eq!(credentials.values.lock().unwrap()[OLD_VAULT_ACCOUNT], raw);
         assert!(!credentials.values.lock().unwrap().contains_key(VAULT_ACCOUNT));
         *credentials.fail_write.lock().unwrap() = false;
-        assert_eq!(store.resolve_secrets("one", &SecretsInput::default()).unwrap().password.as_deref(), Some("saved"));
+        assert_eq!(saved_secrets(&store).unwrap().password.as_deref(), Some("saved"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -674,7 +946,7 @@ mod tests {
     fn malformed_old_vault_is_not_migrated() {
         let (store, credentials, dir) = memory_store();
         credentials.values.lock().unwrap().insert(OLD_VAULT_ACCOUNT.into(), "invalid".into());
-        assert!(store.resolve_secrets("one", &SecretsInput::default()).is_err());
+        assert!(saved_secrets(&store).is_err());
         assert!(!credentials.values.lock().unwrap().contains_key(VAULT_ACCOUNT));
         assert_eq!(credentials.values.lock().unwrap()[OLD_VAULT_ACCOUNT], "invalid");
         std::fs::remove_dir_all(dir).unwrap();
@@ -720,11 +992,11 @@ mod tests {
         store.export_snapshot(true, Some(&["one".into()])).unwrap();
         let config = store.get("one").unwrap();
         store.save(config, &SecretsInput { password: Some("updated".into()), ..Default::default() }).unwrap();
-        let got = store.resolve_secrets("one", &SecretsInput::default()).unwrap();
+        let got = saved_secrets(&store).unwrap();
         assert_eq!(got.password.as_deref(), Some("updated"));
         assert_eq!(got.ssh_password.as_deref(), Some("ssh"));
         store.delete("one").unwrap();
-        assert_eq!(store.resolve_secrets("one", &SecretsInput::default()).unwrap(), Secrets::default());
+        assert_eq!(store.vault().unwrap().unwrap().secrets["one"], Secrets::default());
         assert_eq!(credentials.values.lock().unwrap().get("one:password").unwrap(), "first");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -737,7 +1009,7 @@ mod tests {
         *credentials.fail_read.lock().unwrap() = Some("two:password".into());
         assert!(store.export_snapshot(true, None).is_err());
         assert_eq!(credentials.values.lock().unwrap()[VAULT_ACCOUNT], previous);
-        assert_eq!(store.resolve_secrets("one", &SecretsInput::default()).unwrap().password.as_deref(), Some("first"));
+        assert_eq!(saved_secrets(&store).unwrap().password.as_deref(), Some("first"));
         *credentials.fail_read.lock().unwrap() = None;
         assert_eq!(store.export_snapshot(true, None).unwrap().1["two"].password.as_deref(), Some("second"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -762,7 +1034,7 @@ mod tests {
     fn malformed_vault_never_falls_back_to_stale_legacy_data() {
         let (store, credentials, dir) = memory_store();
         credentials.values.lock().unwrap().insert(VAULT_ACCOUNT.into(), "invalid".into());
-        assert!(store.resolve_secrets("one", &SecretsInput::default()).is_err());
+        assert!(saved_secrets(&store).is_err());
         assert!(store.export_snapshot(true, None).is_err());
         assert_eq!(credentials.values.lock().unwrap().get("one:password").unwrap(), "first");
         std::fs::remove_dir_all(dir).unwrap();
