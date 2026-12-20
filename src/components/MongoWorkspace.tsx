@@ -1,142 +1,1158 @@
 import { t, tf } from "../i18n";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FocusEvent as ReactFocusEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MutableRefObject,
+} from "react";
 import CodeMirror, { type ReactCodeMirrorRef } from "@uiw/react-codemirror";
 import { javascript } from "@codemirror/lang-javascript";
-import { keymap } from "@codemirror/view";
+import { EditorView, keymap } from "@codemirror/view";
 import { Prec } from "@codemirror/state";
 import { useFeedbackDialog } from "./FeedbackDialog";
 import { api, errText, type Doc, type SessionInfo } from "../api";
 import { useToast } from "./Toast";
 import { CodeEditor, vimExtension } from "./CodeEditor";
-import { inEditor, useSettings } from "../settings";
-import { Eraser, ListTree, Pencil, Plus, RefreshCw, Search, SquareTerminal, Trash2, X } from "lucide-react";
+import { Modal } from "./Modal";
+import { ResultEmpty } from "./DataGrid";
+import { useSettings } from "../settings";
+import {
+  buildVariableOffsets,
+  cellText,
+  columnsOf,
+  computeVariableVirtualWindow,
+  computeVariableVisibleRange,
+  computeVirtualWindow,
+  computeVisibleRange,
+  flattenJsonTree,
+  MONGO_JSON_CARD_ESTIMATE,
+  MONGO_JSON_CARD_GAP,
+  MONGO_TABLE_ROW_HEIGHT,
+  MONGO_TREE_ROW_HEIGHT,
+  normalizeMongoObjectInput,
+  parseAndFormatDocument,
+  validateMongoObjectInput,
+  type MongoInputErrorKind,
+} from "../mongoData";
+import {
+  Braces,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Eraser,
+  ListTree,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Search,
+  SquareTerminal,
+  Table2,
+  Trash2,
+  X,
+} from "lucide-react";
 
 type Tab = { id: string; type: "coll"; coll: string } | { id: string; type: "shell" };
+type DirtyTabState = "dirty" | "busy" | "query";
+type DirtyTabsRef = MutableRefObject<Map<string, Map<string, DirtyTabState>>>;
+
+interface MongoWorkspaceProps {
+  session: SessionInfo;
+  dark: boolean;
+  connectionName?: string;
+  env?: string;
+  dirtyTabs?: DirtyTabsRef;
+  showTabNumbers?: boolean;
+}
+
+const MONGO_JSON_LIST_PADDING = 8;
 
 let seq = 0;
 const newId = () => `m${++seq}`;
 
-/** Compact display of one Extended JSON value in a table cell. */
-function cellText(v: unknown): string {
-  if (v === null) return "null";
-  if (v === undefined) return "";
-  if (typeof v === "object") {
-    const o = v as Record<string, unknown>;
-    if (typeof o.$oid === "string") return `ObjectId("${o.$oid}")`;
-    if (o.$date !== undefined) return typeof o.$date === "string" ? o.$date : JSON.stringify(o.$date);
-    if (o.$numberDecimal !== undefined) return String(o.$numberDecimal);
-    if (o.$numberLong !== undefined) return String(o.$numberLong);
-    if (Array.isArray(v)) return `[${v.length}] ${JSON.stringify(v)}`;
-    return JSON.stringify(v);
+function mongoInputErrorText(kind: MongoInputErrorKind): string {
+  switch (kind) {
+    case "not-object":
+      return t("Must be a JSON object wrapped in { }");
+    case "unclosed-string":
+      return t("Unclosed string literal");
+    case "unbalanced-brackets":
+      return t("Unbalanced brackets or braces");
+    case "unclosed-comment":
+      return t("Unclosed block comment");
   }
-  return String(v);
 }
 
-/** Union of top-level keys, `_id` first, in first-seen order. */
-function columnsOf(docs: Doc[]): string[] {
-  const seen = new Set<string>(["_id"]);
-  for (const d of docs) for (const k of Object.keys(d)) seen.add(k);
-  return [...seen].filter((k) => k !== "_id" || docs.some((d) => "_id" in d));
-}
+/** Shared hook for rAF-throttled scroll position, ResizeObserver viewport height, and user-scroll detection. */
+function useVirtualViewport(
+  ref: React.RefObject<HTMLDivElement | null>,
+  onUserScroll?: (el: HTMLDivElement) => void,
+) {
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(400);
+  const rafRef = useRef<number | null>(null);
+  const programmaticRef = useRef(false);
+  const onUserScrollRef = useRef(onUserScroll);
+  onUserScrollRef.current = onUserScroll;
 
-function DocTable({ docs, selected, onSelect, onOpen }: { docs: Doc[]; selected: number | null; onSelect: (i: number) => void; onOpen: (i: number) => void }) {
-  const cols = useMemo(() => columnsOf(docs), [docs]);
-  return (
-    <div className="grid-scroll">
-      <table className="grid">
-        <thead>
-          <tr>
-            <th className="rownum">#</th>
-            {cols.map((c) => (
-              <th key={c}>{c}</th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {docs.map((d, i) => (
-            <tr key={i} className={selected === i ? "sel-row" : ""} onClick={() => onSelect(i)} onDoubleClick={() => onOpen(i)}>
-              <td className="rownum">{i + 1}</td>
-              {cols.map((c) => {
-                const v = d[c];
-                return (
-                  <td key={c} className={v === undefined ? "null" : v === null ? "null" : typeof v === "number" ? "num" : ""} title={typeof v === "object" ? JSON.stringify(v, null, 2).slice(0, 800) : undefined}>
-                    {v === undefined ? "—" : cellText(v).slice(0, 160)}
-                  </td>
-                );
-              })}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      {!docs.length && <div className="grid-empty muted">{t("No documents")}</div>}
-    </div>
-  );
-}
-
-function DocList({ docs, selected, onSelect, onOpen }: { docs: Doc[]; selected: number | null; onSelect: (i: number) => void; onOpen: (i: number) => void }) {
-  return (
-    <div className="doc-list">
-      {docs.map((d, i) => (
-        <pre key={i} className={`doc ${selected === i ? "on" : ""}`} onClick={() => onSelect(i)} onDoubleClick={() => onOpen(i)}>
-          {JSON.stringify(d, null, 2)}
-        </pre>
-      ))}
-      {!docs.length && <div className="grid-empty muted">{t("No documents")}</div>}
-    </div>
-  );
-}
-
-function DocEditor({ initial, isNew, onSave, onDelete, onClose }: { initial: Doc; isNew: boolean; onSave: (d: Doc) => Promise<void>; onDelete?: () => Promise<void>; onClose: () => void }) {
-  const [text, setText] = useState(JSON.stringify(initial, null, 2));
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !inEditor(e) && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-  const save = async () => {
-    let doc: Doc;
-    try {
-      doc = JSON.parse(text);
-      if (typeof doc !== "object" || doc === null || Array.isArray(doc)) throw new Error("a document must be a JSON object");
-    } catch (e) {
-      return setError(tf("Invalid JSON: {error}", { error: errText(e) }));
+    const el = ref.current;
+    if (!el) return;
+    const measure = () => {
+      if (el.clientHeight > 0) setViewportHeight(el.clientHeight);
+    };
+    measure();
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(measure);
+      ro.observe(el);
+      return () => ro.disconnect();
     }
-    setBusy(true);
-    try {
-      await onSave(doc);
-    } catch (e) {
-      setError(errText(e));
-      setBusy(false);
+  }, [ref]);
+
+  useEffect(
+    () => () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    },
+    [],
+  );
+
+  const onScroll = useCallback(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (programmaticRef.current) {
+      programmaticRef.current = false;
+    } else {
+      onUserScrollRef.current?.(el);
+    }
+    const next = el.scrollTop;
+    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      setScrollTop(next);
+    });
+  }, [ref]);
+
+  const syncScrollTop = useCallback(
+    (next: number) => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      const clamped = Math.max(0, next);
+      const el = ref.current;
+      if (el && Math.abs(el.scrollTop - clamped) > 0.5) {
+        const before = el.scrollTop;
+        el.scrollTop = clamped;
+        if (Math.abs(el.scrollTop - before) > 0.5) programmaticRef.current = true;
+      }
+      setScrollTop(el ? el.scrollTop : clamped);
+    },
+    [ref],
+  );
+
+  return { scrollTop, viewportHeight, onScroll, syncScrollTop };
+}
+
+function DocTable({
+  docs,
+  selected,
+  loading,
+  hasFilters,
+  onClearFilters,
+  onSelect,
+  onOpen,
+  rowOffset,
+}: {
+  docs: Doc[];
+  selected: number | null;
+  loading: boolean;
+  hasFilters: boolean;
+  onClearFilters: () => void;
+  onSelect: (i: number) => void;
+  onOpen: (i: number) => void;
+  rowOffset: number;
+}) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const pendingFocusRef = useRef<number | null>(null);
+  const [theadHeight, setTheadHeight] = useState(MONGO_TABLE_ROW_HEIGHT);
+
+  const cancelPendingFocus = useCallback(() => {
+    pendingFocusRef.current = null;
+  }, []);
+
+  const { scrollTop, viewportHeight, onScroll, syncScrollTop } = useVirtualViewport(scrollRef, cancelPendingFocus);
+  const cols = useMemo(() => columnsOf(docs), [docs]);
+
+  useLayoutEffect(() => {
+    const h = scrollRef.current?.querySelector("thead")?.getBoundingClientRect().height;
+    if (h && h > 0 && Math.abs(h - theadHeight) > 0.5) setTheadHeight(Math.round(h));
+  }, [docs.length, cols.length, theadHeight]);
+
+  const win = useMemo(
+    () => computeVirtualWindow(docs.length, scrollTop, viewportHeight, MONGO_TABLE_ROW_HEIGHT, 10, theadHeight),
+    [docs.length, scrollTop, viewportHeight, theadHeight],
+  );
+
+  const visibleRange = useMemo(
+    () => computeVisibleRange(docs.length, scrollTop, viewportHeight, MONGO_TABLE_ROW_HEIGHT, theadHeight),
+    [docs.length, scrollTop, viewportHeight, theadHeight],
+  );
+
+  useLayoutEffect(() => {
+    syncScrollTop(0);
+  }, [docs, syncScrollTop]);
+
+  // Clamp against actual scrollHeight (including sticky thead) and clientHeight (excluding horizontal scrollbar).
+  useEffect(() => {
+    const el = scrollRef.current;
+    const maxScroll = el && el.scrollHeight > 0
+      ? Math.max(0, el.scrollHeight - el.clientHeight)
+      : Math.max(0, docs.length * MONGO_TABLE_ROW_HEIGHT + theadHeight - viewportHeight);
+    if (scrollTop > maxScroll) syncScrollTop(maxScroll);
+  }, [docs.length, scrollTop, viewportHeight, theadHeight, syncScrollTop]);
+
+  const ensureRowVisible = useCallback(
+    (scroller: HTMLDivElement, rowEl: HTMLElement) => {
+      const containerRect = scroller.getBoundingClientRect();
+      const rowRect = rowEl.getBoundingClientRect();
+      const headerH = scroller.querySelector("thead")?.getBoundingClientRect().height || theadHeight;
+      const visibleTop = containerRect.top + headerH;
+      const visibleBottom = containerRect.top + scroller.clientHeight;
+      if (rowRect.top < visibleTop) {
+        syncScrollTop(Math.max(0, scroller.scrollTop - (visibleTop - rowRect.top)));
+      } else if (rowRect.bottom > visibleBottom) {
+        const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        syncScrollTop(Math.min(maxScroll, scroller.scrollTop + (rowRect.bottom - visibleBottom)));
+      }
+    },
+    [theadHeight, syncScrollTop],
+  );
+
+  useLayoutEffect(() => {
+    const target = pendingFocusRef.current;
+    if (target === null) return;
+    const scroller = scrollRef.current;
+    const el = scroller?.querySelector<HTMLElement>(`tr[data-doc-index="${target}"]`);
+    if (el && scroller) {
+      pendingFocusRef.current = null;
+      ensureRowVisible(scroller, el);
+      el.focus({ preventScroll: true });
+    }
+  }, [win.start, win.end, selected, docs, ensureRowVisible]);
+
+  const focusRow = useCallback(
+    (index: number) => {
+      if (!docs.length) return;
+      const clamped = Math.max(0, Math.min(docs.length - 1, index));
+      onSelect(clamped);
+      const scroller = scrollRef.current;
+      if (scroller) {
+        const headerH = scroller.querySelector("thead")?.getBoundingClientRect().height || theadHeight;
+        const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        const usableHeight = Math.max(MONGO_TABLE_ROW_HEIGHT, scroller.clientHeight - headerH);
+        const rowTop = clamped * MONGO_TABLE_ROW_HEIGHT;
+        if (clamped === 0) {
+          syncScrollTop(0);
+        } else if (clamped === docs.length - 1) {
+          syncScrollTop(maxScroll);
+        } else if (rowTop < scroller.scrollTop) {
+          syncScrollTop(rowTop);
+        } else if (rowTop + MONGO_TABLE_ROW_HEIGHT > scroller.scrollTop + usableHeight) {
+          syncScrollTop(Math.min(maxScroll, Math.max(0, rowTop + MONGO_TABLE_ROW_HEIGHT - usableHeight)));
+        }
+        // Synchronously consume focus if the row is already mounted so repeated Home/End never leaves stale pendingFocus.
+        const existing = scroller.querySelector<HTMLElement>(`tr[data-doc-index="${clamped}"]`);
+        if (existing) {
+          pendingFocusRef.current = null;
+          ensureRowVisible(scroller, existing);
+          existing.focus({ preventScroll: true });
+          return;
+        }
+      }
+      pendingFocusRef.current = clamped;
+    },
+    [docs.length, theadHeight, onSelect, syncScrollTop, ensureRowVisible],
+  );
+
+  const onTableBlur = useCallback((e: ReactFocusEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      pendingFocusRef.current = null;
+    }
+  }, []);
+
+  const onRowKeyDown = (e: ReactKeyboardEvent<HTMLTableRowElement>, index: number) => {
+    const usable = Math.max(MONGO_TABLE_ROW_HEIGHT, viewportHeight - theadHeight);
+    const pageStep = Math.max(1, Math.floor(usable / MONGO_TABLE_ROW_HEIGHT) - 1);
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      focusRow(index + 1);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      focusRow(index - 1);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      focusRow(0);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      focusRow(docs.length - 1);
+    } else if (e.key === "PageDown") {
+      e.preventDefault();
+      focusRow(index + pageStep);
+    } else if (e.key === "PageUp") {
+      e.preventDefault();
+      focusRow(index - pageStep);
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      onSelect(index);
+      onOpen(index);
     }
   };
+
+  // Pick unique tabIndex={0} strictly from the TRUE visible range below sticky thead (never overscan).
+  const desiredFocus = selected !== null && selected < docs.length ? selected : 0;
+  const mountedTabStop =
+    desiredFocus >= visibleRange.visibleStart && desiredFocus < visibleRange.visibleEnd
+      ? desiredFocus
+      : visibleRange.visibleStart;
+
   return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
-      <div className="modal wide" onMouseDown={(e) => e.stopPropagation()}>
-        <h2>{isNew ? t("Insert document") : t("Edit document")}</h2>
-        <p className="muted small">{t("Extended JSON:")} {`{"$oid": "…"}`}  {t("for ObjectId,")} {`{"$date": "2026-01-02T03:04:05Z"}`}  {t("for dates. ⌘S saves.")}</p>
-        <div className="doc-editor">
-          <CodeEditor value={text} onChange={setText} language="json" onSave={() => void save()} autoFocus />
-        </div>
-        {error && <div className="status bad">{error}</div>}
-        <div className="actions">
-          {onDelete && (
-            <button className="danger" onClick={() => void onDelete()} disabled={busy}>
-              <Trash2 size={14} />{t("Delete")} </button>
-          )}
-          <span className="spacer" />
-          <button onClick={onClose}>{t("Cancel")}</button>
-          <button className="primary" onClick={() => void save()} disabled={busy}>
-            {isNew ? t("Insert") : t("Save")}
-          </button>
-        </div>
-      </div>
+    <div
+      ref={scrollRef}
+      className="grid-scroll nosql-virtual-scroll"
+      data-loading={loading ? "true" : undefined}
+      onScroll={onScroll}
+      onBlur={onTableBlur}
+    >
+      {docs.length > 0 ? (
+        <table className="grid mongo-grid-windowed" role="grid" aria-rowcount={docs.length}>
+          <thead>
+            <tr>
+              <th className="rownum">#</th>
+              {cols.map((c) => (
+                <th key={c}>{c}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {win.topSpacer > 0 && (
+              <tr className="nosql-spacer-row" aria-hidden="true">
+                <td colSpan={cols.length + 1} style={{ height: win.topSpacer }} />
+              </tr>
+            )}
+            {docs.slice(win.start, win.end).map((d, offset) => {
+              const i = win.start + offset;
+              const isSelected = selected === i;
+              const isTabStop = i === mountedTabStop;
+              return (
+                <tr
+                  key={i}
+                  data-doc-index={i}
+                  aria-rowindex={i + 1}
+                  aria-selected={isSelected}
+                  tabIndex={isTabStop ? 0 : -1}
+                  className={isSelected ? "sel-row" : ""}
+                  onClick={() => onSelect(i)}
+                  onDoubleClick={() => onOpen(i)}
+                  onKeyDown={(e) => onRowKeyDown(e, i)}
+                >
+                  <td className="rownum">{rowOffset + i + 1}</td>
+                  {cols.map((c) => {
+                    const v = d[c];
+                    const preview = v === undefined ? "—" : cellText(v);
+                    return (
+                      <td
+                        key={c}
+                        className={
+                          v === undefined || v === null
+                            ? "null"
+                            : typeof v === "number"
+                              ? "num"
+                              : typeof v === "boolean"
+                                ? "mongo-bool"
+                                : ""
+                        }
+                        title={v === undefined ? undefined : preview}
+                      >
+                        {preview}
+                      </td>
+                    );
+                  })}
+                </tr>
+              );
+            })}
+            {win.bottomSpacer > 0 && (
+              <tr className="nosql-spacer-row" aria-hidden="true">
+                <td colSpan={cols.length + 1} style={{ height: win.bottomSpacer }} />
+              </tr>
+            )}
+          </tbody>
+        </table>
+      ) : !loading ? (
+        <ResultEmpty
+          illustrated
+          title={hasFilters ? t("No documents match these filters") : t("No documents")}
+          detail={hasFilters ? t("Clear the filters to show all documents.") : undefined}
+          action={
+            hasFilters ? (
+              <button type="button" onClick={onClearFilters}>
+                {t("Clear filters")}
+              </button>
+            ) : undefined
+          }
+        />
+      ) : null}
     </div>
   );
 }
 
-function CollectionView({ sessionId, db, coll }: { sessionId: string; db: string; coll: string }) {
+function DocTree({
+  docs,
+  selected,
+  loading,
+  hasFilters,
+  onClearFilters,
+  onSelect,
+  onOpen,
+  rowOffset,
+}: {
+  docs: Doc[];
+  selected: number | null;
+  loading: boolean;
+  hasFilters: boolean;
+  onClearFilters: () => void;
+  onSelect: (i: number) => void;
+  onOpen: (i: number) => void;
+  rowOffset: number;
+}) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const pendingFocusPathRef = useRef<string | null>(null);
+
+  const cancelPendingFocus = useCallback(() => {
+    pendingFocusPathRef.current = null;
+  }, []);
+
+  const { scrollTop, viewportHeight, onScroll, syncScrollTop } = useVirtualViewport(scrollRef, cancelPendingFocus);
+  const [overrides, setOverrides] = useState<Map<string, boolean>>(() => new Map());
+  const [focusedPath, setFocusedPath] = useState<string | null>(null);
+
+  useLayoutEffect(() => {
+    setOverrides(new Map());
+    setFocusedPath(null);
+    pendingFocusPathRef.current = null;
+    syncScrollTop(0);
+  }, [docs, syncScrollTop]);
+
+  const rows = useMemo(
+    () => flattenJsonTree(docs, overrides, 1, rowOffset),
+    [docs, overrides, rowOffset],
+  );
+
+  const win = useMemo(
+    () => computeVirtualWindow(rows.length, scrollTop, viewportHeight, MONGO_TREE_ROW_HEIGHT, 12, 0),
+    [rows.length, scrollTop, viewportHeight],
+  );
+
+  const visibleRange = useMemo(
+    () => computeVisibleRange(rows.length, scrollTop, viewportHeight, MONGO_TREE_ROW_HEIGHT, 0),
+    [rows.length, scrollTop, viewportHeight],
+  );
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    const maxScroll = el && el.scrollHeight > 0
+      ? Math.max(0, el.scrollHeight - el.clientHeight)
+      : Math.max(0, rows.length * MONGO_TREE_ROW_HEIGHT - viewportHeight);
+    if (scrollTop > maxScroll) syncScrollTop(maxScroll);
+  }, [rows.length, scrollTop, viewportHeight, syncScrollTop]);
+
+  useEffect(() => {
+    const targetPath = pendingFocusPathRef.current;
+    if (!targetPath) return;
+    const buttons = scrollRef.current?.querySelectorAll<HTMLButtonElement>("button[data-tree-path]");
+    const match = buttons ? Array.from(buttons).find((b) => b.dataset.treePath === targetPath) : undefined;
+    if (match) {
+      pendingFocusPathRef.current = null;
+      match.focus({ preventScroll: true });
+    }
+  }, [win.start, win.end, rows, focusedPath]);
+
+  const togglePath = useCallback((path: string, currentlyExpanded: boolean) => {
+    setOverrides((prev) => {
+      const next = new Map(prev);
+      next.set(path, !currentlyExpanded);
+      return next;
+    });
+  }, []);
+
+  const focusRowIndex = useCallback(
+    (index: number) => {
+      if (!rows.length) return;
+      const clamped = Math.max(0, Math.min(rows.length - 1, index));
+      const row = rows[clamped];
+      setFocusedPath(row.path);
+      onSelect(row.docIndex);
+      const scroller = scrollRef.current;
+      if (scroller) {
+        const top = clamped * MONGO_TREE_ROW_HEIGHT;
+        const height = Math.max(scroller.clientHeight, MONGO_TREE_ROW_HEIGHT);
+        if (top < scroller.scrollTop) {
+          syncScrollTop(top);
+        } else if (top + MONGO_TREE_ROW_HEIGHT > scroller.scrollTop + height) {
+          const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+          syncScrollTop(Math.min(maxScroll, Math.max(0, top + MONGO_TREE_ROW_HEIGHT - height)));
+        }
+        const buttons = scroller.querySelectorAll<HTMLButtonElement>("button[data-tree-path]");
+        const existing = Array.from(buttons).find((b) => b.dataset.treePath === row.path);
+        if (existing) {
+          pendingFocusPathRef.current = null;
+          existing.focus({ preventScroll: true });
+          return;
+        }
+      }
+      pendingFocusPathRef.current = row.path;
+    },
+    [rows, onSelect, syncScrollTop],
+  );
+
+  const onTreeBlur = useCallback((e: ReactFocusEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      pendingFocusPathRef.current = null;
+    }
+  }, []);
+
+  const onTreeKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, rowIndex: number) => {
+    const row = rows[rowIndex];
+    if (!row) return;
+    const pageStep = Math.max(1, Math.floor(viewportHeight / MONGO_TREE_ROW_HEIGHT) - 1);
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      focusRowIndex(rowIndex + 1);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      focusRowIndex(rowIndex - 1);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      focusRowIndex(0);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      focusRowIndex(rows.length - 1);
+    } else if (e.key === "PageDown") {
+      e.preventDefault();
+      focusRowIndex(rowIndex + pageStep);
+    } else if (e.key === "PageUp") {
+      e.preventDefault();
+      focusRowIndex(rowIndex - pageStep);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      if (row.expandable && !row.expanded) {
+        togglePath(row.path, false);
+      } else if (row.expandable && row.expanded && rowIndex + 1 < rows.length) {
+        focusRowIndex(rowIndex + 1);
+      }
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      if (row.expandable && row.expanded) {
+        togglePath(row.path, true);
+      } else if (row.parentPath) {
+        const parentIdx = rows.findIndex((r) => r.path === row.parentPath);
+        if (parentIdx >= 0) focusRowIndex(parentIdx);
+      }
+    } else if (e.key === " ") {
+      if (row.expandable) {
+        e.preventDefault();
+        togglePath(row.path, row.expanded);
+      }
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      if (row.expandable && !e.shiftKey) {
+        togglePath(row.path, row.expanded);
+      } else {
+        onOpen(row.docIndex);
+      }
+    }
+  };
+
+  // Pick unique tabIndex={0} strictly from the TRUE visible range (never overscan).
+  const mountedRows = useMemo(() => rows.slice(win.start, win.end), [rows, win.start, win.end]);
+  const visibleRows = useMemo(
+    () => rows.slice(visibleRange.visibleStart, visibleRange.visibleEnd),
+    [rows, visibleRange.visibleStart, visibleRange.visibleEnd],
+  );
+  const mountedTabStopPath = useMemo(() => {
+    if (!mountedRows.length) return null;
+    if (focusedPath && visibleRows.some((r) => r.path === focusedPath)) return focusedPath;
+    if (selected !== null) {
+      const selRow = visibleRows.find((r) => r.docIndex === selected);
+      if (selRow) return selRow.path;
+    }
+    return visibleRows[0]?.path ?? mountedRows[0].path;
+  }, [mountedRows, visibleRows, focusedPath, selected]);
+
+  return (
+    <div
+      ref={scrollRef}
+      className="jtree-scroll nosql-virtual-scroll"
+      data-loading={loading ? "true" : undefined}
+      onScroll={onScroll}
+      onBlur={onTreeBlur}
+    >
+      {rows.length > 0 ? (
+        <div className="jtree" role="tree" aria-label={t("JSON tree")}>
+          {win.topSpacer > 0 && <div className="nosql-spacer" style={{ height: win.topSpacer }} aria-hidden="true" />}
+          {mountedRows.map((row, offset) => {
+            const idx = win.start + offset;
+            const isSelectedDoc = selected === row.docIndex;
+            const isTabStop = row.path === mountedTabStopPath;
+            return (
+              <button
+                key={row.path}
+                type="button"
+                role="treeitem"
+                data-tree-path={row.path}
+                data-doc-index={row.docIndex}
+                aria-level={row.depth + 1}
+                aria-expanded={row.expandable ? row.expanded : undefined}
+                aria-selected={isSelectedDoc}
+                tabIndex={isTabStop ? 0 : -1}
+                className={`jtree-row ${row.depth === 0 ? "jtree-root" : ""} ${isSelectedDoc ? "on" : ""}`}
+                style={{ paddingInlineStart: `${8 + row.depth * 16}px` }}
+                onClick={() => {
+                  setFocusedPath(row.path);
+                  onSelect(row.docIndex);
+                  if (row.expandable) togglePath(row.path, row.expanded);
+                }}
+                onDoubleClick={() => onOpen(row.docIndex)}
+                onKeyDown={(e) => onTreeKeyDown(e, idx)}
+              >
+                <span className="jtree-chevron" aria-hidden="true">
+                  {row.expandable ? (
+                    row.expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />
+                  ) : null}
+                </span>
+                <span className="jtree-key">{row.keyLabel}</span>
+                {row.depth > 0 && <span className="jtree-colon" aria-hidden="true">:</span>}
+                <span className={`jtree-val jtree-kind-${row.kind}`}>{row.summary}</span>
+              </button>
+            );
+          })}
+          {win.bottomSpacer > 0 && (
+            <div className="nosql-spacer" style={{ height: win.bottomSpacer }} aria-hidden="true" />
+          )}
+        </div>
+      ) : !loading ? (
+        <ResultEmpty
+          illustrated
+          title={hasFilters ? t("No documents match these filters") : t("No documents")}
+          detail={hasFilters ? t("Clear the filters to show all documents.") : undefined}
+          action={
+            hasFilters ? (
+              <button type="button" onClick={onClearFilters}>
+                {t("Clear filters")}
+              </button>
+            ) : undefined
+          }
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function DocList({
+  docs,
+  selected,
+  loading,
+  hasFilters,
+  onClearFilters,
+  onSelect,
+  onOpen,
+}: {
+  docs: Doc[];
+  selected: number | null;
+  loading: boolean;
+  hasFilters: boolean;
+  onClearFilters: () => void;
+  onSelect: (i: number) => void;
+  onOpen: (i: number) => void;
+}) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const pendingFocusRef = useRef<number | null>(null);
+  const heightsRef = useRef<Map<number, number>>(new Map());
+  const pinnedBottomRef = useRef(false);
+  const anchorRef = useRef<{ index: number; offsetInViewport: number } | null>(null);
+  const settlePassesRef = useRef(0);
+  const [heightsVersion, setHeightsVersion] = useState(0);
+
+  const handleUserScroll = useCallback((el: HTMLDivElement) => {
+    pendingFocusRef.current = null;
+    settlePassesRef.current = 0;
+    const distFromBottom = el.scrollHeight - (el.scrollTop + el.clientHeight);
+    if (distFromBottom <= 8) {
+      pinnedBottomRef.current = true;
+      anchorRef.current = null;
+    } else {
+      pinnedBottomRef.current = false;
+      const elRect = el.getBoundingClientRect();
+      const cards = el.querySelectorAll<HTMLElement>("[data-json-doc]");
+      let found: { index: number; offsetInViewport: number } | null = null;
+      for (const card of cards) {
+        const rect = card.getBoundingClientRect();
+        if (rect.bottom > elRect.top + 1) {
+          const idx = Number(card.dataset.jsonDoc);
+          if (Number.isFinite(idx)) {
+            found = { index: idx, offsetInViewport: rect.top - elRect.top };
+            break;
+          }
+        }
+      }
+      anchorRef.current = found;
+    }
+  }, []);
+
+  const { scrollTop, viewportHeight, onScroll, syncScrollTop } = useVirtualViewport(scrollRef, handleUserScroll);
+
+  useEffect(() => {
+    heightsRef.current = new Map();
+    pinnedBottomRef.current = false;
+    anchorRef.current = null;
+    settlePassesRef.current = 0;
+    pendingFocusRef.current = null;
+    setHeightsVersion((v) => v + 1);
+    syncScrollTop(0);
+  }, [docs, syncScrollTop]);
+
+  const metrics = useMemo(() => {
+    void heightsVersion;
+    return buildVariableOffsets(docs.length, heightsRef.current, MONGO_JSON_CARD_ESTIMATE, MONGO_JSON_CARD_GAP);
+  }, [docs.length, heightsVersion]);
+
+  const win = useMemo(
+    () =>
+      computeVariableVirtualWindow(
+        docs.length,
+        metrics.offsets,
+        metrics.totalHeight,
+        scrollTop,
+        viewportHeight,
+        4,
+        MONGO_JSON_LIST_PADDING * 2,
+      ),
+    [docs.length, metrics.offsets, metrics.totalHeight, scrollTop, viewportHeight],
+  );
+
+  const visibleRange = useMemo(
+    () =>
+      computeVariableVisibleRange(
+        docs.length,
+        metrics.offsets,
+        metrics.totalHeight,
+        scrollTop,
+        viewportHeight,
+        MONGO_JSON_LIST_PADDING,
+      ),
+    [docs.length, metrics.offsets, metrics.totalHeight, scrollTop, viewportHeight],
+  );
+
+  // Measure real rendered card heights in layout phase and preserve bottom/visible anchor
+  // so first-time manual scroll to bottom lands directly on the last document without touching focus.
+  useLayoutEffect(() => {
+    const scroller = scrollRef.current;
+    if (!scroller || !docs.length) return;
+
+    let changed = false;
+    const cards = scroller.querySelectorAll<HTMLElement>("[data-json-doc]");
+    for (const card of cards) {
+      const idx = Number(card.dataset.jsonDoc);
+      if (!Number.isFinite(idx)) continue;
+      const h = Math.ceil(card.getBoundingClientRect().height);
+      if (h > 0 && heightsRef.current.get(idx) !== h) {
+        heightsRef.current.set(idx, h);
+        changed = true;
+      }
+    }
+
+    if (changed && settlePassesRef.current < 10) {
+      settlePassesRef.current++;
+      setHeightsVersion((v) => v + 1);
+      return;
+    }
+
+    if (pinnedBottomRef.current) {
+      const targetBottom = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      if (Math.abs(scroller.scrollTop - targetBottom) > 1 && settlePassesRef.current < 10) {
+        settlePassesRef.current++;
+        syncScrollTop(targetBottom);
+      }
+    } else if (anchorRef.current) {
+      const anchorEl = scroller.querySelector<HTMLElement>(`[data-json-doc="${anchorRef.current.index}"]`);
+      if (anchorEl) {
+        const elRect = scroller.getBoundingClientRect();
+        const cardRect = anchorEl.getBoundingClientRect();
+        const delta = cardRect.top - elRect.top - anchorRef.current.offsetInViewport;
+        if (Math.abs(delta) > 2 && settlePassesRef.current < 10) {
+          settlePassesRef.current++;
+          const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+          syncScrollTop(Math.min(maxScroll, Math.max(0, scroller.scrollTop + delta)));
+        }
+      }
+    }
+  }, [win.start, win.end, docs, heightsVersion, scrollTop, syncScrollTop]);
+
+  useLayoutEffect(() => {
+    const target = pendingFocusRef.current;
+    if (target === null) return;
+    const scroller = scrollRef.current;
+    const el = scroller?.querySelector<HTMLElement>(`[data-json-doc="${target}"]`);
+    if (el && scroller) {
+      pendingFocusRef.current = null;
+      el.scrollIntoView({ block: "nearest" });
+      el.focus({ preventScroll: true });
+      const actualTop = scroller.scrollTop;
+      if (Math.abs(actualTop - scrollTop) > 1) syncScrollTop(actualTop);
+    }
+  }, [win.start, win.end, selected, docs, heightsVersion, scrollTop, syncScrollTop]);
+
+  const focusCard = useCallback(
+    (index: number) => {
+      if (!docs.length) return;
+      const clamped = Math.max(0, Math.min(docs.length - 1, index));
+      pinnedBottomRef.current = clamped === docs.length - 1;
+      anchorRef.current = null;
+      settlePassesRef.current = 0;
+      onSelect(clamped);
+      const scroller = scrollRef.current;
+      if (scroller) {
+        const existing = scroller.querySelector<HTMLElement>(`[data-json-doc="${clamped}"]`);
+        if (existing) {
+          pendingFocusRef.current = null;
+          existing.scrollIntoView({ block: "nearest" });
+          existing.focus({ preventScroll: true });
+          syncScrollTop(scroller.scrollTop);
+          return;
+        }
+        const top = MONGO_JSON_LIST_PADDING + (metrics.offsets[clamped] ?? 0);
+        const bottom = MONGO_JSON_LIST_PADDING + (metrics.offsets[clamped + 1] ?? top + MONGO_JSON_CARD_ESTIMATE);
+        const height = Math.max(scroller.clientHeight, MONGO_JSON_CARD_ESTIMATE);
+        if (clamped === 0) syncScrollTop(0);
+        else if (clamped === docs.length - 1) syncScrollTop(Math.max(0, scroller.scrollHeight - scroller.clientHeight));
+        else if (top < scroller.scrollTop) syncScrollTop(top);
+        else if (bottom > scroller.scrollTop + height) syncScrollTop(Math.max(0, bottom - height));
+      }
+      pendingFocusRef.current = clamped;
+    },
+    [docs.length, metrics.offsets, onSelect, syncScrollTop],
+  );
+
+  const onListBlur = useCallback((e: ReactFocusEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      pendingFocusRef.current = null;
+    }
+  }, []);
+
+  const onCardKeyDown = (e: ReactKeyboardEvent<HTMLPreElement>, i: number) => {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      focusCard(i + 1);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      focusCard(i - 1);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      focusCard(0);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      focusCard(docs.length - 1);
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      onSelect(i);
+      onOpen(i);
+    }
+  };
+
+  // Pick unique tabIndex={0} strictly from the TRUE visible range (never overscan).
+  const desiredFocus = selected !== null && selected < docs.length ? selected : 0;
+  const mountedTabStop =
+    desiredFocus >= visibleRange.visibleStart && desiredFocus < visibleRange.visibleEnd
+      ? desiredFocus
+      : visibleRange.visibleStart;
+
+  return (
+    <div
+      ref={scrollRef}
+      className="doc-list nosql-virtual-scroll"
+      role="listbox"
+      aria-label={t("JSON")}
+      data-loading={loading ? "true" : undefined}
+      onScroll={onScroll}
+      onBlur={onListBlur}
+    >
+      {docs.length > 0 ? (
+        <>
+          {win.topSpacer > 0 && <div className="nosql-spacer" style={{ height: win.topSpacer }} aria-hidden="true" />}
+          {docs.slice(win.start, win.end).map((d, offset) => {
+            const i = win.start + offset;
+            const isSelected = selected === i;
+            return (
+              <pre
+                key={i}
+                role="option"
+                data-json-doc={i}
+                aria-selected={isSelected}
+                tabIndex={i === mountedTabStop ? 0 : -1}
+                className={`doc mongo-doc-card ${isSelected ? "on" : ""}`}
+                onClick={() => onSelect(i)}
+                onDoubleClick={() => onOpen(i)}
+                onKeyDown={(e) => onCardKeyDown(e, i)}
+              >
+                {JSON.stringify(d, null, 2)}
+              </pre>
+            );
+          })}
+          {win.bottomSpacer > 0 && (
+            <div className="nosql-spacer" style={{ height: win.bottomSpacer }} aria-hidden="true" />
+          )}
+        </>
+      ) : !loading ? (
+        <ResultEmpty
+          illustrated
+          title={hasFilters ? t("No documents match these filters") : t("No documents")}
+          detail={hasFilters ? t("Clear the filters to show all documents.") : undefined}
+          action={
+            hasFilters ? (
+              <button type="button" onClick={onClearFilters}>
+                {t("Clear filters")}
+              </button>
+            ) : undefined
+          }
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function DocEditor({
+  editorId,
+  initial,
+  isNew,
+  dark,
+  externalBusy,
+  onSave,
+  onPromotedToEdit,
+  onSavedClose,
+  onDelete,
+  onClose,
+  onDirtyChange,
+}: {
+  editorId: number;
+  initial: Doc;
+  isNew: boolean;
+  dark: boolean;
+  externalBusy: boolean;
+  onSave: (d: Doc) => Promise<{ insertedId?: unknown }>;
+  onPromotedToEdit: (editorId: number, insertedId: unknown, savedDoc: Doc) => void;
+  onSavedClose: (editorId: number) => void;
+  onDelete?: (editorId: number) => Promise<void>;
+  onClose: () => void;
+  onDirtyChange?: (state: DirtyTabState | null) => void;
+}) {
+  const { ask } = useFeedbackDialog();
+  const toast = useToast();
+  const initialFormatted = useMemo(() => JSON.stringify(initial, null, 2), [initial]);
+  const [baselineText, setBaselineText] = useState(initialFormatted);
+  const [text, setText] = useState(initialFormatted);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const editorHostRef = useRef<HTMLDivElement>(null);
+  const dirtyChangeRef = useRef(onDirtyChange);
+  dirtyChangeRef.current = onDirtyChange;
+  const draftRevRef = useRef(0);
+  const savingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const prevBusyRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const isBusy = busy || externalBusy;
+  const isDirty = text !== baselineText;
+
+  // Keep DOM editor host inert while saving or deleting so pointer/keyboard input cannot alter text mid-flight.
+  useEffect(() => {
+    const el = editorHostRef.current as (HTMLDivElement & { inert?: boolean }) | null;
+    if (el) el.inert = isBusy;
+  }, [isBusy]);
+
+  // When a failed save/delete clears busy and focus fell to document.body, restore focus into the editor/modal.
+  useEffect(() => {
+    if (prevBusyRef.current && !isBusy) {
+      const host = editorHostRef.current;
+      const modalEl = host?.closest<HTMLElement>('[role="dialog"]');
+      if (modalEl && (!document.activeElement || document.activeElement === document.body || !modalEl.contains(document.activeElement))) {
+        const cmContent = host?.querySelector<HTMLElement>(".cm-content");
+        (cmContent ?? modalEl).focus();
+      }
+    }
+    prevBusyRef.current = isBusy;
+  }, [isBusy]);
+
+  useEffect(() => {
+    dirtyChangeRef.current?.(isBusy ? "busy" : isDirty ? "dirty" : null);
+  }, [isBusy, isDirty]);
+
+  useEffect(
+    () => () => {
+      dirtyChangeRef.current?.(null);
+    },
+    [],
+  );
+
+  const handleEditorChange = useCallback((next: string) => {
+    draftRevRef.current++;
+    setText(next);
+    setError(null);
+  }, []);
+
+  const requestClose = useCallback(async () => {
+    if (isBusy) return;
+    if (
+      isDirty &&
+      !(await ask(t("Discard unsaved changes?"), {
+        title: t("Discard changes"),
+        kind: "danger",
+        okLabel: t("Discard"),
+      }))
+    ) {
+      return;
+    }
+    onClose();
+  }, [ask, isBusy, isDirty, onClose]);
+
+  const formatJson = () => {
+    if (isBusy) return;
+    const parsed = parseAndFormatDocument(text);
+    if (!parsed.ok) {
+      const detail = parsed.kind === "not-object" ? t("a document must be a JSON object") : parsed.detail ?? "";
+      setError(tf("Invalid JSON: {error}", { error: detail }));
+      return;
+    }
+    const content = editorHostRef.current?.querySelector(".cm-content");
+    const view = content ? EditorView.findFromDOM(content as HTMLElement) : null;
+    if (view && view.state.doc.toString() !== parsed.formatted) {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: parsed.formatted },
+      });
+    }
+    draftRevRef.current++;
+    setText(parsed.formatted);
+    setError(null);
+  };
+
+  const save = async () => {
+    if (savingRef.current || isBusy) return;
+    const parsed = parseAndFormatDocument(text);
+    if (!parsed.ok) {
+      const detail = parsed.kind === "not-object" ? t("a document must be a JSON object") : parsed.detail ?? "";
+      return setError(tf("Invalid JSON: {error}", { error: detail }));
+    }
+    const saveRev = draftRevRef.current;
+    const saveText = text;
+    const wasNew = isNew;
+    savingRef.current = true;
+    setError(null);
+    setBusy(true);
+    try {
+      const res = await onSave(parsed.doc);
+      if (!mountedRef.current) return;
+      // If edits occurred while the save request was in flight, keep the editor open
+      // and preserve the dirty marker; if it was an insert, promote to edit mode with
+      // the returned insertedId so a subsequent Save updates instead of duplicating.
+      if (draftRevRef.current !== saveRev) {
+        if (wasNew && res.insertedId !== undefined) {
+          onPromotedToEdit(editorId, res.insertedId, parsed.doc);
+        }
+        setBaselineText(saveText);
+        setBusy(false);
+        toast("ok", t("Document changed while saving. Your newer edits were kept."));
+        return;
+      }
+      onSavedClose(editorId);
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setError(errText(e));
+      setBusy(false);
+    } finally {
+      savingRef.current = false;
+    }
+  };
+
+  return (
+    <Modal
+      title={isNew ? t("Insert document") : t("Edit document")}
+      className="wide"
+      busy={isBusy}
+      dirty={isDirty}
+      onClose={onClose}
+      actions={
+        <button type="button" onClick={formatJson} disabled={isBusy} title={t("Format JSON")}>
+          <Braces size={14} aria-hidden="true" />
+          {t("Format JSON")}
+        </button>
+      }
+      footer={
+        <>
+          {onDelete && (
+            <button type="button" className="danger" onClick={() => void onDelete(editorId)} disabled={isBusy}>
+              <Trash2 size={14} aria-hidden="true" />
+              {t("Delete")}
+            </button>
+          )}
+          <span className="spacer" />
+          <button type="button" onClick={() => void requestClose()} disabled={isBusy}>
+            {t("Cancel")}
+          </button>
+          <button type="button" className="primary" onClick={() => void save()} disabled={isBusy}>
+            {isNew ? t("Insert") : t("Save")}
+          </button>
+        </>
+      }
+    >
+      <p className="muted small mongo-editor-hint">
+        {t("Extended JSON:")} {`{"$oid": "…"}`} {t("for ObjectId,")} {`{"$date": "2026-01-02T03:04:05Z"}`}{" "}
+        {t("for dates. ⌘S saves.")}
+      </p>
+      <div ref={editorHostRef} className={`doc-editor ${isBusy ? "doc-editor--busy" : ""}`}>
+        <CodeEditor value={text} onChange={handleEditorChange} language="json" dark={dark} onSave={() => void save()} autoFocus />
+      </div>
+      {error && (
+        <div className="status bad" role="alert">
+          {error}
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+function CollectionView({
+  sessionId,
+  db,
+  coll,
+  dark,
+  onDirtyChange,
+}: {
+  sessionId: string;
+  db: string;
+  coll: string;
+  dark: boolean;
+  onDirtyChange: (state: DirtyTabState | null) => void;
+}) {
   const toast = useToast();
   const { ask } = useFeedbackDialog();
   const [filter, setFilter] = useState("");
@@ -151,29 +1167,98 @@ function CollectionView({ sessionId, db, coll }: { sessionId: string; db: string
   const [elapsed, setElapsed] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [mode, setMode] = useState<"table" | "json">("table");
+  const [mutating, setMutating] = useState(false);
+  const [editorDirtyState, setEditorDirtyState] = useState<DirtyTabState | null>(null);
+  const [mode, setMode] = useState<"table" | "tree" | "json">("table");
   const [selected, setSelected] = useState<number | null>(null);
-  const [editing, setEditing] = useState<{ doc: Doc; isNew: boolean } | null>(null);
+  const [editing, setEditing] = useState<{ id: number; doc: Doc; isNew: boolean } | null>(null);
   const [indexes, setIndexes] = useState<Doc[] | null>(null);
+  const viewRef = useRef<HTMLDivElement>(null);
+  const loadSeqRef = useRef(0);
+  const editorSeqRef = useRef(0);
+  const mutatingRef = useRef(false);
+  const editorDirtyRef = useRef<DirtyTabState | null>(null);
+  editorDirtyRef.current = editorDirtyState;
+  const dirtyChangeRef = useRef(onDirtyChange);
+  dirtyChangeRef.current = onDirtyChange;
+  const prevEditingRef = useRef(editing);
+
+  // If DocEditor closed after a reload unmounted the original trigger row and focus fell to BODY,
+  // restore focus to the current visible list entry inside this collection view.
+  useEffect(() => {
+    if (prevEditingRef.current && !editing) {
+      const raf = requestAnimationFrame(() => {
+        if (document.activeElement === document.body || !document.activeElement) {
+          const entry = viewRef.current?.querySelector<HTMLElement>(
+            '.nosql-virtual-scroll [tabindex="0"]',
+          );
+          entry?.focus({ preventScroll: true });
+        }
+      });
+      prevEditingRef.current = editing;
+      return () => cancelAnimationFrame(raf);
+    }
+    prevEditingRef.current = editing;
+  }, [editing]);
+
+  // Report combined busy/dirty state to the tab & host dirtyTabs registry.
+  useEffect(() => {
+    const combined: DirtyTabState | null =
+      mutating || editorDirtyState === "busy"
+        ? "busy"
+        : editorDirtyState === "dirty"
+          ? "dirty"
+          : null;
+    dirtyChangeRef.current(combined);
+  }, [mutating, editorDirtyState]);
+
+  useEffect(
+    () => () => {
+      dirtyChangeRef.current(null);
+    },
+    [],
+  );
+
+  const filterErr = useMemo(() => validateMongoObjectInput(filter), [filter]);
+  const sortErr = useMemo(() => validateMongoObjectInput(sort), [sort]);
+  const projectionErr = useMemo(() => validateMongoObjectInput(projection), [projection]);
+  const inputValidationError = useMemo(() => {
+    if (filterErr) return `filter: ${mongoInputErrorText(filterErr)}`;
+    if (sortErr) return `sort: ${mongoInputErrorText(sortErr)}`;
+    if (projectionErr) return `projection: ${mongoInputErrorText(projectionErr)}`;
+    return null;
+  }, [filterErr, sortErr, projectionErr]);
 
   const load = useCallback(async () => {
+    const seqId = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       const f = applied.filter || undefined;
       const [r, n] = await Promise.all([
-        api.mongoFind({ sessionId, db, coll, filter: f, sort: applied.sort || undefined, projection: applied.projection || undefined, skip: page * limit, limit }),
+        api.mongoFind({
+          sessionId,
+          db,
+          coll,
+          filter: f,
+          sort: applied.sort || undefined,
+          projection: applied.projection || undefined,
+          skip: page * limit,
+          limit,
+        }),
         api.mongoCount(sessionId, db, coll, f).catch(() => null),
       ]);
+      if (loadSeqRef.current !== seqId) return;
       setDocs(r.docs);
       setHasMore(r.hasMore);
       setElapsed(r.elapsedMs);
       setCount(n);
       setSelected(null);
     } catch (e) {
+      if (loadSeqRef.current !== seqId) return;
       setError(errText(e));
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === seqId) setLoading(false);
     }
   }, [sessionId, db, coll, applied, page, limit]);
 
@@ -182,81 +1267,279 @@ function CollectionView({ sessionId, db, coll }: { sessionId: string; db: string
   }, [load]);
 
   const apply = () => {
+    if (inputValidationError) return;
     setPage(0);
-    setApplied({ filter: filter.trim(), sort: sort.trim(), projection: projection.trim() });
+    setApplied({
+      filter: normalizeMongoObjectInput(filter),
+      sort: normalizeMongoObjectInput(sort),
+      projection: normalizeMongoObjectInput(projection),
+    });
   };
 
-  const del = async (d: Doc) => {
-    if (!(await ask(t("Delete this document?"), { title: t("Delete document"), kind: "danger", okLabel: t("Delete"), target: `_id: ${cellText(d._id)}` }))) return;
+  const clearAllFilters = () => {
+    setFilter("");
+    setSort("");
+    setProjection("");
+    setPage(0);
+    setApplied({ filter: "", sort: "", projection: "" });
+  };
+
+  const openEditor = useCallback((doc: Doc, isNew: boolean) => {
+    const id = ++editorSeqRef.current;
+    setEditing({ id, doc, isNew });
+  }, []);
+
+  const del = async (d: Doc, sourceEditorId?: number) => {
+    const isBusyNow = () => mutatingRef.current || editorDirtyRef.current === "busy";
+    if (isBusyNow()) return;
+    if (
+      !(await ask(t("Delete this document?"), {
+        title: t("Delete document"),
+        kind: "danger",
+        okLabel: t("Delete"),
+        target: `_id: ${cellText(d._id)}`,
+      }))
+    ) {
+      return;
+    }
+    if (isBusyNow()) return;
+    mutatingRef.current = true;
+    setMutating(true);
     try {
       await api.mongoDelete(sessionId, db, coll, [d._id]);
       toast("ok", t("Deleted 1 document"));
-      setEditing(null);
+      if (sourceEditorId !== undefined) {
+        setEditing((prev) => (prev && prev.id === sourceEditorId ? null : prev));
+      }
       await load();
     } catch (e) {
       toast("error", errText(e));
+    } finally {
+      mutatingRef.current = false;
+      setMutating(false);
     }
   };
 
-  const field = (label: string, value: string, set: (v: string) => void, placeholder: string) => (
+  const saveDocument = async (
+    target: { id: number; doc: Doc; isNew: boolean },
+    nextDoc: Doc,
+  ): Promise<{ insertedId?: unknown }> => {
+    if (mutatingRef.current) return {};
+    mutatingRef.current = true;
+    setMutating(true);
+    try {
+      let insertedId: unknown;
+      if (target.isNew) {
+        insertedId = await api.mongoInsert(sessionId, db, coll, nextDoc);
+        toast("ok", t("Inserted 1 document"));
+      } else {
+        await api.mongoReplace(sessionId, db, coll, target.doc._id, nextDoc);
+        toast("ok", t("Saved"));
+      }
+      await load();
+      return { insertedId };
+    } finally {
+      mutatingRef.current = false;
+      setMutating(false);
+    }
+  };
+
+  const promoteInsertToEdit = useCallback((editorId: number, insertedId: unknown, savedDoc: Doc) => {
+    setEditing((prev) =>
+      prev && prev.id === editorId
+        ? { ...prev, isNew: false, doc: { _id: insertedId, ...savedDoc } }
+        : prev,
+    );
+  }, []);
+
+  const renderField = (
+    name: "filter" | "sort" | "projection",
+    value: string,
+    set: (v: string) => void,
+    placeholder: string,
+    err: MongoInputErrorKind | null,
+    clearLabel: string,
+  ) => (
     <label className="mongo-field">
-      <span className="muted">{label}</span>
-      <input value={value} onChange={(e) => set(e.target.value)} onKeyDown={(e) => e.key === "Enter" && apply()} placeholder={placeholder} spellCheck={false} />
+      <span className="muted">{name}</span>
+      <span className="nosql-input-wrap">
+        <input
+          value={value}
+          onChange={(e) => set(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && apply()}
+          placeholder={placeholder}
+          aria-invalid={err ? "true" : undefined}
+          spellCheck={false}
+        />
+        {value && (
+          <button
+            type="button"
+            className="nosql-input-clear"
+            aria-label={clearLabel}
+            title={clearLabel}
+            onClick={() => {
+              set("");
+              if (applied[name]) {
+                setPage(0);
+                setApplied((prev) => ({ ...prev, [name]: "" }));
+              }
+            }}
+          >
+            <X size={12} aria-hidden="true" />
+          </button>
+        )}
+      </span>
     </label>
   );
 
-  const open = (i: number) => setEditing({ doc: docs[i], isNew: false });
+  const open = (i: number) => openEditor(docs[i], false);
   const sel = selected !== null ? docs[selected] : null;
+  const hasFilters = !!(applied.filter || applied.sort || applied.projection);
+  const fromRow = docs.length ? page * limit + 1 : 0;
+  const toRow = page * limit + docs.length;
 
   return (
-    <div className="tableview">
+    <div ref={viewRef} className="tableview">
       <div className="toolbar mongo-toolbar">
-        {field("filter", filter, setFilter, "{ age: { $gt: 18 } }")}
-        {field("sort", sort, setSort, "{ _id: -1 }")}
-        {field("projection", projection, setProjection, "{ name: 1 }")}
-        <button className="primary" onClick={apply}>
-          <Search size={14} />{t("Find")} </button>
+        {renderField("filter", filter, setFilter, "{ age: { $gt: 18 } }", filterErr, t("Clear filter"))}
+        {renderField("sort", sort, setSort, "{ _id: -1 }", sortErr, t("Clear sort"))}
+        {renderField("projection", projection, setProjection, "{ name: 1 }", projectionErr, t("Clear projection"))}
+        <button type="button" className="primary" onClick={apply} disabled={loading || !!inputValidationError}>
+          <Search size={14} aria-hidden="true" />
+          {t("Find")}
+        </button>
       </div>
-      <div className="toolbar">
-        <div className="seg">
-          <button className={mode === "table" ? "on" : ""} onClick={() => setMode("table")}>
-             {t("Table")} </button>
-          <button className={mode === "json" ? "on" : ""} onClick={() => setMode("json")}>
-             {t("JSON")} </button>
+      {inputValidationError && (
+        <div className="nosql-inline-error" role="alert">
+          {inputValidationError}
         </div>
-        <span className="spacer" />
-        <button onClick={() => setEditing({ doc: {}, isNew: true })}><Plus size={14} />{t("Insert")}</button>
-        <button onClick={() => sel && open(selected!)} disabled={!sel}>
-          <Pencil size={14} />{t("Edit")} </button>
-        <button className="danger" onClick={() => sel && void del(sel)} disabled={!sel}>
-          <Trash2 size={14} />{t("Delete")} </button>
-        <button
-          onClick={() =>
-            api
-              .mongoIndexes(sessionId, db, coll)
-              .then(setIndexes)
-              .catch((e) => toast("error", errText(e)))
-          }
-        >
-          <ListTree size={14} />{t("Indexes")} </button>
-        <button onClick={() => void load()} disabled={loading} title={t("Refresh")}>
-          <RefreshCw size={14} />
-        </button>
+      )}
+      <div className="toolbar mongo-action-toolbar">
+        <div className="seg" role="group" aria-label={t("Document view")}>
+          <button
+            type="button"
+            className={mode === "table" ? "on" : ""}
+            aria-pressed={mode === "table"}
+            onClick={() => setMode("table")}
+          >
+            {t("Table")}
+          </button>
+          <button
+            type="button"
+            className={mode === "tree" ? "on" : ""}
+            aria-pressed={mode === "tree"}
+            onClick={() => setMode("tree")}
+          >
+            {t("Tree")}
+          </button>
+          <button
+            type="button"
+            className={mode === "json" ? "on" : ""}
+            aria-pressed={mode === "json"}
+            onClick={() => setMode("json")}
+          >
+            {t("JSON")}
+          </button>
+        </div>
+        <div className="mongo-actions">
+          <button type="button" onClick={() => openEditor({}, true)} disabled={mutating}>
+            <Plus size={14} aria-hidden="true" />
+            {t("Insert")}
+          </button>
+          <button type="button" onClick={() => sel && open(selected!)} disabled={!sel || mutating}>
+            <Pencil size={14} aria-hidden="true" />
+            {t("Edit")}
+          </button>
+          <button type="button" className="danger" onClick={() => sel && void del(sel)} disabled={!sel || mutating}>
+            <Trash2 size={14} aria-hidden="true" />
+            {t("Delete")}
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              api
+                .mongoIndexes(sessionId, db, coll)
+                .then(setIndexes)
+                .catch((e) => toast("error", errText(e)))
+            }
+          >
+            <ListTree size={14} aria-hidden="true" />
+            {t("Indexes")}
+          </button>
+          <button type="button" onClick={() => void load()} disabled={loading} title={t("Refresh")} aria-label={t("Refresh")}>
+            <RefreshCw size={14} aria-hidden="true" />
+          </button>
+        </div>
       </div>
-      {error && <pre className="error">{error}</pre>}
-      {mode === "table" ? <DocTable docs={docs} selected={selected} onSelect={setSelected} onOpen={open} /> : <DocList docs={docs} selected={selected} onSelect={setSelected} onOpen={open} />}
-      <div className="statusbar">
-        <button disabled={page === 0 || loading} onClick={() => setPage((p) => p - 1)}>
-          ‹
+      {loading && (
+        <div className="nosql-progress" role="status" aria-live="polite" aria-label={t("Loading documents…")}>
+          <div className="nosql-progress-bar" />
+        </div>
+      )}
+      {error && (
+        <pre className="error" role="alert">
+          {error}
+        </pre>
+      )}
+      {mode === "table" ? (
+        <DocTable
+          docs={docs}
+          selected={selected}
+          loading={loading}
+          hasFilters={hasFilters}
+          onClearFilters={clearAllFilters}
+          onSelect={setSelected}
+          onOpen={open}
+          rowOffset={page * limit}
+        />
+      ) : mode === "tree" ? (
+        <DocTree
+          docs={docs}
+          selected={selected}
+          loading={loading}
+          hasFilters={hasFilters}
+          onClearFilters={clearAllFilters}
+          onSelect={setSelected}
+          onOpen={open}
+          rowOffset={page * limit}
+        />
+      ) : (
+        <DocList
+          docs={docs}
+          selected={selected}
+          loading={loading}
+          hasFilters={hasFilters}
+          onClearFilters={clearAllFilters}
+          onSelect={setSelected}
+          onOpen={open}
+        />
+      )}
+      <div className="statusbar mongo-statusbar">
+        <button
+          type="button"
+          disabled={page === 0 || loading}
+          onClick={() => setPage((p) => p - 1)}
+          aria-label={t("Previous page")}
+          title={t("Previous page")}
+        >
+          <ChevronLeft size={14} aria-hidden="true" />
         </button>
-        <span>
-          {docs.length ? page * limit + 1 : 0}–{page * limit + docs.length}
-          {count !== null && ` of ${count}`}
+        <span className="nosql-range">
+          {count !== null
+            ? `${fromRow}–${toRow} ${tf("of {count}", { count })}`
+            : `${fromRow}–${toRow}`}
         </span>
-        <button disabled={!hasMore || loading} onClick={() => setPage((p) => p + 1)}>
-          ›
+        <button
+          type="button"
+          disabled={!hasMore || loading}
+          onClick={() => setPage((p) => p + 1)}
+          aria-label={t("Next page")}
+          title={t("Next page")}
+        >
+          <ChevronRight size={14} aria-hidden="true" />
         </button>
         <select
+          aria-label={t("Pagination")}
           value={limit}
           onChange={(e) => {
             setLimit(Number(e.target.value));
@@ -265,44 +1548,65 @@ function CollectionView({ sessionId, db, coll }: { sessionId: string; db: string
         >
           {[20, 50, 200, 1000].map((n) => (
             <option key={n} value={n}>
-              {n}  {t("/ page")} </option>
+              {n} {t("/ page")}
+            </option>
           ))}
         </select>
-        <span className="muted">{t("double-click a document to edit")}</span>
+        {loading ? (
+          <span className="muted">{t("Loading documents…")}</span>
+        ) : (
+          <span className="muted mongo-edit-hint">{t("double-click a document to edit")}</span>
+        )}
         <span className="spacer" />
         {elapsed !== null && <span className="muted">{elapsed} ms</span>}
       </div>
 
       {editing && (
         <DocEditor
+          key={editing.id}
+          editorId={editing.id}
           initial={editing.doc}
           isNew={editing.isNew}
-          onClose={() => setEditing(null)}
-          onDelete={editing.isNew ? undefined : () => del(editing.doc)}
-          onSave={async (d) => {
-            if (editing.isNew) {
-              await api.mongoInsert(sessionId, db, coll, d);
-              toast("ok", t("Inserted 1 document"));
-            } else {
-              await api.mongoReplace(sessionId, db, coll, editing.doc._id, d);
-              toast("ok", t("Saved"));
-            }
-            setEditing(null);
-            await load();
-          }}
+          dark={dark}
+          externalBusy={mutating}
+          onClose={() => setEditing((prev) => (prev && prev.id === editing.id ? null : prev))}
+          onPromotedToEdit={promoteInsertToEdit}
+          onSavedClose={(id) => setEditing((prev) => (prev && prev.id === id ? null : prev))}
+          onDirtyChange={setEditorDirtyState}
+          onDelete={editing.isNew ? undefined : (id) => del(editing.doc, id)}
+          onSave={(d) => saveDocument(editing, d)}
         />
       )}
       {indexes && (
-        <div className="modal-backdrop" onMouseDown={() => setIndexes(null)}>
-          <div className="modal wide" onMouseDown={(e) => e.stopPropagation()}>
-            <h2>{t("Indexes ·")} {coll}</h2>
-            <pre className="sql-preview">{JSON.stringify(indexes, null, 2)}</pre>
-            <div className="actions">
+        <Modal
+          title={`${t("Indexes ·")} ${coll}`}
+          className="wide"
+          onClose={() => setIndexes(null)}
+          actions={
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard
+                  ?.writeText(JSON.stringify(indexes, null, 2))
+                  .then(() => toast("ok", t("Copied")))
+                  .catch(() => toast("error", t("Copy failed. Try again.")));
+              }}
+            >
+              <Copy size={14} aria-hidden="true" />
+              {t("Copy")}
+            </button>
+          }
+          footer={
+            <>
               <span className="spacer" />
-              <button onClick={() => setIndexes(null)}><X size={14} />{t("Close")}</button>
-            </div>
-          </div>
-        </div>
+              <button type="button" onClick={() => setIndexes(null)}>
+                {t("Close")}
+              </button>
+            </>
+          }
+        >
+          <pre className="sql-preview">{JSON.stringify(indexes, null, 2)}</pre>
+        </Modal>
       )}
     </div>
   );
@@ -323,6 +1627,9 @@ function ShellView({ sessionId, db, onUse, dark }: { sessionId: string; db: stri
   const [running, setRunning] = useState(false);
   const ref = useRef<ReactCodeMirrorRef>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const onUseRef = useRef(onUse);
+  onUseRef.current = onUse;
+
   useEffect(() => {
     endRef.current?.scrollIntoView({ block: "end" });
   }, [out]);
@@ -339,8 +1646,17 @@ function ShellView({ sessionId, db, onUse, dark }: { sessionId: string; db: stri
     setRunning(true);
     try {
       const r = await api.mongoShell(sessionId, db, line);
-      setOut((o) => [...o, { db, line, docs: r.kind === "docs" ? r.docs : undefined, value: r.kind === "value" ? r.value : undefined, ms: r.elapsedMs }]);
-      if (r.db) onUse(r.db);
+      setOut((o) => [
+        ...o,
+        {
+          db,
+          line,
+          docs: r.kind === "docs" ? r.docs : undefined,
+          value: r.kind === "value" ? r.value : undefined,
+          ms: r.elapsedMs,
+        },
+      ]);
+      if (r.db) onUseRef.current(r.db);
     } catch (e) {
       setOut((o) => [...o, { db, line, error: errText(e) }]);
     } finally {
@@ -380,18 +1696,24 @@ function ShellView({ sessionId, db, onUse, dark }: { sessionId: string; db: stri
           extensions={extensions}
           theme={dark ? "dark" : "light"}
           height="100%"
-          placeholder={'db.users.find({ age: { $gt: 18 } }).sort({ _id: -1 }).limit(20)\ndb.users.aggregate([{ $group: { _id: "$city", n: { $sum: 1 } } }])\nshow collections · use otherdb · db.runCommand({ dbStats: 1 })'}
+          placeholder={
+            'db.users.find({ age: { $gt: 18 } }).sort({ _id: -1 }).limit(20)\ndb.users.aggregate([{ $group: { _id: "$city", n: { $sum: 1 } } }])\nshow collections · use otherdb · db.runCommand({ dbStats: 1 })'
+          }
           basicSetup={{ foldGutter: false }}
         />
       </div>
       <div className="toolbar">
-        <button className="primary" onClick={() => void run()} disabled={running}>
+        <button type="button" className="primary" onClick={() => void run()} disabled={running}>
           {running ? t("Running…") : t("Run")}
         </button>
-        <span className="muted">{t("⌘↵ runs the current line or selection · db =")} {db}</span>
+        <span className="muted">
+          {t("⌘↵ runs the current line or selection · db =")} {db}
+        </span>
         <span className="spacer" />
-        <button onClick={() => setOut([])} disabled={!out.length}>
-          <Eraser size={14} />{t("Clear")} </button>
+        <button type="button" onClick={() => setOut([])} disabled={!out.length}>
+          <Eraser size={14} aria-hidden="true" />
+          {t("Clear")}
+        </button>
       </div>
       <div className="results shell-out">
         {out.map((e, i) => (
@@ -401,30 +1723,77 @@ function ShellView({ sessionId, db, onUse, dark }: { sessionId: string; db: stri
               {e.ms !== undefined && <span className="muted"> · {e.ms} ms</span>}
             </div>
             {e.error ? (
-              <pre className="error">{e.error}</pre>
+              <pre className="error" role="alert">
+                {e.error}
+              </pre>
             ) : e.docs ? (
-              <pre className="value">{e.docs.length ? e.docs.map((d) => JSON.stringify(d, null, 2)).join("\n") : t("(no documents)")}</pre>
+              <pre className="value">
+                {e.docs.length ? e.docs.map((d) => JSON.stringify(d, null, 2)).join("\n") : t("(no documents)")}
+              </pre>
             ) : (
               <pre className="value">{JSON.stringify(e.value, null, 2)}</pre>
             )}
           </div>
         ))}
-        {!out.length && <div className="grid-empty muted">{t("Results appear here.")}</div>}
+        {!out.length && <ResultEmpty title={t("Results appear here.")} />}
         <div ref={endRef} />
       </div>
     </div>
   );
 }
 
-export function MongoWorkspace({ session, dark }: { session: SessionInfo; dark: boolean }) {
+export function MongoWorkspace({ session, dark, dirtyTabs, showTabNumbers }: MongoWorkspaceProps) {
   const sid = session.sessionId;
   const toast = useToast();
+  const { ask, message } = useFeedbackDialog();
   const [dbs, setDbs] = useState<string[]>([]);
   const [db, setDb] = useState(session.defaultSchema || "admin");
   const [colls, setColls] = useState<string[]>([]);
   const [filter, setFilter] = useState("");
   const [tabs, setTabs] = useState<Tab[]>(() => [{ id: newId(), type: "shell" }]);
   const [active, setActive] = useState(() => tabs[0].id);
+  const [dirtyMap, setDirtyMap] = useState<Record<string, DirtyTabState>>({});
+  const collListRef = useRef<HTMLUListElement>(null);
+  const tabListRef = useRef<HTMLDivElement>(null);
+
+  const dbRef = useRef(db);
+  dbRef.current = db;
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const dirtyMapRef = useRef(dirtyMap);
+  dirtyMapRef.current = dirtyMap;
+
+  const setTabDirty = useCallback(
+    (tabId: string, state: DirtyTabState | null) => {
+      if (dirtyTabs) {
+        const states = dirtyTabs.current.get(sid) ?? new Map<string, DirtyTabState>();
+        if (state) states.set(tabId, state);
+        else states.delete(tabId);
+        if (states.size) dirtyTabs.current.set(sid, states);
+        else dirtyTabs.current.delete(sid);
+      }
+      setDirtyMap((prev) => {
+        if (!state) {
+          if (!(tabId in prev)) return prev;
+          const next = { ...prev };
+          delete next[tabId];
+          return next;
+        }
+        if (prev[tabId] === state) return prev;
+        return { ...prev, [tabId]: state };
+      });
+    },
+    [dirtyTabs, sid],
+  );
+
+  useEffect(
+    () => () => {
+      dirtyTabs?.current.delete(sid);
+    },
+    [dirtyTabs, sid],
+  );
 
   useEffect(() => {
     api
@@ -442,110 +1811,267 @@ export function MongoWorkspace({ session, dark }: { session: SessionInfo; dark: 
         toast("error", errText(e));
       });
   }, [sid, db, toast]);
+
   useEffect(() => {
     loadColls();
   }, [loadColls]);
 
-  // Collection tabs belong to one database; switching db closes them.
-  const switchDb = (d: string) => {
-    setDb(d);
-    setTabs((ts) => {
-      const kept = ts.filter((t) => t.type === "shell");
-      if (!kept.some((t) => t.id === active)) setActive(kept[0]?.id ?? "");
-      return kept;
-    });
-    if (!dbs.includes(d)) setDbs((x) => [...x, d].sort());
-  };
+  const readLiveStates = useCallback(
+    (tabIds: string[]) => {
+      const hostMap = dirtyTabs?.current.get(sid);
+      const localMap = dirtyMapRef.current;
+      return tabIds
+        .map((id) => hostMap?.get(id) ?? localMap[id])
+        .filter((s): s is DirtyTabState => !!s);
+    },
+    [dirtyTabs, sid],
+  );
+
+  const switchDb = useCallback(
+    async (d: string) => {
+      if (d === dbRef.current) return;
+      const collTabIds = tabsRef.current.filter((tab) => tab.type === "coll").map((tab) => tab.id);
+      const states = readLiveStates(collTabIds);
+      if (states.includes("busy")) {
+        await message(t("Wait for the commit to finish before closing this tab."), { kind: "warning" });
+        return;
+      }
+      if (states.includes("dirty")) {
+        const ok = await ask(t("Discard uncommitted changes in this connection?"), {
+          title: t("Discard changes"),
+          kind: "warning",
+          okLabel: t("Discard"),
+        });
+        if (!ok) return;
+        const latestCollIds = tabsRef.current.filter((tab) => tab.type === "coll").map((tab) => tab.id);
+        if (readLiveStates(latestCollIds).includes("busy")) {
+          await message(t("Wait for the commit to finish before closing this tab."), { kind: "warning" });
+          return;
+        }
+      }
+      const closingIds = tabsRef.current.filter((tab) => tab.type === "coll").map((tab) => tab.id);
+      for (const id of closingIds) setTabDirty(id, null);
+      setDb(d);
+      setTabs((ts) => {
+        const kept = ts.filter((item) => item.type === "shell");
+        if (!kept.some((item) => item.id === activeRef.current)) {
+          setActive(kept[0]?.id ?? "");
+        }
+        return kept;
+      });
+      setDbs((x) => (x.includes(d) ? x : [...x, d].sort()));
+    },
+    [ask, message, readLiveStates, setTabDirty],
+  );
 
   const openColl = (coll: string) => {
-    const existing = tabs.find((t) => t.type === "coll" && t.coll === coll);
+    const existing = tabs.find((item) => item.type === "coll" && item.coll === coll);
     if (existing) return setActive(existing.id);
-    const t: Tab = { id: newId(), type: "coll", coll };
-    setTabs((ts) => [...ts, t]);
-    setActive(t.id);
+    const tab: Tab = { id: newId(), type: "coll", coll };
+    setTabs((ts) => [...ts, tab]);
+    setActive(tab.id);
   };
 
-  const closeTab = (id: string) =>
-    setTabs((ts) => {
-      const i = ts.findIndex((t) => t.id === id);
-      const next = ts.filter((t) => t.id !== id);
-      if (id === active) setActive(next[Math.max(0, i - 1)]?.id ?? "");
-      return next;
-    });
+  const closeTab = useCallback(
+    async (id: string) => {
+      const state = dirtyTabs?.current.get(sid)?.get(id) ?? dirtyMapRef.current[id];
+      if (state === "busy") {
+        await message(t("Wait for the commit to finish before closing this tab."), { kind: "warning" });
+        return;
+      }
+      if (
+        state === "dirty" &&
+        !(await ask(t("Discard uncommitted changes in this tab?"), {
+          title: t("Discard changes"),
+          kind: "warning",
+          okLabel: t("Discard"),
+        }))
+      ) {
+        return;
+      }
+      const latestState = dirtyTabs?.current.get(sid)?.get(id) ?? dirtyMapRef.current[id];
+      if (latestState === "busy") {
+        await message(t("Wait for the commit to finish before closing this tab."), { kind: "warning" });
+        return;
+      }
+      setTabDirty(id, null);
+      setTabs((ts) => {
+        const i = ts.findIndex((item) => item.id === id);
+        const next = ts.filter((item) => item.id !== id);
+        if (id === activeRef.current) setActive(next[Math.max(0, i - 1)]?.id ?? "");
+        return next;
+      });
+    },
+    [ask, dirtyTabs, message, setTabDirty, sid],
+  );
 
   useEffect(() => {
     const onAction = (event: Event) => {
       const { sessionId, action } = (event as CustomEvent<{ sessionId: string; action: string }>).detail;
       if (sessionId !== sid || action !== "close-database-tab" || !tabs.length) return;
       event.preventDefault();
-      closeTab((tabs.find((tab) => tab.id === active) ?? tabs[0]).id);
+      void closeTab((tabs.find((tab) => tab.id === active) ?? tabs[0]).id);
     };
     window.addEventListener("dbdock:database-action", onAction);
     return () => window.removeEventListener("dbdock:database-action", onAction);
-  });
+  }, [active, closeTab, sid, tabs]);
 
-  const shown = colls.filter((c) => c.toLowerCase().includes(filter.toLowerCase()));
+  const shown = useMemo(
+    () => colls.filter((c) => c.toLowerCase().includes(filter.toLowerCase())),
+    [colls, filter],
+  );
+
+  const onCollKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (!shown.length) return;
+    let next: number | null = null;
+    if (e.key === "ArrowDown") next = Math.min(shown.length - 1, index + 1);
+    else if (e.key === "ArrowUp") next = Math.max(0, index - 1);
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = shown.length - 1;
+    if (next === null) return;
+    e.preventDefault();
+    const btns = collListRef.current?.querySelectorAll<HTMLButtonElement>("button.nosql-list-btn");
+    btns?.[next]?.focus();
+  };
+
+  const onTabKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (!tabs.length) return;
+    let next: number | null = null;
+    if (e.key === "ArrowRight") next = (index + 1) % tabs.length;
+    else if (e.key === "ArrowLeft") next = (index - 1 + tabs.length) % tabs.length;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = tabs.length - 1;
+    if (next === null) return;
+    e.preventDefault();
+    const targetTab = tabs[next];
+    setActive(targetTab.id);
+    const btns = tabListRef.current?.querySelectorAll<HTMLButtonElement>('button[role="tab"]');
+    btns?.[next]?.focus();
+  };
 
   return (
-    <div className="workspace">
+    <div className="workspace mongo-workspace">
       <aside className="sidebar">
-        <select value={db} onChange={(e) => switchDb(e.target.value)} title={t("Database")}>
+        <select value={db} onChange={(e) => void switchDb(e.target.value)} title={t("Database")} aria-label={t("Database")}>
           {[...new Set([db, ...dbs])].map((d) => (
             <option key={d}>{d}</option>
           ))}
         </select>
         <div className="row">
-          <input className="search" placeholder={t("Filter collections")} value={filter} onChange={(e) => setFilter(e.target.value)} />
-          <button onClick={loadColls} title={t("Reload")}>
-            <RefreshCw size={14} />
+          <span className="nosql-input-wrap">
+            <input
+              className="search"
+              placeholder={t("Filter collections")}
+              aria-label={t("Filter collections")}
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+            />
+            {filter && (
+              <button
+                type="button"
+                className="nosql-input-clear"
+                aria-label={t("Clear filter")}
+                onClick={() => setFilter("")}
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            )}
+          </span>
+          <button type="button" onClick={loadColls} title={t("Reload")} aria-label={t("Reload")}>
+            <RefreshCw size={14} aria-hidden="true" />
           </button>
         </div>
-        <ul className="list">
-          {shown.map((c) => {
-            const on = tabs.some((t) => t.id === active && t.type === "coll" && t.coll === c);
+        <ul ref={collListRef} className="list nosql-list" aria-label={t("Collections")}>
+          {shown.map((c, idx) => {
+            const on = tabs.some((item) => item.id === active && item.type === "coll" && item.coll === c);
             return (
-              <li key={c} className={on ? "on" : ""} onClick={() => openColl(c)} title={c}>
-                <span className="icon">▤</span>
-                {c}
+              <li key={c} className={on ? "on" : ""}>
+                <button
+                  type="button"
+                  className="nosql-list-btn"
+                  aria-current={on ? "true" : undefined}
+                  title={c}
+                  onClick={() => openColl(c)}
+                  onKeyDown={(e) => onCollKeyDown(e, idx)}
+                >
+                  <Table2 size={14} className="nosql-item-icon" aria-hidden="true" />
+                  <span className="nosql-item-label">{c}</span>
+                </button>
               </li>
             );
           })}
-          {!shown.length && <li className="muted">{t("No collections")}</li>}
+          {!shown.length && <li className="muted nosql-empty-li">{t("No collections")}</li>}
         </ul>
       </aside>
       <section className="main">
-        <div className="tabs">
-          {tabs.map((t) => (
-            <div key={t.id} className={`tab ${t.id === active ? "on" : ""}`} onClick={() => setActive(t.id)}>
-              <span>{t.type === "coll" ? t.coll : "Shell"}</span>
-              <button
-                className="x"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  closeTab(t.id);
-                }}
-              >
-                <X size={12} />
-              </button>
-            </div>
-          ))}
+        <div ref={tabListRef} className="tabs nosql-tabs" role="tablist" aria-label={t("Workspace tabs")}>
+          {tabs.map((tab, idx) => {
+            const label = tab.type === "coll" ? tab.coll : t("Shell");
+            const isActive = tab.id === active;
+            const isDirty = !!dirtyMap[tab.id];
+            return (
+              <div key={tab.id} className={`tab nosql-tab ${isActive ? "on" : ""}`}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  tabIndex={isActive ? 0 : -1}
+                  className="nosql-tab-btn"
+                  onClick={() => setActive(tab.id)}
+                  onKeyDown={(e) => onTabKeyDown(e, idx)}
+                >
+                  {showTabNumbers && idx < 9 && <kbd className="nosql-tab-num">{idx + 1}</kbd>}
+                  <span>{label}</span>
+                  {isDirty && <span className="nosql-dirty-dot" aria-label={t("Unsaved changes")} />}
+                </button>
+                <button
+                  type="button"
+                  className="x"
+                  aria-label={tf("Close tab {name}", { name: label })}
+                  title={tf("Close tab {name}", { name: label })}
+                  onClick={() => void closeTab(tab.id)}
+                >
+                  <X size={12} aria-hidden="true" />
+                </button>
+              </div>
+            );
+          })}
           <button
+            type="button"
             className="tab-add"
             onClick={() => {
-              const t: Tab = { id: newId(), type: "shell" };
-              setTabs((ts) => [...ts, t]);
-              setActive(t.id);
+              const tab: Tab = { id: newId(), type: "shell" };
+              setTabs((ts) => [...ts, tab]);
+              setActive(tab.id);
             }}
           >
-            <SquareTerminal size={14} />{t("Shell")} </button>
+            <SquareTerminal size={14} aria-hidden="true" />
+            {t("Shell")}
+          </button>
         </div>
         <div className="tab-body">
-          {tabs.map((t) => (
-            <div key={t.id} className="tab-pane" hidden={t.id !== active}>
-              {t.type === "coll" ? <CollectionView sessionId={sid} db={db} coll={t.coll} /> : <ShellView sessionId={sid} db={db} onUse={switchDb} dark={dark} />}
+          {tabs.map((tab) => (
+            <div key={tab.id} className="tab-pane" role="tabpanel" hidden={tab.id !== active}>
+              {tab.type === "coll" ? (
+                <CollectionView
+                  sessionId={sid}
+                  db={db}
+                  coll={tab.coll}
+                  dark={dark}
+                  onDirtyChange={(state) => setTabDirty(tab.id, state)}
+                />
+              ) : (
+                <ShellView sessionId={sid} db={db} onUse={(d) => void switchDb(d)} dark={dark} />
+              )}
             </div>
           ))}
-          {!tabs.length && <div className="grid-empty muted">{t("Pick a collection, or open a shell.")}</div>}
+          {!tabs.length && (
+            <ResultEmpty
+              illustrated
+              title={t("No open tabs")}
+              detail={t("Pick a collection, or open a shell.")}
+            />
+          )}
         </div>
       </section>
     </div>

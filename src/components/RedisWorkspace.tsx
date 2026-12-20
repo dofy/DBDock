@@ -1,17 +1,73 @@
 import { t, tf } from "../i18n";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FocusEvent as ReactFocusEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MutableRefObject,
+} from "react";
 import { useFeedbackDialog } from "./FeedbackDialog";
-import { api, errText, fmtTtl, type KeyInfo, type KeyValue, type SessionInfo } from "../api";
-import { RefreshCw, Trash2 } from "lucide-react";
+import { useToast } from "./Toast";
+import { ResultEmpty } from "./DataGrid";
+import { isImeKey } from "../layers";
+import { api, errText, type KeyInfo, type KeyValue, type SessionInfo } from "../api";
+import {
+  buildRedisPrefixTree,
+  classifyRedisCommand,
+  collectRedisFolderPaths,
+  computeVirtualWindow,
+  computeVisibleRange,
+  DEFAULT_REDIS_DELIMITER,
+  extractCompoundRows,
+  filterCompoundRows,
+  flattenRedisFlat,
+  flattenRedisTree,
+  formatKeyValueForCopy,
+  formatRedisTtl,
+  mergeRedisKeys,
+  parseRedisCommandMeta,
+  REDIS_KEY_ROW_HEIGHT,
+  REDIS_MEMBER_ROW_HEIGHT,
+  type RedisFlatRow,
+} from "../redisData";
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Eraser,
+  Folder,
+  FolderOpen,
+  List,
+  ListTree,
+  RefreshCw,
+  Trash2,
+  X,
+} from "lucide-react";
+
+type DirtyTabState = "dirty" | "busy" | "query";
+type DirtyTabsRef = MutableRefObject<Map<string, Map<string, DirtyTabState>>>;
 
 interface Props {
   session: SessionInfo;
+  connectionName?: string;
+  env?: string;
+  dirtyTabs?: DirtyTabsRef;
+  showTabNumbers?: boolean;
 }
 
+const UNKNOWN_DB_VALUE = "__unknown__";
+
 interface ConsoleLine {
+  db: number;
   cmd: string;
   out: string;
   error?: boolean;
+  warning?: string;
 }
 
 function fmtReply(v: unknown, indent = ""): string {
@@ -31,48 +87,122 @@ function fmtReply(v: unknown, indent = ""): string {
   return `${indent}${JSON.stringify(v)}`;
 }
 
-function ValueView({ kv }: { kv: KeyValue }) {
-  const v = kv.value as never;
-  switch (kv.type) {
-    case "string": {
-      const s = kv.value as string;
-      let pretty: string | null = null;
-      try {
-        const j = JSON.parse(s);
-        if (typeof j === "object" && j !== null) pretty = JSON.stringify(j, null, 2);
-      } catch {
-        /* not JSON */
-      }
-      return <pre className="value">{pretty ?? s}</pre>;
+function useVirtualViewport(
+  ref: React.RefObject<HTMLDivElement | null>,
+  onUserScroll?: () => void,
+) {
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(360);
+  const rafRef = useRef<number | null>(null);
+  const programmaticRef = useRef(false);
+  const onUserScrollRef = useRef(onUserScroll);
+  onUserScrollRef.current = onUserScroll;
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const measure = () => {
+      if (el.clientHeight > 0) setViewportHeight(el.clientHeight);
+    };
+    measure();
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(measure);
+      ro.observe(el);
+      return () => ro.disconnect();
     }
-    case "hash":
-      return <KV rows={v as [string, string][]} head={[t("field"), t("value")]} />;
-    case "zset":
-      return <KV rows={(v as [string, number][]).map(([m, s]) => [m, String(s)])} head={[t("member"), t("score")]} />;
-    case "list":
-    case "set":
-      return <KV rows={(v as string[]).map((x, i) => [String(i), x])} head={[kv.type === "list" ? t("index") : "#", t("value")]} />;
-    case "stream":
-      return (
-        <KV
-          rows={(v as [string, string[]][]).map(([id, fields]) => [
-            id,
-            fields
-              .reduce<string[]>((acc, x, i) => (i % 2 ? [...acc.slice(0, -1), `${acc[acc.length - 1]}=${x}`] : [...acc, x]), [])
-              .join("  "),
-          ])}
-          head={[t("id"), t("fields")]}
-        />
-      );
-    default:
-      return <pre className="value">{JSON.stringify(kv.value, null, 2)}</pre>;
-  }
+  }, [ref]);
+
+  useEffect(
+    () => () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    },
+    [],
+  );
+
+  const onScroll = useCallback(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (programmaticRef.current) {
+      programmaticRef.current = false;
+    } else {
+      onUserScrollRef.current?.();
+    }
+    const next = el.scrollTop;
+    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      setScrollTop(next);
+    });
+  }, [ref]);
+
+  const syncScrollTop = useCallback(
+    (next: number) => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      const clamped = Math.max(0, next);
+      const el = ref.current;
+      if (el && Math.abs(el.scrollTop - clamped) > 0.5) {
+        const before = el.scrollTop;
+        el.scrollTop = clamped;
+        if (Math.abs(el.scrollTop - before) > 0.5) programmaticRef.current = true;
+      }
+      setScrollTop(el ? el.scrollTop : clamped);
+    },
+    [ref],
+  );
+
+  return { scrollTop, viewportHeight, onScroll, syncScrollTop };
 }
 
-function KV({ rows, head }: { rows: string[][]; head: string[] }) {
+function KV({
+  rows,
+  total,
+  head,
+  memberFilter,
+  onClearFilter,
+}: {
+  rows: string[][];
+  total: number;
+  head: string[];
+  memberFilter: string;
+  onClearFilter: () => void;
+}) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const { scrollTop, viewportHeight, onScroll, syncScrollTop } = useVirtualViewport(scrollRef);
+  const win = useMemo(
+    () => computeVirtualWindow(rows.length, scrollTop, viewportHeight, REDIS_MEMBER_ROW_HEIGHT, 10, REDIS_MEMBER_ROW_HEIGHT),
+    [rows.length, scrollTop, viewportHeight],
+  );
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    const maxScroll = el && el.scrollHeight > 0
+      ? Math.max(0, el.scrollHeight - el.clientHeight)
+      : Math.max(0, rows.length * REDIS_MEMBER_ROW_HEIGHT + REDIS_MEMBER_ROW_HEIGHT - viewportHeight);
+    if (scrollTop > maxScroll) syncScrollTop(maxScroll);
+  }, [rows.length, scrollTop, viewportHeight, syncScrollTop]);
+
+  if (!rows.length) {
+    return (
+      <ResultEmpty
+        title={memberFilter ? t("No matching members") : t("No items")}
+        detail={memberFilter ? t("Clear the filter to show all members.") : undefined}
+        action={
+          memberFilter ? (
+            <button type="button" onClick={onClearFilter}>
+              {t("Clear filter")}
+            </button>
+          ) : undefined
+        }
+      />
+    );
+  }
+
   return (
-    <div className="grid-scroll">
-      <table className="grid">
+    <div ref={scrollRef} className="grid-scroll nosql-virtual-scroll" onScroll={onScroll} data-total-members={total}>
+      <table className="grid redis-kv-windowed">
         <thead>
           <tr>
             {head.map((h) => (
@@ -81,75 +211,266 @@ function KV({ rows, head }: { rows: string[][]; head: string[] }) {
           </tr>
         </thead>
         <tbody>
-          {rows.map((r, i) => (
-            <tr key={i}>
-              {r.map((c, j) => (
-                <td key={j} className={j === 0 ? "key-col" : ""}>
-                  {c}
-                </td>
-              ))}
+          {win.topSpacer > 0 && (
+            <tr className="nosql-spacer-row" aria-hidden="true">
+              <td colSpan={head.length} style={{ height: win.topSpacer }} />
             </tr>
-          ))}
+          )}
+          {rows.slice(win.start, win.end).map((r, offset) => {
+            const idx = win.start + offset;
+            return (
+              <tr key={idx}>
+                {r.map((c, j) => (
+                  <td key={j} className={j === 0 ? "key-col" : ""} title={c}>
+                    {c}
+                  </td>
+                ))}
+              </tr>
+            );
+          })}
+          {win.bottomSpacer > 0 && (
+            <tr className="nosql-spacer-row" aria-hidden="true">
+              <td colSpan={head.length} style={{ height: win.bottomSpacer }} />
+            </tr>
+          )}
         </tbody>
       </table>
     </div>
   );
 }
 
-export function RedisWorkspace({ session }: Props) {
+function ValueView({
+  kv,
+  memberFilter,
+  onMemberFilterChange,
+}: {
+  kv: KeyValue;
+  memberFilter: string;
+  onMemberFilterChange: (next: string) => void;
+}) {
+  const compoundRows = useMemo(() => extractCompoundRows(kv), [kv]);
+  const filteredRows = useMemo(
+    () => (compoundRows ? filterCompoundRows(compoundRows, memberFilter) : null),
+    [compoundRows, memberFilter],
+  );
+
+  if (compoundRows && filteredRows) {
+    const head =
+      kv.type === "hash"
+        ? [t("field"), t("value")]
+        : kv.type === "zset"
+          ? [t("member"), t("score")]
+          : kv.type === "stream"
+            ? [t("id"), t("fields")]
+            : [kv.type === "list" ? t("index") : "#", t("value")];
+
+    return (
+      <div className="redis-compound-wrap">
+        <div className="redis-member-filter">
+          <span className="nosql-input-wrap">
+            <input
+              value={memberFilter}
+              onChange={(e) => onMemberFilterChange(e.target.value)}
+              placeholder={t("Filter members")}
+              aria-label={t("Filter members")}
+              spellCheck={false}
+            />
+            {memberFilter && (
+              <button
+                type="button"
+                className="nosql-input-clear"
+                aria-label={t("Clear filter")}
+                onClick={() => onMemberFilterChange("")}
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            )}
+          </span>
+          <span className="muted small redis-member-count">
+            {memberFilter.trim()
+              ? tf("{shown} / {total}", { shown: filteredRows.length, total: compoundRows.length })
+              : tf("{count} items", { count: compoundRows.length })}
+          </span>
+        </div>
+        <KV
+          rows={filteredRows}
+          total={compoundRows.length}
+          head={head}
+          memberFilter={memberFilter.trim()}
+          onClearFilter={() => onMemberFilterChange("")}
+        />
+      </div>
+    );
+  }
+
+  if (kv.type === "string") {
+    const s = kv.value as string;
+    let pretty: string | null = null;
+    try {
+      const j = JSON.parse(s);
+      if (typeof j === "object" && j !== null) pretty = JSON.stringify(j, null, 2);
+    } catch {
+      /* not JSON */
+    }
+    return <pre className="value">{pretty ?? s}</pre>;
+  }
+
+  return <pre className="value">{JSON.stringify(kv.value, null, 2)}</pre>;
+}
+
+export function RedisWorkspace({ session, connectionName, env }: Props) {
   const { ask } = useFeedbackDialog();
+  const toast = useToast();
   const sid = session.sessionId;
-  const [db, setDb] = useState(Number(session.defaultSchema) || 0);
+  const initialDb = Number(session.defaultSchema) || 0;
+  const [db, setDb] = useState(initialDb);
   const [dbsize, setDbsize] = useState<number | null>(null);
+  const [switchingDb, setSwitchingDb] = useState(false);
+  const [cmdExecuting, setCmdExecuting] = useState(false);
+  const [dbUnknown, setDbUnknown] = useState(false);
   const [pattern, setPattern] = useState("*");
   const [keys, setKeys] = useState<KeyInfo[]>([]);
   const [cursor, setCursor] = useState<number | null>(0);
+  const [viewMode, setViewMode] = useState<"flat" | "tree">("flat");
+  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
+  const [focusedRowId, setFocusedRowId] = useState<string | null>(null);
+
+  // Decoupled left SCAN state vs right key-detail state.
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [scanLoading, setScanLoading] = useState(false);
+
+  const [activeKey, setActiveKey] = useState<{ id: string; key: string } | null>(null);
   const [selected, setSelected] = useState<KeyValue | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [keyLoading, setKeyLoading] = useState(false);
+  const [keyError, setKeyError] = useState<string | null>(null);
+  const [memberFilter, setMemberFilter] = useState("");
+  const [copiedField, setCopiedField] = useState<"key" | "value" | null>(null);
+
   const [lines, setLines] = useState<ConsoleLine[]>([]);
   const [cmd, setCmd] = useState("");
+  const [cliNotice, setCliNotice] = useState<string | null>(null);
   const [history, setHistory] = useState<string[]>([]);
   const [hIdx, setHIdx] = useState(-1);
+
   const consoleEnd = useRef<HTMLDivElement>(null);
+  const keyListRef = useRef<HTMLDivElement>(null);
+  const pendingFocusIdRef = useRef<string | null>(null);
+  const openSeqRef = useRef(0);
+  const scanSeqRef = useRef(0);
+  const dbGenRef = useRef(1);
+  const switchOpIdRef = useRef(0);
+  const dbRef = useRef(initialDb);
+  const dbKnownRef = useRef(false);
+  const switchingDbRef = useRef(false);
+  const cmdBusyRef = useRef(false);
+  const cmdExecutingRef = useRef(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  const cancelPendingFocus = useCallback(() => {
+    pendingFocusIdRef.current = null;
+  }, []);
+
+  const { scrollTop, viewportHeight, onScroll, syncScrollTop } = useVirtualViewport(keyListRef, cancelPendingFocus);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
+
+  /** Wipe all key list, cursor, and key-detail state whenever switching DB or entering dbUnknown. */
+  const clearDbData = useCallback(() => {
+    openSeqRef.current++;
+    scanSeqRef.current++;
+    pendingFocusIdRef.current = null;
+    setKeys([]);
+    setCursor(null);
+    setActiveKey(null);
+    setSelected(null);
+    setKeyLoading(false);
+    setKeyError(null);
+    setMemberFilter("");
+    setExpandedFolders(new Set());
+    setFocusedRowId(null);
+    syncScrollTop(0);
+  }, [syncScrollTop]);
 
   /** SCAN may return few keys per call; keep going until ~200 keys or the cursor ends. */
   const scan = useCallback(
-    async (from: number, reset: boolean) => {
-      setLoading(true);
-      setError(null);
+    async (from: number, reset: boolean, nextPattern?: string, expectedGen?: number) => {
+      if (!dbKnownRef.current || switchingDbRef.current) return;
+      const effectivePattern = nextPattern ?? pattern;
+      const myScanSeq = ++scanSeqRef.current;
+      const myGen = expectedGen ?? dbGenRef.current;
+      setScanLoading(true);
+      setScanError(null);
+      if (reset) syncScrollTop(0);
       try {
         let cur = from;
         const got: KeyInfo[] = [];
         do {
-          const page = await api.redisScan(sid, cur, pattern, 500);
+          const page = await api.redisScan(sid, cur, effectivePattern, 500);
+          if (scanSeqRef.current !== myScanSeq || dbGenRef.current !== myGen || !dbKnownRef.current) return;
           got.push(...page.keys);
           cur = page.cursor;
         } while (cur !== 0 && got.length < 200);
-        setKeys((k) => (reset ? got : [...k, ...got]).sort((a, b) => a.key.localeCompare(b.key)));
+        if (scanSeqRef.current !== myScanSeq || dbGenRef.current !== myGen || !dbKnownRef.current) return;
+        setKeys((prev) => mergeRedisKeys(prev, got, reset));
         setCursor(cur === 0 ? null : cur);
+        if (reset) syncScrollTop(0);
       } catch (e) {
-        setError(errText(e));
+        if (scanSeqRef.current !== myScanSeq || dbGenRef.current !== myGen) return;
+        setScanError(errText(e));
       } finally {
-        setLoading(false);
+        if (scanSeqRef.current === myScanSeq) setScanLoading(false);
       }
     },
-    [sid, pattern],
+    [sid, pattern, syncScrollTop],
   );
 
-  const refresh = useCallback(async () => {
+  /** Authoritative DB metadata sync (used on initial mount and Retry recovery from dbUnknown). */
+  const syncDbMetadata = useCallback(async () => {
+    if (cmdExecutingRef.current) return;
+    const mySwitchId = ++switchOpIdRef.current;
+    const myGen = ++dbGenRef.current;
+    switchingDbRef.current = true;
+    setSwitchingDb(true);
+    setScanError(null);
+    setCliNotice(null);
+    clearDbData();
+    let synced = false;
     try {
       const info = await api.redisSelect(sid);
+      if (switchOpIdRef.current !== mySwitchId || dbGenRef.current !== myGen) return;
+      dbRef.current = info.db;
+      dbKnownRef.current = true;
+      setDbUnknown(false);
       setDb(info.db);
       setDbsize(info.dbsize);
+      synced = true;
     } catch (e) {
-      setError(errText(e));
+      if (switchOpIdRef.current !== mySwitchId) return;
+      dbKnownRef.current = false;
+      setDbUnknown(true);
+      setDbsize(null);
+      clearDbData();
+      setScanError(errText(e));
+    } finally {
+      if (switchOpIdRef.current === mySwitchId) {
+        switchingDbRef.current = false;
+        setSwitchingDb(false);
+        const waitSwitchMsg = t("Wait for the database switch to finish before running commands.");
+        setCliNotice((prev) => (prev === waitSwitchMsg ? null : prev));
+      }
     }
-    await scan(0, true);
-  }, [sid, scan]);
+    if (synced && dbGenRef.current === myGen && dbKnownRef.current && !switchingDbRef.current) {
+      await scan(0, true, undefined, myGen);
+    }
+  }, [sid, clearDbData, scan]);
 
   useEffect(() => {
-    void refresh();
+    void syncDbMetadata();
     // only on session start
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sid]);
@@ -159,155 +480,840 @@ export function RedisWorkspace({ session }: Props) {
   }, [lines]);
 
   const switchDb = async (n: number) => {
+    // Strictly serialize with in-flight CLI commands, deletes, or another DB switch.
+    if (switchingDbRef.current || cmdExecutingRef.current) return;
+    const mySwitchId = ++switchOpIdRef.current;
+    const nextGen = ++dbGenRef.current;
+    switchingDbRef.current = true;
+    setSwitchingDb(true);
+    setScanError(null);
+    setCliNotice(null);
+    clearDbData();
+    let switched = false;
     try {
       const info = await api.redisSelect(sid, n);
+      if (switchOpIdRef.current !== mySwitchId || dbGenRef.current !== nextGen) return;
+      dbRef.current = info.db;
+      dbKnownRef.current = true;
+      setDbUnknown(false);
       setDb(info.db);
       setDbsize(info.dbsize);
-      setSelected(null);
-      await scan(0, true);
+      switched = true;
     } catch (e) {
-      setError(errText(e));
+      if (switchOpIdRef.current !== mySwitchId) return;
+      dbKnownRef.current = false;
+      setDbUnknown(true);
+      setDbsize(null);
+      clearDbData();
+      setScanError(errText(e));
+    } finally {
+      if (switchOpIdRef.current === mySwitchId) {
+        switchingDbRef.current = false;
+        setSwitchingDb(false);
+        const waitSwitchMsg = t("Wait for the database switch to finish before running commands.");
+        setCliNotice((prev) => (prev === waitSwitchMsg ? null : prev));
+      }
+    }
+    if (switched && dbGenRef.current === nextGen && dbKnownRef.current && !switchingDbRef.current) {
+      await scan(0, true, undefined, nextGen);
     }
   };
 
-  const open = async (key: string) => {
-    try {
-      setSelected(await api.redisGet(sid, key));
-    } catch (e) {
-      setError(errText(e));
-    }
-  };
+  const open = useCallback(
+    async (id: string, displayKey?: string) => {
+      if (!dbKnownRef.current || switchingDbRef.current || cmdExecutingRef.current) return;
+      const myGen = dbGenRef.current;
+      const seqId = ++openSeqRef.current;
+      const isSameKey = selected?.id === id;
+      setActiveKey({ id, key: displayKey ?? selected?.key ?? id });
+      setKeyLoading(true);
+      setKeyError(null);
+      if (!isSameKey) {
+        setSelected(null);
+        setMemberFilter("");
+      }
+      try {
+        const kv = await api.redisGet(sid, id);
+        if (openSeqRef.current !== seqId || dbGenRef.current !== myGen || switchingDbRef.current || !dbKnownRef.current) return;
+        setSelected(kv);
+        setActiveKey({ id: kv.id, key: kv.key });
+      } catch (e) {
+        if (openSeqRef.current !== seqId || dbGenRef.current !== myGen || switchingDbRef.current || !dbKnownRef.current) return;
+        setKeyError(errText(e));
+      } finally {
+        if (openSeqRef.current === seqId && dbGenRef.current === myGen) setKeyLoading(false);
+      }
+    },
+    [selected?.id, selected?.key, sid],
+  );
 
   const del = async () => {
-    if (!selected) return;
-    if (!(await ask(tf('Delete key "{name}"? This cannot be undone.', { name: selected.key }), { title: t("Delete key"), kind: "danger", okLabel: t("Delete") }))) return;
+    const target = selected;
+    if (!target || switchingDbRef.current || cmdExecutingRef.current || !dbKnownRef.current) return;
+    const myGen = dbGenRef.current;
+    const targetDb = dbRef.current;
+    if (
+      !(await ask(tf('Delete key "{name}"? This cannot be undone.', { name: target.key }), {
+        title: t("Delete key"),
+        kind: "danger",
+        okLabel: t("Delete"),
+        target: connectionName ? `${connectionName} · db${targetDb}` : `db${targetDb}`,
+      }))
+    ) {
+      return;
+    }
+    if (
+      dbGenRef.current !== myGen ||
+      dbRef.current !== targetDb ||
+      switchingDbRef.current ||
+      cmdExecutingRef.current ||
+      !dbKnownRef.current
+    ) {
+      toast("error", t("Database changed while waiting for confirmation. Review the target database and run the command again."));
+      return;
+    }
+    cmdExecutingRef.current = true;
+    setCmdExecuting(true);
     try {
-      await api.redisDelete(sid, selected.id);
-      setKeys((k) => k.filter((x) => x.id !== selected.id));
+      await api.redisDelete(sid, target.id);
+      if (dbGenRef.current !== myGen || !dbKnownRef.current) return;
+      setKeys((k) => k.filter((x) => x.id !== target.id));
       setSelected(null);
-      setDbsize((n) => (n == null ? n : n - 1));
+      setActiveKey(null);
+      setKeyError(null);
+      setDbsize((n) => (n == null ? n : Math.max(0, n - 1)));
     } catch (e) {
-      setError(errText(e));
+      if (dbGenRef.current !== myGen) return;
+      setKeyError(errText(e));
+    } finally {
+      cmdExecutingRef.current = false;
+      setCmdExecuting(false);
     }
   };
+
+  const copyText = (kind: "key" | "value", value: string) => {
+    void navigator.clipboard
+      ?.writeText(value)
+      .then(() => {
+        setCopiedField(kind);
+        if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = window.setTimeout(() => setCopiedField(null), 1800);
+        toast("ok", t("Copied"));
+      })
+      .catch(() => toast("error", t("Copy failed. Try again.")));
+  };
+
+  // Build prefix tree only when in tree mode to avoid unnecessary work in flat mode.
+  const prefixTree = useMemo(
+    () => (viewMode === "tree" ? buildRedisPrefixTree(keys, DEFAULT_REDIS_DELIMITER) : null),
+    [viewMode, keys],
+  );
+  const allFolderPaths = useMemo(
+    () => (prefixTree ? collectRedisFolderPaths(prefixTree) : []),
+    [prefixTree],
+  );
+
+  const rows: RedisFlatRow[] = useMemo(
+    () =>
+      viewMode === "tree" && prefixTree
+        ? flattenRedisTree(prefixTree, expandedFolders, DEFAULT_REDIS_DELIMITER)
+        : flattenRedisFlat(keys),
+    [viewMode, prefixTree, expandedFolders, keys],
+  );
+
+  const win = useMemo(
+    () => computeVirtualWindow(rows.length, scrollTop, viewportHeight, REDIS_KEY_ROW_HEIGHT, 10, 0),
+    [rows.length, scrollTop, viewportHeight],
+  );
+
+  const visibleRange = useMemo(
+    () => computeVisibleRange(rows.length, scrollTop, viewportHeight, REDIS_KEY_ROW_HEIGHT, 0),
+    [rows.length, scrollTop, viewportHeight],
+  );
+
+  useEffect(() => {
+    syncScrollTop(0);
+  }, [viewMode, db, syncScrollTop]);
+
+  // Clamp scroll position when the list shrinks (e.g. filtering 2400 keys down to 3 or collapsing a folder).
+  useEffect(() => {
+    const el = keyListRef.current;
+    const maxScroll = el && el.scrollHeight > 0
+      ? Math.max(0, el.scrollHeight - el.clientHeight)
+      : Math.max(0, rows.length * REDIS_KEY_ROW_HEIGHT - viewportHeight);
+    if (scrollTop > maxScroll) syncScrollTop(maxScroll);
+  }, [rows.length, scrollTop, viewportHeight, syncScrollTop]);
+
+  useEffect(() => {
+    const targetId = pendingFocusIdRef.current;
+    if (!targetId) return;
+    const buttons = keyListRef.current?.querySelectorAll<HTMLButtonElement>("button[data-row-id]");
+    const match = buttons ? Array.from(buttons).find((b) => b.dataset.rowId === targetId) : undefined;
+    if (match) {
+      pendingFocusIdRef.current = null;
+      match.focus({ preventScroll: true });
+    }
+  }, [win.start, win.end, rows, focusedRowId]);
+
+  const toggleFolder = useCallback((path: string) => {
+    setExpandedFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  }, []);
+
+  const focusRowAt = useCallback(
+    (index: number) => {
+      if (!rows.length) return;
+      const clamped = Math.max(0, Math.min(rows.length - 1, index));
+      const row = rows[clamped];
+      setFocusedRowId(row.id);
+      const scroller = keyListRef.current;
+      if (scroller) {
+        const top = clamped * REDIS_KEY_ROW_HEIGHT;
+        const height = Math.max(scroller.clientHeight, REDIS_KEY_ROW_HEIGHT);
+        if (top < scroller.scrollTop) syncScrollTop(top);
+        else if (top + REDIS_KEY_ROW_HEIGHT > scroller.scrollTop + height) {
+          syncScrollTop(Math.max(0, top + REDIS_KEY_ROW_HEIGHT - height));
+        }
+        // Consume focus synchronously if the target row is already mounted so repeated Home/End
+        // never leaves a stale pendingFocus request that could later steal focus from external inputs.
+        const buttons = scroller.querySelectorAll<HTMLButtonElement>("button[data-row-id]");
+        const existing = Array.from(buttons).find((b) => b.dataset.rowId === row.id);
+        if (existing) {
+          pendingFocusIdRef.current = null;
+          existing.focus({ preventScroll: true });
+          return;
+        }
+      }
+      pendingFocusIdRef.current = row.id;
+    },
+    [rows, syncScrollTop],
+  );
+
+  const onListBlur = useCallback((e: ReactFocusEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      pendingFocusIdRef.current = null;
+    }
+  }, []);
+
+  const onRowKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, rowIndex: number) => {
+    const row = rows[rowIndex];
+    if (!row) return;
+    const pageStep = Math.max(1, Math.floor(viewportHeight / REDIS_KEY_ROW_HEIGHT) - 1);
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      focusRowAt(rowIndex + 1);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      focusRowAt(rowIndex - 1);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      focusRowAt(0);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      focusRowAt(rows.length - 1);
+    } else if (e.key === "PageDown") {
+      e.preventDefault();
+      focusRowAt(rowIndex + pageStep);
+    } else if (e.key === "PageUp") {
+      e.preventDefault();
+      focusRowAt(rowIndex - pageStep);
+    } else if (viewMode === "tree" && e.key === "ArrowRight") {
+      e.preventDefault();
+      if (row.kind === "folder") {
+        if (!row.expanded) toggleFolder(row.path);
+        else if (rowIndex + 1 < rows.length) focusRowAt(rowIndex + 1);
+      }
+    } else if (viewMode === "tree" && e.key === "ArrowLeft") {
+      e.preventDefault();
+      if (row.kind === "folder" && row.expanded) {
+        toggleFolder(row.path);
+      } else if (row.parentPath) {
+        const parentIdx = rows.findIndex((r) => r.kind === "folder" && r.path === row.parentPath);
+        if (parentIdx >= 0) focusRowAt(parentIdx);
+      }
+    }
+  };
+
+  const liveGuard = useMemo(() => classifyRedisCommand(cmd, env), [cmd, env]);
 
   const runCmd = async () => {
     const line = cmd.trim();
-    if (!line) return;
-    setCmd("");
-    setHistory((h) => [line, ...h.filter((x) => x !== line)].slice(0, 100));
-    setHIdx(-1);
+    if (!line || cmdBusyRef.current || cmdExecutingRef.current) return;
+
+    if (switchingDbRef.current) {
+      setCliNotice(t("Wait for the database switch to finish before running commands."));
+      return;
+    }
+    if (!dbKnownRef.current) {
+      setCliNotice(t("Current database is unknown. Retry to sync before running operations."));
+      return;
+    }
+
+    const meta = parseRedisCommandMeta(line);
+    const guard = classifyRedisCommand(line, env);
+    const pendingGen = dbGenRef.current;
+    const pendingDb = dbRef.current;
+
+    setCliNotice(null);
+    cmdBusyRef.current = true;
     try {
-      const out = await api.redisCommand(sid, line);
-      setLines((l) => [...l, { cmd: line, out: fmtReply(out) }]);
-      if (/^select\s/i.test(line)) {
-        const info = await api.redisSelect(sid);
-        setDb(info.db);
-        setDbsize(info.dbsize);
-        await scan(0, true);
-      } else if (selected) {
-        void open(selected.id).catch(() => {});
+      if (guard.action === "confirm") {
+        const target = connectionName ? `${connectionName} · db${pendingDb}` : `db${pendingDb}`;
+        const isProd = env === "production";
+        const title = isProd
+          ? tf("Production · {action}", { action: t("Confirm Redis command") })
+          : t("Confirm Redis command");
+        const promptText =
+          guard.reason === "full-scan"
+            ? tf('Run "{command}" on production Redis? Scanning the full keyspace can block the server.', {
+                command: guard.command ?? line,
+              })
+            : tf('Run destructive command "{command}"? This can modify server state or delete data.', {
+                command: guard.command ?? line,
+              });
+        const confirmed = await ask(promptText, {
+          title,
+          kind: "danger",
+          okLabel: t("Run command"),
+          target,
+          preview: line,
+        });
+        if (!confirmed) return;
+
+        // Second verification right before dispatch: refuse stale confirmations if DB changed.
+        if (
+          dbGenRef.current !== pendingGen ||
+          dbRef.current !== pendingDb ||
+          switchingDbRef.current ||
+          !dbKnownRef.current
+        ) {
+          const staleMsg = t(
+            "Database changed while waiting for confirmation. Review the target database and run the command again.",
+          );
+          setCliNotice(staleMsg);
+          toast("error", staleMsg);
+          return;
+        }
       }
-    } catch (e) {
-      setLines((l) => [...l, { cmd: line, out: `(error) ${errText(e)}`, error: true }]);
+
+      const warningNote =
+        guard.action === "warn"
+          ? tf('Warning: "{command}" scans the full keyspace and can block Redis on large datasets.', {
+              command: guard.command ?? line,
+            })
+          : undefined;
+
+      setCmd("");
+      setHistory((h) => [line, ...h.filter((x) => x !== line)].slice(0, 100));
+      setHIdx(-1);
+
+      // Lock DB switching & concurrent deletes while this command and its post-command refresh run.
+      cmdExecutingRef.current = true;
+      setCmdExecuting(true);
+
+      let selectSwitchId: number | null = null;
+      let opGen = pendingGen;
+      if (meta.isSelect) {
+        selectSwitchId = ++switchOpIdRef.current;
+        opGen = ++dbGenRef.current;
+        // Invalidate any in-flight redis_get synchronously and clear its loading flag
+        // so a rejected SELECT never strands the detail pane in a permanent loading state.
+        openSeqRef.current++;
+        setKeyLoading(false);
+        if (!selected) setActiveKey(null);
+        switchingDbRef.current = true;
+        setSwitchingDb(true);
+      }
+
+      try {
+        const out = await api.redisCommand(sid, line);
+        setLines((l) => [...l, { db: pendingDb, cmd: line, out: fmtReply(out), warning: warningNote }]);
+
+        if (meta.requiresDbRefresh) {
+          clearDbData();
+          let metadataOk = false;
+          try {
+            const info = await api.redisSelect(sid);
+            if (dbGenRef.current === opGen) {
+              dbRef.current = info.db;
+              dbKnownRef.current = true;
+              setDbUnknown(false);
+              setDb(info.db);
+              setDbsize(info.dbsize);
+              metadataOk = true;
+            }
+          } catch (syncErr) {
+            if (dbGenRef.current === opGen) {
+              dbKnownRef.current = false;
+              setDbUnknown(true);
+              setDbsize(null);
+              clearDbData();
+              setScanError(errText(syncErr));
+            }
+          } finally {
+            if (selectSwitchId !== null && switchOpIdRef.current === selectSwitchId) {
+              switchingDbRef.current = false;
+              setSwitchingDb(false);
+              const waitSwitchMsg = t("Wait for the database switch to finish before running commands.");
+              setCliNotice((prev) => (prev === waitSwitchMsg ? null : prev));
+            }
+          }
+          if (metadataOk && dbGenRef.current === opGen && dbKnownRef.current && !switchingDbRef.current) {
+            await scan(0, true, undefined, opGen);
+          }
+        } else if (activeKey && dbGenRef.current === pendingGen && !switchingDbRef.current && dbKnownRef.current) {
+          // Temporarily release cmdExecuting before triggering key reload via open()
+          cmdExecutingRef.current = false;
+          setCmdExecuting(false);
+          void open(activeKey.id, activeKey.key);
+        }
+      } catch (e) {
+        if (selectSwitchId !== null && switchOpIdRef.current === selectSwitchId) {
+          switchingDbRef.current = false;
+          setSwitchingDb(false);
+          const waitSwitchMsg = t("Wait for the database switch to finish before running commands.");
+          setCliNotice((prev) => (prev === waitSwitchMsg ? null : prev));
+        }
+        setLines((l) => [...l, { db: pendingDb, cmd: line, out: `(error) ${errText(e)}`, error: true, warning: warningNote }]);
+      } finally {
+        if (selectSwitchId !== null && switchOpIdRef.current === selectSwitchId) {
+          switchingDbRef.current = false;
+          setSwitchingDb(false);
+          const waitSwitchMsg = t("Wait for the database switch to finish before running commands.");
+          setCliNotice((prev) => (prev === waitSwitchMsg ? null : prev));
+        }
+        cmdExecutingRef.current = false;
+        setCmdExecuting(false);
+      }
+    } finally {
+      cmdBusyRef.current = false;
     }
   };
 
+  // Pick the single tabIndex={0} strictly from the TRUE visible range (excluding overscan)
+  // so focusing the list entry never scrolls backward by ~400px into offscreen overscan rows.
+  const mountedRows = useMemo(() => rows.slice(win.start, win.end), [rows, win.start, win.end]);
+  const visibleRows = useMemo(
+    () => rows.slice(visibleRange.visibleStart, visibleRange.visibleEnd),
+    [rows, visibleRange.visibleStart, visibleRange.visibleEnd],
+  );
+  const mountedTabStopId = useMemo(() => {
+    if (!mountedRows.length) return null;
+    if (focusedRowId && visibleRows.some((r) => r.id === focusedRowId)) return focusedRowId;
+    if (activeKey && visibleRows.some((r) => r.id === activeKey.id)) return activeKey.id;
+    return visibleRows[0]?.id ?? mountedRows[0].id;
+  }, [mountedRows, visibleRows, focusedRowId, activeKey]);
+
+  const liveGuardMessage =
+    cliNotice ??
+    (switchingDb
+      ? t("Switching database…")
+      : dbUnknown
+        ? t("Current database is unknown. Retry to sync before running operations.")
+        : liveGuard.action === "confirm"
+          ? liveGuard.reason === "full-scan"
+            ? tf('Production guard: "{command}" requires confirmation before running.', {
+                command: liveGuard.command ?? cmd.trim(),
+              })
+            : tf('Destructive command "{command}" requires confirmation before running.', {
+                command: liveGuard.command ?? cmd.trim(),
+              })
+          : liveGuard.action === "warn"
+            ? tf('Heads up: "{command}" can block Redis on large keyspaces. Prefer SCAN.', {
+                command: liveGuard.command ?? cmd.trim(),
+              })
+            : null);
+
+  const liveGuardKind = cliNotice || dbUnknown
+    ? "confirm"
+    : switchingDb
+      ? "warn"
+      : liveGuard.action;
+
   return (
-    <div className="workspace">
+    <div className="workspace redis-workspace">
       <aside className="sidebar">
         <div className="row">
-          <select value={db} onChange={(e) => void switchDb(Number(e.target.value))} title={t("Database")}>
+          <select
+            value={dbUnknown ? UNKNOWN_DB_VALUE : String(db)}
+            disabled={switchingDb || cmdExecuting}
+            onChange={(e) => {
+              const raw = e.target.value;
+              if (raw === UNKNOWN_DB_VALUE) return;
+              const nextDb = Number(raw);
+              if (Number.isFinite(nextDb)) void switchDb(nextDb);
+            }}
+            title={t("Database")}
+            aria-label={t("Database")}
+          >
+            {dbUnknown && (
+              <option value={UNKNOWN_DB_VALUE} disabled>
+                {t("DB unknown")}
+              </option>
+            )}
             {Array.from({ length: Math.max(16, db + 1) }, (_, i) => (
-              <option key={i} value={i}>
+              <option key={i} value={String(i)}>
                 db{i}
               </option>
             ))}
           </select>
-          <span className="muted small">{dbsize != null ? tf("{count} keys", { count: dbsize }) : ""}</span>
+          <span className="muted small">{!dbUnknown && dbsize != null ? tf("{count} keys", { count: dbsize }) : ""}</span>
         </div>
         <form
           className="row"
           onSubmit={(e) => {
             e.preventDefault();
-            void scan(0, true);
+            if (!dbUnknown) void scan(0, true);
           }}
         >
-          <input className="search" value={pattern} onChange={(e) => setPattern(e.target.value)} placeholder={t("pattern, e.g. user:*")} spellCheck={false} />
-          <button type="submit" disabled={loading} title={t("Scan")}>
-            <RefreshCw size={14} />
+          <span className="nosql-input-wrap">
+            <input
+              className="search"
+              value={pattern}
+              onChange={(e) => setPattern(e.target.value)}
+              placeholder={t("pattern, e.g. user:*")}
+              aria-label={t("pattern, e.g. user:*")}
+              spellCheck={false}
+            />
+            {pattern && pattern !== "*" && (
+              <button
+                type="button"
+                className="nosql-input-clear"
+                aria-label={t("Clear filter")}
+                onClick={() => {
+                  setPattern("*");
+                  if (!dbUnknown) void scan(0, true, "*");
+                }}
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            )}
+          </span>
+          <button
+            type="submit"
+            disabled={scanLoading || switchingDb || cmdExecuting || dbUnknown}
+            title={t("Scan")}
+            aria-label={t("Scan")}
+          >
+            <RefreshCw size={14} aria-hidden="true" />
           </button>
         </form>
-        {error && <div className="status bad">{error}</div>}
-        <ul className="list">
-          {keys.map((k) => (
-            <li key={k.id} className={selected?.id === k.id ? "on" : ""} onClick={() => void open(k.id)} title={k.key}>
-              <span className={`rtype t-${k.type}`}>{k.type === "string" ? "str" : k.type === "stream" ? "strm" : k.type}</span>
-              <span className="kname">{k.key}</span>
-            </li>
-          ))}
-          {cursor != null && (
-            <li className="more" onClick={() => void scan(cursor, false)}>
-              {loading ? t("Scanning…") : t("Load more…")}
-            </li>
+        <div className="row redis-view-bar">
+          <div className="seg" role="group" aria-label={t("Key view")}>
+            <button
+              type="button"
+              className={viewMode === "flat" ? "on" : ""}
+              aria-pressed={viewMode === "flat"}
+              onClick={() => setViewMode("flat")}
+              title={t("Flat list")}
+            >
+              <List size={12} aria-hidden="true" />
+              {t("List")}
+            </button>
+            <button
+              type="button"
+              className={viewMode === "tree" ? "on" : ""}
+              aria-pressed={viewMode === "tree"}
+              onClick={() => setViewMode("tree")}
+              title={t("Prefix tree")}
+            >
+              <ListTree size={12} aria-hidden="true" />
+              {t("Tree")}
+            </button>
+          </div>
+          {viewMode === "tree" && allFolderPaths.length > 0 && (
+            <button
+              type="button"
+              className="redis-tree-toggle"
+              onClick={() =>
+                setExpandedFolders((prev) =>
+                  prev.size >= allFolderPaths.length ? new Set() : new Set(allFolderPaths),
+                )
+              }
+            >
+              {expandedFolders.size >= allFolderPaths.length ? t("Collapse all") : t("Expand all")}
+            </button>
           )}
-          {!keys.length && cursor == null && <li className="muted">{t("No keys")}</li>}
-        </ul>
+        </div>
+        {scanError && (
+          <div className="status bad redis-scan-error redis-db-unknown-box" role="alert">
+            <span>{scanError}</span>
+            {dbUnknown && (
+              <button type="button" disabled={switchingDb || cmdExecuting} onClick={() => void syncDbMetadata()}>
+                {t("Retry")}
+              </button>
+            )}
+          </div>
+        )}
+        <div
+          ref={keyListRef}
+          className="redis-key-scroll nosql-virtual-scroll"
+          onScroll={onScroll}
+          onBlur={onListBlur}
+        >
+          {dbUnknown ? (
+            <div className="muted nosql-empty-li">{t("Could not verify the active Redis database.")}</div>
+          ) : rows.length > 0 ? (
+            <ul
+              className="list nosql-list redis-key-list"
+              role={viewMode === "tree" ? "tree" : "listbox"}
+              aria-label={t("Keys")}
+            >
+              {win.topSpacer > 0 && (
+                <li className="nosql-spacer-li" style={{ height: win.topSpacer }} aria-hidden="true" />
+              )}
+              {mountedRows.map((row, offset) => {
+                const idx = win.start + offset;
+                const isTabStop = row.id === mountedTabStopId;
+                if (row.kind === "folder") {
+                  return (
+                    <li key={row.id} className="redis-row-li" role="none">
+                      <button
+                        type="button"
+                        role="treeitem"
+                        data-row-id={row.id}
+                        data-folder-path={row.path}
+                        aria-level={row.depth + 1}
+                        aria-expanded={row.expanded}
+                        tabIndex={isTabStop ? 0 : -1}
+                        className="nosql-list-btn redis-folder-btn"
+                        style={{ paddingInlineStart: `${6 + row.depth * 14}px` }}
+                        title={row.path}
+                        onClick={() => {
+                          setFocusedRowId(row.id);
+                          toggleFolder(row.path);
+                        }}
+                        onKeyDown={(e) => onRowKeyDown(e, idx)}
+                      >
+                        <span className="redis-chevron" aria-hidden="true">
+                          {row.expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                        </span>
+                        {row.expanded ? (
+                          <FolderOpen size={14} className="redis-folder-icon" aria-hidden="true" />
+                        ) : (
+                          <Folder size={14} className="redis-folder-icon" aria-hidden="true" />
+                        )}
+                        <span className="kname">{row.name}</span>
+                        <span className="redis-folder-count">{row.keyCount}</span>
+                      </button>
+                    </li>
+                  );
+                }
+                const k = row.key;
+                const isSelected = activeKey?.id === k.id;
+                return (
+                  <li key={row.id} className={`redis-row-li ${isSelected ? "on" : ""}`} role="none">
+                    <button
+                      type="button"
+                      role={viewMode === "tree" ? "treeitem" : "option"}
+                      data-row-id={row.id}
+                      data-key-id={k.id}
+                      aria-level={viewMode === "tree" ? row.depth + 1 : undefined}
+                      aria-selected={isSelected}
+                      tabIndex={isTabStop ? 0 : -1}
+                      className="nosql-list-btn redis-key-btn"
+                      style={viewMode === "tree" ? { paddingInlineStart: `${20 + row.depth * 14}px` } : undefined}
+                      title={k.key}
+                      onClick={() => {
+                        setFocusedRowId(row.id);
+                        void open(k.id, k.key);
+                      }}
+                      onKeyDown={(e) => onRowKeyDown(e, idx)}
+                    >
+                      <span className={`rtype t-${k.type}`}>
+                        {k.type === "string" ? "str" : k.type === "stream" ? "strm" : k.type}
+                      </span>
+                      <span className="kname">{row.label}</span>
+                    </button>
+                  </li>
+                );
+              })}
+              {win.bottomSpacer > 0 && (
+                <li className="nosql-spacer-li" style={{ height: win.bottomSpacer }} aria-hidden="true" />
+              )}
+            </ul>
+          ) : !scanLoading && cursor == null && !scanError ? (
+            <div className="muted nosql-empty-li">{t("No keys")}</div>
+          ) : null}
+        </div>
+        {!dbUnknown && cursor != null && (
+          <button
+            type="button"
+            className="redis-load-more"
+            disabled={scanLoading || switchingDb || cmdExecuting}
+            onClick={() => void scan(cursor, false)}
+          >
+            {scanLoading ? t("Scanning…") : t("Load more…")}
+          </button>
+        )}
       </aside>
 
       <section className="main redis-main">
         <div className="key-pane">
-          {selected ? (
-            <>
-              <div className="toolbar">
-                <span className={`rtype t-${selected.type}`}>{selected.type}</span>
-                <b className="kname">{selected.key}</b>
-                <span className="muted">
-                  TTL {fmtTtl(selected.ttl)} · {tf(selected.type === "string" ? "{count} bytes" : "{count} items", { count: selected.size })}
-                  {selected.truncated && t(" · preview")}
-                </span>
-                <span className="spacer" />
-                <button onClick={() => void open(selected.id)} title={t("Reload")}>
-                  <RefreshCw size={14} />
+          {keyLoading && (
+            <div className="nosql-progress" role="status" aria-live="polite" aria-label={t("Loading key…")}>
+              <div className="nosql-progress-bar" />
+            </div>
+          )}
+          {dbUnknown ? (
+            <ResultEmpty
+              title={t("Could not verify the active Redis database.")}
+              detail={t("Current database is unknown. Retry to sync before running operations.")}
+              action={
+                <button type="button" disabled={switchingDb || cmdExecuting} onClick={() => void syncDbMetadata()}>
+                  {t("Retry")}
                 </button>
-                <button className="danger" onClick={del}>
-                  <Trash2 size={14} />{t("Delete")} </button>
+              }
+            />
+          ) : selected ? (
+            <>
+              <div className="toolbar redis-key-toolbar">
+                <div className="redis-key-identity">
+                  <span className={`rtype t-${selected.type}`}>{selected.type}</span>
+                  <b className="kname redis-key-title" title={selected.key}>
+                    {selected.key}
+                  </b>
+                  <span className="muted redis-key-meta">
+                    TTL {formatRedisTtl(selected.ttl, t("gone"))} ·{" "}
+                    {tf(selected.type === "string" ? "{count} bytes" : "{count} items", { count: selected.size })}
+                    {selected.truncated && t(" · preview")}
+                  </span>
+                </div>
+                <div className="redis-key-actions">
+                  <button
+                    type="button"
+                    onClick={() => copyText("key", selected.key)}
+                    title={t("Copy key")}
+                    aria-label={t("Copy key")}
+                  >
+                    {copiedField === "key" ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                    <span>{t("Copy key")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => copyText("value", formatKeyValueForCopy(selected))}
+                    title={t("Copy value")}
+                    aria-label={t("Copy value")}
+                  >
+                    {copiedField === "value" ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                    <span>{t("Copy value")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void open(selected.id, selected.key)}
+                    disabled={keyLoading || switchingDb || cmdExecuting}
+                    title={t("Reload")}
+                    aria-label={t("Reload")}
+                  >
+                    <RefreshCw size={14} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className="danger"
+                    onClick={() => void del()}
+                    disabled={keyLoading || switchingDb || cmdExecuting}
+                  >
+                    <Trash2 size={14} aria-hidden="true" />
+                    <span>{t("Delete")}</span>
+                  </button>
+                </div>
               </div>
-              <ValueView kv={selected} />
+              {keyError && (
+                <div className="redis-key-error" role="alert">
+                  <span>{keyError}</span>
+                  <button type="button" onClick={() => void open(selected.id, selected.key)}>
+                    {t("Retry")}
+                  </button>
+                </div>
+              )}
+              <div className="redis-value-body" data-loading={keyLoading ? "true" : undefined}>
+                <ValueView kv={selected} memberFilter={memberFilter} onMemberFilterChange={setMemberFilter} />
+              </div>
             </>
+          ) : keyLoading ? (
+            <div className="redis-key-loading" role="status" aria-live="polite">
+              <span className="loading-spinner" aria-hidden="true" />
+              <span>{activeKey ? tf("Loading {name}…", { name: activeKey.key }) : t("Loading key…")}</span>
+            </div>
+          ) : keyError ? (
+            <div className="redis-key-error-pane" role="alert">
+              <div className="status bad">
+                <strong>{activeKey?.key ?? t("Could not load key")}</strong>
+                <p>{keyError}</p>
+              </div>
+              {activeKey && (
+                <button type="button" onClick={() => void open(activeKey.id, activeKey.key)}>
+                  {t("Retry")}
+                </button>
+              )}
+            </div>
           ) : (
-            <div className="grid-empty muted">{t("Select a key.")}</div>
+            <ResultEmpty illustrated title={t("Select a key.")} />
           )}
         </div>
         <div className="console">
+          <div className="redis-console-head">
+            <span className="muted small">
+              Redis CLI · {dbUnknown ? t("DB unknown") : `db${db}`}
+            </span>
+            <span className="spacer" />
+            <button type="button" onClick={() => setLines([])} disabled={!lines.length}>
+              <Eraser size={14} aria-hidden="true" />
+              {t("Clear")}
+            </button>
+          </div>
           <div className="console-out">
             {lines.map((l, i) => (
-              <div key={i}>
+              <div key={i} className="redis-console-entry">
                 <div className="prompt">
-                  db{db}&gt; {l.cmd}
+                  db{l.db}&gt; {l.cmd}
                 </div>
+                {l.warning && <div className="redis-cli-inline-warn">{l.warning}</div>}
                 <pre className={l.error ? "error" : ""}>{l.out}</pre>
               </div>
             ))}
             <div ref={consoleEnd} />
           </div>
+          {liveGuardMessage && (
+            <div
+              className={`redis-cli-guard redis-cli-guard--${liveGuardKind}`}
+              data-guard={liveGuardKind}
+              role={cliNotice || dbUnknown ? "alert" : "status"}
+            >
+              <AlertTriangle size={14} aria-hidden="true" />
+              <span>{liveGuardMessage}</span>
+            </div>
+          )}
           <input
             className="console-in"
             value={cmd}
+            aria-label={t("Redis command")}
             placeholder={t("Redis command, e.g. HGETALL user:1   (↑ history)")}
             spellCheck={false}
-            onChange={(e) => setCmd(e.target.value)}
+            onChange={(e) => {
+              setCmd(e.target.value);
+              if (cliNotice) setCliNotice(null);
+            }}
             onKeyDown={(e) => {
-              if (e.key === "Enter") void runCmd();
-              else if (e.key === "ArrowUp" && history.length) {
+              if (isImeKey(e.nativeEvent)) return;
+              if (e.key === "Enter") {
+                e.preventDefault();
+                if (!e.repeat) void runCmd();
+              } else if (e.key === "ArrowUp" && history.length) {
                 const i = Math.min(hIdx + 1, history.length - 1);
                 setHIdx(i);
                 setCmd(history[i]);
+                if (cliNotice) setCliNotice(null);
                 e.preventDefault();
               } else if (e.key === "ArrowDown") {
                 const i = hIdx - 1;
                 setHIdx(Math.max(-1, i));
                 setCmd(i >= 0 ? history[i] : "");
+                if (cliNotice) setCliNotice(null);
                 e.preventDefault();
               }
             }}
