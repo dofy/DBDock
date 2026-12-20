@@ -3872,6 +3872,7 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
   border-color: var(--grid-dirty-border);
 }
 .plan-nodes {
+  flex: none;
   min-width: 0;
   max-width: 100%;
 }
@@ -3961,6 +3962,9 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
   overflow: hidden;
   flex: none;
 }
+.plan-metric-chip.is-hot .plan-time-bar {
+  background: var(--surface-0);
+}
 .plan-time-fill {
   display: block;
   height: 100%;
@@ -3969,7 +3973,7 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
   background: var(--accent);
 }
 .plan-time-fill.is-hot {
-  background: var(--warn);
+  background: var(--grid-dirty-border);
 }
 .plan-node-details {
   padding: var(--space-2) var(--space-3) var(--space-2) 28px;
@@ -3988,11 +3992,13 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
   overflow-wrap: anywhere;
 }
 .plan-raw {
+  flex: none;
   padding: var(--space-3);
   background: var(--surface-0);
   color: var(--text-primary);
   font: var(--text-sm)/1.5 var(--font-mono);
   overflow-x: auto;
+  overflow-y: visible;
   max-width: 100%;
 }
 @media (max-width: 850px) {
@@ -4088,6 +4094,7 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 .object-path {
   font: var(--text-sm)/16px var(--font-mono);
   color: var(--text-secondary);
+  white-space: pre;
 }
 .object-section {
   border-top-color: var(--border-default);

@@ -73,7 +73,8 @@
     window.isTauri = false;
 
     const caseName = new URLSearchParams(location.search).get("case") || "inspector-and-grid";
-    const root = createRoot(document.querySelector("#root"));
+    let activeRoot = createRoot(document.querySelector("#root"));
+    const root = activeRoot;
 
     if (caseName === "inspector-and-grid") {
       const catalogItems = [
@@ -278,6 +279,273 @@
       assert(document.activeElement === inspectorTrigger, `Frame 1 focus after Esc was ${document.activeElement?.tagName}`);
       await nextFrame();
       assert(document.activeElement === inspectorTrigger, `Frame 2 focus after Esc was ${document.activeElement?.tagName}`);
+
+      // Negative control for triggerRef: open inspector while focus is on sidebar search input ->
+      // Esc MUST return focus to inspectorTrigger (NOT back to sidebarSearch) across 2 frames!
+      flushSync(() => sidebarSearch.focus());
+      assert(document.activeElement === sidebarSearch, "Could not focus sidebar search input");
+      flushSync(() => inspectorTrigger.click());
+      const thirdInspector = await waitFor(() => document.querySelector(".object-inspector"), "Inspector did not open from search focus");
+      const thirdSelect = thirdInspector.querySelector(".object-picker select");
+      flushSync(() => thirdSelect.focus());
+      press(thirdSelect, "Escape");
+      await waitFor(() => !document.querySelector(".object-inspector"), "Esc did not close inspector from search opener");
+      assert(document.activeElement === inspectorTrigger, `Immediate Esc focus from search opener was ${document.activeElement?.tagName} (${document.activeElement?.className})`);
+      await nextFrame();
+      assert(document.activeElement === inspectorTrigger, `Frame 1 Esc focus from search opener was ${document.activeElement?.tagName}`);
+      await nextFrame();
+      assert(document.activeElement === inspectorTrigger, `Frame 2 Esc focus from search opener was ${document.activeElement?.tagName}`);
+    } else if (caseName === "inspector-whitespace-and-catalog") {
+      // Part 1: Whitespace-sensitive names ("sales archive", "sales  archive", " lead_tail "),
+      // already-open table, and cross-schema view vs table kind preservation.
+      const structureCalls = [];
+      const tableDataCalls = [];
+      const schemaCatalogs = {
+        public: [
+          { name: "sales archive", kind: "table" },
+          { name: "sales  archive", kind: "table" },
+          { name: " lead_tail ", kind: "table" },
+          { name: "twins", kind: "table" },
+          { name: "other_open", kind: "table" },
+        ],
+        aux: [
+          { name: "twins", kind: "view" },
+        ],
+      };
+
+      window.__TAURI_INTERNALS__ = {
+        invoke(cmd, args) {
+          if (cmd === "sql_schemas") return Promise.resolve(["public", "aux"]);
+          if (cmd === "sql_tables") {
+            const list = schemaCatalogs[args?.schema] ?? [];
+            const q = (args?.search || "").trim().toLowerCase();
+            return Promise.resolve(q ? list.filter((item) => item.name.toLowerCase().includes(q)) : list);
+          }
+          if (cmd === "sql_structure") {
+            structureCalls.push({ schema: args?.schema, table: args?.table });
+            return Promise.resolve({
+              columns: ["column", "type", "nullable", "default", "key"],
+              rows: [["id", "bigint", "NO", null, "PRI"], ["src", "text", "YES", null, ""]],
+              rowsAffected: null,
+              truncated: false,
+              elapsedMs: 1,
+            });
+          }
+          if (cmd === "sql_table_metadata") {
+            return Promise.resolve({ columns: ["index", "columns"], rows: [], rowsAffected: null, truncated: false, elapsedMs: 1 });
+          }
+          if (cmd === "sql_table_data") {
+            tableDataCalls.push({ schema: args?.schema, table: args?.table });
+            return Promise.resolve({
+              result: { columns: ["id", "src"], rows: [[1, `${args?.schema}.${args?.table}`]], rowsAffected: null, truncated: false, elapsedMs: 1 },
+              sql: `SELECT * FROM "${args?.schema}"."${args?.table}" LIMIT 100 OFFSET 0`,
+              hasMore: false,
+              rowVersions: ["v1"],
+            });
+          }
+          if (cmd === "sql_table_count") return Promise.resolve("1");
+          if (cmd === "sql_completion_session") return Promise.resolve({ tables: [], schemas: ["public", "aux"] });
+          if (cmd === "sql_columns") return Promise.resolve([]);
+          if (cmd === "sql_completion_foreign_keys") return Promise.resolve([]);
+          return Promise.resolve(null);
+        },
+        transformCallback() { return 0; },
+      };
+
+      function WhitespaceHost() {
+        useSettings();
+        const dirtyTabs = useRef(new Map());
+        const history = useRef(new SqlHistory());
+        return createElement(ToastProvider, null,
+          createElement(FeedbackDialogProvider, null,
+            createElement("div", { style: { width: "1280px", height: "720px", display: "flex" } },
+              createElement(SqlWorkspace, {
+                onDraftOpened() {},
+                session: {
+                  sessionId: "b8-ws-names",
+                  kind: "postgres",
+                  serverVersion: "16.0",
+                  defaultSchema: "public",
+                  sqlProtection: "automatic",
+                  canCancelQuery: true,
+                },
+                connectionId: "conn-names",
+                connectionName: "names-db",
+                database: "names",
+                env: "local",
+                history: history.current,
+                visible: true,
+                showQuick: false,
+                onCatalog() {},
+                onNavigate() {},
+                onVisit() {},
+                showTabNumbers: false,
+                dark: false,
+                dirtyTabs,
+              }),
+            ),
+          ),
+        );
+      }
+
+      flushSync(() => root.render(createElement(WhitespaceHost)));
+      await waitFor(() => document.querySelectorAll(".sidebar .sql-object").length === 5, "Whitespace catalog did not load");
+
+      // Open another table first (`other_open`) so we test opening whitespace tables while another table tab is active
+      const otherBtn = [...document.querySelectorAll(".sidebar .sql-object button.link")].find((b) => b.textContent === "other_open");
+      flushSync(() => otherBtn.click());
+      await waitFor(() => document.querySelector('.sql-workspace-tab.on .sql-tab-select[aria-label="public.other_open"]'), "other_open tab did not open");
+
+      // Filter sidebar to "twins" -> sidebar shrinks to 1 item
+      const searchInput = document.querySelector(".sidebar .catalog-search input.search");
+      fillInput(searchInput, "twins");
+      await waitFor(() => document.querySelectorAll(".sidebar .sql-object").length === 1, "Sidebar filter did not narrow to twins");
+
+      // Open ObjectInspector and pick "sales  archive" (double space) STRICTLY BY selectedIndex!
+      flushSync(() => document.querySelector(".inspector-trigger").click());
+      const inspector = await waitFor(() => document.querySelector(".object-inspector"), "ObjectInspector did not open");
+      const picker = inspector.querySelector(".object-picker select");
+      const optionValues = [...picker.options].map((o) => o.value);
+      const dblIdx = optionValues.indexOf("sales  archive");
+      const leadIdx = optionValues.indexOf(" lead_tail ");
+      assert(dblIdx >= 0 && leadIdx >= 0, `Missing exact whitespace option values: ${JSON.stringify(optionValues)}`);
+      assert(
+        picker.options[dblIdx].textContent !== picker.options[optionValues.indexOf("sales archive")].textContent,
+        "Double-space option label must be visibly distinct from single-space label",
+      );
+
+      // Select double-space table by selectedIndex
+      picker.selectedIndex = dblIdx;
+      flushSync(() => picker.dispatchEvent(new Event("change", { bubbles: true })));
+      assert(picker.value === "sales  archive", `Expected raw double-space select.value, got ${JSON.stringify(picker.value)}`);
+      await waitFor(() => structureCalls.some((c) => c.schema === "public" && c.table === "sales  archive"), "sql_structure did not receive raw double-space table name");
+
+      flushSync(() => inspector.querySelector('button[aria-label="Open table data"]').click());
+      await waitFor(() => document.querySelector('.sql-workspace-tab.on .sql-tab-select[aria-label="public.sales  archive"]'), "Active tab did not match exact double-space name");
+      await waitFor(() => tableDataCalls.some((c) => c.schema === "public" && c.table === "sales  archive"), "sql_table_data did not receive exact double-space name");
+      assert(!tableDataCalls.some((c) => c.table === "sales archive"), `Wrong single-space table was read: ${JSON.stringify(tableDataCalls)}`);
+
+      // Select leading/trailing-space table by selectedIndex
+      picker.selectedIndex = leadIdx;
+      flushSync(() => picker.dispatchEvent(new Event("change", { bubbles: true })));
+      assert(picker.value === " lead_tail ", `Expected raw leading/trailing-space select.value, got ${JSON.stringify(picker.value)}`);
+      await waitFor(() => structureCalls.some((c) => c.schema === "public" && c.table === " lead_tail "), "sql_structure did not receive raw leading/trailing-space name");
+
+      flushSync(() => inspector.querySelector('button[aria-label="Open table data"]').click());
+      await waitFor(() => document.querySelector('.sql-workspace-tab.on .sql-tab-select[aria-label="public. lead_tail "]'), "Active tab did not match leading/trailing-space name");
+      await waitFor(() => tableDataCalls.some((c) => c.schema === "public" && c.table === " lead_tail "), "sql_table_data did not receive exact leading/trailing-space name");
+
+      // Cross-schema view kind preservation: open aux.twins (view), switch sidebar schema to public (where public.twins is a table),
+      // activate aux.twins tab so ObjectInspector targets aux.twins across schemas, close aux.twins tab (target stays aux.twins while on public!),
+      // then click Open table data -> must reopen aux.twins with kind="view" (read-only view), NOT downgrade to "table"!
+      const schemaSelect = document.querySelector(".sidebar .schema-selector select");
+      changeSelect(schemaSelect, "aux");
+      await waitFor(() => document.querySelectorAll(".sidebar .sql-object").length === 1, "aux schema did not load");
+      const auxPicker = document.querySelector(".object-inspector .object-picker select");
+      const auxTwinsIdx = [...auxPicker.options].findIndex((o) => o.value === "twins");
+      assert(auxTwinsIdx >= 0, "aux.twins option missing");
+      auxPicker.selectedIndex = auxTwinsIdx;
+      flushSync(() => auxPicker.dispatchEvent(new Event("change", { bubbles: true })));
+      await waitFor(() => document.querySelector(".object-inspector .object-picker .object-view-icon"), "aux.twins view icon missing in inspector");
+
+      flushSync(() => document.querySelector('.object-inspector button[aria-label="Open table data"]').click());
+      await waitFor(() => document.querySelector('.sql-workspace-tab.on .sql-tab-select[aria-label="aux.twins"]'), "aux.twins tab did not open");
+
+      // Switch sidebar schema to public while aux.twins tab stays open; activate aux.twins so ObjectInspector
+      // targets aux.twins across schemas, switch active tab to Query 1 (preserving last inspected object aux.twins),
+      // close aux.twins tab, then click Open table data while schema=public -> MUST reopen aux.twins with kind="view"!
+      changeSelect(schemaSelect, "public");
+      await waitFor(() => document.querySelectorAll(".sidebar .sql-object").length === 5, "public schema did not reload");
+      flushSync(() => document.querySelector('.sql-tab-select[aria-label="Query 1"]').click());
+      flushSync(() => document.querySelector('.sql-tab-select[aria-label="aux.twins"]').click());
+      await waitFor(() => document.querySelector(".object-inspector .object-path")?.textContent?.includes("aux / twins"), "Inspector did not re-target aux.twins across schemas");
+      flushSync(() => document.querySelector('.sql-tab-select[aria-label="Query 1"]').click());
+      await waitFor(() => document.querySelector('.sql-workspace-tab.on .sql-tab-select[aria-label="Query 1"]'), "Query 1 did not activate");
+      flushSync(() => document.querySelector('button[aria-label="Close tab aux.twins"]').click());
+      await waitFor(() => !document.querySelector('.sql-tab-select[aria-label="aux.twins"]'), "aux.twins tab did not close");
+      assert(document.querySelector(".object-inspector .object-path")?.textContent?.includes("aux / twins"), "Inspector lost aux.twins target after closing inactive tab");
+      // Click Open table data while schema=public and target=aux.twins (view) -> MUST reopen as read-only view!
+      flushSync(() => document.querySelector('.object-inspector button[aria-label="Open table data"]').click());
+      await waitFor(() => document.querySelector('.sql-workspace-tab.on .sql-tab-select[aria-label="aux.twins"]'), "Cross-schema Open table data did not reopen aux.twins");
+      const activePane = document.querySelector(".tab-pane:not([hidden])");
+      await waitFor(() => activePane.textContent.includes("view · read-only"), "Cross-schema aux.twins view was downgraded to table instead of preserving kind=view");
+
+      // Now select public.twins table and verify both tabs stay distinct with exact schemas
+      const pubPicker = document.querySelector(".object-inspector .object-picker select");
+      const pubTwinsIdx = [...pubPicker.options].findIndex((o) => o.value === "twins");
+      pubPicker.selectedIndex = pubTwinsIdx;
+      flushSync(() => pubPicker.dispatchEvent(new Event("change", { bubbles: true })));
+      flushSync(() => document.querySelector('.object-inspector button[aria-label="Open table data"]').click());
+      await waitFor(() => document.querySelector('.sql-workspace-tab.on .sql-tab-select[aria-label="public.twins"]'), "public.twins tab did not open");
+      await waitFor(() => tableDataCalls.some((c) => c.schema === "public" && c.table === "twins"), "sql_table_data did not query public.twins");
+
+      // Part 2: 305-item large catalog `needAll` negative control!
+      flushSync(() => activeRoot.unmount());
+      const largeItems = Array.from({ length: 305 }, (_, i) => ({ name: `public_${String(i).padStart(3, "0")}`, kind: "table" }));
+      const largeTableCalls = [];
+      const largeDataCalls = [];
+      window.__TAURI_INTERNALS__ = {
+        invoke(cmd, args) {
+          if (cmd === "sql_schemas") return Promise.resolve(["public"]);
+          if (cmd === "sql_tables") {
+            largeTableCalls.push({ offset: args?.offset, search: args?.search });
+            if (args?.offset === undefined && !args?.search) {
+              return Promise.resolve(largeItems);
+            }
+            const q = (args?.search || "").trim().toLowerCase();
+            const matched = q ? largeItems.filter((item) => item.name.includes(q)) : largeItems;
+            const offset = args?.offset ?? 0;
+            return Promise.resolve(matched.slice(offset, offset + 251));
+          }
+          if (cmd === "sql_structure") {
+            return Promise.resolve({ columns: ["column", "type", "nullable", "default", "key"], rows: [["id", "bigint", "NO", null, "PRI"]], rowsAffected: null, truncated: false, elapsedMs: 1 });
+          }
+          if (cmd === "sql_table_metadata") {
+            return Promise.resolve({ columns: ["index", "columns"], rows: [], rowsAffected: null, truncated: false, elapsedMs: 1 });
+          }
+          if (cmd === "sql_table_data") {
+            largeDataCalls.push(args?.table);
+            return Promise.resolve({
+              result: { columns: ["id"], rows: [[299]], rowsAffected: null, truncated: false, elapsedMs: 1 },
+              sql: `SELECT * FROM "public"."${args?.table}" LIMIT 100 OFFSET 0`,
+              hasMore: false,
+              rowVersions: ["v299"],
+            });
+          }
+          if (cmd === "sql_table_count") return Promise.resolve("1");
+          if (cmd === "sql_completion_session") return Promise.resolve({ tables: [], schemas: ["public"] });
+          if (cmd === "sql_columns") return Promise.resolve([]);
+          if (cmd === "sql_completion_foreign_keys") return Promise.resolve([]);
+          return Promise.resolve(null);
+        },
+        transformCallback() { return 0; },
+      };
+
+      activeRoot = createRoot(document.querySelector("#root"));
+      flushSync(() => activeRoot.render(createElement(WhitespaceHost)));
+      await waitFor(() => document.querySelectorAll(".sidebar .sql-object").length === 250, "Large catalog first page did not load 250 items");
+      assert(largeTableCalls.every((c) => c.offset === 0), `Initial sidebar load must stay paged, got ${JSON.stringify(largeTableCalls)}`);
+
+      // Filter sidebar to 1 item (`public_299`); large catalogs debounce remote search by 180ms
+      fillInput(document.querySelector(".sidebar .catalog-search input.search"), "public_299");
+      await new Promise((r) => setTimeout(r, 230));
+      await waitFor(() => document.querySelectorAll(".sidebar .sql-object").length === 1, "Large catalog search did not narrow to 1 item");
+
+      // Open ObjectInspector -> MUST trigger unpaged full catalog fetch (`offset === undefined`) and expand dropdown to all 305 items!
+      flushSync(() => document.querySelector(".inspector-trigger").click());
+      await waitFor(() => largeTableCalls.some((c) => c.offset === undefined && !c.search), "Opening ObjectInspector on 305-item catalog did not fetch full catalog (needAll)");
+      const largePicker = await waitFor(() => {
+        const sel = document.querySelector(".object-inspector .object-picker select");
+        return sel && [...sel.options].filter((o) => !o.disabled).length === 305 ? sel : null;
+      }, "ObjectInspector dropdown did not expand to all 305 items");
+
+      const idx299 = [...largePicker.options].findIndex((o) => o.value === "public_299");
+      assert(idx299 >= 0, "public_299 option missing in 305-item dropdown");
+      largePicker.selectedIndex = idx299;
+      flushSync(() => largePicker.dispatchEvent(new Event("change", { bubbles: true })));
+      flushSync(() => document.querySelector('.object-inspector button[aria-label="Open table data"]').click());
+      await waitFor(() => document.querySelector('.sql-workspace-tab.on .sql-tab-select[aria-label="public.public_299"]'), "Could not open 300th table (public_299) from ObjectInspector");
+      await waitFor(() => largeDataCalls.includes("public_299"), "sql_table_data not called for public_299");
     } else if (caseName === "schema-retry-and-reopen") {
       let structureRows = [
         ["id", "bigint", "NO", null, "PRI"],
@@ -300,7 +568,7 @@
       window.__TAURI_INTERNALS__ = {
         invoke(cmd, args) {
           if (cmd === "sql_structure") {
-            if (rejectNextStructure) {
+            if (rejectNextStructure !== null) {
               const msg = rejectNextStructure;
               rejectNextStructure = null;
               return Promise.reject(msg);
@@ -417,18 +685,20 @@
         `Focus dropped to ${document.activeElement?.tagName} after Retry succeeded`,
       );
 
-      // 4. Drop stale_col under automatic protection MUST send confirmed: true; fail refresh, discard remaining draft & close, then REOPEN!
+      // 4. Drop stale_col under automatic protection MUST send confirmed: true;
+      //    reject with empty-string Error("") to verify empty error string STILL blocks preview & disables reopened fieldset!
       changeSelect(opSelect, "drop");
       changeSelect(modal.querySelector('select[aria-label="Column"]'), "stale_col");
       flushSync(() => buttonWithText(modal, "Preview SQL").click());
       await waitFor(() => modal.querySelector(".sql-preview"), "Drop preview missing");
-      rejectNextStructure = "drop refresh failed";
+      rejectNextStructure = new Error("");
       flushSync(() => buttonWithText(modal, "Apply").click());
       const dropConfirm = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Drop confirmation missing");
       flushSync(() => buttonWithText(dropConfirm, "Drop column").click());
       await waitFor(() => applySchemaCalls.length === 2, "Drop apply did not run");
       assert(applySchemaCalls[1].confirmed === true, `Drop must send confirmed=true, got ${applySchemaCalls[1].confirmed}`);
-      await waitFor(() => modal.querySelector('.status.bad[role="alert"]'), "Drop refresh error banner missing");
+      await waitFor(() => modal.querySelector('.status.bad[role="alert"]'), "Drop empty-string refresh error banner missing");
+      assert(buttonWithText(modal, "Preview SQL").disabled, "Empty-string structure refresh error must still disable Preview SQL");
 
       // Discard remaining toString draft and close SchemaEditor (TableView now still holds stale structure + structureError!)
       flushSync(() => modal.querySelector('.modal-head button[aria-label="Close"]').click());
@@ -628,11 +898,180 @@
       const chatSettingsBtn = await waitFor(() => buttonWithText(document.querySelector(".database-chat"), "Open AI settings"), "Chat Open AI settings button missing");
       flushSync(() => chatSettingsBtn.click());
       await assertModelInputReady("Chat");
+    } else if (caseName === "plan-raw-narrow-splitter") {
+      // Real SqlWorkspace + QueryView at 760x480 with left sidebar open, real .query-splitter End (75%),
+      // single PostgreSQL Seq Scan with long Filter, Raw output across en, zh-CN, zh-TW in light & dark:
+      // assert >= 3 full readable lines (first and last lines completely unclipped) AND horizontal scroll works!
+      const longFilter = `((status = 'completed'::text) AND (region_code = 'us-west-2'::text) AND (customer_tier = 'enterprise_platinum_2026'::text) AND (total_cents > 100000) AND (audit_fingerprint IS NOT NULL) AND (warehouse_zone IN ('zone_a','zone_b','zone_c')))`;
+      const minimalPlanJson = JSON.stringify([{
+        "Planning Time": 0.84,
+        "Execution Time": 24.51,
+        Plan: {
+          "Node Type": "Seq Scan",
+          "Schema": "public",
+          "Relation Name": "orders",
+          "Plan Rows": 12000,
+          "Actual Rows": 11420,
+          "Actual Loops": 1,
+          "Actual Total Time": 23.9,
+          "Filter": longFilter,
+        },
+      }]);
+
+      window.__TAURI_INTERNALS__ = {
+        invoke(cmd) {
+          if (cmd === "sql_schemas") return Promise.resolve(["public"]);
+          if (cmd === "sql_tables") return Promise.resolve([{ name: "orders", kind: "table" }]);
+          if (cmd === "sql_completion_session") return Promise.resolve({ tables: [], schemas: ["public"] });
+          if (cmd === "sql_columns") return Promise.resolve([]);
+          if (cmd === "sql_completion_foreign_keys") return Promise.resolve([]);
+          if (cmd === "sql_execution_plan") {
+            return Promise.resolve({
+              format: "postgresJson",
+              result: {
+                columns: ["QUERY PLAN"],
+                rows: [[minimalPlanJson]],
+                rowsAffected: null,
+                truncated: false,
+                elapsedMs: 25,
+              },
+            });
+          }
+          return Promise.resolve(null);
+        },
+        transformCallback() { return 0; },
+      };
+
+      function PlanNarrowHost() {
+        const settings = useSettings();
+        const dirtyTabs = useRef(new Map());
+        const history = useRef(new SqlHistory());
+        return createElement(ToastProvider, null,
+          createElement(FeedbackDialogProvider, null,
+            createElement("div", { style: { width: "760px", height: "480px", display: "flex", overflow: "hidden" } },
+              createElement(SqlWorkspace, {
+                draft: { id: "q-plan-narrow", sql: "SELECT * FROM public.orders WHERE status = 'completed';" },
+                onDraftOpened() {},
+                session: {
+                  sessionId: "b8-plan-narrow",
+                  kind: "postgres",
+                  serverVersion: "16.0",
+                  defaultSchema: "public",
+                  sqlProtection: "automatic",
+                  canCancelQuery: true,
+                },
+                connectionId: "conn-plan",
+                connectionName: "narrow-plan-db",
+                database: "app",
+                env: "local",
+                history: history.current,
+                visible: true,
+                showQuick: false,
+                onCatalog() {},
+                onNavigate() {},
+                onVisit() {},
+                showTabNumbers: false,
+                dark: settings.theme === "dark",
+                dirtyTabs,
+              }),
+            ),
+          ),
+        );
+      }
+
+      updateSettings({ language: "en", theme: "light", sqlEditorSize: 45 });
+      flushSync(() => root.render(createElement(PlanNarrowHost)));
+
+      // Wait for the draft tab with SQL to become active, then use the ACTIVE pane's splitter & run options!
+      await waitFor(() => document.querySelector('.sql-workspace-tab.on .sql-tab-select[aria-label="MCP draft"]'), "Draft query tab did not activate");
+      const activeQueryPane = () => document.querySelector(".tab-pane:not([hidden])");
+      const splitter = await waitFor(() => activeQueryPane()?.querySelector(".query-splitter"), "Query splitter missing");
+      assert(document.querySelector(".sidebar:not([hidden])"), "Left sidebar should remain visible at 760x480");
+      flushSync(() => splitter.focus());
+      press(splitter, "End");
+      await waitFor(() => splitter.getAttribute("aria-valuenow") === "75", `Expected splitter aria-valuenow=75 after End, got ${splitter.getAttribute("aria-valuenow")}`);
+
+      // Trigger EXPLAIN ANALYZE via real QueryView run options menu + confirmation dialog
+      const runToggle = await waitFor(() => activeQueryPane()?.querySelector(".query-run-toggle"), "Run options toggle missing");
+      flushSync(() => runToggle.click());
+      const analyzeOpt = await waitFor(
+        () => [...activeQueryPane().querySelectorAll(".query-run-options button")].find((b) => b.textContent.includes("Analyze")),
+        "Analyze option missing in run menu",
+      );
+      flushSync(() => analyzeOpt.click());
+      const confirmDlg = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Analyze confirmation dialog missing");
+      const confirmAction = [...confirmDlg.querySelectorAll("button")].find((b) => !b.textContent.includes("Cancel"));
+      flushSync(() => confirmAction.click());
+
+      // Wait for ExecutionPlanView and toggle Raw output
+      const planView = await waitFor(() => activeQueryPane()?.querySelector(".plan-view"), "ExecutionPlanView did not render");
+      const rawBtn = await waitFor(() => buttonWithText(planView, "Raw output"), "Raw output button missing");
+      flushSync(() => rawBtn.click());
+      await waitFor(() => planView.querySelector(".plan-raw"), "Raw output <pre> did not render");
+
+      const measureLineRange = (textNode, start, end) => {
+        const range = document.createRange();
+        range.setStart(textNode, start);
+        range.setEnd(textNode, end);
+        return range.getBoundingClientRect();
+      };
+
+      for (const language of ["en", "zh-CN", "zh-TW"]) {
+        for (const theme of ["light", "dark"]) {
+          flushSync(() => updateSettings({ language, theme }));
+          await nextTick();
+          const pv = activeQueryPane().querySelector(".plan-view");
+          const raw = pv.querySelector(".plan-raw");
+          const label = `${language}/${theme}`;
+          assert(getComputedStyle(raw).flexGrow === "0" && getComputedStyle(raw).flexShrink === "0", `${label}: .plan-raw must have flex: none`);
+          assert(pv.scrollWidth <= pv.clientWidth + 1, `${label}: .plan-view overflowed horizontally (${pv.scrollWidth} > ${pv.clientWidth})`);
+          assert(raw.scrollHeight > 120, `${label}: .plan-raw was squashed (scrollHeight=${raw.scrollHeight})`);
+
+          const textNode = raw.firstChild;
+          assert(textNode && textNode.nodeType === Node.TEXT_NODE, `${label}: missing raw text node`);
+          const text = textNode.textContent;
+          const lines = text.split("\n");
+          assert(lines.length >= 10, `${label}: expected multi-line JSON raw output`);
+
+          // Scroll .plan-view to show raw block top -> first line AND at least 3 full lines must fit unclipped inside .plan-view!
+          const pvRect = pv.getBoundingClientRect();
+          const toolbarH = pv.querySelector(".plan-toolbar").getBoundingClientRect().height;
+          pv.scrollTop = toolbarH;
+          const firstLineEnd = lines[0].length;
+          const firstRect = measureLineRange(textNode, 0, firstLineEnd);
+          assert(
+            firstRect.height >= 10 && firstRect.top >= pvRect.top - 1 && firstRect.bottom <= pvRect.bottom + 1,
+            `${label}: first raw line clipped (line=${firstRect.top.toFixed(1)}..${firstRect.bottom.toFixed(1)}, view=${pvRect.top.toFixed(1)}..${pvRect.bottom.toFixed(1)})`,
+          );
+          const thirdLineStart = lines[0].length + 1 + lines[1].length + 1;
+          const thirdLineEnd = thirdLineStart + lines[2].length;
+          const thirdRect = measureLineRange(textNode, thirdLineStart, thirdLineEnd);
+          assert(
+            thirdRect.bottom <= pvRect.bottom + 1,
+            `${label}: fewer than 3 full raw lines visible (3rd line bottom=${thirdRect.bottom.toFixed(1)}, view bottom=${pvRect.bottom.toFixed(1)})`,
+          );
+
+          // Scroll .plan-view to bottom -> last line must be completely visible!
+          pv.scrollTop = pv.scrollHeight;
+          const lastStart = text.length - lines[lines.length - 1].length;
+          const lastRect = measureLineRange(textNode, lastStart, text.length);
+          assert(
+            lastRect.height >= 10 && lastRect.top >= pvRect.top - 1 && lastRect.bottom <= pvRect.bottom + 1,
+            `${label}: last raw line clipped (line=${lastRect.top.toFixed(1)}..${lastRect.bottom.toFixed(1)}, view=${pvRect.top.toFixed(1)}..${pvRect.bottom.toFixed(1)})`,
+          );
+
+          // Horizontal scroll on long Filter line MUST be reachable!
+          assert(raw.scrollWidth > raw.clientWidth + 40, `${label}: expected long Filter line to require horizontal scroll (${raw.scrollWidth} vs ${raw.clientWidth})`);
+          raw.scrollLeft = raw.scrollWidth;
+          assert(raw.scrollLeft > 20, `${label}: horizontal scroll on .plan-raw failed (scrollLeft=${raw.scrollLeft})`);
+          raw.scrollLeft = 0;
+        }
+      }
     } else {
       throw new Error(`Unknown case: ${caseName}`);
     }
 
-    flushSync(() => root.unmount());
+    flushSync(() => activeRoot.unmount());
     window.webkit.messageHandlers.result.postMessage("ok");
   } catch (error) {
     window.webkit.messageHandlers.result.postMessage(`${error?.message || error}\n${error?.stack || ""}`);

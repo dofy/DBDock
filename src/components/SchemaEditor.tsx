@@ -246,7 +246,7 @@ export function SchemaEditor({
   useEffect(() => {
     if (!baselineOverlay) return;
     const versionAdvanced = structureVersion !== undefined
-      ? structureVersion > baselineOverlay.baseVersion && !structureRefreshing && !structureRefreshError
+      ? structureVersion > baselineOverlay.baseVersion && !structureRefreshing && structureRefreshError === null
       : columns !== baselineOverlay.propColumnsRef;
     if (versionAdvanced) {
       setBaselineOverlay(null);
@@ -333,7 +333,7 @@ export function SchemaEditor({
     : baselineNotNull;
   const defaultDraft: DefaultDraft = defaultDrafts.get(effectiveColumn) ?? DEFAULT_KEEP;
 
-  const refreshBlocked = !create && (Boolean(structureRefreshing) || Boolean(structureRefreshError));
+  const refreshBlocked = !create && (Boolean(structureRefreshing) || structureRefreshError !== null);
   const staleUnrefreshed = !create && !baselineOverlay && refreshBlocked;
 
   const handleRetryStructureRefresh = () => {
@@ -368,7 +368,7 @@ export function SchemaEditor({
 
     retryFocusStateRef.current = { pending: false, tempTarget: null };
     if (focusLost || focusOnTemp) {
-      if (structureRefreshError) {
+      if (structureRefreshError !== null) {
         (retryBtnRef.current ?? (preview ? backBtnRef.current : (!staleUnrefreshed ? opSelectRef.current : null)))?.focus({ preventScroll: true });
       } else {
         (preview ? backBtnRef.current : opSelectRef.current)?.focus({ preventScroll: true });
@@ -624,10 +624,10 @@ export function SchemaEditor({
         <span className="loading-spinner" aria-hidden="true" /> {t("Refreshing structure…")}
       </div>
     )}
-    {!create && !structureRefreshing && structureRefreshError && (
+    {!create && !structureRefreshing && structureRefreshError !== null && (
       <div className="status bad" role="alert">
         <div>{t("Unable to refresh table structure. Retry before previewing or applying more changes.")}</div>
-        <div>{structureRefreshError}</div>
+        {structureRefreshError && <div>{structureRefreshError}</div>}
         {onRetryStructureRefresh && (
           <div className="actions">
             <button type="button" ref={retryBtnRef} disabled={busy} onClick={handleRetryStructureRefresh}>

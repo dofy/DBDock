@@ -1303,11 +1303,12 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
             onChange={setObject}
             onRefresh={() => setObjectRevision(n => n + 1)}
             onClose={() => setInspector(false)}
-            onOpenTable={(targetSchema, targetName) => {
+            onOpenTable={(targetSchema, targetName, targetKind) => {
               const match = targetSchema === schema
                 ? tables.find((item) => item.name === targetName)
                 : undefined;
-              const kind: TableInfo["kind"] = match?.kind
+              const kind: TableInfo["kind"] = targetKind
+                ?? match?.kind
                 ?? (object?.schema === targetSchema && object.name === targetName ? object.kind : "table");
               const beforeFocus = document.activeElement;
               const tabId = openTable({ name: targetName, kind }, targetSchema);

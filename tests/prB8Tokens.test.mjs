@@ -81,4 +81,57 @@ test("src/styles.css PR-B1 DataGrid block and PR-B8 block obey strict token hygi
   assert.match(prB8Block, /--cell-null-bg/);
   assert.match(prB8Block, /--cell-bool-fg/);
   assert.match(prB8Block, /--object-view-fg/);
+  assert.match(prB8Block, /\.plan-metric-chip\.is-hot\s+\.plan-time-bar\s*\{[^}]*background:\s*var\(--surface-0\)\s*;/);
+  assert.match(prB8Block, /\.plan-time-fill\.is-hot\s*\{[^}]*background:\s*var\(--grid-dirty-border\)\s*;/);
+  assert.doesNotMatch(prB8Block, /\.plan-time-fill\.is-hot\s*\{[^}]*background:\s*var\(--warn\)\s*;/);
+  assert.match(prB8Block, /\.plan-raw\s*\{[^}]*flex:\s*none\s*;/);
+});
+
+function readThemeTokens(theme) {
+  const parse = (selector) => {
+    const block = stylesCss.split(selector + " {")[1]?.split("}")[0];
+    assert.ok(block, "Missing " + selector);
+    return Object.fromEntries([...block.matchAll(/--([\w-]+):\s*([^;]+);/g)].map(([, key, value]) => [key, value.trim()]));
+  };
+  const tokens = parse(":root");
+  if (theme === "dark") Object.assign(tokens, parse(':root[data-theme="dark"]'));
+  return tokens;
+}
+
+function resolveRgb(tokens, name) {
+  const value = tokens[name];
+  assert.ok(value, "Missing --" + name);
+  if (/^#[\da-f]{6}$/i.test(value)) return value.slice(1).match(/../g).map((hex) => parseInt(hex, 16));
+  const alias = value.match(/^var\(--([\w-]+)\)$/);
+  if (alias) return resolveRgb(tokens, alias[1]);
+  const mix = value.match(/^color-mix\(in srgb, var\(--([\w-]+)\) (\d+)%, var\(--([\w-]+)\)\)$/);
+  assert.ok(mix, "Unsupported --" + name + ": " + value);
+  const [, first, weight, second] = mix;
+  const other = resolveRgb(tokens, second);
+  return resolveRgb(tokens, first).map((v, i) => Math.round((v * Number(weight) + other[i] * (100 - Number(weight))) / 100));
+}
+
+function contrastRatio(aChannels, bChannels) {
+  const lum = (channels) => {
+    const [r, g, b] = channels.map((v) => {
+      const c = v / 255;
+      return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const l1 = lum(aChannels);
+  const l2 = lum(bChannels);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+test("ExecutionPlanView hot and normal timing bar contrast meets WCAG 2.1 AA in 8-bit sRGB", () => {
+  for (const theme of ["light", "dark"]) {
+    const tokens = readThemeTokens(theme);
+    const hotBarRatio = contrastRatio(resolveRgb(tokens, "grid-dirty-border"), resolveRgb(tokens, "surface-0"));
+    assert.ok(hotBarRatio >= 3.0, `${theme}: .plan-time-fill.is-hot on .plan-time-bar (--grid-dirty-border on --surface-0) = ${hotBarRatio.toFixed(3)} < 3.0`);
+    const coolBarRatio = contrastRatio(resolveRgb(tokens, "accent"), resolveRgb(tokens, "surface-2"));
+    assert.ok(coolBarRatio >= 3.0, `${theme}: .plan-time-fill on .plan-time-bar (--accent on --surface-2) = ${coolBarRatio.toFixed(3)} < 3.0`);
+    const hotTextRatio = contrastRatio(resolveRgb(tokens, "warn-text"), resolveRgb(tokens, "pending-bar-bg"));
+    assert.ok(hotTextRatio >= 4.5, `${theme}: .plan-metric-chip.is-hot (--warn-text on --pending-bar-bg) = ${hotTextRatio.toFixed(3)} < 4.5`);
+  }
 });
