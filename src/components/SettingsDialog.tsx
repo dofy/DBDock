@@ -1,11 +1,9 @@
 import { isImeKey, topLayer, useLayer } from "../layers";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { getVersion } from "@tauri-apps/api/app";
-import { invoke } from "../invoke";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { BookOpen, Braces, ChevronLeft, ChevronRight, Info, CircuitBoard, ExternalLink, Globe, Keyboard, RefreshCw, Settings, SquareTerminal, X } from "lucide-react";
+import { BookOpen, Braces, Check, ChevronLeft, ChevronRight, Info, CircuitBoard, ExternalLink, Globe, Keyboard, RefreshCw, Settings, SquareTerminal, X } from "lucide-react";
 import { AiSettings } from "./AiSupport";
-import { AboutBrand } from "./AboutBrand";
+import { AboutBrand, ResourceButton, useAppVersion } from "./AboutBrand";
 import { PreferenceGroup, PreferenceRow } from "./PreferenceGroup";
 import { McpSettings } from "./McpSettings";
 import { t, resolveLocale } from "../i18n";
@@ -22,7 +20,8 @@ const pages = [
 
 type Page = typeof pages[number]["id"];
 
-export function SettingsDialog({ onClose }: { onClose?: () => void }) {
+export function SettingsDialog({ onClose, aiRequest }: { onClose?: () => void; aiRequest?: number }) {
+  const id = useId();
   const layer = useLayer(onClose);
   const settings = useSettings();
   const dark = useDarkMode();
@@ -34,7 +33,9 @@ export function SettingsDialog({ onClose }: { onClose?: () => void }) {
   const nav = useRef<HTMLElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const [windowFocused, setWindowFocused] = useState(() => document.hasFocus());
-  const [version, setVersion] = useState("");
+  const version = useAppVersion();
+  const requested = aiRequest ?? updates.aiRequest;
+  const revealModel = useRef(false);
   const [visitedAi, setVisitedAi] = useState(false);
   function choose(next: Page) {
     if (next === "ai") setVisitedAi(true);
@@ -44,12 +45,26 @@ export function SettingsDialog({ onClose }: { onClose?: () => void }) {
     setHistory(h => ({ ...h, index: Math.max(0, Math.min(h.pages.length - 1, h.index + offset)) }));
   }
   useLayoutEffect(() => {
+    if (requested) {
+      revealModel.current = true;
+      choose("ai");
+    }
+  }, [requested]);
+  useLayoutEffect(() => {
     if (content.current) content.current.scrollTop = 0;
     const current = nav.current?.querySelector<HTMLButtonElement>('[aria-current="page"]');
-    if (nav.current?.contains(document.activeElement)) current?.focus();
+    const focused = document.activeElement;
+    if (!focused || focused === document.body || !focused.getClientRects().length ||
+        focused.matches(":disabled") || nav.current?.contains(focused)) current?.focus();
     current?.scrollIntoView({ block: "nearest" });
-  }, [page]);
-  useEffect(() => { getVersion().then(setVersion).catch(() => {}); }, []);
+    if (page === "ai" && revealModel.current) {
+      revealModel.current = false;
+      const model = content.current?.querySelector<HTMLInputElement>('input[list="ai-models"]');
+      if (!model || model.matches(":disabled")) current?.focus();
+      else model.focus({ preventScroll: true });
+      model?.scrollIntoView({ block: "center" });
+    }
+  }, [page, requested]);
   useEffect(() => {
     if (onClose) return;
     document.documentElement.dataset.theme = dark ? "dark" : "light";
@@ -68,7 +83,7 @@ export function SettingsDialog({ onClose }: { onClose?: () => void }) {
         e.preventDefault();
         move(e.key === "[" ? -1 : 1);
       }
-      if (!onClose && e.key === "Escape") { e.preventDefault(); close(); }
+      if (!onClose && !e.repeat && e.key === "Escape") { e.preventDefault(); close(); }
     };
     window.addEventListener("focus", focus);
     window.addEventListener("blur", blur);
@@ -79,8 +94,8 @@ export function SettingsDialog({ onClose }: { onClose?: () => void }) {
       window.removeEventListener("keydown", keydown);
     };
   }, [onClose]);
-  const toggle = (label: string, checked: boolean, change: (value: boolean) => void) =>
-    <span className="switch"><input type="checkbox" aria-label={label} checked={checked} onChange={e => change(e.target.checked)} /><span /></span>;
+  const toggle = (field: string, label: string, checked: boolean, change: (value: boolean) => void) =>
+    <label className="switch" htmlFor={field}><input id={field} type="checkbox" aria-label={label} checked={checked} onChange={e => change(e.target.checked)} /><span /></label>;
 
   return <div ref={layer} className={onClose ? "modal-backdrop settings-backdrop" : "settings-window"}>
     <div className="preferences" role={onClose ? "dialog" : undefined} aria-label={t("Settings")} aria-modal={onClose ? true : undefined}>
@@ -107,49 +122,49 @@ export function SettingsDialog({ onClose }: { onClose?: () => void }) {
                 e.currentTarget.focus();
                 choose(id);
               }}>
-              <Icon size={20} strokeWidth={1.8} aria-hidden="true" /><span>{t(label)}</span>
+              <Icon size={20} strokeWidth={1.75} aria-hidden="true" /><span>{t(label)}</span>
             </button>)}
         </nav>
       </aside>
       <div className="preference-main">
         <header className="preference-header" data-tauri-drag-region>
           <div className="preference-history">
-            <button aria-label={t("Back")} aria-keyshortcuts="Meta+[" title={t("Back") + " ⌘["} disabled={!history.index} onClick={() => move(-1)}><ChevronLeft size={18}/></button>
-            <button aria-label={t("Forward")} aria-keyshortcuts="Meta+]" title={t("Forward") + " ⌘]"} disabled={history.index + 1 === history.pages.length} onClick={() => move(1)}><ChevronRight size={18}/></button>
+            <button aria-label={t("Back")} aria-keyshortcuts="Meta+[" title={t("Back") + " ⌘["} disabled={!history.index} onClick={() => move(-1)}><ChevronLeft size={14}/></button>
+            <button aria-label={t("Forward")} aria-keyshortcuts="Meta+]" title={t("Forward") + " ⌘]"} disabled={history.index + 1 === history.pages.length} onClick={() => move(1)}><ChevronRight size={14}/></button>
           </div>
           <h1 data-tauri-drag-region>{title}</h1>
-          {onClose && <button className="preference-close" aria-label={t("Close")} onClick={close}><X size={16}/></button>}
+          {onClose && <button className="preference-close" aria-label={t("Close")} onClick={close}><X size={14}/></button>}
         </header>
         <main className="preference-content" ref={content} aria-label={title}>
           {page === "general" && <>
             {updates.supported && <PreferenceGroup title={t("Updates")}>
-              <PreferenceRow icon={RefreshCw} title={t("Check for updates automatically")} detail={t("Notify me when a new version is available.")}>
+              <PreferenceRow htmlFor={`${id}-updates`} icon={RefreshCw} title={t("Check for updates automatically")} detail={t("Notify me when a new version is available.")}>
                 <button type="button" disabled={updates.busy} onClick={updates.run}>{updates.label}</button>
-                {toggle(t("Check for updates automatically"), settings.automaticallyCheckForUpdates, automaticallyCheckForUpdates => updateSettings({ automaticallyCheckForUpdates }))}
+                {toggle(`${id}-updates`, t("Check for updates automatically"), settings.automaticallyCheckForUpdates, automaticallyCheckForUpdates => updateSettings({ automaticallyCheckForUpdates }))}
               </PreferenceRow>
               {updates.notice && <p className="preference-note" role="status">{updates.notice}</p>}
             </PreferenceGroup>}
             <PreferenceGroup title={t("Language and terminal")}>
-              <PreferenceRow icon={Globe} title={t("Language")} detail={t("Language used in windows and menus.")}>
-                <select aria-label={t("Language")} value={settings.language} onChange={e => updateSettings({ language: e.target.value as typeof settings.language })}>
+              <PreferenceRow htmlFor={`${id}-language`} icon={Globe} title={t("Language")} detail={t("Language used in windows and menus.")}>
+                <select id={`${id}-language`} aria-label={t("Language")} value={settings.language} onChange={e => updateSettings({ language: e.target.value as typeof settings.language })}>
                   <option value="system">{t("System")}</option><option value="en">English</option><option value="zh-CN">简体中文</option><option value="zh-TW">繁體中文</option><option value="ja">日本語</option>
                 </select>
               </PreferenceRow>
-              <PreferenceRow icon={SquareTerminal} title={t("Terminal application")} detail={t("Open SSH connections with this terminal.")}>
-                <select aria-label={t("Terminal application")} value={settings.sshTerminal} onChange={e => updateSettings({ sshTerminal: e.target.value as typeof settings.sshTerminal })}>
+              <PreferenceRow htmlFor={`${id}-terminal`} icon={SquareTerminal} title={t("Terminal application")} detail={t("Open SSH connections with this terminal.")}>
+                <select id={`${id}-terminal`} aria-label={t("Terminal application")} value={settings.sshTerminal} onChange={e => updateSettings({ sshTerminal: e.target.value as typeof settings.sshTerminal })}>
                   <option value="terminal">Terminal</option><option value="iterm">iTerm2</option>
                 </select>
               </PreferenceRow>
             </PreferenceGroup>
             <PreferenceGroup title={t("Theme")}><div className="preference-themes">
-              {(["system", "light", "dark"] as const).map((theme, i) => <label key={theme} className="preference-theme">
-                <input name="theme" type="radio" checked={settings.theme === theme} onChange={() => updateSettings({ theme })}/>
-                <span className={`theme-sample sample-${theme}`} aria-hidden="true"><i/><i/><i/></span>
+              {(["system", "light", "dark"] as const).map((theme, i) => <label key={theme} htmlFor={`${id}-${theme}`} className="preference-theme">
+                <input id={`${id}-${theme}`} name="theme" type="radio" checked={settings.theme === theme} onChange={() => updateSettings({ theme })}/>
+                <span className={`theme-sample sample-${theme}`} aria-hidden="true"><i/><i/><i/>{settings.theme === theme && <Check size={14} />}</span>
                 <span>{t(["System", "Light", "Dark"][i])}</span>
               </label>)}
             </div></PreferenceGroup>
-            <PreferenceGroup title={t("Editing")}><PreferenceRow icon={Keyboard} title={t("Vim mode")} detail={t("Use Vim in the SQL, MongoDB, document and SSH configuration editors.")}>
-              {toggle(t("Vim mode"), settings.vim, vim => updateSettings({ vim }))}
+            <PreferenceGroup title={t("Editing")}><PreferenceRow htmlFor={`${id}-vim`} icon={Keyboard} title={t("Vim mode")} detail={t("Use Vim in the SQL, MongoDB, document and SSH configuration editors.")}>
+              {toggle(`${id}-vim`, t("Vim mode"), settings.vim, vim => updateSettings({ vim }))}
             </PreferenceRow></PreferenceGroup>
           </>}
           {visitedAi && <div hidden={page !== "ai"}><AiSettings /></div>}
@@ -157,8 +172,8 @@ export function SettingsDialog({ onClose }: { onClose?: () => void }) {
           {page === "about" && <>
             <AboutBrand version={version} />
             <PreferenceGroup title={t("Resources")}>
-              <PreferenceRow icon={BookOpen} title={t("DBDock Help")}><button aria-label={t("Help")} onClick={() => void invoke("open_help")}><ExternalLink size={15}/></button></PreferenceRow>
-              <PreferenceRow icon={Braces} title="GitHub" detail="dofy/DBDock"><button aria-label="GitHub" onClick={() => void invoke("open_github")}><ExternalLink size={15}/></button></PreferenceRow>
+              <PreferenceRow icon={BookOpen} title={t("DBDock Help")}><ResourceButton command="open_help"><ExternalLink size={14}/></ResourceButton></PreferenceRow>
+              <PreferenceRow icon={Braces} title="GitHub" detail="dofy/DBDock"><ResourceButton command="open_github"><ExternalLink size={14}/></ResourceButton></PreferenceRow>
             </PreferenceGroup>
           </>}
         </main>

@@ -1,4 +1,6 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { getVersion } from "@tauri-apps/api/app";
+import { invoke } from "../invoke";
 import { t } from "../i18n";
 import "./aboutBrand.css";
 
@@ -15,7 +17,28 @@ function PaperBoat() {
   </svg>;
 }
 
-export function AboutBrand({ version }: { version: string }) {
+export function ResourceButton({ command, children }: { command: "open_help" | "open_github"; children: ReactNode }) {
+  const [failed, setFailed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  return <>
+    <button type="button" aria-label={command === "open_help" ? t("Help") : "GitHub"} disabled={busy} onClick={() => {
+      setBusy(true);
+      setFailed(false);
+      void invoke(command).catch(() => setFailed(true)).finally(() => setBusy(false));
+    }}>{children}</button>
+    {failed && <span className="field-error" role="alert">{t("Could not open link.")}</span>}
+  </>;
+}
+
+export function useAppVersion() {
+  const [version, setVersion] = useState<string>();
+  useEffect(() => {
+    getVersion().then(value => setVersion(value.trim())).catch(() => setVersion(""));
+  }, []);
+  return version;
+}
+
+export function AboutBrand({ version }: { version?: string }) {
   const taps = useRef({ count: 0, last: 0 });
   const [showBoat, setShowBoat] = useState(false);
 
@@ -38,7 +61,7 @@ export function AboutBrand({ version }: { version: string }) {
           d="M4 6q5-5 10 0t10 0t10 0t10 0" />
       </svg>}
     </button>
-    <div className="dock-version" aria-hidden={showBoat}><h2>DBDock</h2><p>{t("Version")} {version}</p><small>© 2026 phpz.org · MIT License</small></div>
+    <div className="dock-version" aria-hidden={showBoat}><h2>DBDock</h2><p role="status">{version === undefined ? t("Loading…") : version ? `${t("Version")} ${version}` : t("Version unavailable")}</p><small>© 2026 phpz.org · {t("MIT License")}</small></div>
     {showBoat && <>
       <PaperBoat />
       <div className="boat-result" role="status">
@@ -47,7 +70,7 @@ export function AboutBrand({ version }: { version: string }) {
           <thead><tr><th>id</th><th>origin</th><th>message</th></tr></thead>
           <tbody><tr><td>7</td><td>Inkflit</td><td>{t("I knew you'd find me.")}</td></tr></tbody>
         </table>
-        <footer>1 boat affected · 0.007s</footer>
+        <footer>{t("1 boat affected · 0.007s")}</footer>
       </div>
     </>}
   </div>;

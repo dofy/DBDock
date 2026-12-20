@@ -1,6 +1,8 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'vite';
+import { readFileSync } from 'node:fs';
+import ts from 'typescript';
 
 const store = new Map();
 globalThis.localStorage = { getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, value) };
@@ -14,6 +16,42 @@ const vite = await createServer({
 after(() => vite.close());
 const { updateSettings, getSettings, clampSqlEditorShare } = await vite.ssrLoadModule('/src/settings.ts');
 const { t, tf, localizeError, backendErrorSummary } = await vite.ssrLoadModule('/src/i18n.ts');
+
+test('all English dictionary keys have three translations with the same placeholders', () => {
+  const variables = text => (text.match(/\{\w+\}/g) ?? []).sort();
+  for (const name of ['i18n.ts', 'messages-extra.ts']) {
+    const source = readFileSync(new URL('../src/' + name, import.meta.url), 'utf8');
+    const file = ts.createSourceFile(name, source, ts.ScriptTarget.Latest);
+    let checked = 0;
+    function visit(node) {
+      if (ts.isPropertyAssignment(node) && ts.isStringLiteral(node.name) && ts.isArrayLiteralExpression(node.initializer)) {
+        const key = node.name.text;
+        const translations = node.initializer.elements;
+        assert.equal(translations.length, 3, key);
+        for (const value of translations) {
+          assert.ok(ts.isStringLiteral(value) && value.text.trim(), key);
+          assert.deepEqual(variables(value.text), variables(key), key);
+        }
+        checked++;
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(file);
+    assert.ok(checked, name);
+  }
+});
+
+test('auxiliary windows localize recovery, progress and named actions', () => {
+  for (const language of ['en', 'zh-CN', 'zh-TW', 'ja']) {
+    updateSettings({ language });
+    for (const key of ['Version unavailable', 'Resume auto-follow', 'Copy failed. Try again.',
+      'No MCP configurations available.', 'Ready to test', 'Testing…', 'Stopping…', 'Stopped', 'Completed']) {
+      if (language !== 'en') assert.notEqual(t(key), key);
+    }
+    assert.ok(tf('Retry failed ({count})', { count: 7 }).includes('7'));
+    assert.ok(tf('Edit connection {name}', { name: 'Example' }).includes('Example'));
+  }
+});
 
 test('SQL pane size defaults for older preferences and is bounded before saving', () => {
   assert.equal(getSettings().sqlEditorShare, 38);

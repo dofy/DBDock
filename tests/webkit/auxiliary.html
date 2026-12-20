@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Auxiliary window regressions</title></head>
+<body><div id="root"></div>
+<script type="module">
+  import { createElement as h } from "react";
+  import { createRoot } from "react-dom/client";
+  import { flushSync } from "react-dom";
+  import App from "../../src/App";
+  import { updateSettings } from "../../src/settings";
+  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { HealthDialog } from "../../src/components/HealthDialog";
+  import { ToastProvider, useToast } from "../../src/components/Toast";
+  import { DebugConsole } from "../../src/components/DebugConsole";
+
+  const scenario = new URLSearchParams(location.search).get("case");
+  const find = selector => document.querySelector(selector);
+  const root = createRoot(find("#root"));
+  const render = node => flushSync(() => root.render(node));
+  const assert = (ok, reason) => { if (!ok) throw Error(reason); };
+  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+  async function waitFor(read, reason) {
+    const deadline = performance.now() + 3500;
+    do {
+      const value = read();
+      if (value) return value;
+      await delay(15);
+    } while (performance.now() < deadline);
+    throw Error(reason);
+  }
+  const click = element => {
+    assert(element && !element.disabled, "Missing or disabled control");
+    flushSync(() => element.click());
+  };
+  const press = (element, key, options = {}) => {
+    const Event = element.ownerDocument.defaultView.KeyboardEvent;
+    flushSync(() => element.dispatchEvent(new Event("keydown", { key, bubbles: true, cancelable: true, ...options })));
+  };
+  const menu = detail => flushSync(() => window.dispatchEvent(new CustomEvent("dbdock:menu", { detail })));
+  const unexpected = [];
+  const handlers = {
+    list_groups: () => [], list_connections: () => [], set_menu_language: () => {},
+    "plugin:event|listen": () => 1, "plugin:event|unlisten": () => {},
+    "plugin:app|version": () => { throw Error("private fixture"); },
+    "plugin:window|set_title": () => {}, supports_app_updates: () => false,
+    has_ai_key: () => false, debug_log_enabled: () => false,
+  };
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+    transformCallback: () => 1,
+    async invoke(command, args) {
+      if (!handlers[command]) { unexpected.push(command); throw Error("Unexpected IPC"); }
+      return handlers[command](args);
+    },
+  };
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+  let write = async () => { throw Error("private fixture"); };
+  Object.defineProperty(navigator, "clipboard", { value: { writeText: text => write(text) } });
+
+  async function host() {
+    const native = scenario !== "inline";
+    window.isTauri = native;
+    if (scenario === "storage") window.BroadcastChannel = undefined;
+    let opens = 0, release, rejectOnce = false;
+    handlers.open_settings = () => {
+      opens++;
+      if (rejectOnce) { rejectOnce = false; throw Error("private fixture"); }
+      if (find("iframe")) return;
+      const frame = document.createElement("iframe");
+      frame.style.cssText = "width:650px;height:440px;border:0;position:fixed;inset:0";
+      frame.srcdoc = '<!doctype html><div id="root"></div><script>window.isTauri=true;if(!parent.BroadcastChannel)window.BroadcastChannel=undefined;window.__TAURI_INTERNALS__={...parent.__TAURI_INTERNALS__,metadata:{currentWindow:{label:"settings"},currentWebview:{label:"settings"}}};<\/script><script type="module" src="/src/main.tsx"><\/script>';
+      document.body.append(frame);
+      if (scenario === "storage") return new Promise(resolve => { release = resolve; });
+    };
+    render(h(App));
+    const request = (detail, cancelable = true) =>
+      window.dispatchEvent(new CustomEvent("dbdock:open-settings-section", { detail, cancelable }));
+    for (const value of [null, "ai", {}, { section: "general" }, { section: "unknown" }])
+      assert(request(value), "Unknown target intercepted");
+    assert(request({ section: "ai" }, false) && !opens && !find(".preferences"), "Invalid event opened settings");
+    const ai = () => assert(!request({ section: "ai" }), "Caller would also run fallback");
+    const opener = find(".quick-switch");
+    opener.focus();
+    flushSync(() => { ai(); ai(); });
+    const doc = () => native ? find("iframe")?.contentDocument : document;
+    const model = () => doc()?.querySelector('input[list="ai-models"]');
+    const visible = () => {
+      if (!model() || doc().activeElement !== model()) return false;
+      const bounds = doc().querySelector(".preference-content").getBoundingClientRect();
+      const field = model().getBoundingClientRect();
+      return field.height > 0 && field.top >= bounds.top && field.bottom <= bounds.bottom;
+    };
+    await waitFor(visible, "Initial request did not reveal the model");
+    release?.();
+    await delay(60);
+    assert(opens === Number(native), "Concurrent calls opened settings twice");
+    const draft = doc().querySelector('input[type="password"]');
+    const win = doc().defaultView;
+    Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value").set.call(draft, "synthetic");
+    draft.dispatchEvent(new win.Event("input", { bubbles: true }));
+    draft.focus();
+    press(draft, "[", { metaKey: true, isComposing: true });
+    assert(doc().activeElement === draft, "IME moved focus");
+    press(draft, "[", { metaKey: true });
+    await waitFor(() => doc().activeElement?.matches('nav button[aria-current]') && doc().querySelector(".preferences h1").textContent === "General",
+      "History left focus on a hidden field");
+    ai();
+    await waitFor(visible, "Reused window missed the target");
+    assert(doc().querySelector('input[type="password"]') === draft && draft.value === "synthetic", "Request lost edits");
+    doc().querySelector(".preference-content").scrollTop = 0;
+    draft.focus();
+    ai();
+    await waitFor(visible, "Repeat request on the same page did not reveal model");
+    assert(opens === (native ? 3 : 0) && doc().querySelectorAll(".preferences").length === 1, "Unexpected open count");
+    if (native) {
+      click(doc().querySelector("nav button:last-child"));
+      menu("settings");
+      await delay(60);
+      assert(opens === 4 && doc().querySelector(".dock-version"), "Ordinary command reset existing window");
+      find("iframe").remove();
+      rejectOnce = true;
+      ai();
+      await waitFor(() => find(".toast-text")?.textContent === "Could not open settings.", "Open failure was silent");
+    } else {
+      press(model(), "Escape");
+      assert(!find(".preferences") && document.activeElement === opener, "Inline dialog did not restore focus");
+    }
+    menu("settings");
+    await waitFor(() => doc()?.querySelector(".preference-themes"), "Ordinary settings did not open General");
+    await delay(60);
+    assert(!model(), "Stale navigation replayed");
+  }
+
+  async function settings() {
+    let finish;
+    handlers.mcp_client_configurations = () => new Promise((resolve, reject) => { finish = { resolve, reject }; });
+    render(h(App));
+    menu("settings");
+    const pages = find(".preferences nav").querySelectorAll("button");
+    press(pages[0], "Tab", { shiftKey: true });
+    assert(document.activeElement === find('.preferences input[aria-label="Vim mode"]'), "Backward Tab escaped");
+    press(document.activeElement, "Tab");
+    assert(document.activeElement === pages[0], "Forward Tab escaped");
+    click(pages[2]);
+    assert(find(".loading-spinner"), "MCP loading not visible");
+    finish.reject("private fixture");
+    const retry = ".preference-note button";
+    const retryButton = await waitFor(() => find(retry), "MCP retry missing");
+    retryButton.focus();
+    click(retryButton);
+    finish.resolve([]);
+    await waitFor(() => find(".preference-note [role=status]") && find(retry), "MCP empty state missing");
+    assert(document.activeElement === find(retry), "Retry focus lost");
+    click(find(retry));
+    const late = finish;
+    click(pages[0]);
+    click(pages[2]);
+    finish.resolve([{ name: "Test", config: "example" }]);
+    late.resolve([{ name: "Stale", config: "outdated" }]);
+    await waitFor(() => find(".mcp-config")?.value === "example", "Stale MCP result won");
+    const copy = find(".preference-control button");
+    click(copy);
+    await waitFor(() => find(".preference-note[role=alert]"), "Copy failure was silent");
+    let copied;
+    write = async value => { copied = value; };
+    click(copy);
+    await waitFor(() => copy.textContent.includes("Copied") && copied === "example", "MCP copy did not recover");
+    click(pages[3]);
+    const fallback = () => find(".dock-version")?.textContent.includes("Version unavailable");
+    await waitFor(fallback, "Settings version fallback missing");
+    press(pages[3], "Escape");
+    menu("about");
+    await waitFor(fallback, "About dialog version fallback missing");
+    press(find(".about button"), "Escape");
+    assert(!find(".about"), "About dialog did not close");
+  }
+
+  const profiles = Array.from({ length: 7 }, (_, i) => ({
+    name: "Example " + i, id: String(i), kind: "postgres", env: i === 0 ? "production" : "local",
+    ssh: { enabled: false }, group: "", port: i === 6 ? -1 : 5432,
+  }));
+  async function health() {
+    const pending = [];
+    handlers.check_saved_connection = ({ id }) => new Promise((resolve, reject) => pending.push({ id, resolve, reject }));
+    let closed = false, deleted = false;
+    render(h(FeedbackDialogProvider, null, h(HealthDialog, {
+      connections: profiles, groups: [], onClose: () => { closed = true; }, onDelete: () => { deleted = true; },
+    })));
+    const phase = value => find('.health-phase[data-phase="' + value + '"]');
+    assert(phase("ready") && find(".health-summary").textContent.includes("6 not run"), "Wrong initial state");
+    const remove = find(".health-row .danger");
+    assert(remove.ariaLabel.includes(profiles[0].name), "Missing connection in delete label");
+    click(remove);
+    assert(find("dialog[open] .feedback-target") && document.activeElement.textContent === "Cancel", "Missing production warning or unsafe default");
+    click(document.activeElement);
+    await waitFor(() => !remove.disabled, "Cancel did not unlock row");
+    click(find(".health-dialog .primary"));
+    await waitFor(() => phase("running") && pending.length === 4, "Wrong active count");
+    press(document.activeElement, "Escape");
+    click(find(".health-dialog .modal-footer button:last-child"));
+    assert(!closed && !deleted && phase("stopping") && remove.disabled, "Batch was interrupted");
+    pending[0].reject("private fixture");
+    pending.slice(1).forEach(item => item.resolve());
+    await waitFor(() => phase("stopped") && find(".health-summary").textContent.includes("2 not run"), "Queued work was not stopped");
+    assert(pending.length === 4 && find(".health-error"), "Missing failure or extra checks");
+    click(find(".health-dialog .modal-footer button:nth-last-child(2)"));
+    await waitFor(() => pending.length === 5, "Retry did not run");
+    assert(pending[4].id === pending[0].id, "Retried the wrong item");
+    assert(find(".health-result.waiting").textContent === "Not run", "Skipped checks appeared queued during retry");
+    pending[4].resolve();
+    await waitFor(() => phase("done"), "Missing completion state");
+    assert(pending.length === 5 && document.querySelectorAll(".health-result.ok").length === 4 &&
+      find(".health-summary").textContent.includes("2 not run"), "Retry lost previous results");
+  }
+
+  let push;
+  function CaptureToast() { push = useToast(); return null; }
+  async function toast() {
+    render(h(ToastProvider, null, h(CaptureToast)));
+    flushSync(() => { for (let i = 0; i < 5; i++) push("error", String(i).repeat(800)); });
+    const cards = document.querySelectorAll(".toast");
+    assert(cards.length === 3 && cards[0].getBoundingClientRect().top >= 0, "Overflowing toast stack");
+    assert(find(".toast-announcement[role=alert]").textContent.startsWith("4"), "Missing urgent announcement");
+    const copy = cards[0].querySelector("button");
+    copy.focus();
+    click(copy);
+    await waitFor(() => cards[0].querySelector("[role=alert]"), "Silent copy failure");
+    write = async () => {};
+    click(copy);
+    await waitFor(() => copy.ariaLabel === "Copied", "Copy did not recover");
+    await waitFor(() => copy.ariaLabel === "Copy", "Copy state did not reset");
+  }
+
+  const entries = Array.from({ length: 32 }, (_, i) => ({
+    id: 32 - i, time: 1000000 - i * 1000, kind: "SQL", title: "Run SQL", status: "Succeeded",
+    hasDetail: true, httpStatus: null, elapsedMs: i + 1,
+  }));
+  async function debug() {
+    let next, detail;
+    handlers.debug_log_read = () => new Promise((resolve, reject) => { next = { resolve, reject }; });
+    handlers.debug_log_detail = () => new Promise((resolve, reject) => { detail = { resolve, reject }; });
+    render(h(DebugConsole));
+    assert(find(".loading-spinner"), "Missing first load");
+    next.reject("private fixture");
+    click(await waitFor(() => find(".console-error button"), "Missing log retry"));
+    const initial = next;
+    initial.resolve({ enabled: true, entries: entries.slice(0, 2) });
+    await waitFor(() => next !== initial, "Log did not poll");
+    next.resolve({ enabled: true, entries });
+    const list = find(".console-scroll");
+    await waitFor(() => list.scrollTop > 0, "Log did not follow");
+    list.scrollTop = 0;
+    const resume = await waitFor(() => find(".console-follow button"), "Missing resume");
+    const expand = find(".console-disclose");
+    click(expand);
+    assert(expand.ariaExpanded === "true" && find(".console-detail-cell .loading-spinner") && !resume.isConnected, "Detail did not pause");
+    detail.reject("private fixture");
+    click(await waitFor(() => find(".console-detail-cell .console-error button"), "Missing detail retry"));
+    detail.resolve(null);
+    await waitFor(() => find(".console-detail-cell .console-empty"), "Missing expired detail");
+    click(expand);
+    click(find(".console-follow button"));
+    assert(list.scrollHeight - list.clientHeight - list.scrollTop < 6, "Resume missed newest request");
+  }
+
+  try {
+    updateSettings({ language: "en", theme: "light" });
+    await ({ inline: host, broadcast: host, storage: host, settings, health, toast, debug })[scenario]();
+    assert(!unexpected.length, "Unexpected IPC");
+    assert(!document.body.innerText.includes("private fixture") && !JSON.stringify(localStorage).includes("private fixture"), "Raw failure exposed");
+    window.webkit.messageHandlers.result.postMessage("ok");
+  } catch (error) {
+    window.webkit.messageHandlers.result.postMessage(error.message + " " + error.stack);
+  }
+</script></body></html>

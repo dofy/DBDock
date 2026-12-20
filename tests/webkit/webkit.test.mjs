@@ -38,6 +38,13 @@ if (macOS) {
 }
 
 for (const [fixture, name] of [
+  ["auxiliary.html?case=inline", "routes AI settings to the inline dialog without losing edits"],
+  ["auxiliary.html?case=broadcast", "routes AI settings before a new window is ready and on reuse"],
+  ["auxiliary.html?case=storage", "routes AI settings over storage when the window is ready before IPC resolves"],
+  ["auxiliary.html?case=settings", "recovers MCP loading and copying and shares the unavailable version"],
+  ["auxiliary.html?case=health", "drains active health checks and retries only failed connections"],
+  ["auxiliary.html?case=toast", "bounds the toast stack and recovers from copy errors"],
+  ["auxiliary.html?case=debug", "pauses debug follow during disclosure and recovers from missing details"],
   ["connection-scope", "guards hidden connections, group focus and failed retries"],
   ["connections.html?case=transfer", "guards import previews and credential export decisions"],
   ["connections.html?case=export-progress", "shows connection export progress only after the save picker returns a path"],

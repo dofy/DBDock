@@ -8,6 +8,7 @@ interface Options {
   title?: string;
   okLabel?: string;
   target?: string;
+  production?: boolean;
   preview?: string;
 }
 
@@ -62,6 +63,7 @@ function FeedbackDialog({ request, onAnswer }: { request: Request; onAnswer: (ac
       ref={dialog}
       className="feedback-dialog"
       data-feedback-kind={kind}
+      data-production={request.production || undefined}
       data-has-preview={!!preview}
       role={kind === "danger" ? "alertdialog" : undefined}
       aria-modal="true"
@@ -74,7 +76,7 @@ function FeedbackDialog({ request, onAnswer }: { request: Request; onAnswer: (ac
       onCancel={(event) => { event.preventDefault(); answer(false); }}
     >
       <div className="feedback-dialog-body">
-        <FeedbackIcon kind={kind} size={21} />
+        <FeedbackIcon kind={kind} size={20} />
         <div className="feedback-dialog-content">
           <h2 id={`${id}-title`}>{title ?? t(defaultTitles[kind])}</h2>
           <div id={`${id}-details`}>

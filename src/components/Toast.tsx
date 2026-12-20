@@ -18,10 +18,11 @@ function ToastCard({ item, dismiss }: { item: ToastEntry; dismiss: (id: number) 
   const { id, kind, text } = item;
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<"idle" | "busy" | "copied" | "failed">("idle");
+  const copied = copyState === "copied";
   const urgent = isUrgent(kind);
   const duration = urgent ? 10000 : kind === "warning" ? 6500 : 4000;
-  const paused = hovered || focused;
+  const paused = hovered || focused || copied || copyState === "busy";
 
   useEffect(() => {
     if (paused) return;
@@ -29,12 +30,20 @@ function ToastCard({ item, dismiss }: { item: ToastEntry; dismiss: (id: number) 
     return () => window.clearTimeout(timeout);
   }, [dismiss, duration, id, paused]);
 
+  useEffect(() => {
+    if (!copied) return;
+    const reset = window.setTimeout(() => setCopyState("idle"), 2000);
+    return () => window.clearTimeout(reset);
+  }, [copied]);
+
   const copy = async () => {
+    if (copied || copyState === "busy") return;
+    setCopyState("busy");
     try {
       await navigator.clipboard.writeText(text);
-      setCopied(true);
+      setCopyState("copied");
     } catch {
-      setCopied(false);
+      setCopyState("failed");
     }
   };
 
@@ -48,7 +57,11 @@ function ToastCard({ item, dismiss }: { item: ToastEntry; dismiss: (id: number) 
       onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false); }}
     >
       <FeedbackIcon kind={kind} size={16} />
-      <div className="toast-text">{text}</div>
+      <div className="toast-message">
+        <div className="toast-text" tabIndex={0}>{text}</div>
+        {copied && <div role="status">{t("Copied")}</div>}
+        {copyState === "failed" && <div role="alert">{t("Copy failed. Try again.")}</div>}
+      </div>
       <div className="toast-actions">
         {urgent && <button type="button" onClick={() => void copy()} aria-label={t(copied ? "Copied" : "Copy")} title={t(copied ? "Copied" : "Copy")}>
           {copied ? <Check size={14} /> : <Copy size={14} />}
@@ -68,7 +81,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const dismiss = useCallback((id: number) => setItems((current) => current.filter((item) => item.id !== id)), []);
   const push = useCallback((kind: FeedbackKind, text: string) => {
     const item = { id: ++sequence.current, kind, text };
-    setItems((current) => [...current.slice(-4), item]);
+    setItems((current) => [...current.slice(-2), item]);
     setAnnouncement(item);
   }, []);
 
