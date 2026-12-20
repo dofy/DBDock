@@ -96,6 +96,17 @@ for (const [fixture, name] of [
   ["workbench", "shares object metadata, pins AI validation and charts returned rows without executing SQL again"],
   ["dataGridVirtual.html", "virtualizes editable grids with memoized rows, rAF scroll throttling and unified 28px height"],
   ["dataGridEditSafety.html", "preserves drafts and focus across inserted-row deletion, row insertion jumps and same-frame external focus"],
+  ["sqlInputTab.html", "SqlInput releases Tab when completion is closed and CodeEditor escapes focus and cleans up Vim writeHandler"],
+  ["queryWorkspacePrB3.html", "SqlWorkspace tabs, QueryView progress/timer/narrow status, and native SQL/plan error cards work reliably"],
+  ["prB3Regressions.html", "PR-B3 review regressions: safe Run again, atomic batch close, zero dirty render loop, focus/Vim/M6/topLayer"],
+  ["prB3FocusAndSnapshot.html?case=snapshot", "PR-B3 snapshot highlight: immutable origin range, no misleading cursor highlight on stale Run again"],
+  ["prB3FocusAndSnapshot.html?case=focus", "PR-B3 focus intent & return: one-shot editor focus after Home/new/cycle/close and stable menu/rename focus return"],
+  ["prB3Round3.html?case=mac-keys", "PR-B3 Round 3: Mac Mod-Enter guard rejects Ctrl+Enter in normal and Vim editors"],
+  ["prB3Round3.html?case=live-snapshot", "PR-B3 Round 3: live snapshot highlight and status sync while queued, edited, restored, and dequeued"],
+  ["prB3Round3.html?case=session-and-strict", "PR-B3 Round 3: session return focus, inactive tab close recovery, mixed/batch cycle, and StrictMode focus"],
+  ["prB3Round4.html?case=top-focus", "PR-B3 Round 4 (M1): preserves valid SessionTabs focus on table return and middle-click close while recovering BODY"],
+  ["prB3Round4.html?case=same-paste", "PR-B3 Round 4 (M2): preserves exact [10,40) highlight across identical prefix/full/batch overwrites and liveRestoreError"],
+  ["prB3Round4.html?case=error-jump", "PR-B3 Round 4 (M3): isolates PG echo SQL comments, handles trailing backslash identifiers, and hides MySQL 1054 jump"],
 ]) {
   test("WebKit " + name, { skip: !macOS }, async () => {
     const path = fixture.includes(".html") ? fixture : "workspaceLifecycle.html?case=" + fixture;

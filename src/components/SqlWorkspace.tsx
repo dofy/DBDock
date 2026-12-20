@@ -4,14 +4,16 @@ import { EditorQueue } from "../editorQueue";
 import { SqlHistory } from "../sqlHistory";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, errText, type SessionInfo, type TableInfo } from "../api";
+import { isImeKey, topLayer } from "../layers";
 import { createCompletionCatalog } from "../sqlCompletionCatalog";
 import { ObjectColumns, ObjectInspector, useObjectRead, type CatalogObject } from "./ObjectInspector";
 import { TableView } from "./TableView";
 import { QueryView } from "./QueryView";
 import { SqlAssistant, type AssistProps, type AssistStatus } from "./AiSupport";
 import { ResultEmpty } from "./DataGrid";
-import { ChevronDown, ChevronRight, Database, Eye, FileCode, LockKeyhole, PanelLeft, PanelRight, Plus, RefreshCw, RotateCcw, Save, Search, ShieldAlert, Sparkles, Table2, X } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Database, Eye, FileCode, LockKeyhole, PanelLeft, PanelRight, Plus, RefreshCw, RotateCcw, Save, Search, ShieldAlert, Sparkles, Table2, X } from "lucide-react";
 import { useFeedbackDialog } from "./FeedbackDialog";
+import { Menu } from "./Menu";
 import { SchemaEditor } from "./SchemaEditor";
 import { EnvBadge } from "./Home";
 import { useToast } from "./Toast";
@@ -22,6 +24,30 @@ type ObjectTarget = Extract<NavigationTarget, { type: "schema" | "table" }>;
 type Tab =
   | { id: string; type: "table"; schema: string; table: string; isView: boolean }
   | { id: string; type: "query"; title: string; sql: string };
+
+type TabActivity = "dirty" | "busy" | "query";
+type TabVisualActivity = TabActivity | "queued";
+
+const MAX_CLOSED_DRAFTS = 10;
+
+function CurrentMenuItemFocus({ activeRef }: { activeRef: React.RefObject<HTMLButtonElement | null> }) {
+  // Run in useEffect (after Menu's useLayoutEffect) so the current tab stays focused and scrolled into view.
+  useEffect(() => {
+    const el = activeRef.current;
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    el.scrollIntoView({ block: "nearest" });
+  }, [activeRef]);
+  return null;
+}
+
+function tabDisplayTitle(tab: Tab): string {
+  return tab.type === "table" ? tab.table : tab.title;
+}
+
+function tabFullLabel(tab: Tab): string {
+  return tab.type === "table" ? `${tab.schema}.${tab.table}` : tab.title;
+}
 
 interface Props {
   draft?: { id: string; sql: string };
@@ -115,14 +141,75 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
       try {
         const stored = JSON.parse(localStorage.getItem(draftKey) ?? "[]");
         if (Array.isArray(stored) && stored.length && stored.every(v => typeof v === "string")) {
-          return stored.map((sql, i) => ({ id: newId(), type: "query", title: `Query ${i+1}`, sql }));
+          return stored.map((sql, i) => ({
+            id: newId(),
+            type: "query",
+            title: tf("Query {n}", { n: i + 1 }),
+            sql,
+          }));
         }
       } catch { /* Recover with a blank editor. */ }
     }
-    return [{ id: newId(), type: "query", title: "Query 1", sql: "" }];
+    return [{ id: newId(), type: "query", title: tf("Query {n}", { n: 1 }), sql: "" }];
   });
   const nextQuery = useRef(tabs.length + 1);
   const [closed, setClosed] = useState<string[]>([]);
+  const closedRef = useRef(closed);
+  closedRef.current = closed;
+  const [tabStates, setTabStates] = useState<Record<string, TabVisualActivity>>({});
+  const closingTabs = useRef<Set<string>>(new Set());
+  const setTabActivity = useCallback((tabId: string, state: TabVisualActivity | null) => {
+    const map = dirtyTabs.current.get(sid) ?? new Map<string, TabActivity>();
+    const guardState: TabActivity | null = state === "queued" ? "query" : state;
+    if (guardState) map.set(tabId, guardState);
+    else map.delete(tabId);
+    if (map.size) dirtyTabs.current.set(sid, map);
+    else dirtyTabs.current.delete(sid);
+    setTabStates((prev) => {
+      if ((prev[tabId] ?? null) === state) return prev;
+      const next = { ...prev };
+      if (state) next[tabId] = state;
+      else delete next[tabId];
+      return next;
+    });
+  }, [dirtyTabs, sid]);
+  const setTabActivityRef = useRef(setTabActivity);
+  setTabActivityRef.current = setTabActivity;
+  const tableDirtyHandlers = useRef(new Map<string, (dirty: boolean, busy: boolean) => void>());
+  const queryBusyHandlers = useRef(new Map<string, (busy: boolean, queued?: boolean) => void>());
+  useEffect(() => {
+    tableDirtyHandlers.current.clear();
+    queryBusyHandlers.current.clear();
+  }, [sid]);
+  const getTableDirtyHandler = useCallback((tabId: string) => {
+    let fn = tableDirtyHandlers.current.get(tabId);
+    if (!fn) {
+      fn = (dirty: boolean, busy: boolean) => {
+        setTabActivityRef.current(tabId, busy ? "busy" : dirty ? "dirty" : null);
+      };
+      tableDirtyHandlers.current.set(tabId, fn);
+    }
+    return fn;
+  }, []);
+  const getQueryBusyHandler = useCallback((tabId: string) => {
+    let fn = queryBusyHandlers.current.get(tabId);
+    if (!fn) {
+      fn = (busy: boolean, queued?: boolean) => {
+        setTabActivityRef.current(tabId, busy ? (queued ? "queued" : "query") : null);
+      };
+      queryBusyHandlers.current.set(tabId, fn);
+    }
+    return fn;
+  }, []);
+  const [editingTabId, setEditingTabId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState("");
+  const [showAllTabs, setShowAllTabs] = useState(false);
+  const [tabMenu, setTabMenu] = useState<{ tabId: string; anchor: HTMLElement; point: { x: number; y: number } } | null>(null);
+  const [tabOverflow, setTabOverflow] = useState({ left: false, right: false });
+  const allTabsButton = useRef<HTMLButtonElement>(null);
+  const newQueryButton = useRef<HTMLButtonElement>(null);
+  const activeMenuItemRef = useRef<HTMLButtonElement | null>(null);
+  const renameInputRef = useRef<HTMLInputElement>(null);
   // Flush the latest draft on a quick disconnect as well as page exit. An
   // explicit opt-out clears the pending write before removing the stored copy.
   const pendingWrite = useRef<(() => void) | null>(null);
@@ -153,16 +240,122 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
     setRemember(!remember);
   };
   const [active, setActive] = useState<string | null>(() => tabs[0].id);
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const [focusRequest, setFocusRequest] = useState(0);
+  const editorFocusSeq = useRef(1);
+  const [editorFocusRequest, setEditorFocusRequest] = useState<{ tabId: string; token: number } | null>(() => (
+    tabs[0]?.type === "query" ? { tabId: tabs[0].id, token: 1 } : null
+  ));
+  const requestEditorFocus = useCallback((tabId: string | null) => {
+    if (!tabId) {
+      setEditorFocusRequest(null);
+      return;
+    }
+    setEditorFocusRequest({ tabId, token: ++editorFocusSeq.current });
+  }, []);
   const tabStrip = useRef<HTMLDivElement>(null);
+  const focusTabButton = useCallback((tabId: string) => {
+    const el = tabStrip.current?.querySelector<HTMLButtonElement>(`[data-tab-id="${tabId}"] .sql-tab-select`);
+    el?.focus();
+  }, []);
+  const hasValidVisibleFocus = useCallback(() => {
+    const ae = document.activeElement;
+    if (!(ae instanceof HTMLElement)) return false;
+    if (ae === document.body || ae === document.documentElement || !ae.isConnected) return false;
+    if (ae.closest("[hidden], [aria-hidden='true']")) return false;
+    const style = window.getComputedStyle(ae);
+    if (style.display === "none" || style.visibility === "hidden") return false;
+    if (ae.offsetParent === null && style.position !== "fixed") return false;
+    const rect = ae.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return false;
+    return true;
+  }, []);
+  const recoverLostFocus = useCallback((fallbackTab?: Tab, preferEditor = false) => {
+    if (topLayer()) return;
+    if (document.activeElement?.closest(".sql-tab-rename-input")) return;
+    if (hasValidVisibleFocus()) return;
+    const target = fallbackTab ?? tableActions.current.tabs.find((tab) => tab.id === activeRef.current);
+    if (!target) {
+      newQueryButton.current?.focus();
+      return;
+    }
+    if (preferEditor && target.type === "query") {
+      requestEditorFocus(target.id);
+    } else {
+      focusTabButton(target.id);
+    }
+  }, [focusTabButton, hasValidVisibleFocus, requestEditorFocus]);
+  const updateTabOverflow = useCallback(() => {
+    const el = tabStrip.current;
+    if (!el) return;
+    const left = el.scrollLeft > 1;
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
+    setTabOverflow((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
+  }, []);
   useEffect(() => {
-    if (visible) tabStrip.current?.querySelector(".tab.on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [active, visible]);
+    if (visible) {
+      tabStrip.current?.querySelector(".tab.on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      updateTabOverflow();
+    }
+  }, [active, visible, tabs, showTabNumbers, sidebar, updateTabOverflow]);
+  useEffect(() => {
+    const el = tabStrip.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => updateTabOverflow());
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [updateTabOverflow]);
+  useEffect(() => {
+    if (!editingTabId) return;
+    renameInputRef.current?.focus();
+    renameInputRef.current?.select();
+  }, [editingTabId]);
+  // Dismiss popovers and inline rename immediately when the session becomes hidden,
+  // and recover focus to the active tab/editor when returning to a visible session
+  // whose focus fell back to document.body or a hidden element.
+  const prevVisible = useRef(visible);
+  useEffect(() => {
+    const wasVisible = prevVisible.current;
+    prevVisible.current = visible;
+    if (!visible) {
+      setShowAllTabs(false);
+      setTabMenu(null);
+      setEditingTabId(null);
+      return;
+    }
+    if (!wasVisible) {
+      recoverLostFocus(undefined, true);
+    }
+  }, [visible, recoverLostFocus]);
+  // Close menus if their anchor or target tab disappears.
+  const showAllTabsTrigger = tabOverflow.left || tabOverflow.right || tabs.length > 2;
+  useEffect(() => {
+    if (showAllTabs && !showAllTabsTrigger) setShowAllTabs(false);
+  }, [showAllTabs, showAllTabsTrigger]);
+  useEffect(() => {
+    if (tabMenu && !tabs.some((tab) => tab.id === tabMenu.tabId)) setTabMenu(null);
+  }, [tabMenu, tabs]);
   const lastQueryId = useRef(active);
   const selectTab = useCallback((id: string) => {
+    activeRef.current = id;
     setActive(id);
     setFocusRequest((request) => request + 1);
-  }, []);
+    const target = tableActions.current.tabs.find((tab) => tab.id === id);
+    if (target?.type === "table") {
+      setEditorFocusRequest(null);
+      const beforeFocus = document.activeElement;
+      requestAnimationFrame(() => {
+        if (activeRef.current !== id || topLayer()) return;
+        if (document.activeElement?.closest(".sql-tab-rename-input")) return;
+        const ae = document.activeElement;
+        if (ae !== beforeFocus && hasValidVisibleFocus()) return;
+        focusTabButton(id);
+      });
+    } else {
+      requestEditorFocus(id);
+    }
+  }, [focusTabButton, hasValidVisibleFocus, requestEditorFocus]);
   const completionCatalog = useMemo(() => createCompletionCatalog(
     (name) => api.columns(sid, name),
     () => api.completionSession(sid),
@@ -257,11 +450,9 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
         if (index >= 0 && index < tabs.length) selectTab(tabs[index].id);
         return;
       }
-      setFocusRequest((request) => request + 1);
-      setActive((current) => {
-        const currentIndex = tabs.findIndex((tab) => tab.id === current);
-        return tabs[(currentIndex + (direction ?? 1) + tabs.length) % tabs.length].id;
-      });
+      const currentIndex = tabs.findIndex((tab) => tab.id === activeRef.current);
+      const nextTab = tabs[(currentIndex + (direction ?? 1) + tabs.length) % tabs.length];
+      if (nextTab) selectTab(nextTab.id);
     };
     window.addEventListener("dbdock:cycle-database-tab", cycle);
     return () => window.removeEventListener("dbdock:cycle-database-tab", cycle);
@@ -284,9 +475,10 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
   const openTable = (table: TableInfo, tableSchema = schema) => {
     navigationEpoch.current++;
     const existing = tabs.find((tab) => tab.type === "table" && tab.schema === tableSchema && tab.table === table.name);
-    if (existing) { setActive(existing.id); return; }
+    if (existing) { activeRef.current = existing.id; setActive(existing.id); return; }
     const tab: Tab = { id: newId(), type: "table", schema: tableSchema, table: table.name, isView: table.kind === "view" };
     setTabs((items) => [...items, tab]);
+    activeRef.current = tab.id;
     setActive(tab.id);
   };
 
@@ -377,9 +569,9 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
     if (activate) navigationEpoch.current++;
     if (!tableActions.current.tabs.some(item => item.type === "query")) nextQuery.current = 1;
     const n = nextQuery.current++;
-    const tab: Tab = { id: newId(), type: "query", title: `Query ${n}`, sql };
+    const tab: Tab = { id: newId(), type: "query", title: tf("Query {n}", { n }), sql };
     setTabs((ts) => [...ts, tab]);
-    if (activate) setActive(tab.id);
+    if (activate) selectTab(tab.id);
     return tab.id;
   };
 
@@ -388,8 +580,8 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
     if (tabs.some(tab => tab.id === draft.id)) { onDraftOpened(draft.id, true); return; }
     navigationEpoch.current++;
     setTabs(items => items.some(tab => tab.id === draft.id) ? items : [...items, { id: draft.id, type: "query", title: t("MCP draft"), sql: draft.sql }]);
-    setActive(draft.id);
-  }, [draft, tabs, onDraftOpened]);
+    selectTab(draft.id);
+  }, [draft, tabs, onDraftOpened, selectTab]);
 
   const queryToFocus = () => {
     const queryTabs = tabs.filter((tab) => tab.type === "query");
@@ -424,26 +616,223 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
     }
   };
 
-  const closeTab = async (id: string) => {
+  const startRenameTab = (tab: Tab) => {
+    if (tab.type !== "query") return;
+    setTabMenu(null);
+    setShowAllTabs(false);
+    setEditorFocusRequest(null);
+    setEditingTabId(tab.id);
+    setEditingTitle(tabDisplayTitle(tab));
+  };
+
+  const commitRenameTab = (id: string, restoreFocus = false) => {
+    const trimmed = editingTitle.trim();
+    if (trimmed) {
+      setTabs((ts) => ts.map((item) => (
+        item.id === id && item.type === "query"
+          ? { ...item, title: trimmed }
+          : item
+      )));
+    }
+    setEditingTabId(null);
+    if (restoreFocus) requestAnimationFrame(() => focusTabButton(id));
+  };
+
+  const cancelRenameTab = (id: string) => {
+    setEditingTabId(null);
+    requestAnimationFrame(() => focusTabButton(id));
+  };
+
+  const cleanupClosedTabState = (id: string) => {
+    setTabActivity(id, null);
+    forgetAssist(id);
+    tableDirtyHandlers.current.delete(id);
+    queryBusyHandlers.current.delete(id);
+  };
+
+  const closeTab = async (id: string): Promise<boolean> => {
+    if (closingTabs.current.has(id)) return false;
+    const current = tableActions.current.tabs.find(tab => tab.id === id);
+    if (!current) return false;
     const state = dirtyTabs.current.get(sid)?.get(id);
-    const current = tabs.find(tab => tab.id === id);
     if (state === "query") {
       await message(t("Cancel or finish the query before closing this tab."), { kind: "warning" });
+      return false;
+    }
+    if (state === "busy") {
+      await message(t("Wait for the commit to finish before closing this tab."), { kind: "warning" });
+      return false;
+    }
+    closingTabs.current.add(id);
+    try {
+      if (state === "dirty" && !(await ask(tf('Discard uncommitted changes in "{name}"?', { name: tabFullLabel(current) }), { title: t("Discard changes"), kind: "warning", okLabel: t("Discard") }))) {
+        return false;
+      }
+      const postState = dirtyTabs.current.get(sid)?.get(id);
+      if (postState === "query" || postState === "busy") return false;
+      const latestTabs = tableActions.current.tabs;
+      const idx = latestTabs.findIndex(tab => tab.id === id);
+      if (idx < 0) return false;
+      const latest = latestTabs[idx];
+      if (latest.type === "query" && latest.sql.trim()) {
+        setClosed(prev => [latest.sql, ...prev].slice(0, MAX_CLOSED_DRAFTS));
+        toast("ok", t("Query closed. Use Reopen closed query to restore it."));
+      }
+      cleanupClosedTabState(id);
+      if (editingTabId === id) setEditingTabId(null);
+      const next = latestTabs.filter((item) => item.id !== id);
+      setTabs(next);
+      if (id === activeRef.current) {
+        const nextTab = next[Math.max(0, idx - 1)];
+        const nextId = nextTab?.id ?? null;
+        activeRef.current = nextId;
+        setActive(nextId);
+        if (nextTab?.type === "query") requestEditorFocus(nextTab.id);
+        else {
+          setEditorFocusRequest(null);
+          requestAnimationFrame(() => {
+            if (nextTab) focusTabButton(nextTab.id);
+            else newQueryButton.current?.focus();
+          });
+        }
+      } else {
+        const activeAfter = next.find((item) => item.id === activeRef.current);
+        requestAnimationFrame(() => recoverLostFocus(activeAfter, false));
+      }
+      return true;
+    } finally {
+      closingTabs.current.delete(id);
+    }
+  };
+
+  const closeTabsBatch = async (targetIds: string[], keepId: string) => {
+    setTabMenu(null);
+    const idSet = new Set(targetIds.filter((id) => !closingTabs.current.has(id)));
+    if (!idSet.size) return;
+
+    const snapshotTabs = tableActions.current.tabs;
+    const targets = snapshotTabs.filter((tab) => idSet.has(tab.id));
+    if (!targets.length) return;
+
+    const activityMap = dirtyTabs.current.get(sid);
+    const blocked: Tab[] = [];
+    const closable: Tab[] = [];
+    for (const tab of targets) {
+      const st = activityMap?.get(tab.id);
+      if (st === "query" || st === "busy") blocked.push(tab);
+      else closable.push(tab);
+    }
+
+    if (!closable.length) {
+      if (blocked.length) {
+        await message(t("Cancel or finish active work before closing these tabs."), { kind: "warning" });
+      }
       return;
     }
-    if (current?.type === "query" && current.sql.trim()) {
-      setClosed(prev => [current.sql, ...prev].slice(0, 10));
-      toast("ok", t("Query closed. Use Reopen closed query to restore it."));
+
+    const dirtyList = closable.filter((tab) => activityMap?.get(tab.id) === "dirty");
+    const nonEmptyQueries = closable.filter((tab): tab is Extract<Tab, { type: "query" }> => tab.type === "query" && !!tab.sql.trim());
+    const unrecoverableCount = Math.max(0, closedRef.current.length + nonEmptyQueries.length - MAX_CLOSED_DRAFTS);
+
+    for (const tab of closable) closingTabs.current.add(tab.id);
+    try {
+      if (dirtyList.length > 0 || unrecoverableCount > 0) {
+        const lines: string[] = [];
+        if (dirtyList.length > 0) {
+          lines.push(tf("Discard uncommitted changes in {names}?", { names: dirtyList.map(tabFullLabel).join(", ") }));
+        }
+        if (unrecoverableCount > 0) {
+          lines.push(tf("{count} SQL draft(s) exceed the 10-item reopen limit and will be permanently lost.", { count: unrecoverableCount }));
+        }
+        if (blocked.length > 0) {
+          lines.push(tf("{count} running or committing tab(s) will stay open.", { count: blocked.length }));
+        }
+        const confirmed = await ask(lines.join("\n"), {
+          title: t("Close tabs"),
+          kind: "warning",
+          okLabel: t("Close tabs"),
+        });
+        if (!confirmed) return;
+      }
+
+      // Re-validate against latest tabs and live activity after confirmation.
+      const latestTabs = tableActions.current.tabs;
+      const latestMap = dirtyTabs.current.get(sid);
+      const closableIds = new Set(closable.map((tab) => tab.id));
+      const actuallyClosing: Tab[] = [];
+      let skippedCount = blocked.length;
+      for (const tab of latestTabs) {
+        if (!closableIds.has(tab.id)) continue;
+        const st = latestMap?.get(tab.id);
+        if (st === "query" || st === "busy") {
+          skippedCount++;
+          continue;
+        }
+        actuallyClosing.push(tab);
+      }
+      if (!actuallyClosing.length) {
+        if (skippedCount > 0) await message(t("Cancel or finish active work before closing these tabs."), { kind: "warning" });
+        return;
+      }
+
+      const closingIdSet = new Set(actuallyClosing.map((tab) => tab.id));
+      const remaining = latestTabs.filter((tab) => !closingIdSet.has(tab.id));
+      const closedSqls = actuallyClosing
+        .filter((tab): tab is Extract<Tab, { type: "query" }> => tab.type === "query" && !!tab.sql.trim())
+        .map((tab) => tab.sql)
+        .reverse();
+
+      if (closedSqls.length) {
+        setClosed((prev) => [...closedSqls, ...prev].slice(0, MAX_CLOSED_DRAFTS));
+      }
+      for (const tab of actuallyClosing) {
+        cleanupClosedTabState(tab.id);
+      }
+      if (editingTabId && closingIdSet.has(editingTabId)) setEditingTabId(null);
+
+      // Compute the single next active tab atomically from the final surviving list.
+      const currentActive = activeRef.current;
+      const nextActive = (currentActive && remaining.some((tab) => tab.id === currentActive))
+        ? currentActive
+        : (remaining.some((tab) => tab.id === keepId) ? keepId : (remaining[0]?.id ?? null));
+
+      setTabs(remaining);
+      activeRef.current = nextActive;
+      setActive(nextActive);
+      const nextTab = remaining.find((tab) => tab.id === nextActive);
+      if (nextActive !== currentActive) {
+        if (nextTab?.type === "query") requestEditorFocus(nextTab.id);
+        else {
+          setEditorFocusRequest(null);
+          requestAnimationFrame(() => {
+            if (nextTab) focusTabButton(nextTab.id);
+            else newQueryButton.current?.focus();
+          });
+        }
+      } else {
+        requestAnimationFrame(() => recoverLostFocus(nextTab, false));
+      }
+
+      if (skippedCount > 0) {
+        toast("warning", tf("{count} running or committing tab(s) will stay open.", { count: skippedCount }));
+      } else if (closedSqls.length > 0 && unrecoverableCount === 0) {
+        toast("ok", t("Query closed. Use Reopen closed query to restore it."));
+      }
+    } finally {
+      for (const tab of closable) closingTabs.current.delete(tab.id);
     }
-    if (state === "busy") { await message(t("Wait for the commit to finish before closing this tab."), { kind: "warning" }); return; }
-    if (state === "dirty" && !(await ask(t("Discard uncommitted changes in this tab?"), { title: t("Discard changes"), kind: "warning", okLabel: t("Discard") }))) return;
-    forgetAssist(id);
-    setTabs((ts) => {
-      const i = ts.findIndex((t) => t.id === id);
-      const next = ts.filter((t) => t.id !== id);
-      if (id === active) setActive(next[Math.max(0, i - 1)]?.id ?? null);
-      return next;
-    });
+  };
+
+  const closeOtherTabs = async (keepId: string) => {
+    const targets = tableActions.current.tabs.filter((tab) => tab.id !== keepId).map((tab) => tab.id);
+    await closeTabsBatch(targets, keepId);
+  };
+
+  const closeTabsToRight = async (anchorId: string) => {
+    const list = tableActions.current.tabs;
+    const idx = list.findIndex((tab) => tab.id === anchorId);
+    if (idx < 0) return;
+    await closeTabsBatch(list.slice(idx + 1).map((tab) => tab.id), anchorId);
   };
 
   useEffect(() => {
@@ -604,31 +993,158 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
           </span>}
         </div>
         <div className="sql-tab-bar" role="group" aria-label={t("Workspace tabs")}>
-          <div className="sql-tab-strip" ref={tabStrip}>
-            {tabs.map((tab, index) => {
-              const fullName = tab.type === "table" ? `${tab.schema}.${tab.table}` : tab.title;
-              const qualified = tab.type === "table" && (tableNameCounts.get(tab.table) ?? 0) > 1;
-              return <div key={tab.id} className={`tab sql-workspace-tab ${tab.id === active ? "on" : ""}`}>
-                <button type="button" className="link sql-tab-select" aria-label={fullName} aria-pressed={tab.id === active}
-                  title={fullName} onClick={() => { navigationEpoch.current++; selectTab(tab.id); }}>
-                  {assistStatus[tab.id] === "pending" ? <Sparkles className="tab-generating" size={14} aria-label={t("Generating…")} />
-                    : tab.type === "table" ? <Table2 size={14} /> : <FileCode size={14} />}
-                  {qualified && <span className="sql-tab-schema" aria-hidden="true">{tab.schema}.</span>}
-                  <span className="sql-tab-name">{tab.type === "table" ? tab.table : tab.title}</span>
-                  {showTabNumbers && index < 9 && <kbd className="tab-number" aria-hidden="true">{index + 1}</kbd>}
-                </button>
-                <button
-                  type="button"
-                  className="x"
-                  aria-label={tf("Close tab {name}", { name: fullName })}
-                  onClick={() => void closeTab(tab.id)}
+          <div className={`sql-tab-strip-wrap${tabOverflow.left ? " overflow-left" : ""}${tabOverflow.right ? " overflow-right" : ""}`}>
+            <div className="sql-tab-strip" ref={tabStrip} onScroll={updateTabOverflow}>
+              {tabs.map((tab, index) => {
+                const displayTitle = tabDisplayTitle(tab);
+                const fullName = tabFullLabel(tab);
+                const qualified = tab.type === "table" && (tableNameCounts.get(tab.table) ?? 0) > 1;
+                const activity = tabStates[tab.id];
+                const isRunningActivity = activity === "query" || activity === "busy" || activity === "queued";
+                const activityLabel = activity === "dirty"
+                  ? t("Unsaved changes")
+                  : activity === "queued"
+                    ? t("Queued")
+                    : isRunningActivity
+                      ? t("Running…")
+                      : null;
+                const isEditing = editingTabId === tab.id && tab.type === "query";
+                return <div
+                  key={tab.id}
+                  data-tab-id={tab.id}
+                  data-tab-state={activity}
+                  className={`tab sql-workspace-tab${tab.id === active ? " on" : ""}${activity === "dirty" ? " is-dirty" : ""}${isRunningActivity ? " is-running" : ""}`}
+                  onMouseDown={(event) => {
+                    if (event.button === 1) event.preventDefault();
+                  }}
+                  onAuxClick={(event) => {
+                    if (event.button === 1) {
+                      event.preventDefault();
+                      void closeTab(tab.id);
+                    }
+                  }}
+                  onContextMenu={(event) => {
+                    event.preventDefault();
+                    setShowAllTabs(false);
+                    const anchor = event.currentTarget.querySelector<HTMLElement>(".sql-tab-select") ?? event.currentTarget;
+                    setTabMenu({
+                      tabId: tab.id,
+                      anchor,
+                      point: { x: event.clientX, y: event.clientY },
+                    });
+                  }}
                 >
-                  <X size={12} aria-hidden="true" />
-                </button>
-              </div>;
-            })}
+                  {isEditing ? (
+                    <input
+                      ref={renameInputRef}
+                      type="text"
+                      className="sql-tab-rename-input"
+                      aria-label={t("Rename tab")}
+                      value={editingTitle}
+                      maxLength={80}
+                      onChange={(event) => setEditingTitle(event.target.value)}
+                      onBlur={() => commitRenameTab(tab.id)}
+                      onKeyDown={(event) => {
+                        if (isImeKey(event.nativeEvent)) return;
+                        event.stopPropagation();
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          commitRenameTab(tab.id, true);
+                        } else if (event.key === "Escape") {
+                          event.preventDefault();
+                          cancelRenameTab(tab.id);
+                        }
+                      }}
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      className="link sql-tab-select"
+                      aria-label={fullName}
+                      aria-pressed={tab.id === active}
+                      title={activityLabel ? `${fullName} · ${activityLabel}` : fullName}
+                      onClick={(event) => {
+                        navigationEpoch.current++;
+                        // Ignore the second click of a mouse double-click on query tabs so
+                        // QueryView does not schedule an editor focus that blurs the rename input.
+                        if (tab.type === "query" && event.detail >= 2) {
+                          setActive(tab.id);
+                          setEditorFocusRequest(null);
+                          return;
+                        }
+                        selectTab(tab.id);
+                      }}
+                      onDoubleClick={() => startRenameTab(tab)}
+                      onKeyDown={(event) => {
+                        if (isImeKey(event.nativeEvent)) return;
+                        if (event.key === "F2" && tab.type === "query") {
+                          event.preventDefault();
+                          startRenameTab(tab);
+                          return;
+                        }
+                        if (event.key !== "ArrowRight" && event.key !== "ArrowLeft" && event.key !== "Home" && event.key !== "End") return;
+                        event.preventDefault();
+                        const nextIdx = event.key === "Home" ? 0
+                          : event.key === "End" ? tabs.length - 1
+                          : (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+                        const nextTab = tabs[nextIdx];
+                        if (nextTab) {
+                          navigationEpoch.current++;
+                          setEditorFocusRequest(null);
+                          activeRef.current = nextTab.id;
+                          setActive(nextTab.id);
+                          requestAnimationFrame(() => focusTabButton(nextTab.id));
+                        }
+                      }}
+                    >
+                      {assistStatus[tab.id] === "pending" ? <Sparkles className="tab-generating" size={14} aria-label={t("Generating…")} />
+                        : tab.type === "table" ? <Table2 size={14} /> : <FileCode size={14} />}
+                      {qualified && <span className="sql-tab-schema" aria-hidden="true">{tab.schema}.</span>}
+                      <span className="sql-tab-name">{displayTitle}</span>
+                      {isRunningActivity && (
+                        <span
+                          className={`sql-tab-running${activity === "queued" ? " is-queued" : ""}`}
+                          role="img"
+                          aria-label={activity === "queued" ? t("Queued") : t("Running…")}
+                          title={activity === "queued" ? t("Queued") : t("Running…")}
+                        />
+                      )}
+                      {activity === "dirty" && (
+                        <span className="sql-tab-dirty" role="img" aria-label={t("Unsaved changes")} title={t("Unsaved changes")} />
+                      )}
+                      {showTabNumbers && index < 9 && <kbd className="tab-number" aria-hidden="true">{index + 1}</kbd>}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="x"
+                    aria-label={tf("Close tab {name}", { name: fullName })}
+                    onClick={() => void closeTab(tab.id)}
+                  >
+                    <X size={12} aria-hidden="true" />
+                  </button>
+                </div>;
+              })}
+            </div>
           </div>
-          <button type="button" className="tab-add" onClick={() => newQuery()}
+          {showAllTabsTrigger && (
+            <button
+              ref={allTabsButton}
+              type="button"
+              className="tab-add sql-tab-all"
+              aria-label={t("All open tabs")}
+              title={t("All open tabs")}
+              aria-haspopup="menu"
+              aria-expanded={showAllTabs}
+              onClick={() => {
+                setTabMenu(null);
+                setShowAllTabs((prev) => !prev);
+              }}
+            >
+              <ChevronDown size={14} aria-hidden="true" />
+            </button>
+          )}
+          <button ref={newQueryButton} type="button" className="tab-add" onClick={() => newQuery()}
             aria-label={t("New query")} title={`${t("New query")} (⌘T)`}>
             <Plus size={15} aria-hidden="true" />
           </button>
@@ -642,6 +1158,80 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
             onClick={() => assistantVisible ? closeAssist(activeTab.id) : openAssistant()} title={`${t("AI assist")} (⇧⌘A)`}>
             <Sparkles size={16} aria-hidden="true" />{t("AI assist")}
           </button>
+          {visible && showAllTabs && allTabsButton.current && (
+            <Menu
+              anchor={allTabsButton.current}
+              label={t("All open tabs")}
+              className="menu sql-tab-menu sql-tab-all-menu"
+              onClose={() => setShowAllTabs(false)}
+            >
+              {tabs.map((tab) => {
+                const fullName = tabFullLabel(tab);
+                const activity = tabStates[tab.id];
+                const isRunningActivity = activity === "query" || activity === "busy" || activity === "queued";
+                const isCurrent = tab.id === active;
+                return (
+                  <button
+                    key={tab.id}
+                    ref={isCurrent ? activeMenuItemRef : undefined}
+                    type="button"
+                    role="menuitem"
+                    aria-current={isCurrent ? "true" : undefined}
+                    className={`sql-tab-menu-item${isCurrent ? " on" : ""}`}
+                    onClick={() => {
+                      setShowAllTabs(false);
+                      navigationEpoch.current++;
+                      selectTab(tab.id);
+                    }}
+                  >
+                    {tab.type === "table" ? <Table2 size={14} aria-hidden="true" /> : <FileCode size={14} aria-hidden="true" />}
+                    <span className="sql-tab-menu-label">{fullName}</span>
+                    {isRunningActivity && (
+                      <span
+                        className={`sql-tab-running${activity === "queued" ? " is-queued" : ""}`}
+                        role="img"
+                        aria-label={activity === "queued" ? t("Queued") : t("Running…")}
+                      />
+                    )}
+                    {activity === "dirty" && (
+                      <span className="sql-tab-dirty" role="img" aria-label={t("Unsaved changes")} />
+                    )}
+                    {isCurrent && <Check size={13} className="sql-tab-menu-check" aria-hidden="true" />}
+                  </button>
+                );
+              })}
+              <CurrentMenuItemFocus activeRef={activeMenuItemRef} />
+            </Menu>
+          )}
+          {visible && tabMenu && (() => {
+            const targetIdx = tabs.findIndex((item) => item.id === tabMenu.tabId);
+            const targetTab = targetIdx >= 0 ? tabs[targetIdx] : undefined;
+            if (!targetTab) return null;
+            return (
+              <Menu
+                anchor={tabMenu.anchor}
+                point={tabMenu.point}
+                label={t("Tab actions")}
+                className="menu sql-tab-menu sql-tab-context-menu"
+                onClose={() => setTabMenu(null)}
+              >
+                {targetTab.type === "query" && (
+                  <button type="button" role="menuitem" className="sql-tab-menu-item" onClick={() => startRenameTab(targetTab)}>
+                    {t("Rename")}
+                  </button>
+                )}
+                <button type="button" role="menuitem" className="sql-tab-menu-item" onClick={() => { setTabMenu(null); void closeTab(targetTab.id); }}>
+                  {t("Close tab")}
+                </button>
+                <button type="button" role="menuitem" className="sql-tab-menu-item" disabled={tabs.length <= 1} onClick={() => void closeOtherTabs(targetTab.id)}>
+                  {t("Close other tabs")}
+                </button>
+                <button type="button" role="menuitem" className="sql-tab-menu-item" disabled={targetIdx >= tabs.length - 1} onClick={() => void closeTabsToRight(targetTab.id)}>
+                  {t("Close tabs to the right")}
+                </button>
+              </Menu>
+            );
+          })()}
         </div>
         <div className="tab-body">
           {tabs.map((t) => (
@@ -662,26 +1252,18 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
                   dark={dark}
                   onSchemaChanged={() => refreshTables(t.schema)}
                   onReconnected={() => refreshCompletion(true)}
-                  onDirtyChange={(dirty, busy) => {
-                    const tabs = dirtyTabs.current.get(sid) ?? new Map<string, "dirty" | "busy" | "query">();
-                    if (busy) tabs.set(t.id, "busy"); else if (dirty) tabs.set(t.id, "dirty"); else tabs.delete(t.id);
-                    if (tabs.size) dirtyTabs.current.set(sid, tabs); else dirtyTabs.current.delete(sid);
-                  }}
+                  onDirtyChange={getTableDirtyHandler(t.id)}
                 />
               ) : (
                 <QueryView
                   queue={queue}
-                  onBusy={busy => {
-                    const states = dirtyTabs.current.get(sid) ?? new Map<string, "dirty" | "busy" | "query">();
-                    if (busy) states.set(t.id, "query"); else states.delete(t.id);
-                    if (states.size) dirtyTabs.current.set(sid, states); else dirtyTabs.current.delete(sid);
-                  }}
+                  onBusy={getQueryBusyHandler(t.id)}
                   sessionId={sid}
                   kind={session.kind}
                   canCancelQuery={session.canCancelQuery}
                   history={history.get(connectionId, database)}
                   visible={visible && t.id === active}
-                  focusRequest={focusRequest}
+                  focusRequest={editorFocusRequest?.tabId === t.id ? editorFocusRequest.token : 0}
                   assistant={assistantFor(t)}
                   protection={session.sqlProtection}
                   connectionName={connectionName}

@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>PR-B3 Round 4 regressions: M1 top-bar focus, M2 same-text paste highlight, M3 error jump isolation</title></head>
+<body>
+<div id="root"></div>
+<script type="module">
+  import { createElement, useRef, useState } from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import { EditorView } from "@codemirror/view";
+  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { ToastProvider } from "../../src/components/Toast";
+  import { SessionTabs } from "../../src/components/SessionTabs";
+  import { SqlWorkspace } from "../../src/components/SqlWorkspace";
+  import { SqlHistory } from "../../src/sqlHistory";
+  import { updateSettings } from "../../src/settings";
+  import "../../src/styles.css";
+
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+  const waitFor = async (check, message, tries = 30) => {
+    for (let i = 0; i < tries; i++) {
+      const value = check();
+      if (value) return value;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    throw new Error(message);
+  };
+  const waitFrames = async () => {
+    await new Promise(resolve => setTimeout(resolve, 56));
+  };
+  const click = (el, label = "element") => {
+    assert(el, `Missing clickable element: ${label}`);
+    flushSync(() => el.click());
+  };
+
+  const caseName = new URLSearchParams(location.search).get("case") || "all";
+  const executedSqls = [];
+  const pendingResolvers = [];
+  let holdCount = 0;
+  let nextRejectError = null;
+
+  window.__TAURI_INTERNALS__ = {
+    invoke(cmd, args) {
+      if (cmd === "sql_schemas") return Promise.resolve(["public"]);
+      if (cmd === "sql_tables") return Promise.resolve([{ name: "second", kind: "table" }]);
+      if (cmd === "sql_completion_session") return Promise.resolve({ schemas: ["public"], searchPath: ["public"] });
+      if (cmd === "sql_columns") return Promise.resolve({});
+      if (cmd === "sql_completion_foreign_keys") return Promise.resolve([]);
+      if (cmd === "sql_structure") {
+        return Promise.resolve({
+          columns: ["name", "type", "key"],
+          rows: [["id", "integer", "PRI"]],
+          rowsAffected: null,
+          truncated: false,
+          elapsedMs: 1,
+        });
+      }
+      if (cmd === "sql_table_data") {
+        return Promise.resolve({
+          sql: 'SELECT * FROM "public"."second" LIMIT 100',
+          result: { columns: ["id"], rows: [[1]], rowsAffected: null, truncated: false, elapsedMs: 1 },
+          hasMore: false,
+          rowVersions: ["v1"],
+        });
+      }
+      if (cmd === "sql_execute") {
+        executedSqls.push(args.sql);
+        const err = nextRejectError;
+        nextRejectError = null;
+        if (err) {
+          if (holdCount > 0) {
+            holdCount--;
+            return new Promise((_, reject) => { pendingResolvers.push(() => reject(err)); });
+          }
+          return Promise.reject(err);
+        }
+        const payload = {
+          canExportAll: true,
+          metadataChanged: false,
+          results: [{ columns: ["ok"], rows: [[1]], rowsAffected: null, truncated: false, elapsedMs: 2 }],
+        };
+        if (holdCount > 0) {
+          holdCount--;
+          return new Promise(resolve => { pendingResolvers.push(() => resolve(payload)); });
+        }
+        return Promise.resolve(payload);
+      }
+      if (cmd === "get_ai_profile") return Promise.resolve({ provider: "openai", baseUrl: "", model: "", hasKey: false });
+      return Promise.resolve(null);
+    },
+    transformCallback() { return 1; },
+  };
+
+  try {
+    updateSettings({ language: "en", vim: false, theme: "light" });
+    const root = createRoot(document.querySelector("#root"));
+    const history = new SqlHistory();
+
+    let setActiveSessionExternal = null;
+    function AppShellHarness({ kind = "postgres", sid = "r4-1" }) {
+      const dirtyTabs = useRef(new Map());
+      const [activeSession, setActiveSession] = useState(sid);
+      setActiveSessionExternal = setActiveSession;
+      const sessionObj = {
+        sessionId: sid,
+        kind,
+        serverVersion: "16.0",
+        defaultSchema: "public",
+        sqlProtection: "automatic",
+        canCancelQuery: true,
+      };
+      const connObj = {
+        id: "r4-c1",
+        name: "Round4 DB",
+        kind,
+        database: "appdb",
+        host: "127.0.0.1",
+        port: 5432,
+        user: "u",
+        file: "",
+        redisDb: 0,
+        cfAccountId: "",
+        options: "",
+        color: "",
+        env: "local",
+        group: "",
+        ssh: { enabled: false, host: "", user: "", port: 22, auth: "key", keyPath: "" },
+      };
+      const sessionsApi = {
+        active: activeSession,
+        setActive: setActiveSession,
+        connecting: [],
+        opened: [{ session: sessionObj, conn: connObj, alternate: false, database: "appdb" }],
+        close() {},
+        cancelPending() {},
+      };
+      return createElement("div", { className: "app", style: { width: "900px", height: "620px", display: "flex", flexDirection: "column" } },
+        createElement(FeedbackDialogProvider, null,
+          createElement(ToastProvider, null,
+            createElement(SessionTabs, {
+              sessions: sessionsApi,
+              numbered: false,
+            }),
+            createElement("div", { hidden: activeSession !== null, style: { flex: 1 } },
+              createElement("button", { type: "button", className: "home-dummy" }, "Home"),
+            ),
+            createElement("div", { hidden: activeSession !== sid, style: { flex: 1, minHeight: 0, display: activeSession === sid ? "flex" : "none" } },
+              createElement(SqlWorkspace, {
+                session: sessionObj,
+                connectionId: "r4-c1",
+                connectionName: "Round4 DB",
+                database: "appdb",
+                env: "local",
+                history,
+                visible: activeSession === sid,
+                showQuick: false,
+                onCatalog() {},
+                onNavigate() {},
+                onVisit() {},
+                onDraftOpened() {},
+                showTabNumbers: false,
+                dark: false,
+                dirtyTabs,
+              }),
+            ),
+          ),
+        ),
+      );
+    }
+
+    const activePane = () => [...document.querySelectorAll(".tab-pane")].find(el => !el.hidden);
+    const activeEditor = () => EditorView.findFromDOM(activePane().querySelector(".cm-editor"));
+    const waitRunBtn = (label) => waitFor(() => activePane().querySelector('.query-run button[aria-label^="Run ·"]'), `Run button (${label})`);
+
+    function highlightedSpanRange(view) {
+      const pane = activePane();
+      const parts = [...pane.querySelectorAll(".cm-sql-statement-part"), ...pane.querySelectorAll(".cm-sql-statement-line")];
+      if (!parts.length) return null;
+      let minFrom = Infinity;
+      let maxTo = -1;
+      for (const el of parts) {
+        const from = view.posAtDOM(el, 0);
+        const to = view.posAtDOM(el, el.childNodes.length);
+        if (from < minFrom) minFrom = from;
+        if (to > maxTo) maxTo = to;
+      }
+      return { from: minFrom, to: maxTo, text: view.state.doc.sliceString(minFrom, maxTo) };
+    }
+
+    // === M1: Preserve valid external top-bar focus (SessionTabs) while keeping Ctrl+1/Ctrl+2 BODY recovery ===
+    if (caseName === "all" || caseName === "top-focus") {
+      flushSync(() => root.render(createElement(AppShellHarness, { sid: "r4-top" })));
+      await waitFrames();
+
+      // Open table public.second so Q1 and public.second are both open with public.second active.
+      const tableBtn = await waitFor(() => document.querySelector('.sidebar .list button.link[title="second"]'), "second table button missing");
+      click(tableBtn, "open second table");
+      await waitFor(() => document.querySelectorAll(".sql-tab-select").length === 2, "second table tab did not open");
+      assert(document.querySelectorAll(".sql-tab-select")[1].getAttribute("aria-pressed") === "true", "second table should be active");
+
+      // Click top Home tab, ArrowRight to session tab, Enter to activate session -> focus MUST stay on top session tab!
+      const homeTab = document.querySelector("#tab-home");
+      const sessionTab = document.querySelector("#tab-session-r4-top");
+      assert(homeTab && sessionTab, "SessionTabs buttons missing");
+      homeTab.focus();
+      click(homeTab, "activate Home tab");
+      await waitFrames();
+      flushSync(() => homeTab.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true })));
+      assert(document.activeElement === sessionTab, `ArrowRight did not move to top session tab: ${document.activeElement?.id}`);
+      click(sessionTab, "Enter/activate session tab from top bar");
+      await waitFrames();
+      await waitFrames();
+      assert(document.activeElement === sessionTab,
+        `M1 regression: returning to table session stole focus from top session tab to ${document.activeElement?.tagName}.${document.activeElement?.className}`);
+
+      // Next key ArrowLeft must move focus back to top Home tab and leave internal active tab as public.second!
+      flushSync(() => sessionTab.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true })));
+      assert(document.activeElement === homeTab, `M1 regression: ArrowLeft did not move back to tab-home, got ${document.activeElement?.id || document.activeElement?.className}`);
+      assert(document.querySelectorAll(".sql-tab-select")[1].getAttribute("aria-pressed") === "true",
+        "M1 regression: ArrowLeft changed internal active tab away from public.second");
+
+      // Middle-click inactive Q1 while Q2 is active and top session tab holds focus -> focus MUST stay on top session tab!
+      const addBtn = () => document.querySelector('.sql-tab-bar button[aria-label="New query"]');
+      click(addBtn(), "open Q2");
+      await waitFrames();
+      sessionTab.focus();
+      assert(document.activeElement === sessionTab, "Could not focus sessionTab before middle-click");
+      const q1Tab = document.querySelectorAll(".tab[data-tab-id]")[0];
+      flushSync(() => q1Tab.dispatchEvent(new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true })));
+      await waitFrames();
+      await waitFrames();
+      assert(document.querySelectorAll(".tab[data-tab-id]").length === 2, "Middle-click did not close inactive Q1");
+      assert(document.activeElement === sessionTab,
+        `M1 regression: middle-clicking inactive Q1 stole focus from top session tab to ${document.activeElement?.tagName}.${document.activeElement?.className}`);
+
+      // Ctrl+1 -> Ctrl+2 from editor (where focus genuinely drops to BODY) must still recover Q2 editor focus!
+      const q2Ed = activeEditor();
+      q2Ed.focus();
+      await waitFrames();
+      assert(activePane().querySelector(".cm-content").contains(document.activeElement), "Q2 editor should be focused");
+      flushSync(() => setActiveSessionExternal(null));
+      document.body.focus();
+      await waitFrames();
+      flushSync(() => setActiveSessionExternal("r4-top"));
+      await waitFrames();
+      assert(activePane().querySelector(".cm-content").contains(document.activeElement),
+        `Ctrl+1->Ctrl+2 recovery regressed: active=${document.activeElement?.tagName}.${document.activeElement?.className}`);
+    }
+
+    // === M2: Same-content paste/overwrite must preserve exact [10, 40) highlight & liveRestoreError jump ===
+    if (caseName === "all" || caseName === "same-paste") {
+      flushSync(() => root.render(createElement(AppShellHarness, { sid: "r4-paste" })));
+      const ed1 = await waitFor(() => activeEditor(), "Q1 editor missing");
+      const baseSql = "SELECT 0; DELETE FROM sample WHERE id=1; SELECT 3;";
+      const selStart = baseSql.indexOf("DELETE FROM sample WHERE id=1;"); // 10
+      const selEnd = selStart + "DELETE FROM sample WHERE id=1;".length; // 40
+      ed1.dispatch({
+        changes: { from: 0, to: ed1.state.doc.length, insert: baseSql },
+        selection: { anchor: selEnd, head: selStart },
+      });
+      click(await waitRunBtn("seed origin"), "seed origin");
+      await waitFor(() => executedSqls.length === 1, "Seed origin failed");
+      await waitRunBtn("after seed");
+
+      // Hold Q2 SELECT 77;
+      click(document.querySelector('.sql-tab-bar button[aria-label="New query"]'), "open Q2");
+      const ed2 = await waitFor(() => activeEditor(), "Q2 editor missing");
+      ed2.dispatch({ changes: { from: 0, to: ed2.state.doc.length, insert: "SELECT 77;" } });
+      holdCount = 2;
+      click(await waitRunBtn("run Q2 held"), "run Q2 held");
+      await waitFor(() => pendingResolvers.length === 1, "Q2 did not hold");
+
+      // Back to Q1, append comment, click Run again (Queued).
+      click(document.querySelectorAll(".sql-tab-select")[0], "switch to Q1");
+      const q1Ed = activeEditor();
+      q1Ed.dispatch({ changes: { from: q1Ed.state.doc.length, to: q1Ed.state.doc.length, insert: " -- edited" } });
+      const rerunBtn = await waitFor(() => activePane().querySelector(".query-stale-actions button:last-child"), "Run again missing");
+      click(rerunBtn, "Run again queued");
+      await waitFor(() => activePane().querySelector(".query-running-status")?.textContent.includes("Queued"), "Q1 did not queue");
+
+      // 2a. Overwrite [0, 17) ("SELECT 0; DELETE ") with identical text while QUEUED!
+      const prefix17 = q1Ed.state.doc.sliceString(0, 17);
+      assert(prefix17 === "SELECT 0; DELETE ", `Unexpected prefix17: ${prefix17}`);
+      q1Ed.dispatch({ changes: { from: 0, to: 17, insert: prefix17 } });
+      await waitFrames();
+      let span = highlightedSpanRange(q1Ed);
+      assert(span && span.from === selStart && span.to === selEnd && span.text === "DELETE FROM sample WHERE id=1;",
+        `M2 regression (queued prefix same-paste): expected [10,40), got ${JSON.stringify(span)}`);
+
+      // 2b. Overwrite ENTIRE document with identical text while QUEUED!
+      const fullDoc = q1Ed.state.doc.toString();
+      q1Ed.dispatch({ changes: { from: 0, to: fullDoc.length, insert: fullDoc } });
+      await waitFrames();
+      span = highlightedSpanRange(q1Ed);
+      assert(span && span.from === selStart && span.to === selEnd && span.text === "DELETE FROM sample WHERE id=1;",
+        `M2 regression (queued full same-paste): expected [10,40), got ${JSON.stringify(span)}`);
+
+      // Release Q2 -> Q1 dequeues (held) and executes DELETE FROM sample WHERE id=1;
+      pendingResolvers.shift()();
+      await waitFor(() => executedSqls.length === 3 && pendingResolvers.length === 1, "Q1 did not dequeue");
+      assert(executedSqls[2] === "DELETE FROM sample WHERE id=1;", `Wrong dequeued SQL: ${executedSqls[2]}`);
+      span = highlightedSpanRange(q1Ed);
+      assert(span && span.from === selStart && span.to === selEnd && span.text === "DELETE FROM sample WHERE id=1;",
+        `M2 regression (after dequeue): expected [10,40), got ${JSON.stringify(span)}`);
+
+      // 2c. Overwrite [0, 17) with identical text while RUNNING!
+      q1Ed.dispatch({ changes: { from: 0, to: 17, insert: prefix17 } });
+      await waitFrames();
+      span = highlightedSpanRange(q1Ed);
+      assert(span && span.from === selStart && span.to === selEnd && span.text === "DELETE FROM sample WHERE id=1;",
+        `M2 regression (running prefix same-paste): expected [10,40), got ${JSON.stringify(span)}`);
+
+      // 2d. Same-batch delete prefix + restore prefix while RUNNING!
+      q1Ed.dispatch({ changes: [{ from: 0, to: 10, insert: "" }, { from: 0, to: 0, insert: "SELECT 0; " }] });
+      await waitFrames();
+      span = highlightedSpanRange(q1Ed);
+      assert(span && span.from === selStart && span.to === selEnd && span.text === "DELETE FROM sample WHERE id=1;",
+        `M2 regression (running batch shift): expected [10,40), got ${JSON.stringify(span)}`);
+
+      // Verify history has exact DELETE statement.
+      assert(history.get("r4-c1", "appdb").some(item => item === "DELETE FROM sample WHERE id=1;" || item?.sql === "DELETE FROM sample WHERE id=1;"),
+        `Missing DELETE in SQL history: ${JSON.stringify(history.get("r4-c1", "appdb"))}`);
+      pendingResolvers.shift()();
+      await waitRunBtn("after M2 run");
+
+      // 2e. liveRestoreError: start queued while mismatched (id=5), restore id=1 before dequeue, then reject with Position: 2 -> Jump works!
+      click(document.querySelectorAll(".sql-tab-select")[1], "switch to Q2 for liveRestoreError");
+      holdCount = 1;
+      click(await waitRunBtn("hold Q2 for error"), "hold Q2 for error");
+      await waitFor(() => pendingResolvers.length === 1, "Q2 error holder did not hold");
+
+      click(document.querySelectorAll(".sql-tab-select")[0], "switch to Q1 for liveRestoreError");
+      const oneIdx = q1Ed.state.doc.toString().indexOf("id=1") + 3;
+      q1Ed.dispatch({ changes: { from: oneIdx, to: oneIdx + 1, insert: "5" } });
+      const rerunBtn2 = await waitFor(() => activePane().querySelector(".query-stale-actions button:last-child"), "Run again 2 missing");
+      nextRejectError = "ERROR: syntax error\nPosition: 2";
+      click(rerunBtn2, "Run again mismatched then restore");
+      await waitFor(() => activePane().querySelector(".query-running-status")?.textContent.includes("Running previous SQL snapshot"), "Did not enter snapshot queued");
+      // Restore id=1 before Q2 finishes!
+      q1Ed.dispatch({ changes: { from: oneIdx, to: oneIdx + 1, insert: "1" } });
+      await waitFrames();
+      pendingResolvers.shift()();
+      const jumpBtn = await waitFor(() => activePane().querySelector(".inline-error-jump"), "liveRestoreError: Jump button missing after pre-dequeue restore");
+      click(jumpBtn, "click liveRestoreError jump");
+      assert(q1Ed.state.selection.main.head === selStart + 1, `Expected cursor at ${selStart + 1}, got ${q1Ed.state.selection.main.head}`);
+    }
+
+    // === M3: Real InlineErrorCard click & cursor verification for PG echo comment, trailing backslash, & MySQL 1054 ===
+    if (caseName === "all" || caseName === "error-jump") {
+      flushSync(() => root.render(createElement(AppShellHarness, { kind: "postgres", sid: "r4-err-pg" })));
+      const ed = await waitFor(() => activeEditor(), "PG editor missing");
+      const doc = "SELECT '前'; SELECT 1\n123 + FORM x; -- character 2\nSELECT 9;";
+      const from = doc.indexOf("SELECT 1"); // 12
+      const to = doc.indexOf("\nSELECT 9;");
+      const line2Offset = doc.indexOf("123 + FORM x;"); // 21
+
+      const runSelectedError = async (errMsg) => {
+        ed.dispatch({
+          changes: { from: 0, to: ed.state.doc.length, insert: doc },
+          selection: { anchor: from, head: to },
+        });
+        nextRejectError = errMsg;
+        click(await waitRunBtn("run error"), "run error");
+        return waitFor(() => activePane().querySelector(".inline-error-card"), "Error card missing");
+      };
+
+      // 3a. PG LINE 2: ... -- character 2 + caret (without Position) -> offset 21 (NOT 13)
+      const pgCommentErr = 'ERROR: syntax error at or near "123"\nLINE 2: 123 + FORM x; -- character 2\n        ^';
+      await runSelectedError(pgCommentErr);
+      let jump = await waitFor(() => activePane().querySelector(".inline-error-jump"), "Jump missing for pgCommentErr");
+      click(jump, "jump pgCommentErr");
+      assert(ed.state.selection.main.head === line2Offset, `M3 regression (pgComment): expected offset ${line2Offset}, got ${ed.state.selection.main.head}`);
+
+      // 3b. PG LINE 2: ... -- character 2 + caret + Position: 10 -> offset 21 (NOT 13)
+      await runSelectedError(`${pgCommentErr}\nPosition: 10`);
+      jump = await waitFor(() => activePane().querySelector(".inline-error-jump"), "Jump missing for pgComment+Position");
+      click(jump, "jump pgComment+Position");
+      assert(ed.state.selection.main.head === line2Offset, `M3 regression (pgComment+Pos): expected offset ${line2Offset}, got ${ed.state.selection.main.head}`);
+
+      // 3c. PG double-quoted identifier ending in single backslash + Position: 8 -> offset 19
+      await runSelectedError('ERROR: column "foo\\" does not exist\nPosition: 8');
+      jump = await waitFor(() => activePane().querySelector(".inline-error-jump"), "Jump missing for PG trailing backslash");
+      click(jump, "jump PG trailing backslash");
+      assert(ed.state.selection.main.head === from + 7, `M3 regression (PG backslash): expected offset ${from + 7}, got ${ed.state.selection.main.head}`);
+
+      // 3d. MySQL 1054 with unescaped apostrophe + `at line 1` -> NO jump button!
+      flushSync(() => root.render(null));
+      flushSync(() => root.render(createElement(AppShellHarness, { kind: "mysql", sid: "r4-err-mysql" })));
+      const edMysql = await waitFor(() => activeEditor(), "MySQL editor missing");
+      edMysql.dispatch({
+        changes: { from: 0, to: edMysql.state.doc.length, insert: doc },
+        selection: { anchor: from, head: to },
+      });
+      nextRejectError = "error returned from database: 1054 (42S22): Unknown column 'O'Reilly at line 1' in 'field list'";
+      click(await waitRunBtn("run mysql 1054"), "run mysql 1054");
+      await waitFor(() => activePane().querySelector(".inline-error-card"), "MySQL error card missing");
+      assert(!activePane().querySelector(".inline-error-jump"), "M3 regression: MySQL 1054 with apostrophe rendered a jump button");
+    }
+
+    window.webkit.messageHandlers.result.postMessage("ok");
+  } catch (error) {
+    window.webkit.messageHandlers.result.postMessage("error: " + (error?.message || String(error)) + "\n" + (error?.stack || ""));
+  }
+</script>
+</body>
+</html>

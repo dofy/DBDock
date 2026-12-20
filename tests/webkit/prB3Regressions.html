@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>PR-B3 review regressions (H1-H3, M1-M7)</title></head>
+<body>
+<div id="root"></div>
+<script type="module">
+  import { createElement, Profiler, useRef, useState } from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import { EditorView } from "@codemirror/view";
+  import { getCM, Vim } from "@replit/codemirror-vim";
+  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { ToastProvider } from "../../src/components/Toast";
+  import { SqlWorkspace } from "../../src/components/SqlWorkspace";
+  import { SqlHistory } from "../../src/sqlHistory";
+  import { topLayer } from "../../src/layers";
+  import { useAppMenu } from "../../src/useAppMenu";
+  import { updateSettings } from "../../src/settings";
+  import "../../src/styles.css";
+
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+  const waitFor = async (check, message, tries = 80) => {
+    for (let i = 0; i < tries; i++) {
+      const value = check();
+      if (value) return value;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    throw new Error(message);
+  };
+  const click = (el, label = "element") => {
+    assert(el, `Missing clickable element: ${label}`);
+    flushSync(() => el.click());
+  };
+
+  const executedSqls = [];
+  let execResultMode = "single";
+  let consoleErrors = [];
+  const origError = console.error;
+  console.error = (...args) => {
+    consoleErrors.push(args.map(String).join(" "));
+    origError(...args);
+  };
+
+  window.__TAURI_INTERNALS__ = {
+    invoke(cmd, args) {
+      if (cmd === "plugin:event|listen") return Promise.resolve(1);
+      if (cmd === "plugin:event|unlisten") return Promise.resolve(null);
+      if (cmd === "sql_schemas") return Promise.resolve(["public"]);
+      if (cmd === "sql_tables") return Promise.resolve([{ name: "users", kind: "table" }]);
+      if (cmd === "sql_structure") return Promise.resolve({
+        columns: ["name", "type", "key"],
+        rows: [["id", "integer", "PRI"], ["name", "text", ""]],
+        rowsAffected: null,
+        truncated: false,
+        elapsedMs: 1,
+      });
+      if (cmd === "sql_table_data") return Promise.resolve({
+        sql: 'SELECT * FROM "public"."users" LIMIT 100',
+        result: { columns: ["id", "name"], rows: [[1, "Alice"]], rowsAffected: null, truncated: false, elapsedMs: 2 },
+        hasMore: false,
+        rowVersions: ["v1"],
+      });
+      if (cmd === "sql_completion_session") return Promise.resolve({ schemas: ["public"], searchPath: ["public"] });
+      if (cmd === "sql_columns") return Promise.resolve({ users: [{ name: "id", dataType: "integer", nullable: false }] });
+      if (cmd === "sql_completion_foreign_keys") return Promise.resolve([]);
+      if (cmd === "sql_execute") {
+        executedSqls.push(args.sql);
+        if (execResultMode === "many") {
+          return Promise.resolve({
+            canExportAll: false,
+            metadataChanged: false,
+            results: Array.from({ length: 30 }, (_, i) => ({
+              columns: ["id", "label"],
+              rows: [[i + 1, `row-${i + 1}-a`], [i + 2, `row-${i + 1}-b`]],
+              rowsAffected: null,
+              truncated: false,
+              elapsedMs: 2,
+            })),
+          });
+        }
+        return Promise.resolve({
+          canExportAll: true,
+          metadataChanged: true,
+          results: [{ columns: ["val"], rows: [[1]], rowsAffected: null, truncated: false, elapsedMs: 3 }],
+        });
+      }
+      if (cmd === "sql_execution_plan") {
+        return Promise.resolve({
+          format: "sqliteTree",
+          result: { columns: ["detail"], rows: [["SCAN users"]], rowsAffected: null, truncated: false, elapsedMs: 1 },
+        });
+      }
+      if (cmd === "get_ai_profile") return Promise.resolve({ provider: "openai", baseUrl: "", model: "", hasKey: false });
+      return Promise.resolve(null);
+    },
+    transformCallback() { return 1; },
+  };
+
+  try {
+    updateSettings({ language: "en", vim: false, theme: "light" });
+    const root = createRoot(document.querySelector("#root"));
+    const history = new SqlHistory();
+    let profilerCommits = 0;
+    let setHostVisible;
+    let quickOpened = 0;
+    let sessionSwitched = 0;
+    let sessionClosed = 0;
+    let tabCycles = 0;
+    window.addEventListener("dbdock:cycle-database-tab", () => { tabCycles++; });
+
+    function Harness() {
+      const dirtyTabs = useRef(new Map());
+      const [visible, setVisible] = useState(true);
+      setHostVisible = setVisible;
+      useAppMenu({
+        sessions: {
+          active: "reg-1",
+          opened: [{ session: { sessionId: "reg-1" } }],
+          connecting: [],
+          setActive: () => { sessionSwitched++; },
+          closeActive: () => { sessionClosed++; },
+        },
+        quit: async () => {},
+        openCommands: () => {},
+        openQuick: () => { quickOpened++; },
+        openNewConnection: () => {},
+        openNewConnectionFromUrl: () => {},
+        openSettings: () => {},
+        openAbout: () => {},
+      });
+      return createElement("div", { id: "host", style: { width: "760px", height: "480px", display: "flex" } },
+        createElement(Profiler, { id: "ws", onRender: () => { profilerCommits++; } },
+          createElement(FeedbackDialogProvider, null,
+            createElement(ToastProvider, null,
+              createElement(SqlWorkspace, {
+                session: {
+                  sessionId: "reg-1",
+                  kind: "postgres",
+                  serverVersion: "16.0",
+                  defaultSchema: "public",
+                  sqlProtection: "automatic",
+                  canCancelQuery: true,
+                },
+                connectionId: "reg-c1",
+                connectionName: "Regression DB",
+                database: "appdb",
+                env: "local",
+                history,
+                visible,
+                showQuick: false,
+                onCatalog() {},
+                onNavigate() {},
+                onVisit() {},
+                onDraftOpened() {},
+                showTabNumbers: false,
+                dark: false,
+                dirtyTabs,
+              }),
+            ),
+          ),
+        ),
+      );
+    }
+
+    flushSync(() => root.render(createElement(Harness)));
+    const activePane = () => [...document.querySelectorAll(".tab-pane")].find(el => !el.hidden);
+    const activeEditor = () => EditorView.findFromDOM(activePane().querySelector(".cm-editor"));
+    const waitRunBtn = (label) => waitFor(() => activePane().querySelector('.query-run button[aria-label^="Run ·"]'), `Run button missing (${label})`);
+
+    // --- H1: Stale banner `Run again` must re-run original SELECT, NEVER cursor's DELETE ---
+    const view1 = await waitFor(() => activeEditor(), "SQL editor did not mount");
+    const twoStmt = "SELECT 1;\nDELETE FROM demo;";
+    view1.dispatch({ changes: { from: 0, to: view1.state.doc.length, insert: twoStmt }, selection: { anchor: 2 } });
+    click(await waitRunBtn("H1"), "H1 initial Run");
+    await waitFor(() => executedSqls.length === 1, "Initial SELECT did not execute");
+    assert(executedSqls[0].trim() === "SELECT 1;", `Unexpected initial SQL: ${executedSqls[0]}`);
+    // Move cursor to DELETE and append a space so stale banner appears.
+    await waitRunBtn("H1 settled");
+    view1.dispatch({
+      changes: { from: view1.state.doc.length, insert: " " },
+      selection: { anchor: twoStmt.indexOf("DELETE") + 3 },
+    });
+    const rerunBtn = await waitFor(() => activePane().querySelector(".query-stale-actions button:last-child"), "Run again button missing");
+    click(rerunBtn, "H1 Run again");
+    await waitFor(() => executedSqls.length === 2, "Run again did not execute");
+    assert(executedSqls[1].trim() === "SELECT 1;", `H1 regression: Run again executed ${executedSqls[1]} instead of original SELECT 1;`);
+
+    // --- M6: 760x480 with sidebar + 30 results must keep data grid height visible (>= 80px) ---
+    execResultMode = "many";
+    click(await waitRunBtn("M6"), "M6 Run 30 results");
+    await waitFor(() => activePane().querySelectorAll(".query-result-strip .chip").length === 30, "30 result tabs did not render");
+    const gridBodyHeight = activePane().querySelector(".query-output-body").getBoundingClientRect().height;
+    assert(gridBodyHeight >= 80, `M6 regression: 30 result tabs crushed grid height to ${gridBodyHeight}px`);
+    execResultMode = "single";
+
+    // --- M3: Vim :w and Ctrl+M survive completion refresh after query execution ---
+    view1.focus();
+    view1.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "m", code: "KeyM", ctrlKey: true, bubbles: true, cancelable: true }));
+    const beforeRefresh = executedSqls.length;
+    click(await waitRunBtn("M3"), "M3 Run before Ctrl+M");
+    await waitFor(() => executedSqls.length === beforeRefresh + 1, "Query before Ctrl+M check failed");
+    await waitRunBtn("M3 settled");
+    const tabAfterRefresh = new KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true, cancelable: true });
+    view1.contentDOM.dispatchEvent(tabAfterRefresh);
+    assert(!tabAfterRefresh.defaultPrevented, "M3 regression: Ctrl+M Tab escape mode was reset after query completion refresh");
+
+    flushSync(() => updateSettings({ vim: true }));
+    await new Promise(r => setTimeout(r, 40));
+    const vimView = activeEditor();
+    vimView.focus();
+    vimView.contentDOM.dispatchEvent(new FocusEvent("focus"));
+    const beforeVim1 = executedSqls.length;
+    Vim.handleEx(getCM(vimView), "write");
+    await waitFor(() => executedSqls.length === beforeVim1 + 1, "First Vim :w did not execute");
+    // Wait a tick for finally { executing.current = false; onCompletionChanged(true); } and reconfigure to settle.
+    await new Promise(r => setTimeout(r, 40));
+    await waitRunBtn("M3 vim settled");
+    // Trigger :w again WITHOUT re-focusing after completionRevision refreshed.
+    Vim.handleEx(getCM(vimView), "write");
+    await waitFor(() => executedSqls.length === beforeVim1 + 2, "M3 regression: second Vim :w stopped working after completion refresh");
+    await new Promise(r => setTimeout(r, 40));
+    await waitRunBtn("M3 vim 2 settled");
+    flushSync(() => updateSettings({ vim: false }));
+
+    // --- M7: .query-run-options participates in PR-A1 topLayer, blocks shell shortcuts, & ignores IME Escape (229) ---
+    const runToggle = activePane().querySelector(".query-run-toggle");
+    click(runToggle, "M7 runToggle");
+    const runMenu = await waitFor(() => activePane().querySelector(".query-run-options"), "Run options menu did not open");
+    assert(topLayer() === runMenu, "M7 regression: .query-run-options is not recognized by PR-A1 topLayer()");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "1", code: "Digit1", metaKey: true, bubbles: true, cancelable: true }));
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", code: "KeyK", metaKey: true, bubbles: true, cancelable: true }));
+    window.dispatchEvent(new CustomEvent("dbdock:menu", { detail: "close-database-tab" }));
+    assert(tabCycles === 0 && quickOpened === 0 && sessionClosed === 0, "M7 regression: shell shortcuts leaked through open .query-run-options");
+    const imeEsc = new KeyboardEvent("keydown", { key: "Escape", keyCode: 229, bubbles: true, cancelable: true });
+    Object.defineProperty(imeEsc, "keyCode", { value: 229 });
+    runMenu.dispatchEvent(imeEsc);
+    assert(activePane().querySelector(".query-run-options"), "M7 regression: IME keyCode 229 Escape dismissed .query-run-options");
+    runMenu.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await waitFor(() => !activePane().querySelector(".query-run-options"), "Escape did not dismiss .query-run-options");
+
+    // --- H3: Dirty table tab must NOT cause infinite update loop ---
+    const usersBtn = await waitFor(() => document.querySelector('.sidebar .sql-object button[title="users"]'), "H3 users sidebar button");
+    click(usersBtn, "H3 open users");
+    const addRowBtn = await waitFor(() => activePane()?.querySelector('.table-tools button[aria-label="Add a row"]'), "Add a row missing");
+    click(addRowBtn, "H3 Add a row");
+    await waitFor(() => document.querySelector('.sql-workspace-tab[data-tab-state="dirty"] .sql-tab-dirty'), "Dirty dot missing");
+    await new Promise(r => setTimeout(r, 50));
+    const commitsAfterSettle = profilerCommits;
+    await new Promise(r => setTimeout(r, 300));
+    assert(profilerCommits - commitsAfterSettle <= 2, `H3 regression: infinite render loop detected (${commitsAfterSettle} -> ${profilerCommits})`);
+    assert(!consoleErrors.some(msg => msg.includes("Maximum update depth")), "H3 regression: Maximum update depth exceeded logged");
+
+    // --- H2 (dirty table + Q3 cancelled leaves ALL tabs intact) ---
+    const addTab = () => click(document.querySelector('.sql-tab-bar button[aria-label="New query"]'), "addTab");
+    addTab(); // creates Query 2 right after dirty table users
+    const tabsBeforeCancel = document.querySelectorAll(".sql-workspace-tab").length;
+    assert(tabsBeforeCancel === 3, `Expected 3 tabs (Query 1, users, Query 2), got ${tabsBeforeCancel}`);
+    const firstTab = document.querySelectorAll(".sql-workspace-tab")[0];
+    flushSync(() => firstTab.dispatchEvent(new MouseEvent("contextmenu", { clientX: 60, clientY: 40, bubbles: true, cancelable: true })));
+    const ctx1 = await waitFor(() => document.querySelector(".sql-tab-context-menu"), "Context menu did not open");
+    click([...ctx1.querySelectorAll("button")].find(b => b.textContent.includes("Close tabs to the right")), "H2 close right");
+    const dirtyConfirm = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Dirty batch close did not ask confirmation");
+    assert(dirtyConfirm.textContent.includes("public.users"), "Batch close confirmation should name dirty table public.users");
+    click([...dirtyConfirm.querySelectorAll("button")].find(b => b.textContent.trim() === "Cancel"), "H2 cancel");
+    await waitFor(() => !document.querySelector(".feedback-dialog[open]"), "H2 cancel dialog did not close");
+    await Promise.resolve();
+    assert(document.querySelectorAll(".sql-workspace-tab").length === 3, "H2 regression: cancelling batch close removed tabs");
+
+    // Cleanly close dirty users tab by confirming discard so we can test M1, M2, H2-12-drafts, M7.
+    click(document.querySelector('button[aria-label="Close tab public.users"]'), "close users");
+    const singleDiscard = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Missing single dirty confirm");
+    click([...singleDiscard.querySelectorAll("button")].find(b => b.textContent.trim() === "Discard"), "discard users");
+    await waitFor(() => document.querySelectorAll(".sql-workspace-tab").length === 2, "Users tab did not close");
+
+    // --- M2: Continuous keyboard tab navigation (no editor focus steal) + real double-click rename ---
+    addTab(); // now 3 query tabs: Query 1, Query 2, Query 3 (Query 3 active)
+    const q3Btn = document.querySelectorAll(".sql-tab-select")[2];
+    q3Btn.focus();
+    flushSync(() => q3Btn.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true })));
+    await new Promise(r => setTimeout(r, 60)); // wait > 2 animation frames
+    assert(document.activeElement === document.querySelectorAll(".sql-tab-select")[0], "M2 regression: editor stole focus from tab bar after Home");
+    flushSync(() => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true })));
+    await new Promise(r => setTimeout(r, 60));
+    assert(document.activeElement === document.querySelectorAll(".sql-tab-select")[1], "M2 regression: second ArrowRight failed after Home");
+    assert(document.querySelectorAll(".sql-tab-select")[1].getAttribute("aria-pressed") === "true", "ArrowRight did not activate second tab");
+
+    // Real double-click sequence: mousedown -> mouseup -> click(1) -> mousedown -> mouseup -> click(2) -> dblclick
+    const targetBtn = document.querySelectorAll(".sql-tab-select")[0];
+    flushSync(() => {
+      targetBtn.dispatchEvent(new MouseEvent("mousedown", { button: 0, detail: 1, bubbles: true }));
+      targetBtn.dispatchEvent(new MouseEvent("mouseup", { button: 0, detail: 1, bubbles: true }));
+      targetBtn.dispatchEvent(new MouseEvent("click", { button: 0, detail: 1, bubbles: true }));
+      targetBtn.dispatchEvent(new MouseEvent("mousedown", { button: 0, detail: 2, bubbles: true }));
+      targetBtn.dispatchEvent(new MouseEvent("mouseup", { button: 0, detail: 2, bubbles: true }));
+      targetBtn.dispatchEvent(new MouseEvent("click", { button: 0, detail: 2, bubbles: true }));
+      targetBtn.dispatchEvent(new MouseEvent("dblclick", { button: 0, detail: 2, bubbles: true }));
+    });
+    await new Promise(r => setTimeout(r, 60)); // let any pending rAF settle
+    const renameEl = document.querySelector(".sql-tab-rename-input");
+    assert(renameEl && document.activeElement === renameEl, "M2 regression: real double-click rename input lost focus or vanished");
+    flushSync(() => renameEl.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+    await waitFor(() => !document.querySelector(".sql-tab-rename-input"), "Rename did not cancel");
+
+    // --- M7: All open tabs menu blocks PR-A1 shell shortcuts, ignores IME Escape, and hides on session switch ---
+    click(document.querySelector(".sql-tab-all"), "M7 open All tabs");
+    const allMenu = await waitFor(() => document.querySelector(".sql-tab-all-menu"), "All open tabs menu did not open");
+    assert(topLayer() === allMenu, "M7 regression: All open tabs menu not registered as PR-A1 topLayer");
+    const tabsCountWhileMenuOpen = document.querySelectorAll(".sql-workspace-tab").length;
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "1", code: "Digit1", metaKey: true, bubbles: true, cancelable: true }));
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", code: "KeyK", metaKey: true, bubbles: true, cancelable: true }));
+    window.dispatchEvent(new CustomEvent("dbdock:menu", { detail: "close-database-tab" }));
+    assert(tabCycles === 0 && quickOpened === 0 && sessionSwitched === 0 && sessionClosed === 0, "M7 regression: PR-A1 shortcuts leaked through All open tabs menu");
+    assert(document.querySelectorAll(".sql-workspace-tab").length === tabsCountWhileMenuOpen, "M7 regression: close-database-tab closed a tab while All open tabs menu was open");
+    const imeEscMenu = new KeyboardEvent("keydown", { key: "Escape", keyCode: 229, bubbles: true, cancelable: true });
+    Object.defineProperty(imeEscMenu, "keyCode", { value: 229 });
+    window.dispatchEvent(imeEscMenu);
+    assert(document.querySelector(".sql-tab-all-menu"), "M7 regression: IME keyCode 229 Escape closed All open tabs menu");
+    flushSync(() => setHostVisible(false));
+    flushSync(() => setHostVisible(true));
+    assert(!document.querySelector(".sql-tab-all-menu"), "M7 regression: All open tabs menu survived session hide/show");
+
+    // --- M1: Close other tabs from INACTIVE Q3 must activate Q3 with visible pane ---
+    click(document.querySelectorAll(".sql-tab-select")[0], "M1 activate Q1");
+    const q3Tab = document.querySelectorAll(".sql-workspace-tab")[2];
+    flushSync(() => q3Tab.dispatchEvent(new MouseEvent("contextmenu", { clientX: 200, clientY: 40, bubbles: true, cancelable: true })));
+    const ctxM1 = await waitFor(() => document.querySelector(".sql-tab-context-menu"), "M1 context menu did not open");
+    click([...ctxM1.querySelectorAll("button")].find(b => b.textContent.includes("Close other tabs")), "M1 Close other tabs");
+    await waitFor(() => document.querySelectorAll(".sql-workspace-tab").length === 1, "Close other tabs did not leave 1 tab");
+    assert(document.querySelectorAll('.sql-tab-select[aria-pressed="true"]').length === 1, "M1 regression: surviving tab has aria-pressed != true");
+    assert(activePane() !== undefined, "M1 regression: surviving tab left a blank pane");
+
+    // --- H2 (12 non-empty drafts batch close prompts & cancel preserves all 12) ---
+    for (let i = 0; i < 12; i++) {
+      if (i > 0) addTab();
+      const ed = await waitFor(() => activeEditor(), `Editor ${i} did not mount`);
+      ed.dispatch({ changes: { from: 0, to: ed.state.doc.length, insert: `SELECT ${i};` } });
+    }
+    assert(document.querySelectorAll(".sql-workspace-tab").length === 12, "Expected 12 non-empty draft tabs");
+    const firstDraftTab = document.querySelectorAll(".sql-workspace-tab")[0];
+    flushSync(() => firstDraftTab.dispatchEvent(new MouseEvent("contextmenu", { clientX: 60, clientY: 40, bubbles: true, cancelable: true })));
+    const ctx12 = await waitFor(() => document.querySelector(".sql-tab-context-menu"), "12-draft context menu missing");
+    click([...ctx12.querySelectorAll("button")].find(b => b.textContent.includes("Close tabs to the right")), "H2-12 close right");
+    const lossConfirm = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "H2 regression: closing >10 non-empty drafts did not warn about permanent loss");
+    assert(lossConfirm.textContent.includes("10-item reopen limit"), "Confirmation did not explain permanent draft loss");
+    click([...lossConfirm.querySelectorAll("button")].find(b => b.textContent.trim() === "Cancel"), "H2-12 cancel");
+    assert(document.querySelectorAll(".sql-workspace-tab").length === 12, "Cancelling >10 draft batch close modified tabs");
+
+    window.webkit.messageHandlers.result.postMessage("ok");
+  } catch (error) {
+    window.webkit.messageHandlers.result.postMessage(String(error));
+  }
+</script>
+</body>
+</html>

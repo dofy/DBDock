@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>SqlInput and CodeEditor focus regression</title></head>
+<body>
+<div id="root"></div>
+<script type="module">
+  import { createElement, useState } from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import { startCompletion } from "@codemirror/autocomplete";
+  import { EditorView } from "@codemirror/view";
+  import { SqlInput } from "../../src/components/SqlInput";
+  import { CodeEditor, hasActiveVimWriteHandler } from "../../src/components/CodeEditor";
+  import { updateSettings } from "../../src/settings";
+  import "../../src/styles.css";
+
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+  const waitFor = async (check, message, tries = 40) => {
+    for (let i = 0; i < tries; i++) {
+      const result = check();
+      if (result) return result;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    throw new Error(message);
+  };
+
+  try {
+    updateSettings({ language: "en", vim: false });
+    const root = createRoot(document.querySelector("#root"));
+
+    function Harness({ showCodeEditor, vimOn }) {
+      const [where, setWhere] = useState("us");
+      const [doc, setDoc] = useState("SELECT 1;");
+      return createElement("div", null,
+        createElement("button", { id: "before", type: "button" }, "Before"),
+        createElement(SqlInput, {
+          kind: "postgres",
+          table: "users",
+          columns: ["user_id", "username", "email"],
+          value: where,
+          onChange: setWhere,
+          onSubmit() {},
+          dark: false,
+        }),
+        createElement("button", { id: "after", type: "button" }, "After"),
+        showCodeEditor && createElement("div", { style: { height: "160px" } },
+          createElement(CodeEditor, {
+            value: doc,
+            onChange: setDoc,
+            language: "plain",
+            onSave() {},
+            dark: false,
+            ariaLabel: "Custom editor",
+          }),
+        ),
+      );
+    }
+
+    flushSync(() => root.render(createElement(Harness, { showCodeEditor: true, vimOn: false })));
+
+    // 1. SqlInput: aria-label exists and Tab / Shift+Tab do NOT trap focus when completion is closed.
+    const sqlContent = await waitFor(() => document.querySelector(".sql-input .cm-content"), "SqlInput did not mount");
+    assert(sqlContent.getAttribute("aria-label") === "SQL filter", "SqlInput missing accessible aria-label");
+    const sqlView = EditorView.findFromDOM(document.querySelector(".sql-input .cm-editor"));
+    assert(sqlView, "SqlInput EditorView not found");
+    sqlView.focus();
+
+    const closedTab = new KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true, cancelable: true });
+    sqlContent.dispatchEvent(closedTab);
+    assert(!closedTab.defaultPrevented, "SqlInput trapped Tab when completion menu was closed");
+    assert(sqlView.state.doc.toString() === "us", "SqlInput modified text on Tab when completion was closed");
+
+    const closedShiftTab = new KeyboardEvent("keydown", { key: "Tab", code: "Tab", shiftKey: true, bubbles: true, cancelable: true });
+    sqlContent.dispatchEvent(closedShiftTab);
+    assert(!closedShiftTab.defaultPrevented, "SqlInput trapped Shift+Tab when completion menu was closed");
+
+    // 2. SqlInput: when completion menu IS open, Tab accepts the completion candidate.
+    sqlView.dispatch({ selection: { anchor: 2 } });
+    startCompletion(sqlView);
+    await waitFor(() => document.querySelector(".cm-tooltip-autocomplete"), "Completion menu did not open");
+    // Respect CodeMirror's default 75ms autocomplete interactionDelay before accepting.
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const openTab = new KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true, cancelable: true });
+    sqlContent.dispatchEvent(openTab);
+    assert(openTab.defaultPrevented, "SqlInput did not accept open completion on Tab");
+    assert(sqlView.state.doc.toString().length > 2, "SqlInput completion was not inserted on Tab");
+
+    // 3. CodeEditor: aria-label, M4 line-start indent (never splits strings/keywords), Esc + Tab, Ctrl+M persistence across reconfigure.
+    const codeContent = await waitFor(() => document.querySelector(".code-editor .cm-content"), "CodeEditor did not mount");
+    assert(codeContent.getAttribute("aria-label") === "Custom editor", "CodeEditor missing custom aria-label");
+    const codeView = EditorView.findFromDOM(document.querySelector(".code-editor .cm-editor"));
+    codeView.focus();
+
+    // M4: cursor inside a SQL string literal must indent the line start, never mutate the string.
+    codeView.dispatch({
+      changes: { from: 0, to: codeView.state.doc.length, insert: "SELECT 'a b';" },
+      selection: { anchor: 10 }, // between 'a ' and 'b'
+    });
+    const indentTab = new KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true, cancelable: true });
+    codeContent.dispatchEvent(indentTab);
+    assert(indentTab.defaultPrevented, "CodeEditor should indent on normal Tab");
+    assert(codeView.state.doc.toString() === "  SELECT 'a b';", `Normal Tab corrupted SQL string: ${codeView.state.doc.toString()}`);
+
+    const dedentTab = new KeyboardEvent("keydown", { key: "Tab", code: "Tab", shiftKey: true, bubbles: true, cancelable: true });
+    codeContent.dispatchEvent(dedentTab);
+    assert(dedentTab.defaultPrevented, "CodeEditor should dedent on Shift+Tab");
+    assert(codeView.state.doc.toString() === "SELECT 'a b';", `Shift+Tab failed to dedent: ${codeView.state.doc.toString()}`);
+
+    // Escape then single Tab releases focus (defaultPrevented === false).
+    codeContent.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+    const escapedTab = new KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true, cancelable: true });
+    codeContent.dispatchEvent(escapedTab);
+    assert(!escapedTab.defaultPrevented, "CodeEditor did not release Tab after Escape");
+
+    // Subsequent Tab returns to indenting because Escape was single-shot.
+    const nextTab = new KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true, cancelable: true });
+    codeContent.dispatchEvent(nextTab);
+    assert(nextTab.defaultPrevented, "CodeEditor should restore Tab indent after single-shot Escape");
+
+    // Ctrl+M toggles persistent Tab focus escape mode (survives extension reconfigure).
+    codeContent.dispatchEvent(new KeyboardEvent("keydown", { key: "m", code: "KeyM", ctrlKey: true, bubbles: true, cancelable: true }));
+    flushSync(() => updateSettings({ language: "zh-CN" }));
+    flushSync(() => updateSettings({ language: "en" }));
+    const ctrlMTab = new KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true, cancelable: true });
+    codeContent.dispatchEvent(ctrlMTab);
+    assert(!ctrlMTab.defaultPrevented, "Ctrl+M did not survive extension reconfigure");
+
+    // 4. CodeEditor Vim writeHandler survives reconfigure and cleans up on unmount.
+    document.querySelector("#before").focus();
+    flushSync(() => updateSettings({ vim: true }));
+    flushSync(() => root.render(createElement(Harness, { showCodeEditor: true, vimOn: true })));
+    const vimContent = await waitFor(() => document.querySelector(".code-editor.vim-on .cm-content"), "Vim CodeEditor did not mount");
+    vimContent.focus();
+    if (!hasActiveVimWriteHandler()) vimContent.dispatchEvent(new FocusEvent("focus"));
+    assert(hasActiveVimWriteHandler(), "Focusing Vim CodeEditor should register writeHandler");
+    // Language change reconfigures extensions while mounted; writeHandler must stay active.
+    flushSync(() => updateSettings({ language: "zh-CN" }));
+    await Promise.resolve();
+    assert(hasActiveVimWriteHandler(), "Reconfiguring mounted Vim CodeEditor dropped writeHandler");
+    flushSync(() => updateSettings({ language: "en" }));
+    flushSync(() => root.render(createElement(Harness, { showCodeEditor: false, vimOn: true })));
+    assert(!hasActiveVimWriteHandler(), "Unmounting Vim CodeEditor leaked global writeHandler");
+
+    window.webkit.messageHandlers.result.postMessage("ok");
+  } catch (error) {
+    window.webkit.messageHandlers.result.postMessage(String(error));
+  }
+</script>
+</body>
+</html>

@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { ChartNoAxesColumn, CheckCircle2, Table2 } from "lucide-react";
 import { t, tf } from "../i18n";
 import type { QueryResult } from "../api";
@@ -49,23 +49,34 @@ function ResultChart({ state, metrics, onChange }: {
   </section>;
 }
 
-export function QueryOutput({ result, elapsed, emptyState }: {
+export function QueryOutput({ result, elapsed, emptyState, leading, exportAllAction, banner, dimmed }: {
   result: QueryResult;
   elapsed: number | null;
   emptyState?: ReactNode;
+  leading?: ReactNode;
+  exportAllAction?: ReactNode;
+  banner?: ReactNode;
+  dimmed?: boolean;
 }) {
   const { metrics, label } = useMemo(() => chartColumns(result), [result]);
   const [chart, setChart] = useState<ChartState>();
-  // Release the old row set as soon as a new execution or result tab replaces it.
-  if (chart && chart.result !== result) setChart(undefined);
+  // Release any previous row set after commit instead of calling setState during render.
+  useEffect(() => {
+    if (chart && chart.result !== result) setChart(undefined);
+  }, [chart, result]);
   const current = chart?.result === result ? chart : undefined;
   return <>
     <header className="result-heading">
-      <strong><Table2 size={16} />{t("Query results")}</strong>
+      {leading ? (
+        <div className="result-heading-leading">{leading}</div>
+      ) : (
+        <strong><Table2 size={16} />{t("Query results")}</strong>
+      )}
       <span className="result-size">{result.columns.length || !result.rowsAffected
         ? tf("{count} row(s)", { count: result.rows.length }) : tf("{count} row(s) affected", { count: result.rowsAffected })}
-        {result.truncated && t(" · truncated to 5000 rows")}
+        {result.truncated && tf(" · truncated to {count} rows", { count: result.rows.length })}
       </span>
+      {result.truncated && exportAllAction}
       {elapsed != null && <span className="result-time"><CheckCircle2 size={14} />{elapsed} ms</span>}
       {metrics.length > 0 && <div className="result-switch" role="group" aria-label={t("Query results")}>
         <button aria-pressed={!current} onClick={() => setChart(undefined)}><Table2 size={14} />{t("Table")}</button>
@@ -78,7 +89,10 @@ export function QueryOutput({ result, elapsed, emptyState }: {
         </button>
       </div>}
     </header>
-    {current ? <ResultChart state={current} metrics={metrics} onChange={setChart} />
-      : <DataGrid result={result} emptyState={emptyState} />}
+    {banner}
+    <div className={`query-output-body${dimmed ? " results-stale-running" : ""}`}>
+      {current ? <ResultChart state={current} metrics={metrics} onChange={setChart} />
+        : <DataGrid result={result} emptyState={emptyState} />}
+    </div>
   </>;
 }
