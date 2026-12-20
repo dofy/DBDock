@@ -37,7 +37,7 @@ if (macOS) {
   });
 }
 
-for (const [fixture, name] of [
+for (const [fixture, name, opts] of [
   ["auxiliary.html?case=inline", "routes AI settings to the inline dialog without losing edits"],
   ["auxiliary.html?case=broadcast", "routes AI settings before a new window is ready and on reuse"],
   ["auxiliary.html?case=storage", "routes AI settings over storage when the window is ready before IPC resolves"],
@@ -132,11 +132,18 @@ for (const [fixture, name] of [
   ["prB9Shell.html?case=redis-guards-and-focus", "confirms all 5 Redis production script/admin commands with data-production styling and non-past-tense risk notices"],
   ["prB9Shell.html?case=redis-focus-recovery", "recovers Redis focus cleanly across collapsed/expanded sidebar retries, fast/slow scans and live language changes"],
   ["mongoLossless.html", "preserves lossless MongoDB JSON formatting, undo/redo, IPC payloads and rejects duplicates or overflow"],
+  ["prB9Shell.html?case=redis-gone-key", "clears stale Redis details, localizes gone state and disables copy actions while preserving transient errors"],
+  ["dataGridKeyboard.html", "supports DataGrid editing Tab/Shift+Tab, Home/End/PageUp/PageDown navigation, IME guard and NULL vs empty string round-trip"],
+  ["dataGridLayoutAndMatrix.html?viewport=1280x800", "keeps DataGrid cell-detail inside 1280x800 bounds and verifies 1000x40 8-path keyboard matrix with 100% hit-testing", { width: 1280, height: 800 }],
+  ["dataGridLayoutAndMatrix.html?viewport=760x480", "keeps DataGrid cell-detail inside 760x480 bounds and verifies 1000x40 8-path keyboard matrix with 100% hit-testing", { width: 760, height: 480 }],
 ]) {
   test("WebKit " + name, { skip: !macOS }, async () => {
     const path = fixture.includes(".html") ? fixture : "workspaceLifecycle.html?case=" + fixture;
     const { port } = server.httpServer.address();
-    const { stdout } = await exec(runner, [`http://127.0.0.1:${port}/tests/webkit/${path}`], { timeout: 30_000 });
+    const args = [`http://127.0.0.1:${port}/tests/webkit/${path}`];
+    if (opts?.width) args.push("--width", String(opts.width));
+    if (opts?.height) args.push("--height", String(opts.height));
+    const { stdout } = await exec(runner, args, { timeout: 30_000 });
     assert.equal(stdout.trim(), "ok");
   });
 }

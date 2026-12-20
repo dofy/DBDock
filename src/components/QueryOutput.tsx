@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { ChartNoAxesColumn, CheckCircle2, Table2 } from "lucide-react";
-import { t, tf } from "../i18n";
+import { t, tf, tfPlural } from "../i18n";
 import type { QueryResult } from "../api";
 import { CHART_LIMIT, chartBars, chartColumns } from "../resultChart";
 import { DataGrid } from "./DataGrid";
@@ -74,7 +74,7 @@ export function QueryOutput({ result, elapsed, emptyState, leading, exportAllAct
       )}
       <span className="result-size">{result.columns.length || !result.rowsAffected
         ? tf("{count} row(s)", { count: result.rows.length }) : tf("{count} row(s) affected", { count: result.rowsAffected })}
-        {result.truncated && tf(" · truncated to {count} rows", { count: result.rows.length })}
+        {result.truncated && tfPlural(result.rows.length, " · truncated to {count} row", " · truncated to {count} rows", { count: result.rows.length })}
       </span>
       {result.truncated && exportAllAction}
       {elapsed != null && <span className="result-time"><CheckCircle2 size={14} />{elapsed} ms</span>}

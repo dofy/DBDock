@@ -257,7 +257,7 @@
     detail.reject("private fixture");
     click(await waitFor(() => find(".console-detail-cell .console-error button"), "Missing detail retry"));
     detail.resolve(null);
-    await waitFor(() => find(".console-detail-cell .console-empty"), "Missing expired detail");
+    await waitFor(() => find('.console-detail-cell .console-empty[data-state="unavailable"]'), "Missing expired detail");
     click(expand);
     click(find(".console-follow button"));
     assert(list.scrollHeight - list.clientHeight - list.scrollTop < 6, "Resume missed newest request");

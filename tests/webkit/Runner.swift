@@ -48,7 +48,21 @@ configuration.userContentController.add(ResultReceiver(), name: "result")
 if CommandLine.arguments[1].hasSuffix("/vimInput.html") || CommandLine.arguments[1].hasSuffix("?case=group-ime") {
     configuration.userContentController.addScriptMessageHandler(MarkedTextInput(), contentWorld: .page, name: "ime")
 }
-let frame = NSRect(x: 0, y: 0, width: 800, height: 500)
+var width: Double = 800
+var height: Double = 500
+var idx = 2
+while idx + 1 < CommandLine.arguments.count {
+    if CommandLine.arguments[idx] == "--width", let parsed = Double(CommandLine.arguments[idx + 1]), parsed > 0 {
+        width = parsed
+        idx += 2
+    } else if CommandLine.arguments[idx] == "--height", let parsed = Double(CommandLine.arguments[idx + 1]), parsed > 0 {
+        height = parsed
+        idx += 2
+    } else {
+        idx += 1
+    }
+}
+let frame = NSRect(x: 0, y: 0, width: width, height: height)
 let webView = WKWebView(frame: frame, configuration: configuration)
 webView.load(URLRequest(url: URL(string: CommandLine.arguments[1])!))
 DispatchQueue.main.asyncAfter(deadline: .now() + 12) {

@@ -88,7 +88,10 @@ function Evidence({
   open: boolean;
   onToggle: (open: boolean) => void;
 }) {
-  const scope = reference || tf("{tables} tables, {views} views", { tables: reply.tableCount, views: reply.viewCount });
+  const scopeKey = reply.tableCount === 1
+    ? (reply.viewCount === 1 ? "{tables} table, {views} view" : "{tables} table, {views} views")
+    : (reply.viewCount === 1 ? "{tables} tables, {views} view" : "{tables} tables, {views} views");
+  const scope = reference || tf(scopeKey, { tables: reply.tableCount, views: reply.viewCount });
   if (!reply.sources.length) return <div className="chat-catalog"><ListTree size={14} aria-hidden="true" />{scope}</div>;
   return <details className="chat-evidence" open={open} onToggle={e => onToggle(e.currentTarget.open)}>
     <summary>{t("Schema context")} · {reply.sources.map(s => s.table).join(", ")}</summary>

@@ -154,6 +154,15 @@ export function tf(source: string, values: Record<string, string | number>): str
   return t(source).replace(/\{(\w+)\}/g, (match, key: string) => key in values ? String(values[key]) : match);
 }
 
+export function tfPlural(
+  count: number | bigint,
+  singular: string,
+  plural: string,
+  values: Record<string, string | number> = { count: String(count) },
+): string {
+  return tf(count === 1 || count === 1n ? singular : plural, values);
+}
+
 /** Only DBDock-owned messages can be summarized without guessing at driver diagnostics. */
 export function backendErrorSummary(raw: string): string | undefined {
   const key = Object.keys(backendMessages).sort((a, b) => b.length - a.length).find((k) => raw === k || raw.startsWith(`${k}:`) || raw.startsWith(`${k} (`) || (k.endsWith(" ") && raw.startsWith(k)) || (k === "affected " && raw.includes("\naffected ")) || (["SSH connect to", "SSH authentication failed for", "SSH key auth failed", "Cloudflare rejected the token", "unsupported scheme", "cannot parse ", "expected db."].includes(k) && raw.startsWith(k)));

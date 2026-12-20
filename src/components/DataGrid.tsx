@@ -1,6 +1,7 @@
 import { t, tf } from "../i18n";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { Cell, QueryResult } from "../api";
+import { isImeKey } from "../layers";
 import { useSettings } from "../settings";
 import { ChevronDown, ChevronUp, Copy, X } from "lucide-react";
 import emptyResultsArt from "../assets/empty-results.webp";
@@ -94,7 +95,41 @@ function show(v: Cell | undefined): string {
   return String(v);
 }
 
-function CellEditor({ initial, label, r, c, datasetKey, datasetGen, rowKey, onDone, registerEditor }: {
+function stickyHeaderRect(vp: HTMLDivElement): DOMRect | null {
+  const th = vp.querySelector("thead th.rownum") ?? vp.querySelector("thead th");
+  return th ? th.getBoundingClientRect() : null;
+}
+
+function revealCellInViewport(vp: HTMLDivElement, cell: HTMLTableCellElement): boolean {
+  const vpRect = vp.getBoundingClientRect();
+  const cellRect = cell.getBoundingClientRect();
+  if (vpRect.width <= 0 || vpRect.height <= 0 || cellRect.width <= 0 || cellRect.height <= 0) return false;
+
+  const thRect = stickyHeaderRect(vp);
+  const visibleTop = thRect && thRect.height > 0 ? Math.max(vpRect.top, thRect.bottom) : vpRect.top;
+  const visibleBottom = vpRect.top + vp.clientHeight;
+  const rownumEl = cell.parentElement?.querySelector("td.rownum") ?? vp.querySelector("thead th.rownum");
+  const rownumRect = rownumEl?.getBoundingClientRect();
+  const visibleLeft = rownumRect && rownumRect.width > 0 ? Math.max(vpRect.left, rownumRect.right) : vpRect.left;
+  const visibleRight = vpRect.left + vp.clientWidth;
+
+  const beforeTop = vp.scrollTop;
+  if (cellRect.top < visibleTop) {
+    vp.scrollTop = Math.max(0, vp.scrollTop - (visibleTop - cellRect.top));
+  } else if (cellRect.bottom > visibleBottom) {
+    vp.scrollTop = Math.max(0, vp.scrollTop + (cellRect.bottom - visibleBottom));
+  }
+
+  if (cellRect.left < visibleLeft) {
+    vp.scrollLeft = Math.max(0, vp.scrollLeft - (visibleLeft - cellRect.left));
+  } else if (cellRect.right > visibleRight) {
+    vp.scrollLeft = Math.max(0, vp.scrollLeft + (cellRect.right - visibleRight));
+  }
+
+  return Math.abs(vp.scrollTop - beforeTop) > 0.5;
+}
+
+function CellEditor({ initial, label, r, c, datasetKey, datasetGen, rowKey, onDone, onTab, registerEditor }: {
   initial: Cell | undefined;
   label: string;
   r: number;
@@ -103,23 +138,43 @@ function CellEditor({ initial, label, r, c, datasetKey, datasetGen, rowKey, onDo
   datasetGen: number;
   rowKey: string | number;
   onDone: (v: Cell | undefined, restoreFocus: boolean) => void;
+  onTab?: (v: Cell | undefined, direction: 1 | -1) => void;
   registerEditor?: (handle: ActiveEditorHandle | null, previous?: ActiveEditorHandle) => void;
 }) {
   const init = initial === null || initial === undefined ? "" : String(initial);
   const [v, setV] = useState(init);
   const latestValue = useRef(v);
   latestValue.current = v;
+  const touched = useRef(false);
   const finished = useRef(false);
+  const resolveCommitValue = (value: string): Cell | undefined => {
+    // Untouched Enter/Tab/Shift+Tab/blur never implicitly mutates NULL or DEFAULT into "".
+    if (!touched.current) return undefined;
+    if (value !== init) return value;
+    if (initial === null || initial === undefined) return "";
+    return undefined;
+  };
   const finish = (value: Cell | undefined, restoreFocus: boolean) => {
     if (finished.current) return;
     finished.current = true;
-    onDone(value === init ? undefined : value, restoreFocus);
+    if (value === undefined) {
+      onDone(undefined, restoreFocus);
+      return;
+    }
+    onDone(resolveCommitValue(String(value)), restoreFocus);
+  };
+  const finishTab = (direction: 1 | -1) => {
+    if (finished.current) return;
+    finished.current = true;
+    const committed = resolveCommitValue(latestValue.current);
+    if (onTab) onTab(committed, direction);
+    else onDone(committed, true);
   };
   const finishRef = useRef(finish);
   finishRef.current = finish;
   const ref = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
-    ref.current?.focus();
+    ref.current?.focus({ preventScroll: true });
     ref.current?.select();
   }, []);
   useEffect(() => {
@@ -143,14 +198,21 @@ function CellEditor({ initial, label, r, c, datasetKey, datasetGen, rowKey, onDo
       aria-label={label}
       value={v}
       rows={1}
-      onChange={(e) => setV(e.target.value)}
-      onBlur={() => finish(v, false)}
+      onInput={() => { touched.current = true; }}
+      onChange={(e) => { touched.current = true; setV(e.target.value); }}
+      onBlur={() => finish(latestValue.current, false)}
       onKeyDown={(e) => {
-        // Enter saves, Shift/Alt+Enter inserts a newline, Escape cancels.
-        if (e.nativeEvent.isComposing) return;
+        // Enter saves, Shift/Alt+Enter inserts a newline, Tab/Shift+Tab commits and advances, Escape cancels.
+        if (isImeKey(e.nativeEvent)) return;
+        if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault();
+          e.stopPropagation();
+          finishTab(e.shiftKey ? -1 : 1);
+          return;
+        }
         if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
           e.preventDefault();
-          finish(v, true);
+          finish(latestValue.current, true);
         } else if (e.key === "Escape") {
           e.preventDefault();
           finish(undefined, true);
@@ -178,6 +240,7 @@ interface GridRowProps {
   onSelectCell: (r: number, c: number) => void;
   onStartEdit: (r: number, c: number) => void;
   onFinishEdit: (datasetKey: unknown, datasetGen: number, rowKey: string | number, r: number, c: number, value: Cell | undefined, focusGrid: boolean) => void;
+  onTabEdit: (datasetKey: unknown, datasetGen: number, rowKey: string | number, r: number, c: number, value: Cell | undefined, direction: 1 | -1) => void;
   registerEditor: (handle: ActiveEditorHandle | null, previous?: ActiveEditorHandle) => void;
 }
 
@@ -198,6 +261,7 @@ const GridRow = memo(function GridRow({
   onSelectCell,
   onStartEdit,
   onFinishEdit,
+  onTabEdit,
   registerEditor,
 }: GridRowProps) {
   return (
@@ -231,6 +295,7 @@ const GridRow = memo(function GridRow({
                 rowKey={rk}
                 registerEditor={registerEditor}
                 onDone={(nv, focusGrid) => onFinishEdit(editorDatasetKey, editorDatasetGen, rk, r, c, nv, focusGrid)}
+                onTab={(nv, direction) => onTabEdit(editorDatasetKey, editorDatasetGen, rk, r, c, nv, direction)}
               />
             ) : v == null ? (
               <span className="cell-null-pill">{show(v)}</span>
@@ -459,6 +524,65 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
     if (nv !== undefined && editingRef.current) editingRef.current.onChange(r, c, nv);
   }, []);
 
+  const colCountRef = useRef(columns.length);
+  colCountRef.current = columns.length;
+
+  const findAdjacentEditableCell = useCallback((r: number, c: number, direction: 1 | -1): Selection | null => {
+    const ed = editingRef.current;
+    const totalRows = rowCountRef.current;
+    const totalCols = colCountRef.current;
+    if (!ed || totalRows <= 0 || totalCols <= 0) return null;
+    let nr = r;
+    let nc = c + direction;
+    while (nr >= 0 && nr < totalRows) {
+      if (ed.rowState(nr) !== "deleted") {
+        while (nc >= 0 && nc < totalCols) {
+          if (ed.canEdit(nc)) return { r: nr, c: nc };
+          nc += direction;
+        }
+      }
+      nr += direction;
+      nc = direction === 1 ? 0 : totalCols - 1;
+    }
+    return null;
+  }, []);
+
+  const tabEdit = useCallback((editorDatasetKey: unknown, editorDatasetGen: number, editorRowKey: string | number, r: number, c: number, nv: Cell | undefined, direction: 1 | -1) => {
+    const ed = editingRef.current;
+    const latestRowKey = ed?.rowKey ? ed.rowKey(r) : r;
+    if (
+      !ed ||
+      !Object.is(editorDatasetKey, currentDatasetKeyRef.current) ||
+      editorDatasetGen !== datasetGenRef.current ||
+      r >= rowCountRef.current ||
+      latestRowKey !== editorRowKey ||
+      ed.rowState(r) === "deleted"
+    ) {
+      return;
+    }
+    if (nv !== undefined) ed.onChange(r, c, nv);
+    const next = findAdjacentEditableCell(r, c, direction);
+    activeEditorRef.current = null;
+    if (!next) {
+      restoreFocus.current = true;
+      editCellRef.current = null;
+      setEditCell(null);
+      return;
+    }
+    restoreFocus.current = false;
+    revealCell.current = true;
+    const target: EditTarget = {
+      r: next.r,
+      c: next.c,
+      datasetKey: currentDatasetKeyRef.current,
+      datasetGen: datasetGenRef.current,
+      rowKey: ed.rowKey ? ed.rowKey(next.r) : next.r,
+    };
+    editCellRef.current = target;
+    setSelRef.current(next);
+    setEditCell(target);
+  }, [findAdjacentEditableCell]);
+
   const registerEditor = useCallback((handle: ActiveEditorHandle | null, previous?: ActiveEditorHandle) => {
     if (handle) {
       activeEditorRef.current = handle;
@@ -496,12 +620,25 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
   useEffect(() => {
     if (revealCell.current) {
       if (windowed && hasSel && sel && (sel.r < firstRow || sel.r >= endRow || !selectedCell.current) && viewport.current) {
-        viewport.current.scrollTop = sel.r * GRID_ROW_HEIGHT;
-        measure(viewport.current, false);
+        const vp = viewport.current;
+        const thRect = stickyHeaderRect(vp);
+        const headerHeight = thRect && thRect.height > 0 ? thRect.height : GRID_ROW_HEIGHT;
+        const visibleBodyHeight = Math.max(GRID_ROW_HEIGHT, vp.clientHeight - headerHeight);
+        const rowTop = sel.r * GRID_ROW_HEIGHT;
+        const rowBottom = rowTop + GRID_ROW_HEIGHT;
+        if (vp.clientHeight <= 0 || rowTop < vp.scrollTop) {
+          vp.scrollTop = rowTop;
+        } else if (rowBottom > vp.scrollTop + visibleBodyHeight) {
+          vp.scrollTop = Math.max(0, rowBottom - visibleBodyHeight);
+        }
+        measure(vp, false);
         return;
       }
       revealCell.current = false;
-      selectedCell.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      if (viewport.current && selectedCell.current) {
+        const scrolledY = revealCellInViewport(viewport.current, selectedCell.current);
+        if (windowed && scrolledY) measure(viewport.current, false);
+      }
     }
   }, [activeEdit, sel, hasSel, firstRow, endRow, windowed, hideCellDetails, measure]);
 
@@ -561,19 +698,33 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
               }
             }}
             onKeyDown={(e) => {
-              if (e.target !== e.currentTarget || activeEdit || !result.rows.length) return;
-              const move = (dr: number, dc: number) => {
+              if (e.target !== e.currentTarget || activeEdit || !result.rows.length || isImeKey(e.nativeEvent)) return;
+              const moveTo = (targetRow: number, targetCol: number) => {
                 e.preventDefault();
                 revealCell.current = true;
-                const r = sel ? Math.max(0, Math.min(result.rows.length - 1, sel.r + dr)) : 0;
-                const c = sel ? Math.max(0, Math.min(columns.length - 1, sel.c + dc)) : 0;
+                const r = Math.max(0, Math.min(result.rows.length - 1, targetRow));
+                const c = Math.max(0, Math.min(columns.length - 1, targetCol));
                 setSel({ r, c });
               };
+              const curR = sel ? sel.r : 0;
+              const curC = sel ? sel.c : 0;
+              const move = (dr: number, dc: number) => moveTo(sel ? curR + dr : 0, sel ? curC + dc : 0);
               if (e.key === "ArrowDown") move(1, 0);
               else if (e.key === "ArrowUp") move(-1, 0);
               else if (e.key === "ArrowLeft") move(0, -1);
               else if (e.key === "ArrowRight") move(0, 1);
-              else if (e.key === "Enter" && hasSel && sel && editing?.canEdit(sel.c) && editing.rowState(sel.r) !== "deleted") {
+              else if (e.key === "Home") {
+                moveTo(e.ctrlKey || e.metaKey ? 0 : curR, 0);
+              } else if (e.key === "End") {
+                moveTo(e.ctrlKey || e.metaKey ? result.rows.length - 1 : curR, columns.length - 1);
+              } else if (e.key === "PageUp" || e.key === "PageDown") {
+                const vp = viewport.current;
+                const thRect = vp ? stickyHeaderRect(vp) : null;
+                const headerHeight = thRect && thRect.height > 0 ? thRect.height : GRID_ROW_HEIGHT;
+                const visibleBodyHeight = vp ? Math.max(GRID_ROW_HEIGHT, vp.clientHeight - headerHeight) : GRID_ROW_HEIGHT;
+                const pageStep = Math.max(1, Math.floor(visibleBodyHeight / GRID_ROW_HEIGHT));
+                moveTo(e.key === "PageDown" ? curR + pageStep : curR - pageStep, curC);
+              } else if (e.key === "Enter" && hasSel && sel && editing?.canEdit(sel.c) && editing.rowState(sel.r) !== "deleted") {
                 e.preventDefault();
                 startEdit(sel.r, sel.c);
               } else if (hasSel && (e.metaKey || e.ctrlKey) && e.key === "c") {
@@ -606,6 +757,7 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
                   onSelectCell={selectCell}
                   onStartEdit={startEdit}
                   onFinishEdit={finishEdit}
+                  onTabEdit={tabEdit}
                   registerEditor={registerEditor}
                 />
               );
@@ -618,7 +770,7 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
       {!hideCellDetails && hasSel && sel && (
         <div className="cell-detail">
           <div className="cell-detail-head">
-            <b>{columns[sel.c]}</b>
+            <b title={columns[sel.c]}>{columns[sel.c]}</b>
             <button className="link" onClick={() => navigator.clipboard.writeText(show(selected))}>
               <Copy size={14} />{t("Copy")}</button>
             <button className="link" aria-label={t("Close cell details")} onClick={() => {

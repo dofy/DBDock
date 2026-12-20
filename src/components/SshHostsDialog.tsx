@@ -1,5 +1,5 @@
 import { Modal } from "./Modal";
-import { t, tf } from "../i18n";
+import { t, tf, tfPlural } from "../i18n";
 import { useConnectionAction, useFieldError } from "./connectionActions";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "../invoke";
@@ -122,7 +122,7 @@ export function SshHostsDialog({ conns, onClose, onChanged }: Props) {
   const del = () => run("delete", async () => {
     if (!current || !await leave()) return;
     const users = usedBy.get(current.alias)?.length ?? 0;
-    const msg = tf("Delete Host {name} from ~/.ssh/config?", { name: current.alias }) + (users ? `\n\n${tf("{count} DBDock connections use it and will stop resolving.", { count: users })}` : "") + `\n\n${t("A backup of the file is kept.")}`;
+    const msg = tf("Delete Host {name} from ~/.ssh/config?", { name: current.alias }) + (users ? `\n\n${tfPlural(users, "{count} DBDock connection uses it and will stop resolving.", "{count} DBDock connections use it and will stop resolving.", { count: users })}` : "") + `\n\n${t("A backup of the file is kept.")}`;
     if (!await ask(msg, { title: t("Delete SSH host"), kind: "danger", okLabel: t("Delete") })) return;
     await invoke("ssh_host_delete", { alias: current.alias });
     toast("ok", tf("Deleted {name}", { name: current.alias }));

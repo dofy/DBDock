@@ -1,4 +1,4 @@
-import { t, tf } from "../i18n";
+import { t, tf, tfPlural } from "../i18n";
 import { isImeKey, topLayer } from "../layers";
 import { Menu } from "./Menu";
 import { inEditor, updateSettings, useSettings } from "../settings";
@@ -698,7 +698,7 @@ export function Home({ active, initialLoad, conns, groups, reload, connecting, o
             const path = v.split("/").map(s => s.trim()).filter(Boolean).join(SEP);
             const n = await relocateGroup(dialog.path, path);
             setDialog(null);
-            toast("ok", tf("Renamed to {name} ({count} connections)", { name: path, count: n }));
+            toast("ok", tfPlural(n, "Renamed to {name} ({count} connection)", "Renamed to {name} ({count} connections)", { name: path, count: n }));
           }}
         />
       )}
@@ -719,7 +719,7 @@ export function Home({ active, initialLoad, conns, groups, reload, connecting, o
             setDialog(null);
             await reload();
             setSel(v || null);
-            toast("ok", tf("Deleted group; moved {count} connections to {group}", { count: n, group: v || t("Ungrouped") }));
+            toast("ok", tfPlural(n, "Deleted group; moved {count} connection to {group}", "Deleted group; moved {count} connections to {group}", { count: n, group: v || t("Ungrouped") }));
           }}
         />
       )}

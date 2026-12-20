@@ -33,6 +33,7 @@ const {
   collectRedisFolderPaths,
   flattenRedisFlat,
   formatRedisTtl,
+  isRedisKeyMissingError,
   extractCompoundRows,
   filterCompoundRows,
 } = await vite.ssrLoadModule('/src/redisData.ts');
@@ -232,6 +233,25 @@ test('Redis TTL localization preserves api.ts fmtTtl(-2) while localizing Expire
   assert.equal(formatRedisTtl(-2, '已过期'), '已过期');
   assert.equal(formatRedisTtl(-1, '已过期'), '∞');
   assert.equal(formatRedisTtl(65_000, '已过期'), '1m 5s');
+});
+
+test('isRedisKeyMissingError detects gone/missing key errors including empty and multiline keys while rejecting non-key errors', () => {
+  assert.equal(isRedisKeyMissingError('key fixture:hash does not exist'), true);
+  assert.equal(isRedisKeyMissingError('key  does not exist'), true);
+  assert.equal(isRedisKeyMissingError('key   does not exist'), true);
+  assert.equal(isRedisKeyMissingError('key a\nb does not exist'), true);
+  assert.equal(isRedisKeyMissingError('key x\ry does not exist'), true);
+  assert.equal(isRedisKeyMissingError('key one\u2028two does not exist'), true);
+  assert.equal(isRedisKeyMissingError('key one\u2029two does not exist'), true);
+  assert.equal(isRedisKeyMissingError('Error: key a:b c does not exist'), true);
+  assert.equal(isRedisKeyMissingError(new Error('ERR no such key')), true);
+  assert.equal(isRedisKeyMissingError('ERR encryption key not found'), false);
+  assert.equal(isRedisKeyMissingError('ERR key not found in keystore'), false);
+  assert.equal(isRedisKeyMissingError('ERR user does not exist'), false);
+  assert.equal(isRedisKeyMissingError('ERR database does not exist'), false);
+  assert.equal(isRedisKeyMissingError('connection reset'), false);
+  assert.equal(isRedisKeyMissingError('WRONGTYPE Operation against a key holding the wrong kind of value'), false);
+  assert.equal(isRedisKeyMissingError('Command timed out'), false);
 });
 
 test('Redis compound type extraction and member filtering work across hash/list/set/zset/stream', () => {

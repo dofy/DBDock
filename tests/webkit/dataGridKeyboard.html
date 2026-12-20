@@ -1,0 +1,612 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>DataGrid keyboard navigation (Tab/Shift+Tab, Home/End, PageUp/PageDown, IME, NULL vs empty string)</title></head>
+<body>
+<div id="root"></div>
+<script type="module">
+  import { createElement } from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { TableView } from "../../src/components/TableView";
+  import { ToastProvider } from "../../src/components/Toast";
+  import { updateSettings, useSettings } from "../../src/settings";
+  import "../../src/styles.css";
+
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+
+  function nextTick() {
+    return new Promise((resolve) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => resolve();
+      ch.port2.postMessage(null);
+    });
+  }
+
+  function nextFrame() {
+    return new Promise((resolve) => requestAnimationFrame(resolve));
+  }
+
+  async function waitFor(check, message, tries = 120) {
+    for (let i = 0; i < tries; i++) {
+      const value = check();
+      if (value) return value;
+      await nextTick();
+    }
+    for (let i = 0; i < 12; i++) {
+      const value = check();
+      if (value) return value;
+      await nextFrame();
+    }
+    throw new Error(message);
+  }
+
+  function fillTextarea(node, value) {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(node, value);
+    flushSync(() => node.dispatchEvent(new Event("input", { bubbles: true })));
+  }
+
+  function fillInput(node, value) {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(node, value);
+    flushSync(() => node.dispatchEvent(new Event("input", { bubbles: true })));
+  }
+
+  function press(target, key, opts = {}) {
+    const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...opts });
+    if (opts.keyCode !== undefined) {
+      Object.defineProperty(event, "keyCode", { value: opts.keyCode });
+    }
+    flushSync(() => target.dispatchEvent(event));
+    return event;
+  }
+
+  function selectedCoords() {
+    const cell = document.querySelector("tbody td.sel");
+    if (!cell) return null;
+    const tr = cell.closest("tr");
+    const rowIndex = Number(tr.getAttribute("aria-rowindex")) - 2;
+    const cells = [...tr.querySelectorAll("td")];
+    const colIndex = cells.indexOf(cell) - 1;
+    return { r: rowIndex, c: colIndex, cell, tr };
+  }
+
+  let executedSamples = 0;
+  let totalExpectedSamples = 0;
+
+  function assertSelectedVisible(label, expectEditor = false) {
+    const scroll = document.querySelector(".grid-scroll");
+    const stickyTh = document.querySelector("table.grid thead th.rownum");
+    const cell = document.querySelector("tbody td.sel");
+    assert(scroll && stickyTh && cell, `${label}: missing grid elements`);
+    const vpRect = scroll.getBoundingClientRect();
+    const headRect = stickyTh.getBoundingClientRect();
+    const cellRect = cell.getBoundingClientRect();
+    const visibleTop = Math.max(vpRect.top, headRect.bottom);
+    const visibleBottom = vpRect.top + scroll.clientHeight;
+    assert(
+      cellRect.top >= visibleTop - 1 && cellRect.bottom <= visibleBottom + 1,
+      `${label}: cell vertical [${cellRect.top.toFixed(1)}, ${cellRect.bottom.toFixed(1)}] outside visible body [${visibleTop.toFixed(1)}, ${visibleBottom.toFixed(1)}]`,
+    );
+    const rownumRect = (cell.parentElement?.querySelector("td.rownum") ?? stickyTh).getBoundingClientRect();
+    const visibleLeft = Math.max(vpRect.left, rownumRect.right);
+    const visibleRight = vpRect.left + scroll.clientWidth;
+    assert(
+      cellRect.left >= visibleLeft - 1 && cellRect.right <= visibleRight + 1,
+      `${label}: cell horizontal [${cellRect.left.toFixed(1)}, ${cellRect.right.toFixed(1)}] outside visible [${visibleLeft.toFixed(1)}, ${visibleRight.toFixed(1)}]`,
+    );
+
+    let targetEl = cell;
+    let targetRect = cellRect;
+    if (expectEditor) {
+      const textarea = cell.querySelector("textarea.cell-input");
+      assert(textarea && document.activeElement === textarea, `${label}: expected focused textarea.cell-input`);
+      const taRect = textarea.getBoundingClientRect();
+      assert(
+        taRect.top >= visibleTop - 1 && taRect.bottom <= visibleBottom + 1 && taRect.left >= visibleLeft - 1 && taRect.right <= visibleRight + 1,
+        `${label}: textarea bounds outside visible grid`,
+      );
+      targetEl = textarea;
+      targetRect = taRect;
+    }
+
+    const cx = Math.min(Math.max(targetRect.left + targetRect.width / 2, visibleLeft + 1), visibleRight - 1);
+    const cy = Math.min(Math.max(targetRect.top + targetRect.height / 2, visibleTop + 1), visibleBottom - 1);
+    totalExpectedSamples++;
+    assert(cx >= 0 && cx < window.innerWidth && cy >= 0 && cy < window.innerHeight, `${label}: sample outside real viewport`);
+    const hit = document.elementFromPoint(cx, cy);
+    executedSamples++;
+    if (expectEditor) {
+      assert(hit === targetEl, `${label}: elementFromPoint hit ${hit?.tagName}.${hit?.className} instead of textarea.cell-input`);
+    } else {
+      assert(hit && (hit === cell || cell.contains(hit)), `${label}: elementFromPoint hit ${hit?.tagName}.${hit?.className} instead of selected cell`);
+    }
+  }
+
+  try {
+    updateSettings({ language: "en", theme: "light" });
+
+    let totalRows = 40;
+    const previewCalls = [];
+    const applyCalls = [];
+    window.__TAURI_INTERNALS__ = {
+      invoke(cmd, args) {
+        if (cmd === "sql_structure") {
+          return Promise.resolve({
+            columns: ["name", "type", "key"],
+            rows: [
+              ["id", "integer", "PRI"],
+              ["name", "text", ""],
+              ["payload", "bytea", ""],
+              ["note", "text", ""],
+              ["tag", "text", ""],
+            ],
+            elapsedMs: 2,
+          });
+        }
+        if (cmd === "sql_table_data") {
+          const limit = args?.limit ?? 100;
+          const offset = args?.offset ?? 0;
+          const count = Math.max(0, Math.min(limit, totalRows - offset));
+          const pageRows = Array.from({ length: count }, (_, i) => {
+            const n = offset + i + 1;
+            return [
+              n,
+              `Name ${n}`,
+              `0x${n.toString(16).padStart(4, "0")}`,
+              n % 2 === 0 ? null : `Note ${n}`,
+              `Tag ${n} wide column padding value`,
+            ];
+          });
+          return Promise.resolve({
+            result: { columns: ["id", "name", "payload", "note", "tag"], rows: pageRows, elapsedMs: 3 },
+            sql: `SELECT * FROM "public"."items" LIMIT ${limit} OFFSET ${offset}`,
+            hasMore: offset + count < totalRows,
+            rowVersions: pageRows.map(([id]) => `v-${id}`),
+          });
+        }
+        if (cmd === "sql_table_count") return Promise.resolve(String(totalRows));
+        if (cmd === "sql_preview_changes") {
+          previewCalls.push(args?.changes ?? []);
+          return Promise.resolve(
+            (args?.changes ?? []).map((ch) =>
+              ch.op === "update"
+                ? `UPDATE "public"."items" SET ${Object.entries(ch.set)
+                    .map(([k, v]) => `"${k}" = ${v === null ? "NULL" : `'${String(v)}'`}`)
+                    .join(", ")} WHERE "id" = ${ch.key.id}`
+                : `-- ${ch.op}`,
+            ),
+          );
+        }
+        if (cmd === "sql_apply_changes") {
+          applyCalls.push(args?.changes ?? []);
+          return Promise.resolve(args?.changes?.length ?? 0);
+        }
+        return Promise.resolve(null);
+      },
+      transformCallback() { return 0; },
+    };
+
+    function Host({ tableKey }) {
+      useSettings();
+      return createElement(
+        "div",
+        {
+          className: "sql-workspace",
+          style: { width: "680px", height: "360px", display: "flex", flexDirection: "column" },
+        },
+        createElement(
+          FeedbackDialogProvider,
+          null,
+          createElement(
+            ToastProvider,
+            null,
+            createElement(TableView, {
+              key: tableKey,
+              sessionId: `kb-${tableKey}`,
+              kind: "postgres",
+              schema: "public",
+              table: "items",
+              isView: false,
+              sidePanelOpen: false,
+              onRowToggle() {},
+              protection: "automatic",
+              connectionName: "fixture",
+              env: "local",
+              dark: false,
+              onSchemaChanged() {},
+              onReconnected() {},
+              onDirtyChange() {},
+            }),
+          ),
+        ),
+      );
+    }
+
+    const triggerPreviewChanges = async () => {
+      const prevLen = previewCalls.length;
+      const previewBtn = [...document.querySelectorAll(".pending-bar button")].find((b) =>
+        b.textContent.includes("Preview SQL"),
+      );
+      assert(previewBtn, "Preview SQL button missing");
+      flushSync(() => previewBtn.click());
+      await waitFor(() => previewCalls.length > prevLen, "sql_preview_changes did not fire");
+      const sqlText = (await waitFor(() => document.querySelector(".sql-preview"), "SQL preview text missing")).textContent;
+      const closeBtn = [...document.querySelectorAll(".modal button")].find((b) => b.textContent.trim() === "Close");
+      assert(closeBtn, "Preview modal Close missing");
+      flushSync(() => closeBtn.click());
+      await waitFor(() => !document.querySelector(".modal-backdrop"), "Preview modal did not close");
+      return { changes: previewCalls.at(-1), sqlText };
+    };
+
+    const discardPending = async () => {
+      const discardBtn = [...document.querySelectorAll(".pending-bar button")].find((b) =>
+        b.textContent.includes("Discard"),
+      );
+      if (!discardBtn) return;
+      flushSync(() => discardBtn.click());
+      const dlg = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Discard confirm dialog missing");
+      const okBtn = [...dlg.querySelectorAll("button")].find((b) => b.textContent.trim() === "Discard");
+      flushSync(() => okBtn.click());
+      await waitFor(() => !document.querySelector(".pending-bar"), "Pending bar did not clear");
+    };
+
+    const root = createRoot(document.querySelector("#root"));
+
+    // =========================================================================
+    // PART 1: Non-windowed table (40 rows <= 250)
+    // =========================================================================
+    totalRows = 40;
+    flushSync(() => root.render(createElement(Host, { tableKey: "small" })));
+    await waitFor(() => document.querySelector("tbody tr td"), "Small table did not load");
+    assert(!document.querySelector("table.grid-windowed"), "40-row table must stay non-windowed");
+
+    // 1a. Inline edit row 0 col 1 ("name") -> edit to "Edited" -> Tab skips read-only col 2 ("payload" bytea)
+    //     and opens editor directly in col 3 ("note"); Shift+Tab returns directly to col 1 ("name") editor!
+    const row0Name = document.querySelector('tr[aria-rowindex="2"] td:nth-child(3)');
+    flushSync(() => row0Name.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    let ed = await waitFor(() => document.querySelector(".cell-input"), "Row 0 name editor did not open");
+    assert(document.activeElement === ed && ed.getAttribute("aria-label") === "name", "Editor did not focus name");
+
+    // IME keyCode 229 and isComposing must NOT commit or move on Tab / Enter / Escape
+    fillTextarea(ed, "Edited");
+    const imeTab = press(ed, "Tab", { keyCode: 229 });
+    assert(!imeTab.defaultPrevented && document.querySelector(".cell-input") === ed, "IME 229 Tab must not move editor");
+    const imeEnter = press(ed, "Enter", { isComposing: true });
+    assert(!imeEnter.defaultPrevented && document.querySelector(".cell-input") === ed, "Composing Enter must not commit");
+
+    // Real Tab: commits "Edited", skips binary col 2 ("payload"), enters edit directly in col 3 ("note")
+    const tab1 = press(ed, "Tab");
+    assert(tab1.defaultPrevented, "Editing Tab must call preventDefault()");
+    ed = await waitFor(
+      () => {
+        const el = document.querySelector(".cell-input");
+        return el && el.getAttribute("aria-label") === "note" ? el : null;
+      },
+      "Tab did not skip binary payload column into note editor",
+    );
+    assert(document.activeElement === ed, "Next editor (note) did not receive focus after Tab");
+    assert(
+      document.querySelector('tr[aria-rowindex="2"] td:nth-child(3)').textContent === "Edited",
+      "Tab did not commit previous cell draft",
+    );
+    assert(
+      document.querySelector('tr[aria-rowindex="2"] td:nth-child(3)').classList.contains("dirty"),
+      "Committed cell missing dirty class after Tab",
+    );
+    // Verify English singular pending count ("1 pending change", NOT "1 pending changes")
+    assert(
+      document.querySelector(".pending-summary")?.textContent?.trim() === "1 pending change",
+      `Expected singular "1 pending change", got "${document.querySelector(".pending-summary")?.textContent}"`,
+    );
+
+    // Shift+Tab from note skips binary payload backward and re-enters name editor directly!
+    fillTextarea(ed, "Note 1 updated");
+    const shiftTab1 = press(ed, "Tab", { shiftKey: true });
+    assert(shiftTab1.defaultPrevented, "Editing Shift+Tab must call preventDefault()");
+    ed = await waitFor(
+      () => {
+        const el = document.querySelector(".cell-input");
+        return el && el.getAttribute("aria-label") === "name" ? el : null;
+      },
+      "Shift+Tab did not return directly into name editor",
+    );
+    assert(document.activeElement === ed && ed.value === "Edited", "Shift+Tab returned wrong editor value");
+    assert(
+      document.querySelector('tr[aria-rowindex="2"] td:nth-child(5)').textContent === "Note 1 updated",
+      "Shift+Tab did not commit note draft",
+    );
+
+    // Tab -> note -> Tab -> tag -> Tab wraps to row 1 col 0 ("id")!
+    press(ed, "Tab"); // -> note
+    ed = await waitFor(() => document.querySelector('.cell-input[aria-label="note"]'), "Tab to note failed");
+    press(ed, "Tab"); // -> tag
+    ed = await waitFor(() => document.querySelector('.cell-input[aria-label="tag"]'), "Tab to tag failed");
+    press(ed, "Tab"); // -> wraps to row 1 col 0 ("id")
+    ed = await waitFor(
+      () => {
+        const el = document.querySelector('.cell-input[aria-label="id"]');
+        return el && selectedCoords()?.r === 1 && selectedCoords()?.c === 0 ? el : null;
+      },
+      "Tab at end of row 0 did not wrap into row 1 col 0 editor",
+    );
+    assert(document.activeElement === ed, "Wrapped row 1 col 0 editor not focused");
+    // Edit a cell on row 1 so we now have 2 pending row changes -> English plural "2 pending changes"!
+    press(ed, "Tab"); // -> row 1 name
+    ed = await waitFor(() => document.querySelector('.cell-input[aria-label="name"]'), "Tab to row 1 name failed");
+    fillTextarea(ed, "Name 2 updated");
+    press(ed, "Tab", { shiftKey: true }); // commit row 1 name & step back to row 1 id
+    ed = await waitFor(() => document.querySelector('.cell-input[aria-label="id"]'), "Shift+Tab to row 1 id failed");
+    assert(
+      document.querySelector(".pending-summary")?.textContent?.trim() === "2 pending changes",
+      `Expected plural "2 pending changes", got "${document.querySelector(".pending-summary")?.textContent}"`,
+    );
+
+    // Shift+Tab from row 1 col 0 wraps back to row 0 col 4 ("tag")!
+    press(ed, "Tab", { shiftKey: true });
+    ed = await waitFor(
+      () => {
+        const el = document.querySelector('.cell-input[aria-label="tag"]');
+        return el && selectedCoords()?.r === 0 && selectedCoords()?.c === 4 ? el : null;
+      },
+      "Shift+Tab at row 1 col 0 did not wrap back to row 0 tag editor",
+    );
+
+    // Escape cancels edit and restores focus to tbody
+    fillTextarea(ed, "Will cancel");
+    press(ed, "Escape");
+    await waitFor(() => !document.querySelector(".cell-input"), "Escape did not close editor");
+    const tbody = document.querySelector("tbody");
+    assert(document.activeElement === tbody, "Escape did not return focus to tbody");
+    assert(
+      document.querySelector('tr[aria-rowindex="2"] td:nth-child(6)').textContent.startsWith("Tag 1"),
+      "Escape did not discard draft",
+    );
+
+    // 1b. Boundary Shift+Tab at (0, 0) exits editing cleanly to tbody (no keyboard trap!)
+    const row0Id = document.querySelector('tr[aria-rowindex="2"] td:nth-child(2)');
+    flushSync(() => row0Id.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    ed = await waitFor(() => document.querySelector('.cell-input[aria-label="id"]'), "Row 0 id editor did not open");
+    press(ed, "Tab", { shiftKey: true });
+    await waitFor(() => !document.querySelector(".cell-input"), "Boundary Shift+Tab at (0,0) did not exit editor");
+    assert(document.activeElement === tbody, "Boundary Shift+Tab did not return focus to tbody");
+
+    // Browse mode Tab on tbody is NOT prevented (allows leaving grid cleanly)
+    const browseTab = press(tbody, "Tab");
+    assert(!browseTab.defaultPrevented, "Browse mode Tab must not trap focus inside tbody");
+
+    // 1c. Browse mode Home / End / Ctrl+End / Ctrl+Home / PageDown / PageUp on non-windowed table
+    const imeHome = press(tbody, "Home", { keyCode: 229 });
+    assert(!imeHome.defaultPrevented, "IME 229 Home must not be handled");
+
+    const endEv = press(tbody, "End");
+    assert(endEv.defaultPrevented, "End must call preventDefault()");
+    await waitFor(() => selectedCoords()?.r === 0 && selectedCoords()?.c === 4, "End did not move to last column");
+    await nextFrame();
+    assertSelectedVisible("small End");
+
+    const homeEv = press(tbody, "Home");
+    assert(homeEv.defaultPrevented, "Home must call preventDefault()");
+    await waitFor(() => selectedCoords()?.r === 0 && selectedCoords()?.c === 0, "Home did not move to first column");
+    await nextFrame();
+    assertSelectedVisible("small Home");
+
+    const pdEv = press(tbody, "PageDown");
+    assert(pdEv.defaultPrevented, "PageDown must call preventDefault()");
+    const afterPd = await waitFor(() => (selectedCoords()?.r ?? 0) > 0 && selectedCoords(), "PageDown did not advance rows");
+    await nextFrame();
+    assertSelectedVisible("small PageDown");
+
+    const puEv = press(tbody, "PageUp");
+    assert(puEv.defaultPrevented, "PageUp must call preventDefault()");
+    await waitFor(() => selectedCoords()?.r === 0 && selectedCoords()?.c === afterPd.c, "PageUp did not return to row 0");
+    await nextFrame();
+    assertSelectedVisible("small PageUp");
+
+    const ctrlEndEv = press(tbody, "End", { ctrlKey: true });
+    assert(ctrlEndEv.defaultPrevented, "Ctrl+End must call preventDefault()");
+    await waitFor(() => selectedCoords()?.r === 39 && selectedCoords()?.c === 4, "Ctrl+End did not jump to last cell");
+    await nextFrame();
+    assertSelectedVisible("small Ctrl+End");
+
+    // Boundary Tab at last editable cell (39, 4) commits draft and exits edit mode to tbody
+    press(tbody, "Enter");
+    ed = await waitFor(() => document.querySelector('.cell-input[aria-label="tag"]'), "Last cell editor did not open");
+    fillTextarea(ed, "Last edited");
+    press(ed, "Tab");
+    await waitFor(() => !document.querySelector(".cell-input"), "Boundary Tab at last cell did not exit editor");
+    assert(document.activeElement === tbody, "Boundary Tab did not return focus to tbody");
+    assert(document.querySelector('tr[aria-rowindex="41"] td:nth-child(6)').textContent === "Last edited", "Boundary Tab did not commit draft");
+
+    const metaHomeEv = press(tbody, "Home", { metaKey: true });
+    assert(metaHomeEv.defaultPrevented, "Meta+Home must call preventDefault()");
+    await waitFor(() => selectedCoords()?.r === 0 && selectedCoords()?.c === 0, "Meta+Home did not jump to (0, 0)");
+    await nextFrame();
+    assertSelectedVisible("small Meta+Home");
+
+    await discardPending();
+
+    // =========================================================================
+    // PART 2: Virtual-scrolled editable table (600 rows > 250) + NULL / "" round-trip
+    // =========================================================================
+    totalRows = 600;
+    flushSync(() => root.render(createElement(Host, { tableKey: "virtual" })));
+    const pageSizeInput = await waitFor(() => document.querySelector(".table-page-size"), "Page size input missing");
+    await waitFor(() => document.querySelector("tbody td"), "Virtual table rows missing");
+    fillInput(pageSizeInput, "600");
+    press(pageSizeInput, "Enter");
+    await waitFor(() => document.querySelector("table.grid-windowed"), "600-row table did not enable windowing");
+    const vTbody = document.querySelector("tbody");
+
+    // 2a. Browse mode Ctrl+End / Meta+Home / PageDown / PageUp across 600-row virtual window
+    flushSync(() => document.querySelector('tr[aria-rowindex="2"] td:nth-child(3)').click());
+    assert(document.activeElement === vTbody, "Clicking virtual cell did not focus tbody");
+
+    const vPd = press(vTbody, "PageDown");
+    assert(vPd.defaultPrevented, "Virtual PageDown must call preventDefault()");
+    const vPdCoord = await waitFor(() => (selectedCoords()?.r ?? 0) >= 5 && selectedCoords(), "Virtual PageDown did not move");
+    await nextFrame();
+    assertSelectedVisible("virtual PageDown");
+
+    const vPu = press(vTbody, "PageUp");
+    assert(vPu.defaultPrevented, "Virtual PageUp must call preventDefault()");
+    await waitFor(() => selectedCoords()?.r === 0 && selectedCoords()?.c === vPdCoord.c, "Virtual PageUp did not return to row 0");
+    await nextFrame();
+    assertSelectedVisible("virtual PageUp");
+
+    const vEnd = press(vTbody, "End", { metaKey: true });
+    assert(vEnd.defaultPrevented, "Virtual Meta+End must call preventDefault()");
+    await waitFor(() => selectedCoords()?.r === 599 && selectedCoords()?.c === 4, "Virtual Meta+End did not mount & select (599, 4)");
+    await nextFrame();
+    assertSelectedVisible("virtual Meta+End");
+
+    const vHome = press(vTbody, "Home", { ctrlKey: true });
+    assert(vHome.defaultPrevented, "Virtual Ctrl+Home must call preventDefault()");
+    await waitFor(() => selectedCoords()?.r === 0 && selectedCoords()?.c === 0, "Virtual Ctrl+Home did not jump to (0, 0)");
+    await nextFrame();
+    assertSelectedVisible("virtual Ctrl+Home");
+
+    // 2b. Cross-virtual-window Tab while editing across deleted rows (mark row 1..25 deleted, Tab from row 0 tag -> jumps directly to row 26 id!)
+    const delBtn = document.querySelector('button[aria-label="Delete or restore the selected row"]');
+    for (let r = 1; r <= 25; r++) {
+      press(vTbody, "ArrowDown");
+      await waitFor(() => selectedCoords()?.r === r, `ArrowDown to row ${r} failed`);
+      flushSync(() => delBtn.click());
+    }
+    press(vTbody, "Home", { ctrlKey: true });
+    await waitFor(() => selectedCoords()?.r === 0 && selectedCoords()?.c === 0, "Return to (0,0) failed");
+    press(vTbody, "End");
+    await waitFor(() => selectedCoords()?.r === 0 && selectedCoords()?.c === 4, "Move to (0,4) failed");
+    press(vTbody, "Enter");
+    ed = await waitFor(() => document.querySelector('.cell-input[aria-label="tag"]'), "Virtual row 0 tag editor did not open");
+    fillTextarea(ed, "Jump across deleted");
+    press(ed, "Tab");
+    ed = await waitFor(
+      () => {
+        const el = document.querySelector('.cell-input[aria-label="id"]');
+        return el && document.activeElement === el && selectedCoords()?.r === 26 && selectedCoords()?.c === 0 ? el : null;
+      },
+      "Tab across deleted rows & virtual window did not mount and focus row 26 col 0 editor",
+    );
+    await nextFrame();
+    assertSelectedVisible("virtual Tab across deleted rows", true);
+    press(ed, "Escape");
+    await discardPending();
+
+    // 2c. Spec B-10 NULL vs Empty String ("") safety + explicit Set NULL / Set empty string actions:
+    //     (i) Untouched Enter, Tab, and blur on a stored NULL cell MUST keep NULL (0 pending changes)!
+    press(vTbody, "Home", { ctrlKey: true });
+    await waitFor(() => selectedCoords()?.r === 0 && selectedCoords()?.c === 0, "Reset to (0,0)");
+    // Move to row 1 note (stored NULL in DB)
+    press(vTbody, "ArrowDown");
+    press(vTbody, "ArrowRight"); // name
+    press(vTbody, "ArrowRight"); // payload (binary read-only)
+    await waitFor(() => selectedCoords()?.r === 1 && selectedCoords()?.c === 2, "Move to binary payload");
+    const nullBtn = document.querySelector('button[aria-label="Set the selected cell to NULL"]');
+    const emptyBtn = document.querySelector('button[aria-label="Set empty string"]');
+    assert(nullBtn && emptyBtn, "Explicit NULL and Set empty string toolbar buttons missing");
+    assert(nullBtn.disabled && emptyBtn.disabled, "NULL and Set empty string must be disabled on binary column");
+
+    press(vTbody, "ArrowRight"); // note (stored NULL)
+    await waitFor(() => selectedCoords()?.r === 1 && selectedCoords()?.c === 3, "Move to stored NULL note");
+    assert(!nullBtn.disabled && !emptyBtn.disabled, "NULL and Set empty string must be enabled on editable cell");
+
+    const row1NoteCell = document.querySelector('tr[aria-rowindex="3"] td:nth-child(5)');
+    // Untouched Enter on stored NULL -> stays NULL, 0 pending changes
+    press(vTbody, "Enter");
+    ed = await waitFor(() => document.querySelector('.cell-input[aria-label="note"]'), "Stored NULL editor did not open");
+    assert(ed.value === "", "Expected empty textarea for NULL");
+    press(ed, "Enter");
+    await waitFor(() => !document.querySelector(".cell-input"), "Untouched Enter did not close editor");
+    assert(!row1NoteCell.classList.contains("dirty") && row1NoteCell.classList.contains("null") && !document.querySelector(".pending-bar"),
+      "Untouched Enter on NULL must NOT convert NULL into empty string");
+
+    // Untouched Tab on stored NULL -> stays NULL, 0 pending changes
+    press(vTbody, "Enter");
+    ed = await waitFor(() => document.querySelector('.cell-input[aria-label="note"]'), "Stored NULL editor reopen failed");
+    press(ed, "Tab");
+    ed = await waitFor(() => document.querySelector('.cell-input[aria-label="tag"]'), "Untouched Tab did not advance to tag");
+    assert(!row1NoteCell.classList.contains("dirty") && row1NoteCell.classList.contains("null") && !document.querySelector(".pending-bar"),
+      "Untouched Tab on NULL must NOT convert NULL into empty string");
+    press(ed, "Escape");
+
+    // Untouched blur on stored NULL -> stays NULL, 0 pending changes
+    press(vTbody, "ArrowLeft");
+    await waitFor(() => selectedCoords()?.r === 1 && selectedCoords()?.c === 3, "Back to stored NULL note");
+    press(vTbody, "Enter");
+    ed = await waitFor(() => document.querySelector('.cell-input[aria-label="note"]'), "Stored NULL editor for blur failed");
+    flushSync(() => pageSizeInput.focus());
+    await waitFor(() => !document.querySelector(".cell-input"), "Blur did not close editor");
+    assert(!row1NoteCell.classList.contains("dirty") && row1NoteCell.classList.contains("null") && !document.querySelector(".pending-bar"),
+      "Untouched blur on NULL must NOT convert NULL into empty string");
+
+    // (ii) Explicit typing in NULL cell then clearing to "" + Enter commits ""
+    vTbody.focus();
+    press(vTbody, "Enter");
+    ed = await waitFor(() => document.querySelector('.cell-input[aria-label="note"]'), "Stored NULL editor for type+clear failed");
+    fillTextarea(ed, "temp");
+    fillTextarea(ed, "");
+    press(ed, "Enter");
+    await waitFor(() => !document.querySelector(".cell-input"), "Touched empty Enter did not close editor");
+    assert(row1NoteCell.classList.contains("dirty") && !row1NoteCell.classList.contains("null") && row1NoteCell.textContent === "",
+      "Typing then clearing to '' on NULL must commit empty string");
+    const touchedEmptyPreview = await triggerPreviewChanges();
+    assert(
+      JSON.stringify(touchedEmptyPreview.changes) === JSON.stringify([{ op: "update", key: { id: 2 }, version: "v-2", set: { note: "" } }]),
+      `Expected touched NULL -> '' payload, got ${JSON.stringify(touchedEmptyPreview.changes)}`,
+    );
+    await discardPending();
+
+    // (iii) Explicit keyboard-accessible Set NULL & Set empty string toolbar buttons round-trip
+    press(vTbody, "Home", { ctrlKey: true });
+    await waitFor(() => selectedCoords()?.r === 0 && selectedCoords()?.c === 0, "Reset to (0,0)");
+    press(vTbody, "ArrowRight");
+    await waitFor(() => selectedCoords()?.r === 0 && selectedCoords()?.c === 1, "Move to (0,1) name");
+
+    const nameCell = document.querySelector('tr[aria-rowindex="2"] td:nth-child(3)');
+    // Focus and activate explicit Set NULL button
+    nullBtn.focus();
+    assert(document.activeElement === nullBtn, "Set NULL button must be keyboard focusable");
+    flushSync(() => nullBtn.click());
+    assert(
+      nameCell.classList.contains("dirty") && nameCell.classList.contains("null") && nameCell.querySelector(".cell-null-pill")?.textContent === "NULL",
+      "Explicit Set NULL did not render dirty NULL pill",
+    );
+    const nullPreview = await triggerPreviewChanges();
+    assert(
+      JSON.stringify(nullPreview.changes) === JSON.stringify([{ op: "update", key: { id: 1 }, version: "v-1", set: { name: null } }]),
+      `Expected NULL payload, got ${JSON.stringify(nullPreview.changes)}`,
+    );
+    assert(nullPreview.sqlText.includes('"name" = NULL'), `Expected NULL in SQL preview, got: ${nullPreview.sqlText}`);
+
+    // Focus and activate explicit Set empty string button -> converts NULL to ""
+    emptyBtn.focus();
+    assert(document.activeElement === emptyBtn, "Set empty string button must be keyboard focusable");
+    flushSync(() => emptyBtn.click());
+    assert(
+      nameCell.classList.contains("dirty") && !nameCell.classList.contains("null") && !nameCell.querySelector(".cell-null-pill") && nameCell.textContent === "",
+      `Explicit Set empty string did not clear NULL pill, got class="${nameCell.className}" text="${nameCell.textContent}"`,
+    );
+    const emptyPreview = await triggerPreviewChanges();
+    assert(
+      JSON.stringify(emptyPreview.changes) === JSON.stringify([{ op: "update", key: { id: 1 }, version: "v-1", set: { name: "" } }]),
+      `Expected empty string "" payload (distinct from null), got ${JSON.stringify(emptyPreview.changes)}`,
+    );
+    assert(emptyPreview.sqlText.includes("\"name\" = ''"), `Expected '' in SQL preview, got: ${emptyPreview.sqlText}`);
+
+    // Explicit Set NULL button converts "" back to NULL
+    nullBtn.focus();
+    flushSync(() => nullBtn.click());
+    assert(nameCell.classList.contains("null") && nameCell.querySelector(".cell-null-pill")?.textContent === "NULL",
+      "Explicit Set NULL did not convert empty string back to NULL");
+
+    assert(executedSamples === totalExpectedSamples && executedSamples > 0, `Hit-test mismatch: ${executedSamples}/${totalExpectedSamples}`);
+    flushSync(() => root.unmount());
+    window.webkit.messageHandlers.result.postMessage("ok");
+  } catch (error) {
+    window.webkit.messageHandlers.result.postMessage(`${error?.message || error}\n${error?.stack || ""}`);
+  }
+</script>
+</body>
+</html>
