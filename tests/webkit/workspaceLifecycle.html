@@ -1780,6 +1780,8 @@
       const query = find(".query").getBoundingClientRect();
       assert(query.right <= assistant.left + 1 && Math.abs(query.y - assistant.y) < 1, "Assistant overlapped the SQL editor");
       assert(find(".assist-destinations").getBoundingClientRect().bottom <= assistant.bottom + 1, "Insertion buttons are out of view");
+      const hint = find(".assist-destinations .primary kbd");
+      assert(getComputedStyle(hint).color === getComputedStyle(hint.parentElement).color, "AI shortcut lost the button foreground");
       for (const selector of [".query-toolbar", ".sql-assist", ".result-heading", ".result-chart"]) {
         const box = find(selector);
         assert(box.scrollWidth <= box.clientWidth, selector + " overflow in " + language);
@@ -1817,6 +1819,7 @@
       const tools = activePane().querySelector(".query-toolbar");
       aligned(bar, ":scope > button", 4);
       aligned(tools, ":scope > button, .query-run > button, .workspace-tools > button", 7);
+      assert(getComputedStyle(tools.querySelector(".workspace-tools button")).boxShadow === "none", "Transparent SQL tools cast a shadow");
       for (const rect of [...boxes(bar, ".tab-add"), ...boxes(tools, ".workspace-tools button")]) {
         assert(rect.width === rect.height, "Icon-only actions must be square");
       }
@@ -1831,6 +1834,8 @@
     await waitFor(() => activePane()?.querySelector(".table-tools"), "Table tools did not mount");
     const table = activePane().querySelector(".table-toolbar");
     assert(boxes(table, "button").every(rect => rect.height === 28), "Table tools should match query controls");
+    click(await waitFor(() => activePane().querySelector(".table-filter-bar button:enabled"), "Filters did not become available"));
+    aligned(activePane(), ".filter-condition > *", 4);
   }
 
   async function sqlPreferences() {
@@ -1947,6 +1952,9 @@
     assert(!get(".row-details"), "Opened details without selecting a row");
     click(get("td.rownum"));
     assert(get(".row-details") && !get(".cell-detail") && get(".grid-scroll").clientWidth > 180, "Row panel did not fit beside the grid");
+    for (const icon of activePane().querySelectorAll(".row-details button.link")) {
+      assert(icon.offsetWidth === 22 && icon.offsetHeight === 22, "Row details icons should stay 22px square");
+    }
     assert(field(1).value === "17" && field(3).value === longDescription && field(4).placeholder === "NULL", "Incomplete row data");
     assert(field(5).readOnly && !field(2).readOnly && get(".row-key"), "Wrong column permissions or missing primary key");
     key(get("tbody"), "ArrowDown");
@@ -1994,6 +2002,7 @@
     assert(!find(".object-inspector") && get(".row-details"), "Row action did not restore the panel");
     await openTable("second");
     click(await waitFor(() => get("tbody td"), "View did not load"));
+    assert(get("th.sortable").offsetHeight === get("td.rownum").offsetHeight, "Sort buttons stretched the virtual grid header");
     assert(field(2).readOnly && !tool("Set to NULL"), "A view was editable");
     const grid = get(".grid-scroll");
     grid.scrollTop = grid.scrollHeight;
