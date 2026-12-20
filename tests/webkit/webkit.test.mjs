@@ -120,6 +120,9 @@ for (const [fixture, name] of [
   ["editorTheme.html?case=core", "PR-B7 core: semantic syntax, composite selection contrast, popovers, Vim badge alignment, and PR-B3 regressions"],
   ["editorTheme.html?case=sql-input-pending", "PR-B7 P1: SqlInput cancels pending/active completion on blur, tab switch, modal, and unmount while preserving click/Tab"],
   ["editorTheme.html?case=narrow-search", "PR-B7 P2: compact scrollable search panel preserves visible SQL and hit-tested buttons at 760x480 440px width across 25/29/38/62% splits"],
+  ["prB8Polish.html?case=inspector-and-grid", "wires SqlWorkspace ObjectInspector unfiltered catalog, onOpenTable, triggerRef Esc return, and flush 28px DataGrid inline editing"],
+  ["prB8Polish.html?case=schema-retry-and-reopen", "keeps SchemaEditor keyboard Retry focus inside modal, blocks stale drafts on reopen, and verifies Rename/Drop confirmed flags"],
+  ["prB8Polish.html?case=plan-filter-and-ai-settings", "verifies ExecutionPlanView and VisualFilter zero overflow in light/dark 760x480 and dual-entry Open AI settings focus"],
 ]) {
   test("WebKit " + name, { skip: !macOS }, async () => {
     const path = fixture.includes(".html") ? fixture : "workspaceLifecycle.html?case=" + fixture;

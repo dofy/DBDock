@@ -401,7 +401,7 @@ export function ObjectInspector({ sessionId, schema, target, tables, columns, re
       <button type="button" className="link" aria-label={t("Close")} onClick={closeWithFocus}><X size={16} /></button>
     </div>
     <div className="object-picker">
-      <Icon size={18} />
+      <Icon size={18} className={target?.kind === "view" ? "object-view-icon" : undefined} aria-hidden="true" />
       <select aria-label={t("Table name")} value={scoped || !target ? "" : target.name}
         onChange={e => {
           const item = tables.find(x => x.name === e.target.value);

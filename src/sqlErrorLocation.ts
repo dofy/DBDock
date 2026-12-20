@@ -148,12 +148,43 @@ function stripQuotedLiterals(text: string, kind?: Kind): string {
   return out;
 }
 
+/**
+ * Extract the leading MySQL / MariaDB / SQLx error number and/or SQLSTATE header
+ * (e.g. `error returned from database: 1054 (42S22): ...`, `ERROR 1064 (42000): ...`,
+ * `Error Code: 1054. ...`) so the authoritative leading error code takes precedence
+ * over any numbers or SQLSTATE strings embedded later inside user identifiers.
+ */
+function extractLeadingMysqlHeader(errorText: string): { errno?: string; sqlstate?: string } | null {
+  const match = errorText.match(
+    /^\s*(?:(?:error\s+returned\s+from\s+database|database\s+error|mysql\s+error|mariadb\s+error|error\s+code|error)\s*:?\s*)*(?:(\d{4})\s*(?:\(([0-9A-Z]{5})\))?|\(([0-9A-Z]{5})\))(?:\s*[:.\-]|(?=\s|$))/i,
+  );
+  if (!match) return null;
+  const errno = match[1];
+  const sqlstate = (match[2] ?? match[3])?.toUpperCase();
+  if (!errno && !sqlstate) return null;
+  return { errno, sqlstate };
+}
+
 function looksLikeMysqlSyntaxError(errorText: string): boolean {
+  const header = extractLeadingMysqlHeader(errorText);
+  if (header) {
+    if (header.errno === "1064" || header.sqlstate === "42000") return true;
+    if (header.errno && header.errno !== "1064") return false;
+    if (header.sqlstate && header.sqlstate !== "42000") return false;
+  }
   return /\b1064\b|\b42000\b|your (?:MySQL|MariaDB) server version|error in your SQL syntax/i.test(errorText);
 }
 
 function isMysqlUnknownColumnError(errorText: string, kind?: Kind): boolean {
   if (kind !== undefined && kind !== "mysql") return false;
+  const header = extractLeadingMysqlHeader(errorText);
+  if (header) {
+    if (header.errno === "1054" || header.sqlstate === "42S22") return true;
+    if (header.errno === "1064" || header.sqlstate === "42000") return false;
+  }
+  if (/^\s*(?:(?:error\s+returned\s+from\s+database|database\s+error|mysql\s+error|mariadb\s+error|error)\s*:?\s*)*Unknown column\b/i.test(errorText)) {
+    return true;
+  }
   return (/\b1054\b|\b42S22\b/i.test(errorText) || /\bUnknown column\b/i.test(errorText))
     && !looksLikeMysqlSyntaxError(errorText);
 }

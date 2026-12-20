@@ -1,6 +1,7 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import ts from "typescript";
 import { createServer } from "vite";
 
 const store = new Map();
@@ -391,18 +392,101 @@ test("all PR-B4 and reused PR-A3 i18n keys are translated across en, zh-CN, zh-T
   updateSettings({ language: "en" });
 });
 
-test("extraMessages in src/messages-extra.ts contains no duplicate property keys", async () => {
-  const source = await readFile(new URL("../src/messages-extra.ts", import.meta.url), "utf8");
-  const start = source.indexOf("export const extraMessages");
-  const end = source.indexOf("export const backendMessages");
-  assert.ok(start >= 0 && end > start, "Could not locate extraMessages block");
-  const block = source.slice(start, end);
-  const seen = new Set();
+function findDuplicateMessageKeys(source, fileName = "messages-extra.ts") {
+  const sf = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true);
+  const seenByTarget = new Map();
   const duplicates = [];
-  for (const match of block.matchAll(/^\s*(['"])((?:\\.|(?!\1).)*)\1\s*:/gm)) {
-    const key = match[2].replace(/\\(['"\\])/g, "$1");
-    if (seen.has(key)) duplicates.push(key);
-    seen.add(key);
+
+  const scanObjectLiteral = (obj, target) => {
+    let seen = seenByTarget.get(target);
+    if (!seen) {
+      seen = new Map();
+      seenByTarget.set(target, seen);
+    }
+    for (const prop of obj.properties) {
+      if (!ts.isPropertyAssignment(prop)) continue;
+      let key;
+      if (ts.isStringLiteral(prop.name) || ts.isNoSubstitutionTemplateLiteral(prop.name)) {
+        key = prop.name.text;
+      } else if (ts.isIdentifier(prop.name)) {
+        key = prop.name.text;
+      } else {
+        continue;
+      }
+      const line = sf.getLineAndCharacterOfPosition(prop.getStart(sf)).line + 1;
+      if (seen.has(key)) {
+        duplicates.push({ target, key, firstLine: seen.get(key), duplicateLine: line });
+      } else {
+        seen.set(key, line);
+      }
+    }
+  };
+
+  for (const stmt of sf.statements) {
+    if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.initializer && ts.isObjectLiteralExpression(decl.initializer)) {
+          scanObjectLiteral(decl.initializer, decl.name.text);
+        }
+      }
+    } else if (ts.isExpressionStatement(stmt) && ts.isCallExpression(stmt.expression)) {
+      const call = stmt.expression;
+      if (
+        ts.isPropertyAccessExpression(call.expression) &&
+        ts.isIdentifier(call.expression.expression) &&
+        call.expression.expression.text === "Object" &&
+        call.expression.name.text === "assign" &&
+        call.arguments.length >= 2 &&
+        ts.isIdentifier(call.arguments[0])
+      ) {
+        const target = call.arguments[0].text;
+        for (const arg of call.arguments.slice(1)) {
+          if (ts.isObjectLiteralExpression(arg)) {
+            scanObjectLiteral(arg, target);
+          }
+        }
+      }
+    }
   }
-  assert.deepEqual(duplicates, [], `Duplicate keys in extraMessages: ${duplicates.join(", ")}`);
+  return duplicates;
+}
+
+test("AST scanner catches cross-block duplicate keys in messages-extra.ts and real file has zero duplicates", async () => {
+  // In-memory counterexample: key duplicated between export const extraMessages and Object.assign(extraMessages, ...)
+  const sampleWithCrossBlockDup = `
+    export const extraMessages = {
+      "Copy SQL": ["a", "b", "c"],
+      "Unique key": ["a", "b", "c"],
+    };
+    Object.assign(extraMessages, {
+      "Copy SQL": ["x", "y", "z"],
+    });
+    Object.assign(extraMessages, {
+      "Unique key": ["p", "q", "r"],
+    });
+  `;
+  const sampleDups = findDuplicateMessageKeys(sampleWithCrossBlockDup, "sample.ts");
+  assert.equal(sampleDups.length, 2, `Expected 2 cross-block duplicates, got ${JSON.stringify(sampleDups)}`);
+  assert.deepEqual(sampleDups.map((d) => d.key), ["Copy SQL", "Unique key"]);
+
+  // Real src/messages-extra.ts must have zero duplicates across all declarations and Object.assign blocks.
+  const source = await readFile(new URL("../src/messages-extra.ts", import.meta.url), "utf8");
+  const realDups = findDuplicateMessageKeys(source, "src/messages-extra.ts");
+  assert.deepEqual(realDups, [], `Duplicate keys in src/messages-extra.ts: ${JSON.stringify(realDups)}`);
+
+  // Validate 4-language completeness and placeholder consistency for every entry in extraMessages.
+  const { extraMessages } = await vite.ssrLoadModule("/src/messages-extra.ts");
+  const placeholderSet = (str) => [...str.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
+  for (const [enKey, tuple] of Object.entries(extraMessages)) {
+    assert.ok(Array.isArray(tuple) && tuple.length === 3, `Expected 3 translations for "${enKey}"`);
+    const expectedPlaceholders = placeholderSet(enKey);
+    for (let i = 0; i < 3; i++) {
+      assert.ok(typeof tuple[i] === "string" && tuple[i].length > 0, `Empty translation[${i}] for "${enKey}"`);
+      assert.deepEqual(
+        placeholderSet(tuple[i]),
+        expectedPlaceholders,
+        `Placeholder mismatch in translation[${i}] for "${enKey}": got "${tuple[i]}"`,
+      );
+    }
+  }
 });

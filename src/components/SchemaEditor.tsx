@@ -232,9 +232,12 @@ export function SchemaEditor({
   const tableErrId = useId();
   const opSelectId = useId();
   const renameErrId = useId();
+  const anchorRef = useRef<HTMLParagraphElement>(null);
   const opSelectRef = useRef<HTMLSelectElement>(null);
+  const backBtnRef = useRef<HTMLButtonElement>(null);
   const retryBtnRef = useRef<HTMLButtonElement>(null);
   const focusAfterApplyRef = useRef(false);
+  const retryFocusStateRef = useRef<{ pending: boolean; tempTarget: HTMLElement | null }>({ pending: false, tempTarget: null });
 
   const create = table === undefined;
   const [baselineOverlay, setBaselineOverlay] = useState<BaselineOverlay | null>(null);
@@ -331,6 +334,47 @@ export function SchemaEditor({
   const defaultDraft: DefaultDraft = defaultDrafts.get(effectiveColumn) ?? DEFAULT_KEEP;
 
   const refreshBlocked = !create && (Boolean(structureRefreshing) || Boolean(structureRefreshError));
+  const staleUnrefreshed = !create && !baselineOverlay && refreshBlocked;
+
+  const handleRetryStructureRefresh = () => {
+    if (!onRetryStructureRefresh) return;
+    retryFocusStateRef.current = { pending: true, tempTarget: null };
+    onRetryStructureRefresh();
+  };
+
+  // Keep focus inside the modal when activating Retry removes the Retry button,
+  // and move focus to an interactive form control once refresh settles.
+  useLayoutEffect(() => {
+    const state = retryFocusStateRef.current;
+    if (!state.pending) return;
+    const active = document.activeElement;
+    const focusLost = !active || active === document.body || active === document.documentElement || !active.isConnected;
+    const focusOnTemp = state.tempTarget !== null && active === state.tempTarget;
+
+    if (structureRefreshing) {
+      if (focusLost) {
+        const enabledTarget = preview
+          ? backBtnRef.current
+          : (!staleUnrefreshed ? opSelectRef.current : null);
+        const modalClose = anchorRef.current?.closest(".modal")?.querySelector<HTMLElement>(".modal-head button:not(:disabled)") ?? null;
+        const fallback = enabledTarget ?? modalClose;
+        if (fallback) {
+          fallback.focus({ preventScroll: true });
+          state.tempTarget = enabledTarget ? null : fallback;
+        }
+      }
+      return;
+    }
+
+    retryFocusStateRef.current = { pending: false, tempTarget: null };
+    if (focusLost || focusOnTemp) {
+      if (structureRefreshError) {
+        (retryBtnRef.current ?? (preview ? backBtnRef.current : (!staleUnrefreshed ? opSelectRef.current : null)))?.focus({ preventScroll: true });
+      } else {
+        (preview ? backBtnRef.current : opSelectRef.current)?.focus({ preventScroll: true });
+      }
+    }
+  }, [structureRefreshing, structureRefreshError, preview, staleUnrefreshed]);
 
   const activeDrafts = create ? drafts : [addDraft];
   const validation = useMemo(
@@ -544,7 +588,7 @@ export function SchemaEditor({
   const canDropDefault = !selectedMeta || selectedMeta.defaultValue !== null;
 
   const footer = preview ? <>
-    <button type="button" disabled={busy} onClick={() => setPreview(undefined)}>
+    <button type="button" ref={backBtnRef} disabled={busy} onClick={() => setPreview(undefined)}>
       <ArrowLeft size={14} aria-hidden="true" />{t("Back")}
     </button>
     <button type="button" disabled={busy} onClick={() => void copySql()}>
@@ -571,7 +615,7 @@ export function SchemaEditor({
     onClose={onClose}
     footer={footer}
   >
-    <p className="sql-dialog-target" data-production={env === "production"}>{env === "production" && <span>{t("PROD")} · </span>}
+    <p ref={anchorRef} className="sql-dialog-target" data-production={env === "production"}>{env === "production" && <span>{t("PROD")} · </span>}
       {connectionName} / {schema}{preview || table ? `.${preview?.target ?? table}` : ""}
     </p>
     {notice && <div className="status ok" role="status">{notice}</div>}
@@ -586,7 +630,7 @@ export function SchemaEditor({
         <div>{structureRefreshError}</div>
         {onRetryStructureRefresh && (
           <div className="actions">
-            <button type="button" ref={retryBtnRef} disabled={busy} onClick={onRetryStructureRefresh}>
+            <button type="button" ref={retryBtnRef} disabled={busy} onClick={handleRetryStructureRefresh}>
               <RefreshCw size={14} aria-hidden="true" />{t("Retry")}
             </button>
           </div>
@@ -598,7 +642,7 @@ export function SchemaEditor({
       <pre className="sql-preview">{preview.sql};</pre>
     ) : (
       <form id={formId} noValidate onSubmit={(e) => { e.preventDefault(); if (!busy && !refreshBlocked) void showPreview(); }}>
-        <fieldset disabled={busy}>
+        <fieldset disabled={busy || staleUnrefreshed}>
           {create ? (
             <div className="schema-top-field">
               <label htmlFor={tableNameId}>{t("Table name")}</label>
