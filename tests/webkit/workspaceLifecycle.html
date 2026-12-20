@@ -120,6 +120,10 @@
           };
         });
         case "list_connections":
+          if (scenario === "connection-scope") {
+            if (ipc(command).length === 1) return Promise.reject("fixture read failed");
+            return Promise.resolve([connection, { ...connection, id: "prod", env: "production", name: "Release" }]);
+          }
           if (scenario === "session-tabs") return Promise.resolve(Array.from({ length: 8 }, (_, i) =>
             ({ ...connection, id: String(i), name: "Replica " + i + "x".repeat(100), env: "production" })));
           return Promise.resolve(scenario === "drag-multiple"
@@ -132,7 +136,7 @@
           ]
           : [savedConnection ?? connection]);
         case "list_groups":
-          if (["drag-group", "drag-multiple", "edit-group", "group-ime"].includes(scenario)) return Promise.resolve(groupPaths);
+          if (["connection-scope", "drag-group", "drag-multiple", "edit-group", "group-ime"].includes(scenario)) return Promise.resolve(groupPaths);
           if (savedConnection) return new Promise(resolve => { finishGroupReload = () => resolve(["Imported", savedConnection.group]); });
           return Promise.resolve(["Imported"]);
         case "rename_group": {
@@ -568,13 +572,18 @@
         getComputedStyle(target.querySelector(".drop-mark")).display !== "none", "Expected one highlighted drop target");
       send(target, "drop");
       send(source, "dragend");
+      if (allowed) {
+        assert(dialog()?.textContent.includes("PROD"), "Missing drop scope");
+        click(buttonWithText(dialog(), "Move"));
+        await waitFor(() => !dialog(), "Drop confirmation did not close");
+      }
       assert(!find(".drag-active") && !find(".tree-row.drop, .tree-row.drop-conflict"), "Stale drop state");
     };
     const source = groupRow("Imported");
     for (const invalid of [source, groupRow("Imported / Child"), root, ungrouped]) await drag(source, invalid, false);
     await drag(source, groupRow("Archive"), false, true);
     assert(!ipc("rename_group").length && !ipc("move_connections").length, "Invalid drop changed groups");
-    click(groupRow("Imported / Child"));
+    click(groupRow("Imported / Child").querySelector(".tree-target"));
     click(groupRow("Team").querySelector(".caret"));
     await drag(source, groupRow("Team"));
     await waitFor(() => groupRow("Team / Imported / Child")?.classList.contains("on"), "Moved child not visible or selected");
@@ -622,21 +631,27 @@
       send(source, "dragend");
       assert(!find(".drag-multiple, .tree-row.drop") && getComputedStyle(first).opacity === "1", "Stale drag feedback");
     };
-    click(first);
+    click(first.querySelector(".card-face"));
     drag(first, 1);
-    click(second);
+    click(second.querySelector(".card-face"));
     drag(third, 1);
     drag(first, 2);
-    click(fourth);
+    click(fourth.querySelector(".card-face"));
     drag(fourth, 3);
-    click(third);
+    click(third.querySelector(".card-face"));
     drag(third, 4);
-    click(fifth);
+    click(fifth.querySelector(".card-face"));
     drag(fifth, 5);
-    click(fifth);
-    click(third);
-    click(fourth);
+    click(fifth.querySelector(".card-face"));
+    click(third.querySelector(".card-face"));
+    click(fourth.querySelector(".card-face"));
     drag(second, 2, true);
+    assert(!ipc("move_connections").length && dialog()?.textContent.includes("2 connection(s)"), "Drop moved before confirmation");
+    click(buttonWithText(dialog(), "Cancel"));
+    await waitFor(() => !dialog() && find(".home-view").ariaBusy === "false", "Cancelled drop stayed busy");
+    assert(!ipc("move_connections").length && find(".connection-drag-preview"), "Declining changed the selection");
+    drag(second, 2, true);
+    click(buttonWithText(dialog(), "Move"));
     await waitFor(() => !find(".connection-drag-preview"), "Selection was not cleared after moving");
     const [move] = ipc("move_connections");
     assert(ipc("move_connections").length === 1 && move.group === "Team" && move.ids.join(",") === "fixture,second",
@@ -975,6 +990,55 @@
     if (options.keyCode) Object.defineProperty(event, "keyCode", { value: options.keyCode });
     flushSync(() => target.dispatchEvent(event));
     return event.defaultPrevented;
+  }
+
+  async function connectionScope() {
+    const failure = await waitFor(() => find(".home-scroll [role=alert]"), "Read error hidden");
+    assert(!find(".result-empty"), "Error rendered an empty list");
+    click(buttonWithText(failure, "Retry"));
+    await waitFor(() => groupRow("Imported"), "Retry failed");
+    const group = groupRow("Imported");
+    find(".tree-target").focus();
+    press("ArrowDown");
+    assert(document.activeElement === group.querySelector(".tree-target") && !group.classList.contains("on"), "Arrows activated a group");
+    press("ArrowLeft");
+    assert(group.querySelector(".tree-target").ariaExpanded === "false" && !groupRow("Imported / Child"), "Group did not collapse");
+    press("ArrowRight");
+    press("Enter");
+    assert(groupRow("Imported / Child") && group.classList.contains("on"), "Group did not activate");
+    press("F10", { shiftKey: true });
+    assert(find(".menu")?.contains(document.activeElement), "Group menu not keyboard accessible");
+    press("Escape");
+    assert(document.activeElement === group.querySelector(".more"), "Group menu lost its anchor");
+    click(find(".is-prod .pick"));
+    click(find(".env-filter .env-local"));
+    const bulk = find(".bulk-bar");
+    assert(bulk.textContent.includes("1 selected (1 hidden)"), "Hidden count missing");
+    click(buttonWithText(bulk, "Select all visible"));
+    assert(bulk.textContent.includes("2 selected (1 hidden)"), "Visible union lost hidden selection");
+    click(buttonWithText(bulk, "Move to group…"));
+    assert(find(".modal .hint").textContent.includes("1 hidden · 1 PROD"), "Missing move scope");
+    press("Escape");
+    click(buttonWithText(bulk, "Export…"));
+    assert(find(".transfer-scope").textContent.includes("1 hidden · 1 PROD"), "Missing export scope");
+    press("Escape");
+    click(buttonWithText(bulk, "Delete"));
+    assert(["Release", "Fixture", "1 PROD"].every(s => dialog()?.textContent.includes(s)), "Delete scope missing");
+    click(buttonWithText(dialog(), "Cancel"));
+    assert(!ipc("delete_connections").length, "Cancelled deletion ran");
+    click(buttonWithText(bulk, "Clear hidden"));
+    assert(bulk.textContent.includes("1 selected (0 hidden)"), "Visible selection lost");
+    press("Escape");
+    const search = find(".home-side input");
+    flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(search, "fixture");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const trigger = find(".card-connect");
+    const attempt = await startConnection();
+    attempts.get(attempt).reject("synthetic failure");
+    await waitFor(() => document.activeElement === trigger, "Failed attempt lost card focus");
+    assert(search.value === "fixture" && group.classList.contains("on") && find(".env-local.on"), "Failed attempt lost filters");
   }
 
   async function shellLayers() {
@@ -2034,6 +2098,8 @@
     set(port, "5432");
     assert(!hasHint(), "Session pooler should not show transaction guidance");
     click(buttonWithText(find(".connection-form"), "Cancel"));
+    click(buttonWithText(dialog(), "Discard"));
+    await waitFor(() => !find(".connection-form"), "Dirty form stayed open");
     await openWorkspace();
     await waitFor(() => activePane()?.querySelector(".cm-editor"), "Missing SQL editor");
     enterSql("SELECT 1;");
@@ -2232,7 +2298,7 @@
     flushSync(() => root.render(createElement(App)));
     const cases = { "assist-chat": assistantChat, "assist-pin": assistantTabs, "assist-background": assistantTabs, "assist-review": assistantTabs, workbench, "toolbar-geometry": toolbarGeometry, "catalog-pages": catalogPages, "sql-preferences": sqlPreferences, "query-ownership": queryOwnership, "settings-layout": settingsLayout, "draft-shortcuts": draftShortcuts, "request-log": requestLog, "statement-highlight": statementHighlight, "external-drafts": externalDrafts, "card-badge": cardBadge, reconnect, "reconnect-table": reconnectAfterTableReadFailure, "table-pagination": tablePagination, "row-details": rowDetails, "close-table": closeTable, "switch-tabs": switchTabs, "menu-shortcuts": menuAndShortcuts,
       "edit-group": editGroup, "drag-group": dragGroup, "drag-multiple": dragMultiple, "group-tip": groupTip, "group-ime": groupIme, "vim-insert-cursor": vimInsertCursor,
-      "shell-layers": shellLayers, "session-tabs": sessionTabs,
+      "connection-scope": connectionScope, "shell-layers": shellLayers, "session-tabs": sessionTabs,
       "transaction-pooler": transactionPooler, "palettes-focus": palettesAndFocus, "save-reload": saveConnectionAndReload, "quit-guard": quitGuard, "app-update": appUpdate,
       "no-import-replay": failureDoesNotReopenImport, "new-url": newConnectionFromUrl, "assist-document-snapshot": assistantDocumentSnapshot };
     await cases[scenario](root);

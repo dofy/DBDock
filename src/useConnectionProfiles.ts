@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, errText, type ConnectionConfig } from "./api";
 import { useToast } from "./components/Toast";
 import { clearHealth } from "./healthHistory";
@@ -10,14 +10,25 @@ export function useConnectionProfiles(pruneConnectionHistory: (connections: Conn
   const [groups, setGroups] = useState<string[]>([]);
   const [editing, setEditing] = useState<ConnectionConfig | { newInGroup: string; fromUrl?: boolean } | null>(null);
 
+  const [initialLoad, setInitialLoad] = useState<"loading" | "ready" | { error: string }>("loading");
+  const generation = useRef(0);
+  const loaded = useRef(false);
+
   const reload = useCallback(async () => {
+    const request = ++generation.current;
+    if (!loaded.current) setInitialLoad("loading");
     try {
       const [connections, groups] = await Promise.all([api.listConnections(), api.listGroups()]);
+      if (generation.current !== request) return;
+      loaded.current = true;
+      setInitialLoad("ready");
       setConns(connections);
       setGroups(groups);
       pruneConnectionHistory(connections);
     } catch (e) {
-      toast("error", errText(e));
+      if (generation.current !== request) return;
+      if (loaded.current) toast("error", errText(e));
+      else setInitialLoad({ error: errText(e) });
     }
   }, [toast, pruneConnectionHistory]);
 
@@ -35,5 +46,5 @@ export function useConnectionProfiles(pruneConnectionHistory: (connections: Conn
     void reload();
   };
 
-  return { conns, groups, editing, setEditing, reload, openNewConnection, openNewConnectionFromUrl, closeEditor, onSaved };
+  return { initialLoad, conns, groups, editing, setEditing, reload, openNewConnection, openNewConnectionFromUrl, closeEditor, onSaved };
 }

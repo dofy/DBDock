@@ -1,10 +1,13 @@
 import { Modal } from "./Modal";
 import { t, tf } from "../i18n";
 import { Menu } from "./Menu";
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "../invoke";
-import { useToast } from "./Toast";
+import { useFeedbackDialog } from "./FeedbackDialog";
+import { useConnectionAction, useFieldError } from "./connectionActions";
+import { configurationFields } from "../connectionHealth";
+import { isImeKey } from "../layers";
 import { ArrowRight, BookUser, ClipboardPaste, Server } from "lucide-react";
 
 interface SshHost {
@@ -15,7 +18,7 @@ interface SshHost {
   identityFile: string | null;
 }
 import { DbIcon } from "./DbIcon";
-import { api, blankConnection, DEFAULT_PORT, isSql, isTunnelable, ENV_LABEL, ENVS, errText, KIND_LABEL, type ConnectionConfig, type Kind, type SecretsInput } from "../api";
+import { api, blankConnection, DEFAULT_PORT, isSql, isTunnelable, ENV_LABEL, ENVS, KIND_LABEL, type ConnectionConfig, type Kind, type SecretsInput } from "../api";
 import { FolderOpen, Save, Zap } from "lucide-react";
 
 interface Props {
@@ -38,8 +41,10 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
   const original = useRef(c);
   // Secrets are never read back from the keychain into the form.
   const [secrets, setSecrets] = useState<SecretsInput>({});
-  const toast = useToast();
-  const [busy, setBusy] = useState(false);
+  const { busy, pending, run, error, setError, errorRef } = useConnectionAction();
+  const { id, field, error: issue, invalid, clear } = useFieldError();
+  const [result, setResult] = useState("");
+  const { ask } = useFeedbackDialog();
   const [showUrl, setShowUrl] = useState(fromUrl);
   const [url, setUrl] = useState("");
   const urlId = useId();
@@ -47,11 +52,16 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
   const [newGroup, setNewGroup] = useState(false);
   const missingGroupName = newGroup && !c.group.split("/").some(part => part.trim());
 
-  const applyUrl = async (event: FormEvent<HTMLFormElement>) => {
+  const toggleUrl = async () => {
+    if (showUrl && url && !await ask(t("Discard unsaved changes?"), { kind: "danger", okLabel: t("Discard") })) return;
+    if (showUrl) setUrl("");
+    setShowUrl(!showUrl);
+  };
+
+  const applyUrl = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (busy || !url.trim()) return;
-    setBusy(true);
-    try {
+    void run("parse", async () => {
       const { config, password } = await api.parseConnectionUrl(url);
       setC((current) => ({
         ...config,
@@ -62,11 +72,7 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
       setSecrets((current) => ({ ...current, password: password ?? undefined }));
       setUrl("");
       setShowUrl(false);
-    } catch (e) {
-      toast("error", errText(e));
-    } finally {
-      setBusy(false);
-    }
+    });
   };
 
   const set = <K extends keyof ConnectionConfig>(k: K, v: ConnectionConfig[K]) => setC((p) => ({ ...p, [k]: v }));
@@ -79,7 +85,7 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
   };
 
   const pickFile = async () => {
-    const f = await open({ multiple: false, filters: [{ name: "SQLite", extensions: ["sqlite", "sqlite3", "db", "db3"] }, { name: "All", extensions: ["*"] }] });
+    const f = await open({ multiple: false, filters: [{ name: "SQLite", extensions: ["sqlite", "sqlite3", "db", "db3"] }, { name: t("All"), extensions: ["*"] }] });
     if (typeof f === "string") {
       set("file", f);
       if (!c.name) set("name", f.split("/").pop() ?? f);
@@ -88,9 +94,15 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
 
   const [hosts, setHosts] = useState<SshHost[]>([]);
   const [hostMenu, setHostMenu] = useState<HTMLButtonElement | null>(null);
-  useEffect(() => {
-    invoke<SshHost[]>("ssh_config_hosts").then(setHosts).catch(() => {});
-  }, []);
+  const [hostState, setHostState] = useState<"loading" | "error" | "ready">("loading");
+  const loadHosts = () => {
+    setHostState("loading");
+    invoke<SshHost[]>("ssh_config_hosts").then(list => {
+      setHosts(list);
+      setHostState("ready");
+    }).catch(() => setHostState("error"));
+  };
+  useEffect(loadHosts, []);
   const alias = hosts.find((h) => h.alias === c.ssh.host.trim());
   const isAlias = !!alias;
   // A raw host/user that some ~/.ssh/config alias already describes (e.g. after an import).
@@ -124,71 +136,78 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
       (c.kind === "sqlite" ? c.file.split("/").pop() || "SQLite" : c.kind === "d1" ? `D1 ${c.database.slice(0, 8)}` : `${c.host}:${c.port}`),
   });
 
-  const test = async () => {
-    setBusy(true);
-    try {
-      const v = await api.testConnection(named(), secrets);
-      toast("ok", tf("Connected · {version}", { version: v }));
-    } catch (e) {
-      toast("error", errText(e));
-    } finally {
-      setBusy(false);
-    }
-  };
+  useLayoutEffect(() => {
+    setResult("");
+    setError("");
+    clear();
+  }, [c, url, secrets, keyMode]);
 
-  const save = async () => {
-    setBusy(true);
-    try {
-      onSaved(await api.saveConnection(named(), secrets));
-    } catch (e) {
-      toast("error", errText(e));
-      setBusy(false);
+  const submit = (action: "test" | "save") => {
+    if (busy || url.trim()) return;
+    if (missingGroupName) return invalid("path", t("Enter a group name."));
+    const problem = configurationFields(c)[0];
+    if (problem) return invalid(problem.field, t(problem.message));
+    if (network && c.ssh.enabled && keyMode === "file" && !c.ssh.keyPath.trim()) {
+      return invalid("keyPath", t("Choose a key file."));
     }
+    setResult("");
+    void run(action, async () => {
+      if (action === "save") onSaved(await api.saveConnection(named(), secrets));
+      else {
+        const version = await api.testConnection(named(), secrets);
+        setResult(tf("Connected · {version}", { version }));
+      }
+    });
   };
+  const fieldError = (...keys: string[]) => issue && keys.includes(issue.field) &&
+    <div id={id + "-error"} className="field-error" role="alert">{issue.message}</div>;
 
   const pwPlaceholder = editing ? t("unchanged (saved in Keychain)") : "";
   const network = isTunnelable(c.kind);
-  const mongoUri = c.kind === "mongodb" && c.host.trim().startsWith("mongodb");
+  const mongoUri = c.kind === "mongodb" && /^mongodb(?:\+srv)?:\/\//i.test(c.host.trim());
 
   return (
     <Modal className="connection-form" bodyClassName="connection-form-body" footerClassName="connection-form-actions"
       title={editing ? t("Edit connection") : t("New connection")} onClose={onClose} busy={busy}
       dirty={!!url || Object.values(secrets).some(value => value !== undefined) || JSON.stringify(c) !== JSON.stringify(original.current)}
-      footer={<>
-          <button onClick={test} disabled={busy || !!url.trim()}>
-            <Zap size={14} />{t("Test")} </button>
+      footer={dismiss => <>
+          <button onClick={() => submit("test")} disabled={busy || !!url.trim()}>
+            <Zap size={14} />{t(pending === "test" ? "Testing…" : "Test")} </button>
           <span className="spacer" />
-          <button onClick={onClose} disabled={busy}>{t("Cancel")}</button>
-          <button className="primary" onClick={save} disabled={busy || missingGroupName || !!url.trim() || (c.kind === "sqlite" && !c.file) || (c.kind === "d1" && (!c.cfAccountId || !c.database))}>
-            <Save size={14} />{t("Save")} </button>
+          <button onClick={dismiss} disabled={busy}>{t("Cancel")}</button>
+          <button className="primary" onClick={() => submit("save")} disabled={busy || missingGroupName || !!url.trim()}>
+            <Save size={14} />{t(pending === "save" ? "Saving…" : "Save")} </button>
       </>}>
+        <fieldset className="connection-fields" disabled={busy}>
         {!editing && <div className="connection-url">
           <button type="button" aria-expanded={showUrl} aria-controls={urlId} disabled={busy}
-            onClick={() => { setShowUrl(!showUrl); if (showUrl) setUrl(""); }}>
+            onClick={() => void toggleUrl()}>
             <ClipboardPaste size={14} />{t("Paste connection URL…")}
           </button>
           {showUrl && <form id={urlId} className="connection-url-input" onSubmit={applyUrl}>
-            <input aria-label={t("Connection URL")} type="text" inputMode="url" value={url} onChange={(e) => setUrl(e.target.value)}
+            <label className="connection-label" htmlFor={id + "url"}>{t("Connection URL")}</label>
+            <input {...field("url")} onKeyDown={e => { if (e.key === "Enter" && (isImeKey(e.nativeEvent) || e.repeat)) e.preventDefault(); }} aria-label={t("Connection URL")} type="text" inputMode="url" value={url} onChange={(e) => setUrl(e.target.value)}
               placeholder="postgres://user@localhost:5432/app" autoComplete="off" autoCorrect="off" autoCapitalize="none"
               spellCheck={false} data-initial-focus autoFocus={!fromUrl} disabled={busy} />
             <button type="submit" disabled={busy || !url.trim()}>{t("Apply URL")}</button>
           </form>}
+          {!!url.trim() && <div className="hint" role="status">{t("Apply or clear the URL before testing or saving.")}</div>}
         </div>}
-        <div className="kind-picker">
+        <div className="kind-picker" role="group" aria-label={t("Database")}>
           {KINDS.map((k) => (
-            <button key={k} className={`kind-btn ${c.kind === k ? "active" : ""}`} onClick={() => changeKind(k)}>
-              <DbIcon kind={k} size={30} />
+            <button key={k} aria-pressed={c.kind === k} className={`kind-btn ${c.kind === k ? "active" : ""}`} onClick={() => changeKind(k)}>
+              <DbIcon kind={k} size={28} />
               {KIND_LABEL[k]}
             </button>
           ))}
         </div>
 
         <div className="form">
-          <label>{t("Name")}</label>
-          <input data-initial-focus aria-label={t("Name")} value={c.name} onChange={(e) => set("name", e.target.value)} placeholder={t("optional")} />
+          <label htmlFor={id + "name"}>{t("Name")}</label>
+          <input {...field("name")} data-initial-focus aria-label={t("Name")} value={c.name} onChange={(e) => set("name", e.target.value)} placeholder={t("optional")} />
 
-          <label>{t("Environment")}</label>
-          <div className="env-picker">
+          <span id={id + "env"}>{t("Environment")}</span>
+          <div className="env-picker" role="group" aria-labelledby={id + "env"}>
             <button className={`env-opt env-none ${!c.env ? "on" : ""}`} aria-pressed={!c.env} onClick={() => set("env", "")}>
                {t("none")} </button>
             {ENVS.map((e) => (
@@ -230,19 +249,22 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
             <option value={NEW_GROUP}>{t("New group")}…</option>
           </select>
           {newGroup && <>
-            <label htmlFor={groupId + "-path"}>{t("Group path")}</label>
-            <input id={groupId + "-path"} autoFocus value={c.group} onChange={(e) => set("group", e.target.value)}
+            <label htmlFor={id + "path"}>{t("Group path")}</label>
+            <input {...field("path")} aria-invalid={missingGroupName} aria-describedby={missingGroupName ? id + "-error" : undefined} autoFocus value={c.group} onChange={(e) => set("group", e.target.value)}
               placeholder="Work / Staging" spellCheck={false} />
+            {missingGroupName && <div className="field-error" role="alert" id={id + "-error"}>{t("Enter a group name.")}</div>}
           </>}
 
           {c.kind === "d1" ? (
             <>
-              <label>{t("Account ID")}</label>
-              <input value={c.cfAccountId} onChange={(e) => set("cfAccountId", e.target.value.trim())} placeholder="dash.cloudflare.com → Workers & Pages → Account ID" spellCheck={false} />
-              <label>{t("Database ID")}</label>
-              <input value={c.database} onChange={(e) => set("database", e.target.value.trim())} placeholder={t("UUID, see `wrangler d1 list` or wrangler.jsonc")} spellCheck={false} />
-              <label>{t("API token")}</label>
-              <input
+              <label htmlFor={id + "account"}>{t("Account ID")}</label>
+              <input {...field("account")} value={c.cfAccountId} onChange={(e) => set("cfAccountId", e.target.value.trim())} placeholder="dash.cloudflare.com → Workers & Pages → Account ID" spellCheck={false} />
+              {fieldError("account")}
+              <label htmlFor={id + "database"}>{t("Database ID")}</label>
+              <input {...field("database")} value={c.database} onChange={(e) => set("database", e.target.value.trim())} placeholder={t("UUID, see `wrangler d1 list` or wrangler.jsonc")} spellCheck={false} />
+              {fieldError("database")}
+              <label htmlFor={id + "token"}>{t("API token")}</label>
+              <input {...field("token")}
                 type="password"
                 value={secrets.password ?? ""}
                 onChange={(e) => setSecrets((s) => ({ ...s, password: e.target.value }))}
@@ -252,23 +274,25 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
             </>
           ) : network ? (
             <>
-              <label>{t("Host")}</label>
+              <label htmlFor={id + "host"}>{t("Host")}</label>
               <div className="row">
-                <input
+                <input {...field("host")}
                   value={c.host}
                   onChange={(e) => set("host", e.target.value)}
                   placeholder={c.kind === "mongodb" ? "127.0.0.1, or a mongodb:// / mongodb+srv:// URI" : "127.0.0.1"}
                   spellCheck={false}
                 />
-                {!mongoUri && <input className="port" type="number" value={c.port || ""} onChange={(e) => set("port", Number(e.target.value))} />}
+                {!mongoUri && <input {...field("port")} className="port" type="number" value={c.port || ""} onChange={(e) => set("port", Number(e.target.value))} />}
               </div>
+              {!mongoUri && <label className="connection-label" htmlFor={id + "port"}>{t("Port")}</label>}
+              {fieldError("port", "host")}
               {c.kind === "postgres" && c.port === 6543 && /\.pooler\.supabase\.com\.?$/i.test(c.host.trim()) && (
                 <p className="hint">{t("Supabase uses transaction pooling on port 6543. Use port 5432 for session settings, prepared statements and query cancellation.")}</p>
               )}
-              <label>{t("User")}</label>
-              <input value={c.user} onChange={(e) => set("user", e.target.value)} placeholder={c.kind === "redis" ? t("default (ACL user, optional)") : ""} />
-              <label>{t("Password")}</label>
-              <input
+              <label htmlFor={id + "user"}>{t("User")}</label>
+              <input {...field("user")} value={c.user} onChange={(e) => set("user", e.target.value)} placeholder={c.kind === "redis" ? t("default (ACL user, optional)") : ""} />
+              <label htmlFor={id + "password"}>{t("Password")}</label>
+              <input {...field("password")}
                 type="password"
                 value={secrets.password ?? ""}
                 onChange={(e) => setSecrets((s) => ({ ...s, password: e.target.value }))}
@@ -276,42 +300,46 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
               />
               {c.kind === "redis" ? (
                 <>
-                  <label>{t("Database")}</label>
-                  <input type="number" min={0} value={c.redisDb} onChange={(e) => set("redisDb", Number(e.target.value))} />
+                  <label htmlFor={id + "redisDb"}>{t("Database")}</label>
+                  <input {...field("redisDb")} type="number" min={0} value={c.redisDb} onChange={(e) => set("redisDb", Number(e.target.value))} />
+                  {fieldError("redisDb")}
                 </>
               ) : c.kind === "mongodb" ? (
                 !mongoUri && (
                   <>
-                    <label>{t("Database")}</label>
-                    <input value={c.database} onChange={(e) => set("database", e.target.value)} placeholder={t("default database (optional)")} spellCheck={false} />
-                    <label>{t("Options")}</label>
-                    <input value={c.options} onChange={(e) => set("options", e.target.value)} placeholder="authSource=admin&tls=true" spellCheck={false} />
+                    <label htmlFor={id + "database"}>{t("Database")}</label>
+                    <input {...field("database")} value={c.database} onChange={(e) => set("database", e.target.value)} placeholder={t("default database (optional)")} spellCheck={false} />
+                    {fieldError("database")}
+                    <label htmlFor={id + "options"}>{t("Options")}</label>
+                    <input {...field("options")} value={c.options} onChange={(e) => set("options", e.target.value)} placeholder="authSource=admin&tls=true" spellCheck={false} />
                   </>
                 )
               ) : (
                 <>
-                  <label>{t("Database")}</label>
-                  <input value={c.database} onChange={(e) => set("database", e.target.value)} placeholder={c.kind === "postgres" ? "postgres" : t("optional")} />
+                  <label htmlFor={id + "database"}>{t("Database")}</label>
+                  <input {...field("database")} value={c.database} onChange={(e) => set("database", e.target.value)} placeholder={c.kind === "postgres" ? "postgres" : t("optional")} />
+                  {fieldError("database")}
                 </>
               )}
               {mongoUri && <p className="hint">{t("User and password above override the ones in the URI when filled. With SSH, use host and port instead of a URI.")}</p>}
             </>
           ) : (
             <>
-              <label>{t("File")}</label>
+              <label htmlFor={id + "file"}>{t("File")}</label>
               <div className="row">
-                <input value={c.file} onChange={(e) => set("file", e.target.value)} placeholder="/path/to/db.sqlite" />
-                <button onClick={pickFile}><FolderOpen size={14} />{t("Choose…")}</button>
+                <input {...field("file")} value={c.file} onChange={(e) => set("file", e.target.value)} placeholder="/path/to/db.sqlite" />
+                <button onClick={() => void run("file", pickFile)}><FolderOpen size={14} />{t("Choose…")}</button>
               </div>
+              {fieldError("file")}
             </>
           )}
         </div>
 
         {network && (
           <section className={`ssh-card ${c.ssh.enabled ? "on" : ""}`}>
-            <label className="ssh-head">
+            <label htmlFor={id + "ssh"} className="ssh-head">
               <span className="switch">
-                <input type="checkbox" checked={c.ssh.enabled} onChange={(e) => setSsh("enabled", e.target.checked)} />
+                <input {...field("ssh")} type="checkbox" checked={c.ssh.enabled} onChange={(e) => setSsh("enabled", e.target.checked)} />
                 <span />
               </span>
               <b>{t("Over SSH")}</b>
@@ -321,11 +349,11 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
             </label>
             {c.ssh.enabled && (
               <div className="form ssh-body">
-                <label>{t("Server")}</label>
+                <label htmlFor={id + "sshHost"}>{t("Server")}</label>
                 <div className="row host-row">
-                  <input value={c.ssh.host} onChange={(e) => setSsh("host", e.target.value)} placeholder={t("host, IP, or ~/.ssh/config alias")} spellCheck={false} />
-                  <input className="port" type="number" value={c.ssh.port || ""} onChange={(e) => setSsh("port", Number(e.target.value))} placeholder="22" />
-                  <button aria-haspopup="menu" aria-expanded={!!hostMenu} onClick={e => setHostMenu(hostMenu ? null : e.currentTarget)} disabled={!hosts.length} title={hosts.length ? t("Pick a Host from ~/.ssh/config") : t("No hosts in ~/.ssh/config")}>
+                  <input {...field("sshHost")} value={c.ssh.host} onChange={(e) => setSsh("host", e.target.value)} placeholder={t("host, IP, or ~/.ssh/config alias")} spellCheck={false} />
+                  <input {...field("sshPort")} className="port" type="number" value={c.ssh.port || ""} onChange={(e) => setSsh("port", Number(e.target.value))} placeholder="22" />
+                  <button aria-haspopup="menu" aria-expanded={!!hostMenu} onClick={e => setHostMenu(hostMenu ? null : e.currentTarget)} disabled={!hosts.length} title={hostState === "loading" ? t("Loading…") : hostState === "error" ? t("Could not load SSH aliases.") : hosts.length ? t("Pick a Host from ~/.ssh/config") : t("No hosts in ~/.ssh/config")}>
                     <BookUser size={14} />  {t("Hosts")} </button>
                   {hostMenu && (
                     <Menu className="host-menu" anchor={hostMenu} label={t("Hosts")} onClose={() => setHostMenu(null)}>
@@ -343,6 +371,11 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
                     </Menu>
                   )}
                 </div>
+                <label className="connection-label" htmlFor={id + "sshPort"}>SSH {t("Port")}</label>
+                {fieldError("sshPort", "sshHost")}
+                {hostState === "error" && <div className="hint field-error" role="alert">
+                  {t("Could not load SSH aliases.")} <button onClick={loadHosts}>{t("Retry")}</button>
+                </div>}
                 {alias && (
                   <p className="hint resolved">
                     <ArrowRight size={12} /> {c.ssh.user || alias.user || "?"}@{alias.hostName ?? alias.alias}:{c.ssh.port && c.ssh.port !== 22 ? c.ssh.port : (alias.port ?? 22)}
@@ -355,16 +388,16 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
                        {t("Use the alias")} </button>{" "}
                      {t("so later edits to the config apply here too.")} </p>
                 )}
-                <label>{t("User")}</label>
-                <input value={c.ssh.user} onChange={(e) => setSsh("user", e.target.value)} placeholder={isAlias ? t("from ~/.ssh/config") : t("user name")} spellCheck={false} />
-                <label>{t("Auth")}</label>
-                <div className="seg">
-                  <button className={keyMode === "auto" ? "on" : ""} onClick={() => chooseKeyMode("auto")} title={t("ssh-agent, then IdentityFile from ~/.ssh/config, then ~/.ssh/id_*")}>
+                <label htmlFor={id + "sshUser"}>{t("User")}</label>
+                <input {...field("sshUser")} value={c.ssh.user} onChange={(e) => setSsh("user", e.target.value)} placeholder={isAlias ? t("from ~/.ssh/config") : t("user name")} spellCheck={false} />
+                <span id={id + "auth"}>{t("Auth")}</span>
+                <div className="seg" role="group" aria-labelledby={id + "auth"}>
+                  <button aria-pressed={keyMode === "auto"} className={keyMode === "auto" ? "on" : ""} onClick={() => chooseKeyMode("auto")} title={t("ssh-agent, then IdentityFile from ~/.ssh/config, then ~/.ssh/id_*")}>
                     Agent / ~/.ssh
                   </button>
-                  <button className={keyMode === "file" ? "on" : ""} onClick={() => chooseKeyMode("file")}>
+                  <button aria-pressed={keyMode === "file"} className={keyMode === "file" ? "on" : ""} onClick={() => chooseKeyMode("file")}>
                      {t("Key file")} </button>
-                  <button className={keyMode === "password" ? "on" : ""} onClick={() => chooseKeyMode("password")}>
+                  <button aria-pressed={keyMode === "password"} className={keyMode === "password" ? "on" : ""} onClick={() => chooseKeyMode("password")}>
                      {t("Password")} </button>
                 </div>
                 {keyMode === "auto" && (
@@ -372,17 +405,18 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
                 )}
                 {keyMode === "file" && (
                   <>
-                    <label>{t("Key file")}</label>
+                    <label htmlFor={id + "keyPath"}>{t("Key file")}</label>
                     <div className="row">
-                      <input value={c.ssh.keyPath} onChange={(e) => setSsh("keyPath", e.target.value)} placeholder="~/.ssh/id_ed25519" spellCheck={false} />
-                      <button onClick={pickKey}><FolderOpen size={14} />{t("Choose…")}</button>
+                      <input {...field("keyPath")} value={c.ssh.keyPath} onChange={(e) => setSsh("keyPath", e.target.value)} placeholder="~/.ssh/id_ed25519" spellCheck={false} />
+                      <button onClick={() => void run("key", pickKey)}><FolderOpen size={14} />{t("Choose…")}</button>
                     </div>
+                    {fieldError("keyPath")}
                   </>
                 )}
                 {keyMode !== "password" && (
                   <>
-                    <label>{t("Passphrase")}</label>
-                    <input
+                    <label htmlFor={id + "sshPassphrase"}>{t("Passphrase")}</label>
+                    <input {...field("sshPassphrase")}
                       type="password"
                       value={secrets.sshPassphrase ?? ""}
                       onChange={(e) => setSecrets((s) => ({ ...s, sshPassphrase: e.target.value }))}
@@ -392,8 +426,8 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
                 )}
                 {keyMode === "password" && (
                   <>
-                    <label>{t("Password")}</label>
-                    <input
+                    <label htmlFor={id + "sshPassword"}>{t("Password")}</label>
+                    <input {...field("sshPassword")}
                       type="password"
                       value={secrets.sshPassword ?? ""}
                       onChange={(e) => setSecrets((s) => ({ ...s, sshPassword: e.target.value }))}
@@ -406,6 +440,9 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
             )}
           </section>
         )}
+        </fieldset>
+        {error && <div ref={errorRef} tabIndex={-1} className="status bad" role="alert">{error}</div>}
+        {result && <div className="status ok" role="status">{result}</div>}
     </Modal>
   );
 }

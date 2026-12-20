@@ -1,21 +1,20 @@
 import { Modal } from "./Modal";
 import { isImeKey } from "../layers";
-import { t } from "../i18n";
+import { t, tf } from "../i18n";
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "../invoke";
 import { ClipboardPaste, Database, FileDown, FolderOpen, KeyRound } from "lucide-react";
-import { errText } from "../api";
+import { useConnectionAction } from "./connectionActions";
+import { useFeedbackDialog } from "./FeedbackDialog";
 
 interface Detected {
   format: "dbdock" | "tableplus" | "dbeaver" | "urls";
-  label: string;
   encrypted: boolean;
   count: number | null;
 }
 
-export interface ImportReport {
-  source: string;
+interface ImportReport {
   added: number;
   updated: number;
   withSecrets: number;
@@ -24,124 +23,131 @@ export interface ImportReport {
 }
 
 interface Props {
-  /** Start on the paste tab (File → Paste Connection URLs). */
   onClose: () => void;
-  onDone: (r: ImportReport) => void;
+  onImported: () => void;
 }
 
-const FORMATS = [
-  ["dbdock export", ".json, plain or passphrase-encrypted; passwords included"],
-  ["TablePlus", "Connections.plist with groups and tags; passwords stay in TablePlus"],
-  ["DBeaver", "data-sources.json with folders, types and SSH tunnels"],
-  ["Connection URLs", ".env / text, or paste: postgres://, mysql://, redis://, mongodb+srv://, sqlite:///path, jdbc:…"],
-] as const;
+const formats = {
+  dbdock: ["DBDock", "JSON, optionally encrypted. May include credentials."],
+  tableplus: ["TablePlus", "Connections.plist with groups and tags. Passwords stay in TablePlus."],
+  dbeaver: ["DBeaver", "data-sources.json with folders, types and SSH tunnels."],
+  urls: ["Connection URLs", "Text or .env with database URLs, including JDBC."],
+};
 
-/** One import for every source: pick a file (format is detected), use TablePlus, or paste URLs. */
-export function ImportDialog({ onClose, onDone }: Props) {
+export function ImportDialog({ onClose, onImported }: Props) {
   const [tab, setTab] = useState<"file" | "paste">("file");
   const [tableplus, setTableplus] = useState<string | null>(null);
   const [file, setFile] = useState<{ path: string; info: Detected } | null>(null);
   const [pass, setPass] = useState("");
   const [text, setText] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [report, setReport] = useState<ImportReport>();
+  const { busy, pending, run, error, errorRef, setError } = useConnectionAction();
+  const { ask } = useFeedbackDialog();
+  const paste = tab === "paste";
+  const encrypted = !paste && file?.info.encrypted;
+  const format = paste ? "urls" : file?.info.format;
+  const count = paste ? text.split(/\r?\n/).filter(line => line.trim() && !line.trim().startsWith("#")).length : file?.info.count;
+  const ready = paste ? !!count : file && file.info.count !== 0 && (!encrypted || !!pass);
 
   useEffect(() => {
     invoke<string | null>("tableplus_file").then(setTableplus).catch(() => {});
   }, []);
 
-  const run = async (fn: () => Promise<ImportReport>) => {
-    setBusy(true);
-    setError(null);
-    try {
-      onDone(await fn());
-    } catch (e) {
-      setError(errText(e));
-      setBusy(false);
-    }
+  const switchTab = (next: typeof tab) => {
+    if (tab === next) return;
+    void run("switch", async () => {
+      if ((text || pass) && !await ask(t("Discard unsaved changes?"), { kind: "danger", okLabel: t("Discard") })) return;
+      setPass("");
+      setText("");
+      setTab(next);
+    });
   };
 
-  const choose = async (path?: string) => {
-    setError(null);
-    const p = path ?? (await open({ multiple: false, filters: [{ name: "Connections", extensions: ["json", "plist", "env", "txt", "conf", "*"] }] }));
+  const choose = (path?: string) => run("choose", async () => {
+    if (pass && !await ask(t("Discard unsaved changes?"), { kind: "danger", okLabel: t("Discard") })) return;
+    const p = path ?? await open({ multiple: false, filters: [{ name: t("Connections"), extensions: ["json", "plist", "env", "txt", "conf", "*"] }] });
     if (typeof p !== "string") return;
-    try {
-      const info = await invoke<Detected>("detect_import_file", { path: p });
-      if (info.format === "tableplus" && info.count === 0) return setError(t("TablePlus has no saved connections."));
-      if (info.encrypted) return setFile({ path: p, info });
-      await run(() => invoke<ImportReport>("import_file", { path: p }));
-    } catch (e) {
-      setError(errText(e));
-    }
+    setPass("");
+    setFile(null);
+    const info = await invoke<Detected>("detect_import_file", { path: p });
+    setFile({ path: p, info });
+  });
+
+  const submit = () => {
+    if (!ready || busy || report) return;
+    void run("import", async () => {
+      const result = paste
+        ? await invoke<ImportReport>("import_text", { text })
+        : await invoke<ImportReport>("import_file", { path: file!.path, passphrase: encrypted ? pass : undefined });
+      setReport(result);
+      setPass("");
+      setText("");
+      onImported();
+    });
   };
 
   return (
-    <Modal title={<><FileDown size={16} />{t("Import connections")}</>} onClose={onClose} busy={busy} dirty={!!text || !!pass}
-      footer={tab === "paste" && <>
+    <Modal className="import-dialog" title={<><FileDown size={16} />{t("Import connections")}</>} onClose={onClose} busy={busy} dirty={!!text || !!pass}
+      footer={report ? <button autoFocus onClick={onClose}>{t("Close")}</button> : <>
         <span className="spacer" />
-        <button className="primary" disabled={busy || !text.trim()} onClick={() => void run(() => invoke<ImportReport>("import_text", { text }))}>
-          <FileDown size={14} />{t("Import")}
+        <button className="primary" disabled={busy || !ready} onClick={submit}>
+          {encrypted ? <KeyRound size={14} /> : <FileDown size={14} />}{t(pending === "import" ? "Working…" : encrypted ? "Decrypt and import" : "Import")}
         </button>
       </>}>
-        <div className="seg" style={{ marginBottom: 12 }}>
-          <button className={tab === "file" ? "on" : ""} onClick={() => setTab("file")}>
-            <FolderOpen size={14} />  {t("From a file")} </button>
-          <button className={tab === "paste" ? "on" : ""} onClick={() => setTab("paste")}>
-            <ClipboardPaste size={14} />  {t("Paste URLs or .env")} </button>
+      {report ? <>
+        <p role="status">{tf("Imported {added} new, {updated} updated, {secrets} with passwords.", { added: report.added, updated: report.updated, secrets: report.withSecrets })}</p>
+        {report.passwordsNotImported && <p>{t("Passwords are not readable from that app; enter each once.")}</p>}
+        {report.skipped.length > 0 && <details open>
+          <summary>{tf("Skipped: {details}", { details: report.skipped.length })}</summary>
+          <ul>{report.skipped.map((item, index) => <li key={index}>{item}</li>)}</ul>
+        </details>}
+      </> : <>
+        <div className="seg import-tabs" role="group" aria-label={t("Import connections")}>
+          <button data-initial-focus disabled={busy} aria-pressed={!paste} className={!paste ? "on" : ""} onClick={() => switchTab("file")}>
+            <FolderOpen size={14} />{t("From a file")}
+          </button>
+          <button disabled={busy} aria-pressed={paste} className={paste ? "on" : ""} onClick={() => switchTab("paste")}>
+            <ClipboardPaste size={14} />{t("Paste URLs or .env")}
+          </button>
         </div>
-
-        {tab === "file" ? (
-          file?.info.encrypted ? (
-            <div className="form">
-              <label>{t("File")}</label>
-              <code className="muted small">{file.path}</code>
-              <label>{t("Passphrase")}</label>
-              <input type="password" autoFocus value={pass} onChange={(e) => setPass(e.target.value)} onKeyDown={(e) => e.key === "Enter" && !isImeKey(e.nativeEvent) && !e.repeat && !busy && !!pass && void run(() => invoke<ImportReport>("import_file", { path: file.path, passphrase: pass }))} />
-              <span />
-              <button className="primary" disabled={busy || !pass} onClick={() => void run(() => invoke<ImportReport>("import_file", { path: file.path, passphrase: pass }))}>
-                <KeyRound size={14} />  {t("Decrypt and import")} </button>
-            </div>
-          ) : (
-            <>
-              <div className="import-sources">
-                <button className="import-source" onClick={() => void choose()} disabled={busy}>
-                  <FolderOpen size={20} />
-                  <b>{t("Choose a file…")}</b>
-                  <span className="muted small">{t("format is detected automatically")}</span>
-                </button>
-                {tableplus && (
-                  <button className="import-source" onClick={() => void choose(tableplus)} disabled={busy}>
-                    <Database size={20} />
-                    <b>{t("TablePlus on this Mac")}</b>
-                    <span className="muted small" title={tableplus}>
-                      {tableplus.replace(/^\/Users\/[^/]+/, "~")}
-                    </span>
-                  </button>
-                )}
-              </div>
-              <ul className="format-list">
-                {FORMATS.map(([name, desc]) => (
-                  <li key={name}>
-                    <b>{name}</b> <span className="muted">— {desc}</span>
-                  </li>
-                ))}
-              </ul>
-            </>
-          )
-        ) : (
-          <>
-            <textarea
-              className="paste-box"
-              autoFocus
-              value={text}
-              onChange={(e) => setText(e.target.value)}
-              spellCheck={false}
-              placeholder={"One per line, or a whole .env file:\n\nDATABASE_URL=postgres://user:pass@db.example.com:5432/app\nREDIS_URL=redis://:secret@127.0.0.1:6379/0\nmongodb+srv://me:pw@cluster0.example.mongodb.net/shop\nsqlite:///Users/me/data/app.db"}
-            />
-            <p className="hint">{t("Passwords in the URLs go to the Keychain. Importing the same URL again updates it instead of adding a copy.")}</p>
-          </>
-        )}
-        {error && <div className="status bad">{error}</div>}
+        {paste ? <>
+          <label htmlFor="import-text">{t("Connection URLs")}</label>
+          <textarea id="import-text" className="paste-box" autoFocus value={text} disabled={busy}
+            onChange={e => { setText(e.target.value); setError(""); }} spellCheck={false}
+            placeholder={t("One URL per line, or paste a .env file.") + "\n\nDATABASE_URL=postgres://localhost/app\nredis://localhost/0"} />
+          <p className="hint">{t("Passwords in the URLs go to the Keychain. Importing the same URL again updates it instead of adding a copy.")}</p>
+        </> : file ? <>
+          <div className="row">
+            <b>{file.path.split(/[\\/]/).pop()}</b>
+            <button disabled={busy} onClick={() => void choose()}>{t("Change file…")}</button>
+          </div>
+          {encrypted && <div className="form">
+            <label htmlFor="import-pass">{t("Passphrase")}</label>
+            <input id="import-pass" autoFocus disabled={busy} type="password" value={pass} onChange={e => { setPass(e.target.value); setError(""); }}
+              onKeyDown={e => {
+                if (e.key === "Enter" && !isImeKey(e.nativeEvent) && !e.repeat) submit();
+              }} />
+          </div>}
+        </> : <>
+          <div className="import-sources">
+            <button className="import-source" onClick={() => void choose()} disabled={busy}>
+              <FolderOpen size={20} /><b>{t("Choose a file…")}</b>
+              <span className="muted small">{t("format is detected automatically")}</span>
+            </button>
+            {tableplus && <button className="import-source" onClick={() => void choose(tableplus)} disabled={busy}>
+              <Database size={20} /><b>{t("TablePlus on this Mac")}</b>
+            </button>}
+          </div>
+          <ul className="format-list">
+            {Object.values(formats).map(([name, desc]) => <li key={name}><b>{t(name)}</b> <span className="muted">— {t(desc)}</span></li>)}
+          </ul>
+        </>}
+        {format && <div className="transfer-scope" role="status">
+          <b>{t(formats[format][0])} · {paste ? tf("{count} input line(s)", { count: count ?? 0 }) : count == null ? t("Count unavailable until decryption") : tf("{count} connection(s)", { count })}</b>
+          <div>{count === 0 ? t("No connections to import.") : t("Matching IDs will be updated, including any supplied passwords. Exact conflicts are unknown until import.")}</div>
+        </div>}
+        {error && <div className="status bad" ref={errorRef} tabIndex={-1} role="alert">{error}</div>}
+      </>}
     </Modal>
   );
 }

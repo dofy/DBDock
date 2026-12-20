@@ -38,6 +38,11 @@ if (macOS) {
 }
 
 for (const [fixture, name] of [
+  ["connection-scope", "guards hidden connections, group focus and failed retries"],
+  ["connections.html?case=transfer", "guards import previews and credential export decisions"],
+  ["connections.html?case=export-progress", "shows connection export progress only after the save picker returns a path"],
+  ["connections.html?case=forms", "guards connection and SSH drafts and invalid fields"],
+  ["connections.html?case=table", "guards table mappings, production writes and export cancellation"],
   ["card-badge", "keeps the environment badge on one line in narrow connection cards"],
   ["queryRunOptions.html", "run options support mouse and keyboard ANALYZE confirmation"],
   ["statement-highlight", "highlights the exact SQL execution range alongside the active line"],
@@ -83,7 +88,7 @@ for (const [fixture, name] of [
   ["dataGridEditSafety.html", "preserves drafts and focus across inserted-row deletion, row insertion jumps and same-frame external focus"],
 ]) {
   test("WebKit " + name, { skip: !macOS }, async () => {
-    const path = fixture.endsWith(".html") ? fixture : "workspaceLifecycle.html?case=" + fixture;
+    const path = fixture.includes(".html") ? fixture : "workspaceLifecycle.html?case=" + fixture;
     const { port } = server.httpServer.address();
     const { stdout } = await exec(runner, [`http://127.0.0.1:${port}/tests/webkit/${path}`], { timeout: 30_000 });
     assert.equal(stdout.trim(), "ok");

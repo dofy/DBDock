@@ -1,9 +1,11 @@
 import { Modal } from "./Modal";
 import { useFeedbackDialog } from "./FeedbackDialog";
-import { useRef, useState } from "react";
+import { EnvBadge } from "./Home";
+import { useConnectionAction } from "./connectionActions";
+import { useId, useRef, useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { FileDown, FileUp } from "lucide-react";
-import { api, cancellableBrowserRequest, errText } from "../api";
+import { api, cancellableBrowserRequest } from "../api";
 import { t, tf } from "../i18n";
 import type { ExportFormat } from "../sqlResultExport";
 import { parseTableFile, type TableFile } from "../tableImport";
@@ -26,19 +28,18 @@ export function TableTransfer({ sessionId, schema, table, connectionName, env, c
   const [format, setFormat] = useState<ExportFormat>("csv");
   const [loaded, setLoaded] = useState<{ name: string; data: TableFile }>();
   const [mapping, setMapping] = useState<string[]>([]);
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const id = useId();
+  const { run, busy, error, errorRef, setError } = useConnectionAction();
   const [canStop, setCanStop] = useState(false);
   const cancel = useRef<(() => void) | null>(null);
   const toast = useToast();
   const { ask } = useFeedbackDialog();
   const mapped = mapping.filter(Boolean);
-  const valid = mapped.length > 0 && new Set(mapped).size === mapped.length;
+  const issue = !loaded ? "" : !mapped.length ? t("Map at least one column to import.") :
+    new Set(mapped).size !== mapped.length ? t("Map each destination column only once.") : "";
   const target = `${schema}.${table}`;
 
-  const chooseFile = async () => {
-    setBusy(true);
-    setError("");
+  const chooseFile = () => run("choose", async () => {
     try {
       const path = await open({ multiple: false, filters: [{ name: "CSV / JSON", extensions: ["csv", "json"] }] });
       if (typeof path !== "string") return;
@@ -48,15 +49,13 @@ export function TableTransfer({ sessionId, schema, table, connectionName, env, c
     } catch (e) {
       setLoaded(undefined);
       setMapping([]);
-      setError(errText(e instanceof Error ? e.message : e));
-    } finally { setBusy(false); }
-  };
+      throw e;
+    }
+  });
 
-  const applyImport = async () => {
-    if (!loaded || !valid || busy) return;
-    setBusy(true);
+  const applyImport = () => run("import", async () => {
+    if (!loaded || issue) return;
     onBusy(true);
-    setError("");
     try {
       if (!(await confirmSqlWrite(ask, {
         connectionName, env, object: target,
@@ -67,15 +66,11 @@ export function TableTransfer({ sessionId, schema, table, connectionName, env, c
       const count = await api.importRows(sessionId, schema, table, mapped, loaded.data.rows.map((row) => indexes.map((i) => row[i])), true);
       toast("ok", tf("Imported {count} row(s)", { count }));
       onImported();
-    } catch (e) { setError(errText(e)); }
-    finally { onBusy(false); setBusy(false); }
-  };
+    } finally { onBusy(false); }
+  });
 
-  const applyExport = async () => {
-    if (busy) return;
-    setBusy(true);
+  const applyExport = () => run("export", async () => {
     onBusy(true);
-    setError("");
     let stopped = false;
     try {
       const fileName = table.replace(/[/:\\\x00-\x1F]/g, "_");
@@ -88,26 +83,26 @@ export function TableTransfer({ sessionId, schema, table, connectionName, env, c
       toast("ok", tf("Exported {count} row(s)", { count }));
       onClose();
     } catch (e) {
-      if (!stopped) setError(errText(e));
+      if (!stopped) throw e;
     } finally {
       cancel.current = null;
       setCanStop(false);
       onBusy(false);
-      setBusy(false);
     }
-  };
+  });
 
   return <Modal className="wide table-tool" title={action} busy={busy} onClose={onClose} footer={<>
       <span className="spacer" />
+      <button disabled={busy} onClick={onClose}>{t("Close")}</button>
       {canStop && <button onClick={() => cancel.current?.()}>{t("Cancel export")}</button>}
       {importing
-        ? <button className="primary" disabled={!loaded || !valid || busy} onClick={() => void applyImport()}>{t(busy ? "Working…" : "Import")}</button>
+        ? <button className="primary" disabled={!loaded || !!issue || busy} onClick={() => void applyImport()}>{t(busy ? "Working…" : "Import")}</button>
         : <button className="primary" disabled={busy} onClick={() => void applyExport()}><FileDown size={14} />{t(busy ? "Exporting…" : "Export")}</button>}
     </>}>
-      <p className="sql-dialog-target" data-production={env === "production"}>{env === "production" && <span>{t("PROD")} · </span>}
+      <p className="sql-dialog-target" data-production={env === "production"}><EnvBadge env={env} />
         {connectionName} / {target}
       </p>
-      {error && <pre className="error">{error}</pre>}
+      {(error || issue) && <div className="status bad" role="alert" ref={errorRef} tabIndex={-1}>{error || issue}</div>}
       {importing ? <>
         <div className="row">
           <button onClick={() => void chooseFile()} disabled={busy}><FileUp size={14} />{t("Choose CSV or JSON")}</button>
@@ -119,9 +114,9 @@ export function TableTransfer({ sessionId, schema, table, connectionName, env, c
           <div className="table-file-preview" tabIndex={0}>
             <table className="grid">
               <thead><tr>{loaded.data.columns.map((column, i) => <th key={column}>
-                <label className="table-mapping">{column}
-                  <select aria-label={tf("Destination for {name}", { name: column })} disabled={busy} value={mapping[i]}
-                    onChange={(e) => setMapping((current) => current.map((entry, j) => j === i ? e.target.value : entry))}>
+                <label className="table-mapping" htmlFor={id + i}>{column}
+                  <select id={id + i} aria-invalid={!!issue} aria-label={tf("Destination for {name}", { name: column })} disabled={busy} value={mapping[i]}
+                    onChange={(e) => { setError(""); setMapping(current => current.map((entry, j) => j === i ? e.target.value : entry)); }}>
                     <option value="">{t("Skip column")}</option>
                     {columns.map((item) => <option key={item}>{item}</option>)}
                   </select>
@@ -132,11 +127,10 @@ export function TableTransfer({ sessionId, schema, table, connectionName, env, c
               </tr>)}</tbody>
             </table>
           </div>
-          {mapped.length !== new Set(mapped).size && <p className="status bad">{t("Map each destination column only once.")}</p>}
         </>}
       </> : <>
         <p className="muted">{t("Export the entire table, without filters or pending grid edits.")}</p>
-        <label className="row">{t("Export format")} <select value={format} disabled={busy} onChange={(e) => setFormat(e.target.value as ExportFormat)}>
+        <label className="row" htmlFor={id}>{t("Export format")} <select id={id} value={format} disabled={busy} onChange={(e) => setFormat(e.target.value as ExportFormat)}>
           <option value="csv">CSV</option><option value="json">JSON</option>
         </select></label>
       </>}

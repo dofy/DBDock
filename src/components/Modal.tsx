@@ -11,7 +11,7 @@ interface Props {
   bodyClassName?: string;
   actions?: ReactNode;
   footerClassName?: string;
-  footer?: ReactNode;
+  footer?: ReactNode | ((dismiss: () => void) => ReactNode);
   busy?: boolean;
   dirty?: boolean;
   onClose: () => void;
@@ -44,7 +44,7 @@ export function Modal({ title, children, className = "", bodyClassName = "", act
         </div>
       </div>
       <div className={`modal-body ${bodyClassName}`}>{children}</div>
-      {footer && <div className={`modal-footer actions ${footerClassName}`}>{footer}</div>}
+      {footer && <div className={`modal-footer actions ${footerClassName}`}>{typeof footer === "function" ? footer(dismiss) : footer}</div>}
     </div>
   </div>;
 }
