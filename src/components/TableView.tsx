@@ -2,7 +2,7 @@ import { t, tf } from "../i18n";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useFeedbackDialog } from "./FeedbackDialog";
 import { api, cancellableBrowserRequest, errorDiagnostic, errText, type Cell, type Change, type Kind, type MetadataKind, type QueryResult, type SqlProtection, type TableData, type TableFilter } from "../api";
-import { DataGrid, ResultEmpty, type GridEditing, type Selection } from "./DataGrid";
+import { DataGrid, ResultEmpty, type GridEditing, type RowState, type Selection } from "./DataGrid";
 import { RowDetails } from "./RowDetails";
 import { SqlInput } from "./SqlInput";
 import { describeVisualFilter, VisualFilter } from "./VisualFilter";
@@ -32,6 +32,11 @@ const DEFAULT_PAGE_SIZE = 100;
 const MAX_PAGE_SIZE = 1000;
 const BINARY = /blob|binary|bytea|bit\b|geometry|point|polygon/i;
 const CONNECTION_ERROR = /error communicating with database|database connection wait timed out|connection (?:reset|aborted|refused)|broken pipe|unexpected eof|unexpected end of (?:file|stream)|without sending tls close_notify|server closed the connection|terminating connection due to idle|server has gone away|lost connection to (?:mysql |mariadb )?server/i;
+
+interface InsertedRow {
+  id: number;
+  cells: (Cell | undefined)[];
+}
 
 export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpen, onRowToggle, protection, connectionName, env, dark, onSchemaChanged, onReconnected, onDirtyChange }: Props) {
   const { ask } = useFeedbackDialog();
@@ -63,7 +68,8 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
   // Pending edits: row index -> column index -> new value.
   const [edits, setEdits] = useState<Record<number, Record<number, Cell>>>({});
   const [deleted, setDeleted] = useState<Set<number>>(new Set());
-  const [inserted, setInserted] = useState<(Cell | undefined)[][]>([]);
+  const nextInsertId = useRef(1);
+  const [inserted, setInserted] = useState<InsertedRow[]>([]);
   const [sel, setSel] = useState<Selection | null>(null);
   const [showRow, setShowRow] = useState(true);
   const [preview, setPreview] = useState<string[] | null>(null);
@@ -191,11 +197,12 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
     return () => onDirtyChange(false, false);
   }, [pendingCount, busy, onDirtyChange]);
 
+  const emptyInsertedRow = useMemo(() => columns.map(() => undefined as unknown as Cell), [columns]);
   const display = useMemo<QueryResult | null>(() => {
     if (!data) return null;
     if (!inserted.length) return data.result;
-    return { ...data.result, columns, rows: [...data.result.rows, ...inserted.map(() => columns.map(() => undefined as unknown as Cell))] };
-  }, [data, inserted, columns]);
+    return { ...data.result, columns, rows: [...data.result.rows, ...inserted.map(() => emptyInsertedRow)] };
+  }, [data, inserted, columns, emptyInsertedRow]);
 
   const rowSelected = sel && display?.rows[sel.r] ? sel : null;
   const rowOpen = !!rowSelected && showRow && !sidePanelOpen;
@@ -204,32 +211,58 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
     setShowRow(!rowOpen);
     onRowToggle(!rowOpen);
   };
-  const editing: GridEditing | undefined = editable
-    ? {
-        canEdit: (c) => !loading && !busy && !BINARY.test(colTypes.get(columns[c]) ?? ""),
-        // Untouched cells of inserted rows stay undefined and render as DEFAULT.
-        pending: (r, c) => (r >= baseRows ? inserted[r - baseRows]?.[c] : edits[r]?.[c]),
-        rowState: (r) => (r >= baseRows ? "inserted" : deleted.has(r) ? "deleted" : undefined),
-        onChange: (r, c, v) => {
-          if (r >= baseRows) {
-            setInserted((rows) => rows.map((row, i) => (i === r - baseRows ? row.map((x, j) => (j === c ? v : x)) : row)));
-          } else {
-            const original = data.result.rows[r][c];
-            setEdits((previous) => {
-              const unchanged = v === original || (original != null && v === String(original));
-              if (v !== undefined && !unchanged) {
-                return { ...previous, [r]: { ...previous[r], [c]: v } };
-              }
-              if (previous[r]?.[c] === undefined) return previous;
-              const next = { ...previous, [r]: { ...previous[r] } };
-              delete next[r][c];
-              if (!Object.keys(next[r]).length) delete next[r];
-              return next;
-            });
+  const canEdit = useCallback(
+    (c: number) => !loading && !busy && !BINARY.test(colTypes.get(columns[c]) ?? ""),
+    [loading, busy, colTypes, columns],
+  );
+  // Untouched cells of inserted rows stay undefined and render as DEFAULT.
+  const pending = useCallback(
+    (r: number, c: number) => (r >= baseRows ? inserted[r - baseRows]?.cells[c] : edits[r]?.[c]),
+    [baseRows, inserted, edits],
+  );
+  const pendingRow = useCallback(
+    (r: number) => (r >= baseRows ? inserted[r - baseRows]?.cells : edits[r]),
+    [baseRows, inserted, edits],
+  );
+  const rowKey = useCallback(
+    (r: number) => (r >= baseRows ? `ins:${inserted[r - baseRows]?.id ?? r}` : `row:${r}`),
+    [baseRows, inserted],
+  );
+  const rowState = useCallback(
+    (r: number): RowState => (r >= baseRows ? "inserted" : deleted.has(r) ? "deleted" : undefined),
+    [baseRows, deleted],
+  );
+  const onEditChange = useCallback(
+    (r: number, c: number, v: Cell | undefined) => {
+      if (r >= baseRows) {
+        setInserted((rows) => rows.map((row, i) => (
+          i === r - baseRows ? { ...row, cells: row.cells.map((x, j) => (j === c ? v : x)) } : row
+        )));
+      } else {
+        const original = data?.result.rows[r]?.[c];
+        setEdits((previous) => {
+          const unchanged = v === original || (original != null && v === String(original));
+          if (v !== undefined && !unchanged) {
+            return { ...previous, [r]: { ...previous[r], [c]: v } };
           }
-        },
+          if (previous[r]?.[c] === undefined) return previous;
+          const next = { ...previous, [r]: { ...previous[r] } };
+          delete next[r][c];
+          if (!Object.keys(next[r]).length) delete next[r];
+          return next;
+        });
       }
-    : undefined;
+    },
+    [baseRows, data],
+  );
+  const editing = useMemo<GridEditing | undefined>(
+    () => (editable ? { canEdit, pending, pendingRow, rowKey, rowState, onChange: onEditChange } : undefined),
+    [editable, canEdit, pending, pendingRow, rowKey, rowState, onEditChange],
+  );
+  const gridSelection = useMemo(
+    () => ({ current: rowSelected, onChange: setSel }),
+    [rowSelected],
+  );
 
   const buildChanges = (): Change[] => {
     if (!data) return [];
@@ -244,7 +277,7 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
     for (const r of deleted) out.push({ op: "delete", key: keyOf(rows[r]), version: data.rowVersions[r] });
     for (const row of inserted) {
       const values: Record<string, Cell> = {};
-      row.forEach((v, c) => {
+      row.cells.forEach((v, c) => {
         if (v !== undefined) values[columns[c]] = v;
       });
       out.push({ op: "insert", values });
@@ -349,15 +382,20 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
     }
   });
 
-  const sort = (col: string) =>
-    void guard(() => {
-      if (orderBy !== col) {
+  const guardRef = useRef(guard);
+  guardRef.current = guard;
+  const sortStateRef = useRef({ orderBy, orderDesc });
+  sortStateRef.current = { orderBy, orderDesc };
+  const sort = useCallback((col: string) =>
+    void guardRef.current(() => {
+      const { orderBy: curCol, orderDesc: curDesc } = sortStateRef.current;
+      if (curCol !== col) {
         setOrderBy(col);
         setOrderDesc(false);
-      } else if (!orderDesc) setOrderDesc(true);
+      } else if (!curDesc) setOrderDesc(true);
       else setOrderBy(undefined);
       setPage(0);
-    });
+    }), []);
 
   const toggleDelete = () => {
     if (!sel || !editable || busy || loading) return;
@@ -389,7 +427,8 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
     setShowFilters(false);
   });
   const addRow = () => {
-    setInserted((rows) => [...rows, columns.map(() => undefined)]);
+    const id = nextInsertId.current++;
+    setInserted((rows) => [...rows, { id, cells: columns.map(() => undefined) }]);
     setSel({ r: baseRows + inserted.length, c: 0 });
   };
   const emptyState = !loading && !error && (appliedFilter
@@ -530,9 +569,9 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
             rowOffset={loadedOffset}
             editing={editing}
             resetKey={data}
-            selection={{ current: rowSelected, onChange: setSel }}
+            selection={gridSelection}
             hideCellDetails={rowOpen}
-            emptyState={emptyState || undefined}
+            emptyState={display.rows.length ? undefined : (emptyState || undefined)}
           />
           {rowOpen && rowSelected && <RowDetails
             columns={columns} types={colTypes} primaryKeys={pk}
