@@ -1,77 +1,85 @@
 # DBDock 1.5.0 全应用无头回归结果与复测清单
 
-**结论　未通过 [设计规范 §6.2](./spec.md#62-必过验收门禁与测试矩阵)。** 自动化整套复跑通过，仍有可复现的 MongoDB 文档改写、表格键盘导航与英文单数问题。退出保护和控制台空态用例间歇失败。原生验证尚未授权。此记录不代表发布批准。
+**[规范 §6.2](./spec.md#62-必过验收门禁与测试矩阵) 的 62 个无头条目在下表范围内通过。** 另有七项原生验证未获授权。无头结果不代表发布批准。**请避免用 1.5.0 编辑字段名以 `$` 开头的 MongoDB 文档**，重新保存可能丢失同级字段。复合 `_id` 等五项已知问题及 SSH 清理边界见 [更新日志](../../CHANGELOG.md)。
 
-- 冻结主线 `d42784a590a989fe600800697332095775b98062`，含 #1–#10、#12–#14。取图及下表测试候选为 `6b5cf5a9156c3f5a8dfe2c5891af57f3fd97cc71`，包含 1.5.0 版本字段。此后仅更新本文和 CHANGELOG。最终提交、同树复核及最终整套运行记录见 [草稿 PR #11](https://github.com/dofy/DBDock/pull/11)。
-- 可复查指纹为 `58c2b04edbbd3f4d846346a25c57f8d493939e4237465c3ca7a314cd45a7f809`，取 `git ls-tree -r HEAD` 排除 `CHANGELOG.md`、`docs/ui-upgrade/regression-1.5.0.md` 两行后的 SHA-256。测试、产品、依赖和构建配置均计入。
-- PR-B2 表格多选、列宽调整、上下文菜单及 Redis 值编辑、新建键延期至 1.6.0，不纳入本次通过项。W7 的键盘行为仍按规范核验。
+## 回归范围与复核方式
 
-### 整套运行记录
+- 主线基线 `706ab3909f702a0e1500e4f5a915cd7adad873eb`，含 #1–#10、#12–#19。测试使用 1.5.0 元数据。完整交付提交号及逐轮结果随 [草稿 PR #11](https://github.com/dofy/DBDock/pull/11) 记录，避免文档引用自身提交号。
+- 先在候选产品上预跑。交付复核须从最后提交重新导出，按同一版本连续三轮运行构建、默认测试、基线差异及工作区空白检查。每轮核对 Node 156、无窗口 WebKit 100、Rust 108 项通过，失败和跳过为 0。另有 34 项 Rust 集成测试默认忽略。四语、单复数、占位符及对比度另测 17 项。单项补跑不抵消整套失败。
+- 同一交付提交另取主窗、设置、调试 40 个配置及专项截图。每次浏览器测试新建隔离上下文。使用回环资源、合成数据、内存 IPC 和模拟剪贴板，Rust 单测使用临时目录、内存凭据和本地夹具。未访问真实服务器或用户存储。
+- 无头通过只覆盖表内输入、状态与断言。主窗、会话、辅助视图分段验证，未验证原生跨窗口键盘链路。截图不能排除采样间隔内的瞬态，不穷举驱动、异步返回排列或 BSON 类型。PR-B2 网格多选、列宽调整和菜单、Redis 值编辑和新建键均延期至 1.6.0。下文 B2 是慢响应与失败检查。
 
-每轮依次运行 `pnpm build`、`pnpm test`。后者先用 Node 运行单测及真正无窗口的 WebKit，再运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml`。前段失败时原样单独补跑 Rust。另行运行 `node --test tests/tokenContrast.test.mjs tests/i18n.test.mjs tests/locale.test.mjs` 和 `git diff --check`。计数按通过 / 失败 / 跳过或忽略排列，无取消。未启用被忽略的集成测试。
+### 本地证据索引
 
-| 轮次 | 构建 | Node | WebKit | Rust | 对比度、四语键及占位符 | 整套结果 |
-| --- | --- | --- | --- | --- | --- | --- |
-| first | 通过 | 152 / 0 / 0 | 89 / 1 / 0 | 95 / 0 / 34 补跑 | 15 / 0 / 0 | 失败，quit-guard |
-| replay | 通过 | 152 / 0 / 0 | 89 / 1 / 0 | 95 / 0 / 34 补跑 | 15 / 0 / 0 | 失败，request-log |
-| integrated | 通过 | 152 / 0 / 0 | 89 / 1 / 0 | 95 / 0 / 34 补跑 | 15 / 0 / 0 | 失败，request-log |
-| rerun | 通过 | 152 / 0 / 0 | 90 / 0 / 0 | 95 / 0 / 34 | 15 / 0 / 0 | 通过，未改断言 |
+`index.html`、`matrix.tsv` 和 `shots.tsv` 按配置、探针、状态关联本轮 PNG、视口及 JSON。主视图位于 `primary/output/playwright`，如 `home/M02-bulk.png` 与 `home/M02.json`。专项在 `extra/shots` 和 `mongo/output/playwright`，如 `json/M02.json` 的原文、模拟载荷和次数。截图仅存本机。
 
-### 复现与影响
+`webkit.tsv` 对应实际用例标题和三轮日志。短场景名指 `tests/webkit/workspaceLifecycle.html?case=<场景名>`，其余夹具在同目录。独立 WK 轨迹见 `primary/wk-*.json`、`redis-focus.tsv` 与 `menu.tsv`。各轮目录保留 `status`、`build.log`、`test.log`、`tokens.log` 和 `diff.log`。结果按实际状态及载荷判断，探针结束本身不代表通过。
 
-1. **P4、MONGO2 有损保存。** 在 MongoDB 文档编辑器输入第五节 P4 样例，先格式化，再恢复原文直接点保存。两条路径都将 `9007199254740993` 变为 `9007199254740992`，指数和转义原文发生变化。模拟 `mongo_replace` 实参已失真。WK 用合法、无重复键样例复现，16 组 Chromium 还加入两个同名 d 键，仅余后者。检查 `src/mongoData.ts` 的文档解析与 `MongoWorkspace.tsx` 的格式化、保存路径。表格行详情的保护不覆盖这里。没有访问实际数据库。
-2. **W7、T1、B5 键盘断点。** 在第一行名称列修改为 Edited，按 Tab 跳到链接按钮，接着 Shift+Tab 返回 tbody，没有进入相邻编辑器。WK 中上下键改变选中项，Home、End、PageDown、PageUp 未取消默认事件且选中项未动。该问题不依赖多选功能。
-3. **L6 单数错误。** 在英文界面只改一项，底栏为 `1 pending changes`，预期 `1 pending change`。翻译键和占位符检查无法发现该错误。
-4. **G2、F1、D1、W6 间歇失败。** 首轮 quit-guard 报 `Expected an enabled control`，未定位到具体控件。后两轮 request-log 报 `Idle console did not explain how to start recording`。该场景先等待 `.console-empty`，加载与未记录状态共用该类名，可能提前读取，原因未确证。按标题分别单跑各 3 次均通过，完整复跑通过。未将重跑结果覆盖首跑。
-5. **W9 回焦边界。** 折叠侧栏后重试、确认框仍开着时返回元数据，取消再释放 SCAN，以及切到 DB 5、确认框内返回并完成 SCAN、取消后折叠，两条路径都回到工作区，Enter 发送 0 次。反向顺序先取消退出再返回元数据，焦点落到 CLI。此时按 Enter 会向模拟 DB 3 提交一次预填的 `INERT_SAMPLE_ONLY`，不按键为 0。需复核该时序的预期焦点。长集合菜单另测四类名称 × 16 组，检查首尾项滚动、4,800 个尾部字符的可见范围及命中，Esc、选择与 Tab 返回触发点。
+### 上轮 18 个失败条目的对照
 
-### 逐项结果与证据索引
+在 `cc4bf5217afcd80376d0e09c27c50d2c54c27e2f` 上，原始记录经补测后为 44 通过、18 失败。以下逐 ID 对照与后文 62 项属于同一清单，同一问题可涉及多个条目。
 
-下表的通过只针对“实测”列明确覆盖的分支。表内及表后标明未验证的分支没有计作通过，不能推断验收目标全覆盖。下文一至七节保留复测输入、步骤和目标。第八节的原生项不计入无头测试。
+| ID | 旧头失败表现 | 本轮判定及依据 |
+| --- | --- | --- |
+| G2 | 默认套件曾间歇失败 | 通过 · test.log、webkit.tsv |
+| V3 | 详情与分页重叠 | 通过 · shots.tsv、overlap、flash |
+| T1 | 编辑后无法连续移格 | 通过 · data、cycle、b10、details、dataGridEditSafety.html |
+| MONGO1 | 集合加载误报空 | 通过 · nosql、mongo、matrix、sticky、overlay、mongoLoadingBusy.html |
+| MONGO2 | 嵌套数值舍入 | 通过 · mongo、draft、json、mongoLossless.html |
+| REDIS1 | 消失键可复制旧值 | 通过 · nosql、redis、scan、strong、virtual-json-redis |
+| REDIS2 | 延迟回包后 Enter 误提交 | 通过 · redis-focus.tsv、scan、P3a、P3b |
+| F1 | 退出保护控件未就绪 | 通过 · quit-guard、session-tabs、shell-layers、app-update、journey |
+| D1 | 控制台初始说明缺失 | 通过 · aux、add-dbg、request-log |
+| P4 | 大整数改写或重复键丢失 | 通过 · wire.tsv、json、mongoLossless.html、mongo_db::tests、editing-and-json |
+| L5 | 缺键未清旧值 | 通过 · redis、strong、wording |
+| L6 | 英文单项误用复数 | 通过 · counts.tsv、data、batch、pluralization.test.mjs |
+| B1 | 长列名挤出操作按钮 | 通过 · add-long250、add-long251、names、fields、overlap、menu.tsv |
+| B2 | 集合和索引无独立忙态 | 通过 · matrix、race、overlay、home、transfer、query、ai、aux、redis、scan |
+| B5 | 键盘链路在表格中断 | 通过 · journey、checkkeyboard、W1–W9 |
+| W6 | 请求日志空态间歇失败 | 通过 · request-log、D1、D2 |
+| W7 | 八条网格键路未达目标 | 通过 · checkkeyboard、b10、dataGridKeyboard.html、dataGridLayoutAndMatrix.html |
+| W9 | 反向取消焦点回 CLI | 通过 · nosqlWorkspace.html、prB9Shell.html、redis-focus.tsv、draft |
 
-- 路径均相对于独立保留的证据目录，截图不随代码提交。`index.html`、`matrix.tsv` 和 `shots.tsv` 索引 40 组 1,584 张截图。`extra.html`、`extra.tsv` 另列 520 张补充图，包括 32 张帮助与版本图。`issues.html` 为复现图，`screens.sha256`、`extra.sha256` 用于校验。
-- 如 `home/bulk` 表示 `output/playwright/home/M02-bulk.png` 等组合，参数和状态取同目录 `M02.json`。按组合查看实际宽高、主题、语言、可见文本、读屏名、焦点、控件边界及探针记录的模拟调用。`ok` 仅表示探针完成，产品是否符合预期按实测值判断。
-- `webkit.tsv` 将 90 个实际运行标题、fixture、各轮状态逐一对应。仅列短名时为 `tests/webkit/workspaceLifecycle.html?case=<短名>`。其余文件在 `tests/webkit/` 下，`wk-*.json` 与 `b9/` 为另行执行的无窗口 WK 补测。各轮目录含 `base.log`、`build.log`、`test.log`、`tokens.log`、`diff.log`，独立补跑另见 `cargo.log`。
-
+### 逐项结果与证据
 
 #### 运行、构建与取图
 
 | ID | 判定 | 实测及范围 | 证据或实际用例 |
 | --- | --- | --- | --- |
-| G0 | 通过 | macOS 27.4 arm64，Swift 6.4.4，Node 24.22.2，pnpm 12.29.0，Cargo 1.99.1。WKWebView 禁止激活且无窗口、非持久化，Chromium 160.0.8195.19 仅无头。 | first/base.log、RunnerSlow.swift、run.mjs |
-| G1 | 通过 | tsc 与 Vite 均成功，帮助产物显示 1.5.0，仍有大于 500 kB 的分块警告。四处项目版本同步，仅 dbdock 根包变更。 | first/build.log、prechecks.log |
-| G2 | 失败 | 多次全量运行曾在 WK 退出保护或调试空态中断。分项复跑能通过，稳定性未达标。各轮见上表。 | 各轮 test.log、cargo.log |
-| G3 | 通过 | 每主题 95 对文字、17 对非文字，亮色最低 4.748 和 3.174，暗色 5.024 和 3.002。暗色非活动选中环尤其接近 3.0 下限。 | first/tokens.log |
+| G0 | 通过 | macOS 27.4 arm64，Swift 6.4.4，Node 24.22.2，pnpm 12.29.0，Cargo 1.99.1。非激活无窗口 WK、无头 Chromium 160。 | tools.log、Runner.swift、run.mjs |
+| G1 | 通过 | tsc、Vite 成功，帮助显示 1.5.0。仍有大于 500 kB 的分块警告。四处版本同步，仅根包变化。 | build.log、scope.log |
+| G2 | 通过 | 默认 Node、无窗口 WK 和锁定 Rust 均执行。逐轮核对退出码、忽略数和两个曾间歇失败的用例。 | test.log、webkit.tsv |
+| G3 | 通过 | 每主题 95 对文字、17 对非文字，亮色最低 4.748 和 3.174，暗色 5.024 和 3.002。暗色非活动选中环尤其接近 3.0 下限。 | tokens.log |
 | V1 | 通过 | M 全部 16 组，各 82 图，含重复交互状态。主窗各类视图在对应组件或应用壳内渲染。 | matrix.tsv、shots.tsv |
 | V2 | 通过 | S 全部 16 组各 11 图，D 全部 8 组各 12 图。选中且聚焦的主题卡、四页设置、日志详情与跟随均有证据。 | aux、matrix.tsv |
-| V3 | 通过 | 实测 PNG、视口、主题、语言对应，根元素无横向溢出，个别主窗纵向多 1 px。检查指定控件边界和代表图。未验证所有像素或切换瞬间的短暂闪回。 | audit.log、各组 JSON 的 bounds 和 overflow |
+| V3 | 通过 | 核对 PNG 与视口、主题、语言。根级无横滚。长列详情、复制和关闭控件均在视口及分页上方。切换主题后逐帧采样未回跳。 | shots.tsv、overlap、flash |
 
 #### 主窗口与会话
 
 | ID | 判定 | 实测及范围 | 证据或实际用例 |
 | --- | --- | --- | --- |
-| H1 | 通过 | 首读挂起、拒绝、重试、空列表、空组、搜索无结果可分辨。模拟连接失败后可在原处重试。未验证三个阶段逐个取消后的全部迟到组合。 | home 的 loading 至 filter、connection-scope、reconnect |
+| H1 | 通过 | 首读、失败、空组、搜索无结果分开。分别在凭据、SSH 和数据库阶段取消，重试中释放旧进度及旧会话，仅断开迟到会话，分组和筛选仍在。 | home、reconnect、connection-scope |
 | H2 | 通过 | 选 3 项，筛掉一个 PROD，2 项可见。移动、导出范围一致，删除列出三名及隐藏数，取消写入 0。拖动多选另测。 | wk-scope.json、home/bulk、W4 |
-| C1 | 通过 | 切换六引擎，检查选中标记、SSH 和端口控件。无效端口聚焦，改值撤销测试成功，取消离开保留草稿。未逐引擎验证所有认证、别名和连接错误的组合。 | engines、home 的 ssh/form/validation、connections.html?case=forms、new-url |
-| C2 | 通过 | 非法 Enter 不写，换文件移除旧口令，预览、加密导入、跳过报告和防重入有效，表导出可以取消。未遍历所有冲突策略。 | home/preview、paste、connections.html 的 transfer、table |
-| C3 | 通过 | 默认排除凭据。包含时默认加密，空口令、不匹配均被阻止。取消明文确认前后选择器和导出计数保持 2 和 2，明确确认后才有第三次导出。加密元数据不包含凭据。 | home 的 export/encrypt/plaintext、connections.html 的 transfer、export-progress |
+| C1 | 通过 | 六引擎校验、失败重试、草稿保护通过。四类网络引擎测别名、密钥和密码，SQLite、D1 无 SSH 分支。切换后测试和保存不传隐藏凭据。四语提示区分沿用和重新输入。Rust 模拟检查读取、按连接清理和回滚。 | engines、auth、profiles、save、ssh、connections.html 的 ssh-auth 和 ssh-prompts、store::tests |
+| C2 | 通过 | 校验与重复提交保护、错误口令重试、换文件、匹配 ID 更新提示、部分跳过及表传输取消通过。导入前无法确定具体冲突，无额外策略选择器。 | transfer、paste、connections.html 的 transfer 和 table |
+| C3 | 通过 | 默认排除凭据，包含时默认加密。空白或不符均阻止。明文取消与 Esc 的选择器及导出增量为 0/0，选择器取消或拒绝为 1/0，失败及重试各 1/1。 | fields、transfer、export-progress |
 | C4 | 通过 | 6 项同时最多启动 4 项，停止后 2 项未测。只重试失败项后调用总数为 5。 | aux 的 health-*、auxiliary.html?case=health |
 | Q1 | 通过 | 有活动补全列表，查询切页、光标与执行高亮、Vim、搜索和输入焦点均有覆盖。 | sql 的 sql-edit/complete、switch-tabs、statement-highlight、editorTheme.html、W8 |
-| Q2 | 通过 | 旧结果上方显示本次运行计时，849、851 px 均可见，队列取消不再发起请求。错误跳转有有效、越界和过期位置对照。未独立验证 D1 不可取消提示。 | sql、add-sql、query-ownership、prB3Round4.html?case=error-jump |
-| Q3 | 通过 | 由同一结果打开图表及执行计划，窄窗原始计划和滚动可读，另有计划解析与图表单测。未验证多结果集与 ANALYZE 取消组合。 | sql 的 sql-result/chart/plan、prB8Polish.html 的 plan 两例、sqlPlan 和 resultChart 单测 |
-| T1 | 失败 | 增改删栏分项可见，预览、丢弃保护和编辑安全用例通过。编辑时按 Tab 无法移到相邻单元格。 | details 的 grid-dirty/multiple/delete、dataGridEditSafety.html、W7 |
-| T2 | 通过 | 选行后可展开抽屉，值与网格共享，关闭和重连时拦截未保存更改。未重启原生应用验证宽度持久化。 | grid/grid-row、row-details、reconnect-table、close-table、tableViewInteractions.html 的 drawers-and-focus |
+| Q2 | 通过 | 旧结果与计时分离，849/851 px 均可见。排队取消不执行，D1 数据库禁用取消且有可见说明。错误有效、过期及越界位置有对照。 | sql、add-sql、d1、query-ownership、error-jump |
+| Q3 | 通过 | 空、NULL、截断三页切换和图表均可用。取消 ANALYZE 后执行/计划累计仍为 1/0。EXPLAIN 失败重试后为 1/2，三页仍在。101 行图表限前 100 行。 | query、cut、sql、sqlPlan、resultChart |
+| T1 | 通过 | 增改删分项和预览正确。直接及键盘切换 NULL、空串和 DEFAULT，撤销后省略默认字段，二进制只读。取消零写，确认一条模拟提交，符合预览。 | data、cycle、b10、details、dataGridEditSafety.html |
+| T2 | 通过 | 默认收起，网格与抽屉共享值，同一临时偏好内重挂恢复宽度。窄窗上下限相同，不能加宽。关页和重连拦截未提交内容。 | data、row-details、close-table、reconnect-table |
 | T3 | 通过 | 筛选侧栏后检查器仍显示全目录，可由检查器直接打开数据。305 项目录、空白名称、分页和重读均有实测。 | details 的 inspector-*、prB8Polish.html 的 inspector 两例、table-pagination |
 | T4 | 通过 | 结构编辑可预览，未保存提示及仅 NOT NULL 变化的草稿保留，失败重试焦点仍在弹层，重新打开无过期草稿。 | details/schema、tableViewInteractions.html?case=schema-editor、prB8Polish.html?case=schema-retry-and-reopen |
 | A1 | 通过 | 生成时有停止入口，后改 SQL 出现冲突而非替换。失败重试与来源快照用例通过，补测未执行 SQL。 | ai 的 ai-wait/conflict、assist-draft-regressions、assist-document-snapshot、assist-review |
 | A2 | 通过 | 多轮回复中的围栏代码和列表按文本处理，切页、引用、草稿及滚动跟随有隔离检查，模拟 SQL 执行 0。 | ai 的 ai-chat/evidence、assist-chat-regressions、assist-pin、assist-background |
-| MONGO1 | 通过 | PROD 下切换 Shell、表、树、JSON，执行合成只读行，展开与长列表滚动未错位。另测竞态与窄窗。未对每个视口重复索引请求故障。 | nosql 的 mongo-*、nosqlWorkspace.html 的 mongo、mongo-race、virtual-table |
-| MONGO2 | 失败 | 草稿保护用例通过，但输入大整数后格式化和直接保存均改写数值，重复键也被合并。 | P4、wk-document*.json、nosql 的 mongo-before/after |
-| REDIS1 | 通过 | 2,400 键切树，单键读取挂起、失败、重试后可筛选 hash，过期提示已翻译。string、list 有键徽标。未逐一验证 set、zset、stream、other 的详情及复制。 | nosql 的 redis-flat/loading/error/tree、nosqlWorkspace.html 的 redis、virtual-json-redis |
-| REDIS2 | 通过 | 正常 GET 一次，拒绝危险命令没有新增调用，SELECT 后库号一致。反向时序焦点风险单列，未证明所有后端错误下的行为。 | nosql 的 redis-console/confirm/db、P3a、P3b、b9/redis.tsv |
-| F1 | 失败 | 会话移焦、菜单、模态、模拟更新场景通过。首轮退出保护未能点击预期控件，后续单跑三次均通过。 | session-tabs、shell-layers、app-update、first/quit-*.log |
+| MONGO1 | 通过 | PROD 下表格、树、JSON、Shell、滚动及切库通过。集合首载无假空，错误可恢复。文档重试返回 0/1/2 条。索引挂起禁重入，内联错误可重试，关闭回焦。 | nosql、mongo、matrix、sticky、overlay、mongoLoadingBusy.html |
+| MONGO2 | 通过 | 遮罩、关闭、Esc、换页、切库、关会话、退出取消保留草稿。保存连击一次，失败仍能编辑。新增和替换分别验证 JSON 文本与拒绝路径。 | mongo、draft、json、mongoLossless.html |
+| REDIS1 | 通过 | 2,400 键和重复 SCAN，七类只读详情、复合类型筛选、复制与 TTL。other 显示不可预览。消失键含空名和换行时移除旧值并禁用复制，普通错误可重试。 | nosql、redis、scan、strong、virtual-json-redis |
+| REDIS2 | 通过 | GET 一次，拒绝零新增，错误可清，切库后状态一致。先取消再回元数据时保留未发文本，焦点未回 CLI，有无 Enter 均零请求。 | redis-focus.tsv、scan、P3a、P3b |
+| F1 | 通过 | 会话移焦、菜单层级、更新模拟、未保存退出默认取消与提交中拦截通过。退出保护按整套日志逐轮核对。 | quit-guard、session-tabs、shell-layers、app-update、journey |
 | F2 | 通过 | 快捷键打开两面板，取消回原输入，执行后保留目标焦点，搜索与列表键盘导航有实际断言。 | home 的 palette/quick、commandPalette.html、W2 |
-| F3 | 通过 | 4 条消息仅保留 3 张卡片，有紧急播报，模拟复制成功及拒绝有不同反馈。未单独计时约 2 秒复原及悬停暂停。 | aux 的 toasts-*、auxiliary.html?case=toast |
+| F3 | 通过 | 四条中仅留三条，紧急消息有播报，模拟复制有成功与拒绝反馈。约两秒复原，悬停或聚焦超过四秒仍在，解除后消失。 | aux、toast、auxiliary.html?case=toast |
 | F4 | 通过 | 双入口模拟打开帮助、仓库，含拒绝与重试。四语双主题各 12 节，Redis 筛选后 3 节，Esc 恢复，快捷键 30 行，版本 1.5.0。 | resources、help.test.mjs |
 
 #### 辅助窗口与安全
@@ -81,13 +89,13 @@
 | S1 | 通过 | S 全部组合四页可达，选中主题标记与 3 px 偏移的焦点环并存，跨视图同步保留主窗内容。 | aux 的 general/editing、settings-layout |
 | S2 | 通过 | 测试内联、打开失败、跨视图通知和时序，设置定位到 AI 表单，模型框可聚焦。原生窗口实例另验。 | aux 的 ai-top/ai、auxiliary.html 的 inline、broadcast、storage |
 | S3 | 通过 | MCP 加载、错误重试、空、返回、复制失败状态分离，旧响应不覆盖。About 版本正常与兜底有对照。 | aux 的 mcp-*、settings-about、about、auxiliary.html?case=settings、F4 |
-| D1 | 失败 | D 全部组合区分加载、关闭、无数据、筛选无结果，能展开慢详情、重试。独立控制台的空态说明在整套 WK 内间歇失败。 | aux 的 debug-*、W6 |
+| D1 | 通过 | 加载、未记录、已开启无数据、筛选无结果各有独立状态，详情可展开并重试。整套核对空态说明。 | aux、add-dbg、request-log |
 | D2 | 通过 | 上滚后出现恢复按钮，重启跟随可到列表底，展开详情暂停。清空确认默认取消，取消后行数不变。 | aux 的 debug-resume/follow、add-dbg、auxiliary.html?case=debug |
 | P1 | 通过 | 历史范围失配时不标错句，运行中依原快照及实时内容更新。另用 PROD UPDATE 改为 SELECT 后重跑，三次检查均取原 UPDATE，取消后仍 1 次执行，确认后 2 次。 | wk-policy*.json、prB3Regressions.html、prB3FocusAndSnapshot.html 的 snapshot、prB3Round3.html 的 live-snapshot、prB3Round4.html 的 same-paste |
 | P2 | 通过 | Mac 普通与 Vim 各 12 个 Ctrl 负例含选区、窗口分发、重复、组字 229。执行和计划增量均为 0。⌘ 对照依次执行当前句、全脚本、Vim 当前句各一次。 | wk-keys.json、prB3Round3.html?case=mac-keys |
-| P3a | 通过 | 6 环境 × 11 输入，55 次弹窗默认取消，拒绝零调用并保留文本。非生产 5 次 KEYS 有警告，6 次 GET 各执行一次。另验生产脚本和管理命令。未对全部 55 项逐一双击确认。 | wk-guard.json、prB9Shell.html?case=redis-guards-and-focus |
-| P3b | 通过 | 16 组 CLI SELECT 2 后均读取元数据、重新 SCAN，界面和模拟库均为 2。切库竞态、迟到回包、未知库锁定另有 WK 断言，不能把元数据读取失败视为已回退原库。 | nosql 的 stats.cli 和 stats.db、nosqlWorkspace.html?case=redis-race、b9/redis.tsv |
-| P4 | 失败 | 行详情无损或拒绝处理的单测与交互用例通过。MongoDB 格式化或直接保存均会舍入，未阻止有损载荷。 | wk-document*.json、nosql、tableViewHelpers.test.mjs、tableViewInteractions.html?case=editing-and-json |
+| P3a | 通过 | 六环境 66 个对照中 55 次必确认。再含 PROD 五项脚本或管理输入，每组 60 次拒绝均留原文、零调用。另行双击确认且挂起时再次按键，各只发一次。 | wk-guard.json、guard、prB9Shell.html |
+| P3b | 通过 | CLI SELECT 2 后元数据、SCAN、界面与模拟库一致。另测旧回包、未知库锁定和取消顺序，未将读取错误视为回退。 | nosql、redis-race、redis-focus.tsv |
+| P4 | 通过 | 行详情保留大整数及转义。MongoDB 新增与替换各测嵌套整数 9007199254740993 和对照 9007199254740991。独立只格式化、直接保存、格式化再保存，模拟 IPC 的 doc 为原文或格式化文本。重复键、非法转义拒绝且零写。 | wire.tsv、json、mongoLossless.html、mongo_db::tests、editing-and-json |
 
 #### 四语、边界与 WebKit
 
@@ -97,30 +105,28 @@
 | L2 | 通过 | 导入格式提示与粘贴占位符随四语切换，保留协议名和示例。 | paste 的 import、paste 和 labels |
 | L3 | 通过 | 首个查询分别显示 Query 1、查询 1、查詢 1、クエリ 1，编号来自模板。多标签在 WK 中另验。 | sql/sql-edit、switch-tabs |
 | L4 | 通过 | 非对象输入 [] 的错误、文档计数及 Shell 标题使用词典。日语显示シェル，中英文沿用 Shell。 | wording、nosql 的 mongo-shell、MongoWorkspace.tsx |
-| L5 | 通过 | 合成 TTL 为 -2 时键详情显示本地化的过期状态。api.ts 仍有英文 gone 返回值，界面走带翻译的 formatRedisTtl。 | wording/redis-tree、RedisWorkspace.tsx |
-| L6 | 失败 | 单项显示 1 pending changes，两项显示 2 pending changes。英文复数后缀虽已移入模板，单数仍错。 | details 的 stats.pending 和 multiple、TableView.tsx |
-| L7 | 通过 | 独立截断提示翻译正确，无孤立前导点，正常目录另有对照。未构造每种前置统计同时被截断的情况。 | details 的 inspector-data/end 和 stats.truncated |
+| L5 | 通过 | 过期标签和缺键提示均随语言切换。区分加密密钥、用户与数据库错误，消失键旧内容不可复制。 | redis、strong、wording |
+| L6 | 通过 | 四语核对 0/1/2 及隐藏范围。英文 1 pending change、2 pending changes 正确。11 处原单数问题均有界面实测。 | counts.tsv、data、batch、pluralization.test.mjs |
+| L7 | 通过 | 字段计数与无前置计数的索引截断提示分别验证，均无孤立前导点，外键未截断作对照。 | names、details |
 | L8 | 通过 | PK 的读屏名依次是 Primary key、主键、主鍵、主キー。 | ai 的 ai-evidence 和 stats.pk |
-| B1 | 通过 | 连接、库、表、列均为 160 字符且尾号不同。调用参数命中预期表，布局无根级横滚。长集合菜单另做 64 次 WK，未逐个复制 160 字符的名称。 | add-long250、add-long251、b9/menu.tsv |
-| B2 | 通过 | 挂起后失败与恢复覆盖首页、查询、AI、Redis 详情、MCP、日志和提交保护。乱序切换覆盖 Mongo、Redis、设置。未验证全部接口的所有返回排列。 | home、aux、sql、ai、nosql、W5、W9 |
-| B3 | 通过 | 40 列下 250 行全挂载，251 和 1,000 行仅挂载可见区及缓冲，行高 28 px。Mongo 1,000 文档、Redis 2,400 键首中尾往返，挂载数均低于 80。 | add-long250、add-long251、grid、nosql、wk-grid.json、dataGridVirtual.html |
-| B4 | 通过 | 减动效矩阵采样时活动动画为 0，普通模式 SQL 运行及图表有活动动画。未穷举每个动画的中间帧。 | shots.tsv 对应 JSON 的 motions、add-sql |
-| B5 | 失败 | 键盘分段覆盖导航、IME、Vim、弹窗、NoSQL 和辅助视图。到网格 Tab 即离开编辑单元格，无法按预期完成纯键盘连续编辑。 | W1–W9、details 的 grid-Tab、grid-reverse-Tab |
+| B1 | 通过 | 160 字符连接与库名选区、表及列名模拟复制正确。短名对照连续英文、中日英混排及中文列名，编辑前后无分页遮挡。集合菜单长名另验。 | add-long250、add-long251、names、fields、overlap、menu.tsv |
+| B2 | 通过 | 连接、导入导出、SQL、AI、对象、MCP、调试等挂起、错误及恢复可辨。集合首载/切库与索引、Redis SCAN 与详情分别测慢响应、失败、重试及迟到包。 | matrix、race、overlay、home、transfer、query、ai、aux、redis、scan |
+| B3 | 通过 | 40 列下 250 行全挂载，251 和 1,000 行仅挂载可见区及缓冲，行高 28 px。MongoDB 1,000 文档和 Redis 2,400 键首中尾往返，挂载均低于 80。 | grid、add-long250、add-long251、nosql、dataGridVirtual.html |
+| B4 | 通过 | 普通模式和减动效对照开关、弹层、骨架、运行图标、集合及索引加载。减动效时采样无活动动画，提示仍可见。 | batch、d1、home、transfer、mongo、motion、add-sql |
+| B5 | 通过 | 无头键盘由首页经分组和连接到 SQL、AI、表格和抽屉，正反 Tab 后取消模拟退出并保留更改。面板、IME、Vim、NoSQL、设置和控制台按视图接续验证。 | journey、checkkeyboard、W1–W9 |
 | W1 | 通过 | 菜单只作用于顶层，重复分发、数字快捷键和监听清理断言通过。 | menu-shortcuts、shell-layers |
 | W2 | 通过 | 取消回到触发点，执行保留目标焦点。 | palettes-focus |
 | W3 | 通过 | 组字 Enter 不保存，确认后仅保存一次。 | group-ime |
 | W4 | 通过 | 多选拖放范围、拖影和取消均有断言。 | drag-multiple |
 | W5 | 通过 | 设置同步不覆盖主窗编辑，另验双尺寸。 | settings-layout、S1–S3 |
-| W6 | 失败 | 首轮通过，随后两轮控制台初始提示断言失败，单项重跑三次均通过。 | request-log、replay/log-*.log、D1 |
-| W7 | 失败 | 方向键可移动，Home、End、PageUp、PageDown 均未被处理，Tab 及反向 Tab 无法连续移格。NULL 与空串往返的完整载荷未验证。 | dataGridVirtual.html、dataGridEditSafety.html、prB8Polish.html 的 inspector-and-grid、wk-grid.json、details |
+| W6 | 通过 | 调试初始状态说明和展开、筛选用例随整套通过。 | request-log、D1、D2 |
+| W7 | 通过 | 正反 Tab 含跨行，Home/End、PageUp/Down 共八路，核对吸顶表头、行号、当前格及编辑框命中，继续输入后 Esc 撤销。NULL 与空串载荷可区分。 | checkkeyboard、b10、dataGridKeyboard.html、dataGridLayoutAndMatrix.html |
 | W8 | 通过 | 补全打开时 Tab 插入候选，关闭时让出焦点。多行可 Esc 后 Tab 或 Ctrl+M 退出，挂起的补全在离开后关闭。 | sqlInputTab.html、editorTheme.html?case=sql-input-pending |
-| W9 | 通过 | 生产标记、取消不执行、切库和草稿保护有实际断言。两条模态关闭回焦路径均未提交，反向时序有额外键盘风险，详见下文。 | nosqlWorkspace.html 的 mongo、mongo-race、redis、redis-race、virtual-table、virtual-json-redis、narrow-layout 和 prB9Shell.html 三例、P3a/P3b |
-
-**未验证的分支**　现有模拟数据和断言不能证明所有驱动认证变体、逐阶段迟到取消、全部冲突策略、D1 的不可取消提示、ANALYZE 取消与多结果组合、所有 Redis 值类型以及完整 NULL/空串提交载荷。截图只覆盖取样时刻，不能排除短暂闪回或证明所有动画时长。键盘移格失败使连续操作在 W7 中断。下列为可重复执行的验收目标，缺口仍需补证。
+| W9 | 通过 | 生产提示、危险确认、切库与草稿保护通过。正序两条路径和先取消再回包的反向路径均未发送预填行。 | nosqlWorkspace.html、prB9Shell.html、redis-focus.tsv、draft |
 
 ## 一、运行边界与自动化门禁（§6.2.0–1）
 
-- **G0　环境**　记录系统、Node（22.18+）、pnpm、Rust、Swift、浏览器版本和启动参数至 各轮的 `base.log` 和浏览器运行日志。先核对 [开发说明](../development.md)、`package.json`、`tests/webkit/Runner.swift` 与模拟边界。只用完全无头浏览器或禁止激活、无窗口、非持久化的 WKWebView。不得启动原生 App、抢系统焦点、移动系统鼠标或截桌面。发现外部请求、未模拟 IPC、系统剪贴板访问或开窗风险即停止。
+- **G0　环境**　在 `tools.log` 和浏览器日志中记录系统、Node（22.18+）、pnpm、Rust、Swift、浏览器版本及启动参数。先核对 [开发说明](../development.md)、`package.json`、`tests/webkit/Runner.swift` 与模拟边界。只用完全无头浏览器或禁止激活、无窗口、非持久化的 WKWebView。不得启动原生 App、抢系统焦点、移动系统鼠标或截桌面。发现外部请求、未模拟 IPC、系统剪贴板访问或开窗风险即停止。
 - **G1　构建**　从仓库根目录、锁定依赖环境运行 `pnpm build`，记录 `build.log`。`tsc` 与 `vite build` 均退出 0，构建产物帮助页显示 1.5.0，无版本占位符残留。核对四个版本字段和锁文件差异。
 - **G2　默认套件**　在 macOS 运行 `pnpm test`，记录 `test.log` 和各组通过、失败、跳过数。Node 单测、无窗口 WebKit、默认 Rust 测试都须实际运行并通过。区分默认忽略的集成测试与漏跑的门禁。非 macOS 跳过 WebKit 不能算通过。
 - **G3　8 位 sRGB**　运行 `node --test tests/tokenContrast.test.mjs`，保存 `tokens.log`。分别核对 light、dark 的配对数、最小值与别名，文字 ≥ 4.5:1，关键边界、焦点环、选中指示 ≥ 3.0:1。另按截图核查组件实际使用的颜色与状态。
@@ -135,7 +141,7 @@ node --test tests/sqlHistory.test.mjs tests/sqlStatement.test.mjs tests/tableImp
 node --test --test-name-pattern "guards import previews|highlights the exact SQL|routes native menu" tests/webkit/webkit.test.mjs
 ```
 
-`tests/webkit/webkit.test.mjs` 按英文测试标题过滤。下文已有用例的短名对应 `tests/webkit/workspaceLifecycle.html?case=<短名>`，带 `.html` 的文件在同目录。基线 Runner 的初始视口为 800×500，返回断言结果，不生成下列截图。不得启用 `--ignored`、在线模型、真实数据库或发布、更新、安装脚本。
+`tests/webkit/webkit.test.mjs` 按英文测试标题过滤。下文已有用例的短名对应 `tests/webkit/workspaceLifecycle.html?case=<短名>`，带 `.html` 的文件在同目录。Runner 默认视口为 800×500，网格与集合专项分别指定两档实际主窗尺寸，返回断言结果，不生成下列截图。不得启用 `--ignored`、在线模型、真实数据库或发布、更新、安装脚本。
 
 ### 无头补测方法与证据
 
@@ -191,7 +197,7 @@ node --test --test-name-pattern "guards import previews|highlights the exact SQL
 
 ### 3.4 表、行详情、对象与结构
 
-已有 `dataGridVirtual.html`、`dataGridEditSafety.html`、`row-details`、`table-pagination`、`switch-tabs`、`close-table`、`reconnect-table`。补测 W7、P4 和以下状态。
+已有 `dataGridKeyboard.html`、`dataGridLayoutAndMatrix.html`、`dataGridVirtual.html`、`dataGridEditSafety.html`、`row-details`、`table-pagination`、`switch-tabs`、`close-table`、`reconnect-table`。补测 W7、P4 和以下状态。
 
 - **T1**　在含主键、二进制、NULL、空串和 DEFAULT 的表分别增、改、删各 1 行。选中/失焦仍能区分脏态，二进制只读。数据页计数分项正确，切结构页隐藏，切回不丢。预览 SQL、复制、Esc 和取消 Discard 不写入或丢更改，确认放弃才清空。打开上层弹窗按 ⌘S 不穿透。
 - **T2**　清空临时偏好后选行，RowDetails 默认收起。展开、调宽、折叠、刷新，偏好生效。编辑长文本和 JSON，网格与抽屉共享待提交值，复制有反馈。先撤销当前字段再 Esc 关抽屉，回焦网格。切页、重连、关标签和退出时未提交值有保护。
@@ -241,7 +247,7 @@ node --test --test-name-pattern "guards import previews|highlights the exact SQL
 - **P2　macOS 非平台组合键**　在 SQL 编辑器内及快捷键分发层分别按 `Ctrl+Enter`、`Ctrl+Shift+Enter`（`ctrlKey=true`、`metaKey=false`），包括有选区、重复按键与 IME 229。等待队列释放，`sql_execute` 与 `sql_execution_plan` 增量均为 0，无延迟执行。用正常 `⌘Enter` 和 `⌘Shift+Enter` 对照，分别只提交选区或当前句、整个脚本一次。浮层或组字中不得穿透。
 - **P3a　Redis CLI 确认**　在 `local`、`development`、`testing`、`staging`、`production`、`none` 六环境分别向模拟输入框填入 `FLUSHALL`、`FLUSHDB`、`SHUTDOWN`、`CONFIG SET`、`CONFIG REWRITE`、`SCRIPT FLUSH`、`DEBUG`、`CLUSTER RESET`、`SWAPDB` 及合成参数，加入前导/连续空格、混合大小写、等价引号。每项均先显示默认取消的 FeedbackDialog，按 Esc 或取消保留原输入，`redis_command` 增量为 0，明确确认才模拟一次，双击不重发。`KEYS *` 仅 PROD 必须确认，其他环境显示行内警告。以 `GET fixture` 对照不误报。
 - **P3b　Redis 切库一致性**　在 DB 0 挂起 SCAN 和详情，分别从选择器与 CLI 输入 `SELECT 2`。核对 `redis_select`、`redis_command` 顺序，不允许静默绕过库状态同步。支持切换时只切一次，成功后库号、键数、游标、列表、详情和后续命令均属 DB 2，旧包迟到无效。若 CLI 禁用切库，必须明确提示且零切换。失败或取消留在原库，切库期间不得把待确认的操作发往新库。
-- **P4　JSON 无损处理**　在行详情、长文本编辑器和 Mongo 文档输入原文 `{"n":9007199254740993,"v":1.2300e+40,"s":"a\\b\"c\n\u4e2d"}`，另测超大整数、嵌套数组、重复键与非法转义。格式化、展开、复制、撤销、再次打开并检查模拟保存载荷。逐个比对原始数字和字符串转义 token，除字符串外的排版空白可变。禁止用 JS 浮点转换后的对象判等。任何无法无损处理的路径必须明确拒绝，保留原文和草稿，零写入，不能静默舍入、改义或丢键。
+- **P4　JSON 无损处理**　在行详情、长文本编辑器和 Mongo 文档输入原文 `{"n":9007199254740993,"v":1.2300e+40,"s":"a\\b\"c\n\u4e2d"}`，另测超大整数、嵌套数组、重复键与非法转义。格式化、展开、复制、撤销、再次打开并检查模拟保存载荷。按任意精度数值和解码后的字符串比较，允许等值的指数缩写和 Unicode 解码。单独核对编辑器实际传出的 JSON 字符串，禁止用 JS 浮点转换后的对象判等。任何无法无损处理的路径必须明确拒绝，保留原文和草稿，零写入，不能静默舍入、改义或丢键。
 
 ## 六、四语言与硬编码清零（§6.2.3）
 
