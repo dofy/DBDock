@@ -810,3 +810,17 @@ Object.assign(extraMessages, {
   'Heads up: "{command}" may change server access control or loaded modules.': ['提示：“{command}”可能更改服务器访问权限或已加载模块。', '提示：「{command}」可能變更伺服器存取權限或已載入模組。', '注意: 「{command}」はサーバーのアクセス権限や読み込み済みモジュールを変更する可能性があります。'],
   'Risk notice: "{command}" is an administrative command and may change server access control or loaded modules.': ['风险提示：“{command}”属于管理命令，可能更改服务器访问控制或已加载模块。', '風險提示：「{command}」屬於管理命令，可能變更伺服器存取控制或已載入模組。', 'リスク注意: 「{command}」は管理コマンドで、サーバーのアクセス制御や読み込み済みモジュールを変更する可能性があります。'],
 });
+
+// 1.5.0 Fix: Mongo lossless
+Object.assign(extraMessages, {
+  'Duplicate JSON key "{key}"; kept original document': ['JSON 存在重复键“{key}”，已保留原文档', 'JSON 存在重複鍵「{key}」，已保留原文件', 'JSON に重複するキー「{key}」があるため、元のドキュメントを保持しました'],
+  'Duplicate JSON key; kept original document': ['JSON 存在重复键，已保留原文档', 'JSON 存在重複鍵，已保留原文件', 'JSON に重複するキーがあるため、元のドキュメントを保持しました'],
+  'Number "{value}" exceeds MongoDB Decimal128 lossless range; kept original document': ['数值“{value}”超出 MongoDB Decimal128 无损表示范围，已保留原文档', '數值「{value}」超出 MongoDB Decimal128 無損表示範圍，已保留原文件', '数値「{value}」は MongoDB Decimal128 の無損失表現範囲を超えているため、元のドキュメントを保持しました'],
+  'Invalid JSON syntax; kept original document': ['JSON 语法无效，已保留原文档', 'JSON 語法無效，已保留原文件', 'JSON の構文が無効なため、元のドキュメントを保持しました'],
+});
+
+Object.assign(backendMessages, {
+  'duplicate JSON key': ['JSON 存在重复键', 'JSON 存在重複鍵', 'JSON に重複するキーがあります'],
+  'number exceeds MongoDB Decimal128 lossless range': ['数值超出 MongoDB Decimal128 无损表示范围', '數值超出 MongoDB Decimal128 無損表示範圍', '数値が MongoDB Decimal128 の無損失表現範囲を超えています'],
+  'document must be a JSON object': ['文档必须是 JSON 对象', '文件必須是 JSON 物件', 'ドキュメントは JSON オブジェクトにしてください'],
+});

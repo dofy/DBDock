@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>MongoDB Lossless JSON Format and Save</title></head>
+<body>
+<div id="root"></div>
+<script type="module">
+  import { createElement } from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import { EditorView } from "@codemirror/view";
+  import { Transaction } from "@codemirror/state";
+  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { ToastProvider } from "../../src/components/Toast";
+  import { MongoWorkspace } from "../../src/components/MongoWorkspace";
+  import { updateSettings } from "../../src/settings";
+  import "../../src/styles.css";
+
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+
+  function nextTick() {
+    return new Promise((resolve) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => resolve();
+      ch.port2.postMessage(null);
+    });
+  }
+
+  function nextFrame() {
+    return new Promise((resolve) => requestAnimationFrame(resolve));
+  }
+
+  async function waitFor(predicate, label, tries = 120) {
+    for (let i = 0; i < tries; i++) {
+      const value = predicate();
+      if (value) return value;
+      await nextTick();
+    }
+    for (let i = 0; i < 16; i++) {
+      const value = predicate();
+      if (value) return value;
+      await nextFrame();
+    }
+    throw new Error(`Timed out waiting for: ${label}`);
+  }
+
+  const P4_RAW = '{"n":9007199254740993,"v":1.2300e+40,"s":"a\\\\b\\"c\\n\\u4e2d"}';
+  const P4_FORMATTED = '{\n  "n": 9007199254740993,\n  "v": 1.2300e+40,\n  "s": "a\\\\b\\"c\\n\\u4e2d"\n}';
+
+  updateSettings({ language: "en", vim: false });
+  document.documentElement.dataset.theme = "light";
+  document.body.style.margin = "0";
+  const rootEl = document.querySelector("#root");
+  rootEl.style.height = "100vh";
+  rootEl.style.display = "flex";
+  rootEl.style.flexDirection = "column";
+
+  const commands = [];
+  const sampleDocs = [
+    {
+      _id: { $oid: "507f1f77bcf86cd799430000" },
+      name: "Lossless Record",
+      big: { $numberLong: "9007199254740993" },
+      dec: { $numberDecimal: "1.2300E+40" },
+    },
+  ];
+
+  window.__TAURI_INTERNALS__ = {
+    transformCallback: () => 0,
+    unregisterCallback: () => {},
+    invoke(command, args) {
+      commands.push({ command, args });
+      switch (command) {
+        case "mongo_databases":
+          return Promise.resolve(["appdb"]);
+        case "mongo_collections":
+          return Promise.resolve(["records"]);
+        case "mongo_find":
+          return Promise.resolve({ docs: sampleDocs, hasMore: false, elapsedMs: 2 });
+        case "mongo_count":
+          return Promise.resolve(sampleDocs.length);
+        case "mongo_replace":
+          return Promise.resolve();
+        case "mongo_insert":
+          return Promise.resolve({ $oid: "507f1f77bcf86cd799439999" });
+        default:
+          return Promise.resolve(null);
+      }
+    },
+  };
+
+  function setEditorText(dialog, next) {
+    const view = EditorView.findFromDOM(dialog.querySelector(".cm-content"));
+    assert(view, "CodeMirror view missing in DocEditor");
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: next },
+      annotations: Transaction.userEvent.of("input.paste"),
+    });
+    return view;
+  }
+
+  function getEditorText(dialog) {
+    const view = EditorView.findFromDOM(dialog.querySelector(".cm-content"));
+    assert(view, "CodeMirror view missing in DocEditor");
+    return view.state.doc.toString();
+  }
+
+  function clickButton(container, label) {
+    const btn = [...container.querySelectorAll("button")].find((b) => b.textContent.trim() === label);
+    assert(btn, `Missing button "${label}"`);
+    flushSync(() => btn.click());
+  }
+
+  async function openEditRow0() {
+    const row0 = await waitFor(() => document.querySelector('tr[data-doc-index="0"]'), "row 0");
+    flushSync(() => row0.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    return waitFor(() => document.querySelector('.modal[role="dialog"][aria-modal="true"]'), "DocEditor modal");
+  }
+
+  async function run() {
+    const dirtyTabs = { current: new Map() };
+    const root = createRoot(rootEl);
+    flushSync(() =>
+      root.render(
+        createElement(
+          FeedbackDialogProvider,
+          null,
+          createElement(
+            ToastProvider,
+            null,
+            createElement(MongoWorkspace, {
+              session: {
+                sessionId: "mongo-lossless",
+                kind: "mongodb",
+                serverVersion: "MongoDB 7.0",
+                defaultSchema: "appdb",
+                sqlProtection: "automatic",
+                canCancelQuery: false,
+              },
+              dark: false,
+              connectionName: "Lossless Test",
+              env: "local",
+              dirtyTabs,
+            }),
+          ),
+        ),
+      ),
+    );
+
+    const collBtn = await waitFor(() => document.querySelector("aside .nosql-list-btn"), "collection button");
+    flushSync(() => collBtn.click());
+    await waitFor(() => document.querySelector('tr[data-doc-index="0"]'), "loaded document row");
+
+    // 1. Format JSON -> lossless token preservation + Undo/Redo + lossless IPC payload on Save
+    const dlg1 = await openEditRow0();
+    const view1 = setEditorText(dlg1, P4_RAW);
+    await waitFor(() => dirtyTabs.current.get("mongo-lossless")?.size === 1, "dirty state after edit");
+
+    clickButton(dlg1, "Format JSON");
+    await waitFor(() => getEditorText(dlg1) === P4_FORMATTED, "Format JSON preserves P4 tokens verbatim");
+    assert(!dlg1.querySelector('.status.bad[role="alert"]'), "Valid P4 sample should not show error");
+
+    // Undo/Redo preserves full CodeMirror history (Cmd+Z / Cmd+Shift+Z)
+    const cm1 = dlg1.querySelector(".cm-content");
+    cm1.focus();
+    cm1.dispatchEvent(new KeyboardEvent("keydown", { key: "z", code: "KeyZ", keyCode: 90, metaKey: true, bubbles: true, cancelable: true }));
+    await waitFor(() => getEditorText(dlg1) === P4_RAW, `Undo should restore raw P4 text, got ${getEditorText(dlg1)}`);
+    cm1.dispatchEvent(new KeyboardEvent("keydown", { key: "Z", code: "KeyZ", keyCode: 90, metaKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+    await waitFor(() => getEditorText(dlg1) === P4_FORMATTED, `Redo should restore formatted P4 text, got ${getEditorText(dlg1)}`);
+
+    const replaceCountBefore1 = commands.filter((c) => c.command === "mongo_replace").length;
+    clickButton(dlg1.querySelector(".modal-footer"), "Save");
+    await waitFor(() => !document.querySelector('.modal[role="dialog"]'), "modal closed after formatted Save");
+    const replaceCalls1 = commands.filter((c) => c.command === "mongo_replace");
+    assert(replaceCalls1.length === replaceCountBefore1 + 1, "Expected 1 mongo_replace call");
+    assert(typeof replaceCalls1.at(-1).args.doc === "string", "mongo_replace doc must cross IPC as raw string");
+    assert(
+      replaceCalls1.at(-1).args.doc === P4_FORMATTED,
+      `Formatted Save IPC payload drifted: ${replaceCalls1.at(-1).args.doc}`,
+    );
+
+    // 2. Direct Save without formatting -> exact raw P4 string crosses IPC untouched
+    const dlg2 = await openEditRow0();
+    setEditorText(dlg2, P4_RAW);
+    const replaceCountBefore2 = commands.filter((c) => c.command === "mongo_replace").length;
+    clickButton(dlg2.querySelector(".modal-footer"), "Save");
+    await waitFor(() => !document.querySelector('.modal[role="dialog"]'), "modal closed after direct Save");
+    const replaceCalls2 = commands.filter((c) => c.command === "mongo_replace");
+    assert(replaceCalls2.length === replaceCountBefore2 + 1, "Expected 1 mongo_replace call on direct save");
+    assert(
+      replaceCalls2.at(-1).args.doc === P4_RAW,
+      `Direct Save IPC payload drifted: ${replaceCalls2.at(-1).args.doc}`,
+    );
+
+    // 3. Reject duplicate keys (direct, escape-equivalent, nested), precision overflow, non-object, invalid escape -> 0 IPC, draft preserved
+    const dlg3 = await openEditRow0();
+    const invalidCases = [
+      { raw: '{"d":1,"d":2}', expectText: 'Duplicate JSON key "d"' },
+      { raw: '{"a":1,"\\u0061":2}', expectText: 'Duplicate JSON key "a"' },
+      { raw: '{"a":{"k":1,"k":2}}', expectText: 'Duplicate JSON key "k"' },
+      { raw: '{"x":12345678901234567890123456789012345}', expectText: "Decimal128" },
+      { raw: '{"x":1e99999}', expectText: "Decimal128" },
+      { raw: "[]", expectText: "a document must be a JSON object" },
+      { raw: '{"s":"\\x"}', expectText: "Invalid JSON syntax" },
+    ];
+    const replaceCountBefore3 = commands.filter((c) => c.command === "mongo_replace").length;
+    for (const tc of invalidCases) {
+      setEditorText(dlg3, tc.raw);
+      await nextTick();
+      clickButton(dlg3, "Format JSON");
+      const errAfterFmt = await waitFor(() => dlg3.querySelector('.status.bad[role="alert"]'), `format error for ${tc.raw}`);
+      assert(errAfterFmt.textContent.includes(tc.expectText), `Format error mismatch for ${tc.raw}: ${errAfterFmt.textContent}`);
+      assert(getEditorText(dlg3) === tc.raw, `Format must preserve original draft for ${tc.raw}`);
+
+      clickButton(dlg3.querySelector(".modal-footer"), "Save");
+      const errAfterSave = await waitFor(() => dlg3.querySelector('.status.bad[role="alert"]'), `save error for ${tc.raw}`);
+      assert(errAfterSave.textContent.includes(tc.expectText), `Save error mismatch for ${tc.raw}: ${errAfterSave.textContent}`);
+      assert(getEditorText(dlg3) === tc.raw, `Save must preserve original draft for ${tc.raw}`);
+      assert(document.querySelector('.modal[role="dialog"]'), `Modal must remain open for ${tc.raw}`);
+    }
+    assert(
+      commands.filter((c) => c.command === "mongo_replace").length === replaceCountBefore3,
+      "Invalid documents must issue 0 mongo_replace IPC calls",
+    );
+
+    // Discard dlg3 cleanly
+    clickButton(dlg3.querySelector(".modal-footer"), "Cancel");
+    const discardDlg = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "discard confirm");
+    clickButton(discardDlg, "Discard");
+    await waitFor(() => !document.querySelector('.modal[role="dialog"]'), "dlg3 discarded");
+
+    // 4. Insert path: rejects duplicate/overflow with 0 IPC, sends raw lossless string for valid extended boundaries
+    const insertToolbarBtn = [...document.querySelectorAll(".mongo-actions button")].find((b) => b.textContent.includes("Insert"));
+    flushSync(() => insertToolbarBtn.click());
+    const dlg4 = await waitFor(() => document.querySelector('.modal[role="dialog"]'), "Insert modal");
+    const insertBefore = commands.filter((c) => c.command === "mongo_insert").length;
+
+    setEditorText(dlg4, '{"d":1,"d":2}');
+    clickButton(dlg4.querySelector(".modal-footer"), "Insert");
+    await waitFor(() => dlg4.querySelector('.status.bad[role="alert"]')?.textContent.includes('Duplicate JSON key "d"'), "insert dup error");
+    assert(getEditorText(dlg4) === '{"d":1,"d":2}', "Insert dup error must preserve draft");
+
+    setEditorText(dlg4, '{"huge":1e99999}');
+    clickButton(dlg4.querySelector(".modal-footer"), "Insert");
+    await waitFor(() => dlg4.querySelector('.status.bad[role="alert"]')?.textContent.includes("Decimal128"), "insert overflow error");
+    assert(commands.filter((c) => c.command === "mongo_insert").length === insertBefore, "Rejected inserts must issue 0 IPC calls");
+
+    const INSERT_LOSSLESS = '{"n":9007199254740993,"v":1.2300e+40,"e":1e400,"negZero":-0,"s":"a\\\\b\\"c\\n\\u4e2d"}';
+    setEditorText(dlg4, INSERT_LOSSLESS);
+    clickButton(dlg4.querySelector(".modal-footer"), "Insert");
+    await waitFor(() => !document.querySelector('.modal[role="dialog"]'), "Insert modal closed after valid save");
+    const insertCalls = commands.filter((c) => c.command === "mongo_insert");
+    assert(insertCalls.length === insertBefore + 1, "Expected 1 mongo_insert IPC call");
+    assert(
+      insertCalls.at(-1).args.doc === INSERT_LOSSLESS,
+      `Insert IPC payload drifted: ${insertCalls.at(-1).args.doc}`,
+    );
+
+    window.webkit.messageHandlers.result.postMessage("ok");
+  }
+
+  run().catch((e) => {
+    window.webkit.messageHandlers.result.postMessage(
+      `${e?.message || e}\n${e?.stack || ""}\ncommands=${JSON.stringify(commands.map((c) => c.command))}`,
+    );
+  });
+</script>
+</body>
+</html>

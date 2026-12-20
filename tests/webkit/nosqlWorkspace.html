@@ -618,8 +618,8 @@
       `mongo_replace must target returned insertedId, got ${JSON.stringify(lastReplace.id)}`,
     );
     assert(
-      lastReplace.doc?.name === "V2 edited",
-      `mongo_replace must send edited doc body, got ${JSON.stringify(lastReplace.doc)}`,
+      lastReplace.doc === '{"name":"V2 edited"}',
+      `mongo_replace must send edited doc body as lossless raw JSON string, got ${JSON.stringify(lastReplace.doc)}`,
     );
 
     // Race D: Delayed Shell `use alt` checks LIVE dirty state and prompts Discard.
