@@ -1,4 +1,4 @@
-import { t, tf } from "../i18n";
+import { t, tf, tfPlural } from "../i18n";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useFeedbackDialog } from "./FeedbackDialog";
 import { useToast } from "./Toast";
@@ -228,7 +228,7 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
     [edits, deleted, inserted.length],
   );
   const pendingCount = pendingBreakdown.total;
-  useEffect(() => {
+  useLayoutEffect(() => {
     onDirtyChange(pendingCount > 0, busy);
     return () => onDirtyChange(false, false);
   }, [pendingCount, busy, onDirtyChange]);
@@ -600,10 +600,11 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
   const totalPages = totalBig !== undefined
     ? Math.max(1, Number((totalBig + BigInt(limit - 1)) / BigInt(limit)))
     : undefined;
-  const rangeText = totalText !== undefined
-    ? baseRows ? tf("{range} of {total} rows", { range, total: totalText })
-      : tf("{total} total rows", { total: totalText })
-    : tf("{range} rows", { range });
+  const rangeText = totalBig !== undefined && totalText !== undefined
+    ? baseRows
+      ? tfPlural(totalBig, "{range} of {total} row", "{range} of {total} rows", { range, total: totalText })
+      : tfPlural(totalBig, "{total} total row", "{total} total rows", { total: totalText })
+    : tfPlural(baseRows, "{range} row", "{range} rows", { range });
 
   const applyPageJump = (fromEnter = false) => {
     if (!fromEnter) {
@@ -714,7 +715,7 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
       {mode === "data" && pendingCount > 0 && (
         <div className="pending-bar">
           <span className="pending-summary">
-            {tf("{count} pending changes", { count: pendingCount })}
+            {tfPlural(pendingCount, "{count} pending change", "{count} pending changes", { count: pendingCount })}
           </span>
           <span className="pending-breakdown" title={pendingBreakdownLabel} aria-label={pendingBreakdownLabel}>
             <span className={`pending-chip is-insert${pendingBreakdown.inserted ? " is-active" : ""}`}>+{pendingBreakdown.inserted}</span>

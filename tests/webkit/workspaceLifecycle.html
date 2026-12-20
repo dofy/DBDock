@@ -762,16 +762,24 @@
     menuAction("new-connection");
     const form = await waitFor(() => find(".connection-form"), "The connection form did not open");
     menuAction("quit-app");
-    const editing = await waitFor(dialog, "Quit should ask when a form is open");
+    const editing = await waitFor(() => {
+      const current = dialog();
+      return current && buttonWithText(current, "Cancel") && current;
+    }, "Quit should ask when a form is open");
     click(buttonWithText(editing, "Cancel"));
+    await waitFor(() => !dialog(), "Form quit confirmation did not close");
     assert(find(".connection-form") && ipc("confirm_quit").length === 1, "Cancelling quit should preserve the form");
     flushSync(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
     assert(!form.isConnected, "The form did not close");
 
     const attempt = await startConnection();
     menuAction("quit-app");
-    const pending = await waitFor(dialog, "Quit should ask during a connection attempt");
+    const pending = await waitFor(() => {
+      const current = dialog();
+      return current && buttonWithText(current, "Cancel") && current;
+    }, "Quit should ask during a connection attempt");
     click(buttonWithText(pending, "Cancel"));
+    await waitFor(() => !dialog(), "Connecting quit confirmation did not close");
     assert(ipc("confirm_quit").length === 1 && find(".connecting-workspace"), "Cancelling quit should keep the attempt");
     attempts.get(attempt).resolve(session("quit-session"));
     await openTable("first");
@@ -786,16 +794,23 @@
     }, "The pending edit did not become committable"));
     await waitFor(() => add.disabled && finishCommit, "Commit did not start");
     menuAction("quit-app");
-    const busy = await waitFor(dialog, "Quit should report a commit in progress");
+    const busy = await waitFor(() => {
+      const current = dialog();
+      return current && buttonWithText(current, "OK") && current;
+    }, "Quit should report a commit in progress");
     assert(busy.textContent.includes("Wait for the commit to finish before quitting.") && !buttonWithText(busy, "Quit"),
       "A commit in progress should block quitting");
     click(buttonWithText(busy, "OK"));
+    await waitFor(() => !dialog(), "Blocked quit dialog did not close");
     assert(ipc("confirm_quit").length === 1, "Blocked quit must not invoke IPC");
     finishCommit();
     await waitFor(() => !find(".pending-bar") && !add.disabled, "Commit did not finish");
 
     menuAction("quit-app");
-    const open = await waitFor(dialog, "Quit should ask with an open connection");
+    const open = await waitFor(() => {
+      const current = dialog();
+      return current && current.textContent.includes("Quit DBDock?") && buttonWithText(current, "Quit") && current;
+    }, "Quit should ask with an open connection");
     menuAction("quit-app");
     click(buttonWithText(open, "Quit"));
     await waitFor(() => ipc("confirm_quit").length === 2, "Confirming quit did not invoke IPC");
@@ -1305,7 +1320,10 @@
     const frame = document.createElement("iframe");
     frame.srcdoc = '<!doctype html><div id="root"></div><script>window.isTauri=true;window.__TAURI_INTERNALS__={...parent.__TAURI_INTERNALS__,metadata:{currentWindow:{label:"debug-console"},currentWebview:{label:"debug-console"}}};<\/script><script type="module" src="/src/main.tsx"><\/script>';
     document.body.append(frame);
-    const log = await waitFor(() => frame.contentDocument.querySelector(".debug-console .console-empty")?.closest("main"), "Console window failed to load");
+    const log = await waitFor(
+      () => frame.contentDocument.querySelector('.debug-console .console-empty[data-state="idle"]')?.closest("main"),
+      "Console window failed to load",
+    );
     const row = title => [...log.querySelectorAll("tr.console-entry")].find(e => e.textContent.includes(title));
     assert(log.textContent.includes("Enable Debug Mode"), "Idle console did not explain how to start recording");
     changeMode(true);

@@ -827,3 +827,22 @@ Object.assign(backendMessages, {
   'document: $numberDouble underflows non-zero value to zero': ['$numberDouble 非零数值下溢为 0', '$numberDouble 非零數值下溢為 0', '$numberDouble の非ゼロ数値が 0 にアンダーフローしました'],
   'document must be a JSON object': ['文档必须是 JSON 对象', '文件必須是 JSON 物件', 'ドキュメントは JSON オブジェクトにしてください'],
 });
+
+// Release 1.5.0 singular/plural templates
+Object.assign(extraMessages, {
+  '{count} pending change': ['{count} 项待提交修改', '{count} 項待提交變更', '未確定の変更 {count} 件'],
+  '{range} of {total} row': ['第 {range} 行，共 {total} 行', '第 {range} 列，共 {total} 列', '全 {total} 行中 {range} 行'],
+  '{total} total row': ['共 {total} 行', '共 {total} 列', '全 {total} 行'],
+  '{range} row': ['{range} 行', '{range} 列', '{range} 行'],
+  '{count} key': ['{count} 个键', '{count} 個鍵', '{count} キー'],
+  '{count} item': ['{count} 项', '{count} 項', '{count} 件'],
+  '{count} byte': ['{count} 字节', '{count} 位元組', '{count} バイト'],
+  'Renamed to {name} ({count} connection)': ['已重命名为 {name}（{count} 个连接）', '已重新命名為 {name}（{count} 個連線）', '{name} に名前を変更しました（接続 {count} 件）'],
+  'Deleted group; moved {count} connection to {group}': ['已删除分组；{count} 个连接已移动到 {group}', '已刪除群組；{count} 個連線已移至 {group}', 'グループを削除し、{count} 件の接続を {group} に移動しました'],
+  '{count} DBDock connection uses it and will stop resolving.': ['有 {count} 个 DBDock 连接使用此主机，删除后将无法解析。', '有 {count} 個 DBDock 連線使用此主機，刪除後將無法解析。', '{count} 件の DBDock 接続がこのホストを使用しており、削除後は解決できなくなります。'],
+  '{count} model available': ['可选模型 {count} 个', '可用模型 {count} 個', '利用可能なモデル {count} 件'],
+  '{tables} table, {views} view': ['{tables} 张表，{views} 个视图', '{tables} 張資料表，{views} 個檢視表', 'テーブル {tables} 件、ビュー {views} 件'],
+  '{tables} table, {views} views': ['{tables} 张表，{views} 个视图', '{tables} 張資料表，{views} 個檢視表', 'テーブル {tables} 件、ビュー {views} 件'],
+  '{tables} tables, {views} view': ['{tables} 张表，{views} 个视图', '{tables} 張資料表，{views} 個檢視表', 'テーブル {tables} 件、ビュー {views} 件'],
+  ' · truncated to {count} row': [' · 已截断至 {count} 行', ' · 已截斷至 {count} 列', ' · {count} 行に制限'],
+});

@@ -35,7 +35,7 @@ function EntryDetail({ entry }: { entry: Entry }) {
     }}>{t("Retry")}</button>
   </div>;
   if (detail === undefined) return <Loading />;
-  if (!detail?.request && !detail?.output) return <p className="console-empty" role="status">{t("Request details unavailable.")}</p>;
+  if (!detail?.request && !detail?.output) return <p className="console-empty" data-state="unavailable" role="status">{t("Request details unavailable.")}</p>;
   let body: { model?: string; system?: string; messages?: { role: string; content: string }[] } | undefined;
   if (entry.kind === "AI" && detail.request) {
     try { body = JSON.parse(detail.request); } catch { /* Display the captured text below. */ }
@@ -59,7 +59,7 @@ const statuses = ["Pending", "Succeeded", "Failed"];
 const categoryName = (kind: Kind) => kind === "Local" ? t("Local draft") : kind;
 
 function Loading() {
-  return <div className="console-empty row" role="status"><span className="loading-spinner" />{t("Loading…")}</div>;
+  return <div className="console-empty row" data-state="loading" role="status"><span className="loading-spinner" />{t("Loading…")}</div>;
 }
 
 export function DebugConsole() {
@@ -190,7 +190,7 @@ function RequestLog() {
         })}</tbody>
       </table>
       {!snapshot && !readError && <Loading />}
-      {snapshot && !entries.length && <div className="console-empty" role="status">
+      {snapshot && !entries.length && <div className="console-empty" data-state={!snapshot.enabled ? "idle" : !snapshot.entries.length ? "empty" : "filtered"} role="status">
         {!snapshot.enabled ? t("Enable Debug Mode from the Debug menu to record requests.")
           : !snapshot.entries.length ? t("No requests recorded yet.")
           : <>{t("No requests match these filters.")} <button onClick={resetFilters}>{t("Clear filters")}</button></>}

@@ -10,7 +10,7 @@ import { cancellableBrowserRequest, errText, type Kind, type TableInfo } from ".
 import type { EditorView } from "@codemirror/view";
 import { selectedOrCurrentStatement } from "../sqlStatement";
 import { aiPresets, validServiceUrl, type AiProfile } from "../aiProfile";
-import { t, tf } from "../i18n";
+import { t, tf, tfPlural } from "../i18n";
 import { updateSettings, useSettings } from "../settings";
 import {
   AlertTriangle, Cable, Check, CircleCheck, Copy, Database, FileCode2, KeyRound, List, Network,
@@ -66,7 +66,7 @@ export function AiSettings() {
       if (action === "models") {
         const list = await invoke<string[]>("ai_models", { profile: current });
         setModels(list);
-        setStatus(tf("{count} models available", { count: list.length }));
+        setStatus(tfPlural(list.length, "{count} model available", "{count} models available", { count: list.length }));
       } else if (action === "test") {
         await invoke("test_ai_model", { profile: current });
         setStatus(t("Model responded"));

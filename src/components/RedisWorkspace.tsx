@@ -1,4 +1,4 @@
-import { t, tf } from "../i18n";
+import { t, tf, tfPlural } from "../i18n";
 import {
   useCallback,
   useEffect,
@@ -331,7 +331,7 @@ function ValueView({
           <span className="muted small redis-member-count">
             {memberFilter.trim()
               ? tf("{shown} / {total}", { shown: filteredRows.length, total: compoundRows.length })
-              : tf("{count} items", { count: compoundRows.length })}
+              : tfPlural(compoundRows.length, "{count} item", "{count} items", { count: compoundRows.length })}
           </span>
         </div>
         <KV
@@ -392,6 +392,8 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
 
   const [lines, setLines] = useState<ConsoleLine[]>([]);
   const [cmd, setCmd] = useState("");
+  const cmdRef = useRef(cmd);
+  cmdRef.current = cmd;
   const [cliNotice, setCliNotice] = useState<CliNoticeState>(null);
   const [history, setHistory] = useState<string[]>([]);
   const [hIdx, setHIdx] = useState(-1);
@@ -486,7 +488,9 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
     const visibleSelect = sidebarOpen ? dbSelectRef.current : null;
     const visibleScanRetry = sidebarOpen && dbUnknown ? scanRetryBtnRef.current : null;
     const visibleEmptyRetry = dbUnknown ? emptyRetryBtnRef.current : null;
-    const visibleCli = cliInputRef.current;
+    // Recovery must never move focus into a CLI input that holds unsent text.
+    const cliDraft = cliInputRef.current?.value ?? cmdRef.current;
+    const visibleCli = cliDraft.length > 0 ? null : cliInputRef.current;
     const visibleToggle = sidebarToggleRef.current;
 
     const candidates: Array<HTMLElement | null> =
@@ -1160,7 +1164,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
                 </option>
               ))}
             </select>
-            <span className="muted small">{!dbUnknown && dbsize != null ? tf("{count} keys", { count: dbsize }) : ""}</span>
+            <span className="muted small">{!dbUnknown && dbsize != null ? tfPlural(dbsize, "{count} key", "{count} keys", { count: dbsize }) : ""}</span>
           </div>
           <form
             className="row"
@@ -1428,7 +1432,9 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
                       </b>
                       <span className="muted redis-key-meta">
                         TTL {formatRedisTtl(selected.ttl, t("gone"))} ·{" "}
-                        {tf(selected.type === "string" ? "{count} bytes" : "{count} items", { count: selected.size })}
+                        {selected.type === "string"
+                          ? tfPlural(selected.size, "{count} byte", "{count} bytes", { count: selected.size })
+                          : tfPlural(selected.size, "{count} item", "{count} items", { count: selected.size })}
                         {selected.truncated && t(" · preview")}
                       </span>
                     </div>

@@ -132,6 +132,7 @@ for (const [fixture, name] of [
   ["prB9Shell.html?case=redis-guards-and-focus", "confirms all 5 Redis production script/admin commands with data-production styling and non-past-tense risk notices"],
   ["prB9Shell.html?case=redis-focus-recovery", "recovers Redis focus cleanly across collapsed/expanded sidebar retries, fast/slow scans and live language changes"],
   ["mongoLossless.html", "preserves lossless MongoDB JSON formatting, undo/redo, IPC payloads and rejects duplicates or overflow"],
+  ["dataGridKeyboard.html", "supports DataGrid editing Tab/Shift+Tab, Home/End/PageUp/PageDown navigation, IME guard and NULL vs empty string round-trip"],
 ]) {
   test("WebKit " + name, { skip: !macOS }, async () => {
     const path = fixture.includes(".html") ? fixture : "workspaceLifecycle.html?case=" + fixture;

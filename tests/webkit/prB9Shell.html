@@ -1105,6 +1105,125 @@
     await flushFrames(1);
     flushSync(() => setNativeInputValue(cli, ""));
 
+    // 5c. W9 unsent-CLI-text focus guard (3 exact controlled-promise cases, ZERO manual blur):
+    //     (i)  Collapsed sidebar Retry + CLI "INERT_SAMPLE_ONLY" + real quit confirm CANCELLED BEFORE metadata & SCAN resolve
+    //          -> focus MUST NOT land in CLI; Enter sends 0 redis_command!
+    //     (ii) Collapsed sidebar Retry + CLI "INERT_SAMPLE_ONLY" (NO modal) -> metadata & SCAN resolve
+    //          -> focus MUST NOT land in CLI; Enter sends 0 redis_command!
+    //     (iii) Control: Collapsed sidebar Retry + empty CLI "" (NO modal) -> metadata resolves
+    //          -> focus recovers normally to CLI!
+    {
+      flushSync(() => toggleBtn.click());
+      await flushFrames(1);
+      assert(document.querySelector("aside.nosql-sidebar").hidden, "Sidebar collapsed for W9 tests");
+
+      // (i) Reverse order: cancel quit confirm FIRST, then release metadata + SCAN
+      redisSelectMode = "fail";
+      flushSync(() => setNativeInputValue(cli, '"SELECT" 3'));
+      flushSync(() => cli.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+      const retryRev = await waitFor(() => document.querySelector(".key-pane .result-empty button"), "W9(i) Retry btn");
+
+      flushSync(() => setNativeInputValue(cli, "INERT_SAMPLE_ONLY"));
+      redisSelectMode = "defer";
+      redisScanMode = "defer";
+      pendingRedisSelect = null;
+      pendingRedisScan = null;
+      retryRev.focus();
+      flushSync(() => retryRev.click());
+      await waitFor(() => pendingRedisSelect && retryRev.disabled, "W9(i) Retry pending");
+      await flushFrames(1);
+
+      const quitRev = exposedAsk("Quit DBDock?", { title: "Quit", kind: "warning", okLabel: "Quit" });
+      const dlgRev = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "W9(i) quit dialog");
+      const cancelRev = dlgRev.querySelector(".feedback-dialog-actions button:first-child");
+      flushSync(() => cancelRev.click());
+      await quitRev;
+      await flushFrames(1);
+
+      const cmdsBeforeRev = countRedisCommands();
+      pendingRedisSelect.resolve();
+      pendingRedisSelect = null;
+      await waitFor(() => document.querySelector(".nosql-context-db")?.textContent === "db3", "W9(i) db3 synced");
+      pendingRedisScan?.resolve();
+      pendingRedisScan = null;
+      for (let f = 0; f < 3; f++) {
+        await flushFrames(1);
+        assert(
+          document.activeElement !== cli,
+          `W9(i) reverse-order recovery MUST NOT focus CLI with unsent text (frame ${f}), got ${document.activeElement?.tagName}.${document.activeElement?.className}`,
+        );
+        assertVisible(document.activeElement, `W9(i) recovered focus target (frame ${f})`);
+      }
+      flushSync(() => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+      await flushFrames(2);
+      assert(countRedisCommands() === cmdsBeforeRev, "W9(i) Enter after reverse-order recovery must send 0 redis_command");
+
+      // (ii) No modal: collapsed sidebar Retry + unsent CLI text -> metadata & SCAN resolve -> focus MUST NOT enter CLI
+      if (!document.querySelector("aside.nosql-sidebar").hidden) {
+        flushSync(() => toggleBtn.click());
+        await flushFrames(1);
+      }
+      redisSelectMode = "fail";
+      redisScanMode = "immediate";
+      flushSync(() => setNativeInputValue(cli, '"SELECT" 3'));
+      flushSync(() => cli.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+      const retryNoModal = await waitFor(() => document.querySelector(".key-pane .result-empty button"), "W9(ii) Retry btn");
+
+      flushSync(() => setNativeInputValue(cli, "INERT_SAMPLE_ONLY"));
+      redisSelectMode = "defer";
+      redisScanMode = "defer";
+      pendingRedisSelect = null;
+      pendingRedisScan = null;
+      retryNoModal.focus();
+      flushSync(() => retryNoModal.click());
+      await waitFor(() => pendingRedisSelect && retryNoModal.disabled, "W9(ii) Retry pending");
+
+      const cmdsBeforeNoModal = countRedisCommands();
+      pendingRedisSelect.resolve();
+      pendingRedisSelect = null;
+      await waitFor(() => document.querySelector(".nosql-context-db")?.textContent === "db3", "W9(ii) db3 synced");
+      pendingRedisScan?.resolve();
+      pendingRedisScan = null;
+      for (let f = 0; f < 3; f++) {
+        await flushFrames(1);
+        assert(
+          document.activeElement !== cli,
+          `W9(ii) no-modal recovery MUST NOT focus CLI with unsent text (frame ${f}), got ${document.activeElement?.tagName}.${document.activeElement?.className}`,
+        );
+        assertVisible(document.activeElement, `W9(ii) recovered focus target (frame ${f})`);
+      }
+      flushSync(() => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+      await flushFrames(2);
+      assert(countRedisCommands() === cmdsBeforeNoModal, "W9(ii) Enter must send 0 redis_command");
+
+      // (iii) Control: collapsed sidebar Retry + empty CLI "" (no modal) -> metadata resolves -> focus recovers to CLI
+      if (!document.querySelector("aside.nosql-sidebar").hidden) {
+        flushSync(() => toggleBtn.click());
+        await flushFrames(1);
+      }
+      redisSelectMode = "fail";
+      redisScanMode = "immediate";
+      flushSync(() => setNativeInputValue(cli, '"SELECT" 4'));
+      flushSync(() => cli.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+      const retryEmpty = await waitFor(() => document.querySelector(".key-pane .result-empty button"), "W9(iii) Retry btn");
+
+      assert(cli.value === "", `W9(iii) CLI should be empty before Retry, got "${cli.value}"`);
+      redisSelectMode = "defer";
+      pendingRedisSelect = null;
+      retryEmpty.focus();
+      flushSync(() => retryEmpty.click());
+      await waitFor(() => pendingRedisSelect && retryEmpty.disabled, "W9(iii) Retry pending");
+      pendingRedisSelect.resolve();
+      pendingRedisSelect = null;
+      await waitFor(() => document.querySelector(".nosql-context-db")?.textContent === "db4", "W9(iii) db4 synced");
+      await flushFrames(2);
+      assert(document.activeElement === cli, `W9(iii) control with empty CLI must recover to CLI, got ${document.activeElement?.tagName}`);
+
+      // Restore expanded sidebar for remaining tests
+      flushSync(() => toggleBtn.click());
+      await flushFrames(1);
+    }
+
     // 6. External focus moved during switch is NEVER stolen
     redisSelectMode = "defer";
     pendingRedisSelect = null;
