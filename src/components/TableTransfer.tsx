@@ -1,7 +1,8 @@
+import { Modal } from "./Modal";
 import { useFeedbackDialog } from "./FeedbackDialog";
 import { useRef, useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { FileDown, FileUp, X } from "lucide-react";
+import { FileDown, FileUp } from "lucide-react";
 import { api, cancellableBrowserRequest, errText } from "../api";
 import { t, tf } from "../i18n";
 import type { ExportFormat } from "../sqlResultExport";
@@ -96,12 +97,13 @@ export function TableTransfer({ sessionId, schema, table, connectionName, env, c
     }
   };
 
-  return <div className="modal-backdrop" onMouseDown={busy ? undefined : onClose}>
-    <div className="modal wide table-tool" role="dialog" aria-modal="true" aria-label={action} onMouseDown={(e) => e.stopPropagation()}>
-      <div className="modal-head">
-        <h2>{action}</h2>
-        <button className="icon-btn" aria-label={t("Close")} onClick={onClose} disabled={busy}><X size={15} /></button>
-      </div>
+  return <Modal className="wide table-tool" title={action} busy={busy} onClose={onClose} footer={<>
+      <span className="spacer" />
+      {canStop && <button onClick={() => cancel.current?.()}>{t("Cancel export")}</button>}
+      {importing
+        ? <button className="primary" disabled={!loaded || !valid || busy} onClick={() => void applyImport()}>{t(busy ? "Working…" : "Import")}</button>
+        : <button className="primary" disabled={busy} onClick={() => void applyExport()}><FileDown size={14} />{t(busy ? "Exporting…" : "Export")}</button>}
+    </>}>
       <p className="sql-dialog-target" data-production={env === "production"}>{env === "production" && <span>{t("PROD")} · </span>}
         {connectionName} / {target}
       </p>
@@ -132,18 +134,11 @@ export function TableTransfer({ sessionId, schema, table, connectionName, env, c
           </div>
           {mapped.length !== new Set(mapped).size && <p className="status bad">{t("Map each destination column only once.")}</p>}
         </>}
-        <div className="actions"><span className="spacer" /><button className="primary" disabled={!loaded || !valid || busy} onClick={() => void applyImport()}>{t(busy ? "Working…" : "Import")}</button></div>
       </> : <>
         <p className="muted">{t("Export the entire table, without filters or pending grid edits.")}</p>
         <label className="row">{t("Export format")} <select value={format} disabled={busy} onChange={(e) => setFormat(e.target.value as ExportFormat)}>
           <option value="csv">CSV</option><option value="json">JSON</option>
         </select></label>
-        <div className="actions">
-          <span className="spacer" />
-          {canStop && <button onClick={() => cancel.current?.()}>{t("Cancel export")}</button>}
-          <button className="primary" disabled={busy} onClick={() => void applyExport()}><FileDown size={14} />{t(busy ? "Exporting…" : "Export")}</button>
-        </div>
       </>}
-    </div>
-  </div>;
+  </Modal>;
 }

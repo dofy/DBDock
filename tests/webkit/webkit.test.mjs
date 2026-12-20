@@ -53,6 +53,8 @@ for (const [fixture, name] of [
   ["no-import-replay", "a failed imported connection does not reopen the import dialog"],
   ["new-url", "a single URL fills a new connection and saves only on confirmation"],
   ["menu-shortcuts", "routes native menu events and shortcuts and cleans up listeners"],
+  ["shell-layers", "keeps menu, modal, IME and Home focus in the top shell layer"],
+  ["session-tabs", "keeps session tabs keyboard accessible and scrolls Ctrl+9 into view"],
   ["palettes-focus", "restores palette focus on dismissal and executes commands after closing"],
   ["save-reload", "refreshes connections and groups and clears health after saving"],
   ["edit-group", "changes a saved connection to a nested group and back to Ungrouped"],

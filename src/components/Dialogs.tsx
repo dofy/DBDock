@@ -1,7 +1,7 @@
+import { Modal } from "./Modal";
 import { errText } from "../api";
 import { t } from "../i18n";
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { inEditor } from "../settings";
+import { useId, useRef, useState, type ReactNode } from "react";
 
 interface PromptProps {
   title: string;
@@ -24,15 +24,8 @@ export function PromptDialog({ title, label, initial = "", placeholder, hint, op
   const [v, setV] = useState(initial);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const inputId = useId();
   const composing = useRef(false);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !composing.current && !e.isComposing && e.keyCode !== 229 && !inEditor(e)) onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
 
   const submit = async () => {
     if (busy || (!allowEmpty && !v.trim())) return;
@@ -48,20 +41,25 @@ export function PromptDialog({ title, label, initial = "", placeholder, hint, op
   const filtered = options?.filter((o) => o.toLowerCase().includes(v.toLowerCase())).slice(0, 12);
 
   return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
-      <div className="modal small" onMouseDown={(e) => e.stopPropagation()}>
-        <h2>{title}</h2>
-        <label className="field-label">{label}</label>
+    <Modal title={title} className="small" busy={busy} dirty={initial !== v} onClose={onClose} footer={<>
+          <span className="spacer" />
+          <button onClick={onClose} disabled={busy}>{t("Cancel")}</button>
+          <button className={danger ? "danger-solid" : "primary"} disabled={busy || (!allowEmpty && !v.trim())} onClick={() => void submit()}>
+            {confirm}
+          </button>
+        </>}>
+        <label className="field-label" htmlFor={inputId}>{label}</label>
         <input
-          autoFocus
+          id={inputId} data-initial-focus
           value={v}
           placeholder={placeholder}
           onChange={(e) => { setV(e.target.value); setError(null); }}
           onCompositionStart={() => { composing.current = true; }}
           onCompositionEnd={() => { composing.current = false; }}
           onKeyDown={(e) => {
+            if (composing.current) { e.stopPropagation(); return; }
             // WebKit can fire compositionend before the IME's confirming keydown.
-            if (e.key !== "Enter" || composing.current || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+            if (e.key !== "Enter" || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
             e.preventDefault();
             if (!e.repeat) void submit();
           }}
@@ -79,14 +77,6 @@ export function PromptDialog({ title, label, initial = "", placeholder, hint, op
         )}
         {hint && <p className="hint">{hint}</p>}
         {error && <div className="status bad">{error}</div>}
-        <div className="actions">
-          <span className="spacer" />
-          <button onClick={onClose}>{t("Cancel")}</button>
-          <button className={danger ? "danger-solid" : "primary"} disabled={busy || (!allowEmpty && !v.trim())} onClick={() => void submit()}>
-            {confirm}
-          </button>
-        </div>
-      </div>
-    </div>
+    </Modal>
   );
 }

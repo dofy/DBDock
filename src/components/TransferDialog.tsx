@@ -1,6 +1,7 @@
+import { Modal } from "./Modal";
 import { t, tf } from "../i18n";
-import { useEffect, useState } from "react";
-import { inEditor } from "../settings";
+import { isImeKey } from "../layers";
+import { useState } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import { api, errText } from "../api";
 
@@ -18,12 +19,6 @@ export function TransferDialog({ mode, onClose, onDone }: Props) {
   const [pass2, setPass2] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !inEditor(e) && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
 
   const doExport = async () => {
     if (pass !== pass2) return setError(t("Passphrases do not match"));
@@ -53,11 +48,16 @@ export function TransferDialog({ mode, onClose, onDone }: Props) {
   };
 
   return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
-      <div className="modal" onMouseDown={(e) => e.stopPropagation()}>
+    <Modal title={t(mode.kind === "export" ? "Export connections" : "Import connections")} onClose={onClose}
+      busy={busy} dirty={!!pass || !!pass2} footer={<>
+          <span className="spacer" />
+          <button onClick={onClose} disabled={busy}>{t("Cancel")}</button>
+          <button className="primary" disabled={busy} onClick={() => void (mode.kind === "export" ? doExport() : doImport())}>
+            {mode.kind === "export" ? t("Export…") : t("Import")}
+          </button>
+        </>}>
         {mode.kind === "export" ? (
           <>
-            <h2>{t("Export connections")}</h2>
             <p className="muted">{mode.ids ? tf("{count} connection(s)", { count: mode.ids.length }) : t("All connections")}  {t("to a JSON file.")}</p>
             <label className="check">
               <input type="checkbox" checked={withSecrets} onChange={(e) => setWithSecrets(e.target.checked)} />
@@ -66,7 +66,7 @@ export function TransferDialog({ mode, onClose, onDone }: Props) {
               <div className="form" style={{ marginTop: 10 }}>
                 <p className="hint">{t("The first export of each connection may require authorization for existing Keychain items. Once migrated, credentials use one item; existing items are retained.")}</p>
                 <label>{t("Passphrase")}</label>
-                <input type="password" value={pass} onChange={(e) => setPass(e.target.value)} placeholder={t("recommended; empty = plain text")} autoFocus />
+                <input type="password" value={pass} onChange={(e) => setPass(e.target.value)} placeholder={t("recommended; empty = plain text")} data-initial-focus />
                 <label>{t("Repeat")}</label>
                 <input type="password" value={pass2} onChange={(e) => setPass2(e.target.value)} />
                 <p className="hint">{t("Encrypted with AES-256-GCM, key from Argon2id. Without a passphrase the file holds passwords in plain text.")}</p>
@@ -75,7 +75,6 @@ export function TransferDialog({ mode, onClose, onDone }: Props) {
           </>
         ) : (
           <>
-            <h2>{t("Import connections")}</h2>
             <p className="muted">{mode.path}</p>
             <div className="form">
               <label>{t("Passphrase")}</label>
@@ -83,21 +82,13 @@ export function TransferDialog({ mode, onClose, onDone }: Props) {
                 type="password"
                 value={pass}
                 onChange={(e) => setPass(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && void doImport()}
-                autoFocus
+                onKeyDown={(e) => e.key === "Enter" && !isImeKey(e.nativeEvent) && !e.repeat && !busy && void doImport()}
+                data-initial-focus
               />
             </div>
           </>
         )}
         {error && <div className="status bad">{error}</div>}
-        <div className="actions">
-          <span className="spacer" />
-          <button onClick={onClose}>{t("Cancel")}</button>
-          <button className="primary" disabled={busy} onClick={() => void (mode.kind === "export" ? doExport() : doImport())}>
-            {mode.kind === "export" ? t("Export…") : t("Import")}
-          </button>
-        </div>
-      </div>
-    </div>
+    </Modal>
   );
 }

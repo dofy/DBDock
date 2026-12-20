@@ -1,7 +1,7 @@
 import { t, tf } from "./i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ConnectionForm } from "./components/ConnectionForm";
-import { EnvBadge, Home } from "./components/Home";
+import { Home } from "./components/Home";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { invoke } from "./invoke";
@@ -9,14 +9,14 @@ import { isTauri } from "@tauri-apps/api/core";
 import { SqlWorkspace } from "./components/SqlWorkspace";
 import { RedisWorkspace } from "./components/RedisWorkspace";
 import { MongoWorkspace } from "./components/MongoWorkspace";
-import { DbIcon } from "./components/DbIcon";
+import { SessionTabs, sessionPanel } from "./components/SessionTabs";
 import { ToastProvider, useToast } from "./components/Toast";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { CommandPalette } from "./components/CommandPalette";
 import { appPaletteCommands } from "./appPaletteCommands";
 import { AboutDialog } from "./components/AboutDialog";
 import "./styles.css";
-import { ArrowDownToLine, Database, Search, X } from "lucide-react";
+import { ArrowDownToLine, Database, Search } from "lucide-react";
 import { FeedbackDialogProvider } from "./components/FeedbackDialog";
 import { updateSettings, useDarkMode, useSettings } from "./settings";
 import { resolveLocale } from "./i18n";
@@ -49,8 +49,8 @@ function Shell() {
   const toast = useToast();
   const sessions = useConnectionSessions();
   const {
-    opened, active, setActive, connecting, navigationRequest, dirtyTabs,
-    connect, cancelPending, close,
+    opened, active, connecting, navigationRequest, dirtyTabs,
+    connect, cancelPending,
   } = sessions;
   const connectRef = useRef(connect);
   connectRef.current = connect;
@@ -124,34 +124,8 @@ function Shell() {
   return (
     <div className="app">
       <header className="topbar">
-        <button className={`top-tab home ${active === null ? "on" : ""}`} onClick={() => setActive(null)}>
-           {t("Connections")} {heldTabModifier === "ctrl" && <kbd className="tab-number" aria-hidden="true">1</kbd>}</button>
-        {connecting.map(({ key, conn, database }, index) => <div key={key} className={`top-tab ${active === pendingConnectionTabId(key) ? "on" : ""}`} onClick={() => setActive(pendingConnectionTabId(key))}>
-          <span className="loading-spinner" aria-hidden="true" />{database ? `${conn.name} / ${database}` : conn.name}<EnvBadge env={conn.env} />{heldTabModifier === "ctrl" && index < 8 && <kbd className="tab-number" aria-hidden="true">{index + 2}</kbd>}<button className="x" title={t("Cancel connection")} aria-label={t("Cancel connection")} onClick={(e) => { e.stopPropagation(); cancelPending(key); }}><X size={12} /></button>
-        </div>)}
-        {opened.map(({ conn, session, database, alternate }, index) => (
-          <div
-            key={session.sessionId}
-            className={`top-tab ${active === session.sessionId ? "on" : ""} ${conn.env === "production" ? "prod-tab" : ""}`}
-            onClick={() => setActive(session.sessionId)}
-            title={session.serverVersion}
-          >
-            <DbIcon kind={conn.kind} size={18} />
-            {alternate ? `${conn.name} / ${database}` : conn.name}
-            <EnvBadge env={conn.env} />
-            {heldTabModifier === "ctrl" && index + connecting.length < 8 && <kbd className="tab-number" aria-hidden="true">{index + connecting.length + 2}</kbd>}
-            <button
-              className="x"
-              onClick={(e) => {
-                e.stopPropagation();
-                void close(session.sessionId);
-              }}
-            >
-              <X size={12} />
-            </button>
-          </div>
-        ))}
-        <button className="top-tab quick-switch" type="button" title={`${t("Quick switch")} (⌘K)`} aria-label={t("Quick switch")} onClick={openQuick}>
+        <SessionTabs sessions={sessions} numbered={heldTabModifier === "ctrl"} />
+        <button className="top-tab quick-switch" type="button" title={`${t("Quick switch")} (⌘K)`} aria-label={t("Quick switch")} onClick={event => { event.currentTarget.focus(); openQuick(); }}>
           <Search size={15} aria-hidden="true" />
         </button>
         {appUpdate.pending && <button className="top-tab" type="button" disabled={appUpdate.busy} onClick={() => void appUpdate.run()}>
@@ -159,9 +133,11 @@ function Shell() {
         </button>}
       </header>
 
-      {active === null && <Home action={homeAction} onActionHandled={consumeHomeAction} conns={conns} groups={groups} reload={reload} connecting={connecting.filter((item) => !item.database).map(({ conn }) => conn.id)} onConnect={(c) => void connect(c)} onEdit={setEditing} />}
+      <div {...sessionPanel(null)} className="session" hidden={active !== null}>
+        {active === null && <Home action={homeAction} onActionHandled={consumeHomeAction} conns={conns} groups={groups} reload={reload} connecting={connecting.filter((item) => !item.database).map(({ conn }) => conn.id)} onConnect={(c) => void connect(c)} onEdit={setEditing} />}
+      </div>
 
-      {connecting.map(({ key, conn, database, stage }) => <div key={key} className="session connecting-workspace" hidden={active !== pendingConnectionTabId(key)}>
+      {connecting.map(({ key, conn, database, stage }) => <div key={key} {...sessionPanel(pendingConnectionTabId(key))} className="session connecting-workspace" hidden={active !== pendingConnectionTabId(key)}>
         <aside className="connecting-sidebar" aria-hidden="true"><span /><span /><span /><span /></aside>
         <div className="connecting-content" role="status" aria-live="polite">
           <div className="connecting-icon"><Database size={26} aria-hidden="true" /><span className="connecting-spinner" aria-hidden="true"><span className="loading-spinner" /></span></div>
@@ -175,20 +151,24 @@ function Shell() {
         </div>
       </div>)}
 
-      {opened.map(({ conn, session, database }) => (
-        <div key={session.sessionId} className="session" hidden={active !== session.sessionId}>
+      {opened.map(({ conn, session, database }) => {
+        const workspace = {
+          session, connectionName: conn.name, env: conn.env, dirtyTabs,
+          showTabNumbers: active === session.sessionId && heldTabModifier === "cmd",
+        };
+        return <div key={session.sessionId} {...sessionPanel(session.sessionId)} className="session" hidden={active !== session.sessionId}>
           {session.kind === "redis" ? (
-            <RedisWorkspace session={session} />
+            <RedisWorkspace {...workspace} />
           ) : session.kind === "mongodb" ? (
-            <MongoWorkspace session={session} dark={dark} />
+            <MongoWorkspace {...workspace} dark={dark} />
           ) : (
-            <SqlWorkspace draft={drafts.find(item => item.sid === session.sessionId)} onDraftOpened={finishDraft} session={session} connectionId={conn.id} connectionName={conn.name} database={database} env={conn.env} history={sqlHistory}
+            <SqlWorkspace draft={drafts.find(item => item.sid === session.sessionId)} onDraftOpened={finishDraft} {...workspace} connectionId={conn.id} database={database} history={sqlHistory}
               visible={active === session.sessionId} showQuick={showQuick && active === session.sessionId} onCatalog={setCatalog}
               navigationRequest={navigationRequest?.sessionId === session.sessionId ? navigationRequest : undefined}
-              onNavigate={navigate} onVisit={recordVisit} showTabNumbers={active === session.sessionId && heldTabModifier === "cmd"} dark={dark} dirtyTabs={dirtyTabs} />
+              onNavigate={navigate} onVisit={recordVisit} dark={dark} />
           )}
-        </div>
-      ))}
+        </div>;
+      })}
 
       {showCommand && <CommandPalette commands={commands} onClose={closeCommands} onRun={runCommand} />}
       {showQuick && <QuickNavigation connections={conns} catalog={catalog?.sessionId === active ? catalog : undefined} history={navigation}

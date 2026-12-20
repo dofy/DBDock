@@ -1,3 +1,4 @@
+import { topLayer, useLayer } from "../layers";
 import { t } from "../i18n";
 import { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
@@ -14,14 +15,15 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
   const [version, setVersion] = useState("");
   useEffect(() => {
     getVersion().then(setVersion).catch(() => setVersion("1.0.0"));
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, []);
+  const layer = useLayer(onClose);
 
   return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
-      <div className="modal about" onMouseDown={(e) => e.stopPropagation()}>
+    <div ref={layer} className="modal-backdrop" onMouseDown={event => {
+      event.preventDefault();
+      if (topLayer() === layer.current) onClose();
+    }}>
+      <div className="modal about" role="dialog" aria-modal="true" aria-label="DBDock" onMouseDown={(e) => e.stopPropagation()}>
         <button className="icon-btn about-close" onClick={onClose} aria-label={t("Close")}>
           <X size={14} />
         </button>

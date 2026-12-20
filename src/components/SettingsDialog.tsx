@@ -1,3 +1,4 @@
+import { isImeKey, topLayer, useLayer } from "../layers";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "../invoke";
@@ -8,7 +9,7 @@ import { AboutBrand } from "./AboutBrand";
 import { PreferenceGroup, PreferenceRow } from "./PreferenceGroup";
 import { McpSettings } from "./McpSettings";
 import { t, resolveLocale } from "../i18n";
-import { useDarkMode, useSettings, updateSettings } from "../settings";
+import { inEditor, useDarkMode, useSettings, updateSettings } from "../settings";
 import { useWindowUpdates } from "../settingsWindow";
 import "./settings.css";
 
@@ -22,6 +23,7 @@ const pages = [
 type Page = typeof pages[number]["id"];
 
 export function SettingsDialog({ onClose }: { onClose?: () => void }) {
+  const layer = useLayer(onClose);
   const settings = useSettings();
   const dark = useDarkMode();
   const locale = resolveLocale(settings.language);
@@ -61,12 +63,12 @@ export function SettingsDialog({ onClose }: { onClose?: () => void }) {
     const focus = () => setWindowFocused(true);
     const blur = () => setWindowFocused(false);
     const keydown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || document.querySelector("dialog[open]")) return;
+      if (e.defaultPrevented || isImeKey(e) || inEditor(e) || topLayer() !== (onClose ? layer.current : undefined)) return;
       if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === "[" || e.key === "]")) {
         e.preventDefault();
         move(e.key === "[" ? -1 : 1);
       }
-      if (e.key === "Escape") { e.preventDefault(); if (onClose) onClose(); else void getCurrentWindow().close(); }
+      if (!onClose && e.key === "Escape") { e.preventDefault(); close(); }
     };
     window.addEventListener("focus", focus);
     window.addEventListener("blur", blur);
@@ -80,7 +82,7 @@ export function SettingsDialog({ onClose }: { onClose?: () => void }) {
   const toggle = (label: string, checked: boolean, change: (value: boolean) => void) =>
     <span className="switch"><input type="checkbox" aria-label={label} checked={checked} onChange={e => change(e.target.checked)} /><span /></span>;
 
-  return <div className={onClose ? "modal-backdrop settings-backdrop" : "settings-window"}>
+  return <div ref={layer} className={onClose ? "modal-backdrop settings-backdrop" : "settings-window"}>
     <div className="preferences" role={onClose ? "dialog" : undefined} aria-label={t("Settings")} aria-modal={onClose ? true : undefined}>
       <aside className="preference-sidebar" data-active={windowFocused}>
         <div className="preference-drag" data-tauri-drag-region />

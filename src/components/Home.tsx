@@ -1,5 +1,7 @@
 import { t, tf } from "../i18n";
-import { updateSettings, useSettings } from "../settings";
+import { isImeKey, topLayer } from "../layers";
+import { Menu } from "./Menu";
+import { inEditor, updateSettings, useSettings } from "../settings";
 import type { MenuAction } from "../useAppMenu";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useFeedbackDialog } from "./FeedbackDialog";
@@ -76,7 +78,7 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
   const [sel, setSel] = useState<GroupSel>(null);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [picked, setPicked] = useState<Set<string>>(new Set());
-  const [menu, setMenu] = useState<{ id: string; x: number; y: number } | { group: string; x: number; y: number } | null>(null);
+  const [menu, setMenu] = useState<({ id: string } | { group: string }) & { anchor: HTMLElement; x: number; y: number } | null>(null);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [hover, setHover] = useState<{ target: GroupSel; conflict: boolean }>();
   const [dragging, setDragging] = useState<DragItem | null>(null);
@@ -115,21 +117,19 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === "f") {
+      if (e.key !== "Escape" && e.key !== "f") return;
+      if (e.defaultPrevented || isImeKey(e) || inEditor(e) || topLayer()) return;
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key === "f") {
         e.preventDefault();
         searchRef.current?.focus();
-      } else if (e.key === "Escape" && !dialog) setPicked(new Set());
+      } else if (e.key === "Escape" && !e.repeat) {
+        if (query) setQuery("");
+        else setPicked(new Set());
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [dialog]);
-
-  useEffect(() => {
-    if (!menu) return;
-    const close = () => setMenu(null);
-    window.addEventListener("click", close);
-    return () => window.removeEventListener("click", close);
-  }, [menu]);
+  }, [query]);
 
   const run = async (fn: () => Promise<unknown>, ok?: string) => {
     try {
@@ -295,7 +295,7 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
       )}
       <aside className="home-side">
         <div className="search-box">
-          <input ref={searchRef} className="search" placeholder={t("Search  ⌘F")} value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === "Escape" && setQuery("")} />
+          <input ref={searchRef} className="search" placeholder={t("Search  ⌘F")} value={query} onChange={(e) => setQuery(e.target.value)} aria-label={t("Search connections")} />
           {query && (
             <button className="clear" onClick={() => setQuery("")} aria-label={t("Clear search")}>
               <X size={12} />
@@ -311,7 +311,7 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
           </li>
           <li className="tree-head">
             <span>{t("Groups")}</span>
-            <button className="icon-btn" title={t("New group")} onClick={() => setDialog({ kind: "new-group", parent: sel && sel !== "" ? sel : "" })}>
+            <button className="icon-btn" title={t("New group")} onClick={e => { e.currentTarget.focus(); setDialog({ kind: "new-group", parent: sel && sel !== "" ? sel : "" }); }}>
               <FolderPlus size={14} />
             </button>
           </li>
@@ -325,7 +325,7 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
               onClick={() => setSel(g)}
               onContextMenu={(e) => {
                 e.preventDefault();
-                setMenu({ group: g, x: e.clientX, y: e.clientY });
+                setMenu({ group: g, anchor: e.currentTarget.querySelector("button.more")!, x: e.clientX, y: e.clientY });
               }}
               {...dropProps(g)}
             >
@@ -351,10 +351,12 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
               {dropMark(g)}
               <button
                 className="icon-btn more"
-                title={t("Group actions")}
+                title={t("Group actions")} aria-haspopup="menu" aria-expanded={!!menu && "group" in menu && menu.group === g}
                 onClick={(e) => {
                   e.stopPropagation();
-                  setMenu({ group: g, x: e.clientX, y: e.clientY });
+                  const anchor = e.currentTarget;
+                  const rect = anchor.getBoundingClientRect();
+                  setMenu(menu?.anchor === anchor ? null : { group: g, anchor, x: rect.left, y: rect.bottom + 4 });
                 }}
               >
                 <MoreHorizontal size={14} />
@@ -390,10 +392,10 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
           <h1 title={title}>{title}</h1>
           <span className="muted">{shown.length}</span>
           <span className="spacer" />
-          <button disabled={!shown.length} onClick={() => openHealth([...shown])} title={tf("Batch check shown ({count})", { count: shown.length })}>
+          <button disabled={!shown.length} onClick={e => { e.currentTarget.focus(); openHealth([...shown]); }} title={tf("Batch check shown ({count})", { count: shown.length })}>
             <Activity size={14} />{tf("Batch check ({count})", { count: shown.length })}
           </button>
-          <button className="primary" onClick={() => onEdit({ newInGroup: sel ?? "" })}>
+          <button className="primary" onClick={e => { e.currentTarget.focus(); onEdit({ newInGroup: sel ?? "" }); }}>
             <Plus size={14} />{t("New connection")} </button>
         </div>
         {shown.length > 0 && <p className="drag-instruction"><GripVertical size={14} aria-hidden="true" />{t("Hover over a connection card, then drag its handle to a group on the left.")}</p>}
@@ -425,9 +427,9 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
                  {t("Select none")} </button>
             )}
             <span className="spacer" />
-            <button onClick={() => openHealth(conns.filter((c) => picked.has(c.id)))}><Activity size={14} />{tf("Check selected ({count})", { count: picked.size })}</button>
-            <button onClick={() => setDialog({ kind: "move", ids: pickedIds })}><FolderInput size={14} />{t("Move to group…")}</button>
-            <button onClick={() => setDialog({ kind: "export", ids: pickedIds })}><FileUp size={14} />{t("Export…")}</button>
+            <button onClick={e => { e.currentTarget.focus(); openHealth(conns.filter((c) => picked.has(c.id))); }}><Activity size={14} />{tf("Check selected ({count})", { count: picked.size })}</button>
+            <button onClick={e => { e.currentTarget.focus(); setDialog({ kind: "move", ids: pickedIds }); }}><FolderInput size={14} />{t("Move to group…")}</button>
+            <button onClick={e => { e.currentTarget.focus(); setDialog({ kind: "export", ids: pickedIds }); }}><FileUp size={14} />{t("Export…")}</button>
             <button className="danger" onClick={() => void deleteConnections(pickedIds)}>
               <Trash2 size={14} />{t("Delete")} </button>
             <button onClick={() => setPicked(new Set())} title="Esc">
@@ -462,7 +464,7 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
                     onDoubleClick={() => !picked.size && onConnect(c)}
                     onContextMenu={(e) => {
                       e.preventDefault();
-                      setMenu({ id: c.id, x: e.clientX, y: e.clientY });
+                      setMenu({ id: c.id, anchor: e.currentTarget.querySelector('button[aria-haspopup="menu"]')!, x: e.clientX, y: e.clientY });
                     }}
                   >
                     <span className="card-icon-slot">
@@ -496,15 +498,15 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
                     }}>
                       <div className="card-secondary">
                         <button type="button" className="icon-btn" title={t("Edit")} aria-label={t("Edit")}
-                          onClick={(e) => { e.stopPropagation(); onEdit(c); }}>
+                          onClick={(e) => { e.stopPropagation(); e.currentTarget.focus(); onEdit(c); }}>
                           <Pencil size={14} aria-hidden="true" />
                         </button>
                         <button type="button" className="icon-btn" title={t("More")} aria-label={t("More")}
-                          aria-expanded={menu !== null && "id" in menu && menu.id === c.id}
+                          aria-haspopup="menu" aria-expanded={menu !== null && "id" in menu && menu.id === c.id}
                           onClick={(e) => {
                             e.stopPropagation();
                             const anchor = e.currentTarget.getBoundingClientRect();
-                            setMenu({ id: c.id, x: anchor.right - 190, y: anchor.bottom + 4 });
+                            setMenu(menu?.anchor === e.currentTarget ? null : { id: c.id, anchor: e.currentTarget, x: anchor.right - 190, y: anchor.bottom + 4 });
                           }}>
                           <MoreHorizontal size={15} aria-hidden="true" />
                         </button>
@@ -553,7 +555,7 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
       </section>
 
       {menu && (
-        <div className="menu" style={{ left: Math.min(menu.x, window.innerWidth - 200), top: Math.min(menu.y, window.innerHeight - 220) }} onClick={(e) => e.stopPropagation()}>
+        <Menu point={menu} anchor={menu.anchor} label={t("id" in menu ? "More" : "Group actions")} onClose={() => setMenu(null)}>
           {"id" in menu
             ? (() => {
                 const c = conns.find((x) => x.id === menu.id);
@@ -561,16 +563,16 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
                 const close = () => setMenu(null);
                 return (
                   <>
-                    <button onClick={() => (close(), onConnect(c))}><Plug size={14} />{t("Connect")}</button>
-                    <button onClick={() => (close(), onEdit(c))}><Pencil size={14} />{t("Edit…")}</button>
-                    <button onClick={() => (close(), setDialog({ kind: "move", ids: picked.has(c.id) ? pickedIds : [c.id] }))}><FolderInput size={14} />{t("Move to group…")}</button>
-                    <button onClick={() => (close(), togglePick(c.id))}>
+                    <button role="menuitem" tabIndex={-1} onClick={() => (close(), onConnect(c))}><Plug size={14} />{t("Connect")}</button>
+                    <button role="menuitem" tabIndex={-1} onClick={() => (close(), onEdit(c))}><Pencil size={14} />{t("Edit…")}</button>
+                    <button role="menuitem" tabIndex={-1} onClick={() => (close(), setDialog({ kind: "move", ids: picked.has(c.id) ? pickedIds : [c.id] }))}><FolderInput size={14} />{t("Move to group…")}</button>
+                    <button role="menuitem" tabIndex={-1} onClick={() => (close(), togglePick(c.id))}>
                       {picked.has(c.id) ? <SquareMinus size={14} /> : <SquareCheck size={14} />}
                       {picked.has(c.id) ? t("Deselect") : t("Select")}
                     </button>
-                    <button onClick={() => (close(), setDialog({ kind: "export", ids: [c.id] }))}><FileUp size={14} />{t("Export…")}</button>
+                    <button role="menuitem" tabIndex={-1} onClick={() => (close(), setDialog({ kind: "export", ids: [c.id] }))}><FileUp size={14} />{t("Export…")}</button>
                     <hr />
-                    <button className="danger" onClick={() => (close(), void deleteConnections(picked.has(c.id) ? pickedIds : [c.id]))}>
+                    <button role="menuitem" tabIndex={-1} className="danger" onClick={() => (close(), void deleteConnections(picked.has(c.id) ? pickedIds : [c.id]))}>
                       <Trash2 size={14} />{t("Delete")} </button>
                   </>
                 );
@@ -580,17 +582,17 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
                 const close = () => setMenu(null);
                 return (
                   <>
-                    <button onClick={() => (close(), onEdit({ newInGroup: g }))}><Plus size={14} />{t("New connection here…")}</button>
-                    <button onClick={() => (close(), setDialog({ kind: "new-group", parent: g }))}><FolderPlus size={14} />{t("New subgroup…")}</button>
-                    <button onClick={() => (close(), setDialog({ kind: "rename-group", path: g }))}><PenLine size={14} />{t("Rename / move…")}</button>
-                    <button onClick={() => (close(), setPicked(new Set(conns.filter((c) => within(c.group, g)).map((c) => c.id))))}><ListChecks size={14} />{t("Select its connections")}</button>
+                    <button role="menuitem" tabIndex={-1} onClick={() => (close(), onEdit({ newInGroup: g }))}><Plus size={14} />{t("New connection here…")}</button>
+                    <button role="menuitem" tabIndex={-1} onClick={() => (close(), setDialog({ kind: "new-group", parent: g }))}><FolderPlus size={14} />{t("New subgroup…")}</button>
+                    <button role="menuitem" tabIndex={-1} onClick={() => (close(), setDialog({ kind: "rename-group", path: g }))}><PenLine size={14} />{t("Rename / move…")}</button>
+                    <button role="menuitem" tabIndex={-1} onClick={() => (close(), setPicked(new Set(conns.filter((c) => within(c.group, g)).map((c) => c.id))))}><ListChecks size={14} />{t("Select its connections")}</button>
                     <hr />
-                    <button className="danger" onClick={() => (close(), setDialog({ kind: "delete-group", path: g }))}>
+                    <button role="menuitem" tabIndex={-1} className="danger" onClick={() => (close(), setDialog({ kind: "delete-group", path: g }))}>
                       <Trash2 size={14} />{t("Delete group…")} </button>
                   </>
                 );
               })()}
-        </div>
+        </Menu>
       )}
 
       {dialog?.kind === "new-group" && (

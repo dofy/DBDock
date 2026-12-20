@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { topLayer } from "./layers";
 import type { ConnectionConfig } from "./api";
 import type { PaletteCommand } from "./commandPalette";
 import { pruneNavigation, readNavigation, saveNavigation, toggleFavorite, visitTarget,
@@ -15,7 +16,7 @@ export function useAppPalettes(connect: ReturnType<typeof useConnectionSessions>
   const previousFocus = useRef<HTMLElement | null>(null);
   const pendingCommand = useRef<PaletteCommand | null>(null);
   const openPalette = (setOpen: (visible: boolean) => void) => {
-    if (document.querySelector('.modal-backdrop:not([hidden]), .palette-backdrop')) return;
+    if (topLayer()) return;
     previousFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setOpen(true);
   };
@@ -33,6 +34,7 @@ export function useAppPalettes(connect: ReturnType<typeof useConnectionSessions>
   }, [showCommand, showQuick]);
 
   const navigate = (conns: ConnectionConfig[], target: NavigationTarget) => {
+    previousFocus.current = null;
     closeQuick();
     const connection = conns.find((item) => item.id === target.connectionId);
     if (connection) void connect(connection, target);
