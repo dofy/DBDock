@@ -15,7 +15,7 @@
   top: 46px;
   left: 12px;
   width: 48px;
-  background: #ff674d;
+  background: var(--brand-coral);
 }
 .paper-boat {
   position: absolute;

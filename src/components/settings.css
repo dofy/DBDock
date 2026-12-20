@@ -27,11 +27,10 @@
   background: transparent;
   border: 0;
   border-radius: 8px;
-  font: 500 14px/1.4 -apple-system, BlinkMacSystemFont, sans-serif;
+  font: 500 var(--text-md)/1.4 var(--font-ui);
   text-align: start;
 }
 .preference-sidebar button span { overflow: hidden; text-overflow: ellipsis; }
-:root[data-theme] .preference-sidebar button:enabled:hover { filter: none; }
 .preference-sidebar button:hover { background: color-mix(in srgb, var(--fg) 5%, transparent); }
 .preference-sidebar button[aria-current="page"] { background: color-mix(in srgb, var(--accent) var(--selection-tint), transparent); }
 .preference-sidebar button:focus-visible { outline-offset: -2px; }
@@ -55,11 +54,7 @@
 .preference-control select, .preference-control input:not([type=checkbox]) { max-width: 100%; min-width: 0; background-color: var(--bg); }
 .preference-control input[type=url] { width: 240px; }
 .preference-control select { padding-right: 24px; }
-.preferences .switch { width: 36px; height: 21px; display: inline-block; }
-.preferences .switch span { border-radius: 12px; }
-.preferences .switch span::after { width: 17px; height: 17px; }
-.preferences .switch input:checked + span { background: var(--accent-fill); }
-.preferences .switch input:checked + span::after { transform: translateX(15px); }
+.preferences .switch { --track-width: 36px; --track-height: 20px; display: inline-block; }
 .preference-ai { border: 0; margin: 0; padding: 0; min-width: 0; }
 .preference-actions { display: flex; gap: 8px; padding: 10px 0; justify-content: flex-end; }
 .preference-note { padding: 0 0 12px; overflow-wrap: anywhere; }

@@ -9,7 +9,7 @@ function PaperBoat() {
       <path fill="#bbd8eb" d="M36 2 60 23 36 31Z" />
       <path fill="#fffdf7" d="M2 17 35 27 70 14 54 40H17Z" />
       <path fill="#bbd8eb" d="M2 17 35 27 54 40H17Z" />
-      <path fill="none" stroke="#ff674d" strokeWidth="2" d="M46 27h6l-4 8" />
+      <path fill="none" stroke="var(--brand-coral)" strokeWidth="2" d="M46 27h6l-4 8" />
     </g>
     <path d="M8 43h20m4 2h12m5-2h13" stroke="#6294b6" strokeWidth="1.5" strokeLinecap="round" opacity=".65" />
   </svg>;
