@@ -45,6 +45,7 @@ import {
   computeVisibleRange,
   flattenJsonTree,
   formatMongoDocumentJson,
+  isExtendedJsonNumeric,
   MONGO_JSON_CARD_ESTIMATE,
   MONGO_JSON_CARD_GAP,
   MONGO_TABLE_ROW_HEIGHT,
@@ -151,9 +152,10 @@ function mongoDocumentErrorText(result: Extract<MongoDocumentFormatResult, { ok:
         ? tf('Duplicate JSON key "{key}"; kept original document', { key: result.detail })
         : t("Duplicate JSON key; kept original document");
     case "precision":
-      return tf('Number "{value}" exceeds MongoDB Decimal128 lossless range; kept original document', {
-        value: result.detail ?? "",
-      });
+      return tf(
+        'Number "{value}" cannot be stored losslessly as Int64 or Double; wrap it in {"$numberDecimal": "..."} (kept original document)',
+        { value: result.detail ?? "" },
+      );
     case "syntax":
       return t("Invalid JSON syntax; kept original document");
   }
@@ -441,7 +443,7 @@ function DocTable({
                         className={
                           v === undefined || v === null
                             ? "null"
-                            : typeof v === "number"
+                            : typeof v === "number" || isExtendedJsonNumeric(v)
                               ? "num"
                               : typeof v === "boolean"
                                 ? "mongo-bool"

@@ -53,6 +53,7 @@ const {
   formatMongoDocumentJson,
   validateMongoDocumentJson,
   isBsonLosslessNumberToken,
+  isExtendedJsonNumeric,
   MONGO_TABLE_ROW_HEIGHT,
 } = await vite.ssrLoadModule('/src/mongoData.ts');
 
@@ -561,7 +562,7 @@ test('PR-B9 + PR-B7 integration: zero legacy string CodeMirror themes remain any
   assert.ok(mongoSrc.includes('createEditorTheme'), 'MongoWorkspace must import and use createEditorTheme');
 });
 
-test('1.5.0 P0: MongoDB lossless JSON formatter/validator preserves P4 tokens and rejects duplicates, non-objects, invalid escapes, and Decimal128 overflow', () => {
+test('1.5.0 P0: MongoDB lossless JSON formatter/validator preserves P4 tokens and rejects duplicates, non-objects, invalid escapes, and non-Int64/Double bare numbers', () => {
   const p4 = '{"n":9007199254740993,"v":1.2300e+40,"s":"a\\\\b\\"c\\n\\u4e2d"}';
   const res = formatMongoDocumentJson(p4);
   assert.equal(res.ok, true);
@@ -572,17 +573,29 @@ test('1.5.0 P0: MongoDB lossless JSON formatter/validator preserves P4 tokens an
   assert.deepEqual(validateMongoDocumentJson(p4), res);
   assert.deepEqual(parseAndFormatDocument(p4), res);
 
-  // Extended numeric & Extended JSON boundaries
-  const extended = '{"big":-9007199254740993,"i64Max":9223372036854775807,"overI64":99999999999999999999999999,"huge":1e400,"negZero":-0,"prec":0.123456789012345678901234567890,"oid":{"$oid":"0123456789abcdef01234567"},"dt":{"$date":"2026-01-01T00:00:00Z"},"nl":{"$numberLong":"9007199254740993"},"nd":{"$numberDecimal":"1.2300e+40"},"emoji":"\\ud83d\\ude00"}';
+  // Extended Int64, Double, zero variants, and explicit Extended JSON wrappers
+  const extended = '{"big":-9007199254740993,"i64Max":9223372036854775807,"i64Min":-9223372036854775808,"d1e30":1e30,"dSmall":1.25e-7,"dMicro":0.000001,"dTrail":0.10,"dSub":5e-324,"negZero":-0,"negZeroF":-0.0,"negZeroE":-0e1,"oid":{"$oid":"0123456789abcdef01234567"},"dt":{"$date":"2026-01-01T00:00:00Z"},"nl":{"$numberLong":"9007199254740993"},"nd":{"$numberDecimal":"1e400"},"dbl":{"$numberDouble":"1e30"},"emoji":"\\ud83d\\ude00"}';
   const extRes = formatMongoDocumentJson(extended);
   assert.equal(extRes.ok, true);
   assert.ok(extRes.formatted.includes('-9007199254740993'));
   assert.ok(extRes.formatted.includes('9223372036854775807'));
-  assert.ok(extRes.formatted.includes('99999999999999999999999999'));
-  assert.ok(extRes.formatted.includes('1e400'));
+  assert.ok(extRes.formatted.includes('-9223372036854775808'));
+  assert.ok(extRes.formatted.includes('1e30'));
+  assert.ok(extRes.formatted.includes('1.25e-7'));
+  assert.ok(extRes.formatted.includes('0.000001'));
+  assert.ok(extRes.formatted.includes('0.10'));
+  assert.ok(extRes.formatted.includes('5e-324'));
   assert.ok(extRes.formatted.includes('-0'));
-  assert.ok(extRes.formatted.includes('0.123456789012345678901234567890'));
+  assert.ok(extRes.formatted.includes('"$numberDecimal": "1e400"'));
   assert.ok(extRes.formatted.includes('\\ud83d\\ude00'));
+
+  // Table/Tree readable formatting for $numberDouble and $numberLong wrappers
+  assert.equal(cellText({ $numberDouble: '19.99' }), '19.99');
+  assert.equal(cellText({ $numberDouble: '1e30' }), '1e30');
+  assert.equal(cellText({ $numberLong: '42' }), '42');
+  assert.equal(isExtendedJsonNumeric({ $numberDouble: '1e30' }), true);
+  assert.equal(isExtendedJsonNumeric({ $numberLong: '42' }), true);
+  assert.equal(isExtendedJsonNumeric({ $oid: '507f1f77bcf86cd799430000' }), false);
 
   // Key order preserved verbatim even for numeric-like keys
   const ordered = formatMongoDocumentJson('{"b":1,"2":2,"1":3,"a":4}');
@@ -605,21 +618,39 @@ test('1.5.0 P0: MongoDB lossless JSON formatter/validator preserves P4 tokens an
     assert.deepEqual(formatMongoDocumentJson(bad), { ok: false, kind: 'syntax' }, `Expected syntax error for ${bad.slice(0, 32)}`);
   }
 
-  // Precision & exponent boundaries (Decimal128: <= 34 significant digits, sciExp <= 6144, q >= -6176)
-  assert.equal(isBsonLosslessNumberToken('1234567890123456789012345678901234'), true);
-  assert.equal(isBsonLosslessNumberToken('1e6144'), true);
-  assert.equal(isBsonLosslessNumberToken('1e-6176'), true);
-  assert.equal(isBsonLosslessNumberToken('1e400'), true);
-  assert.equal(isBsonLosslessNumberToken('-0'), true);
-  for (const lossy of [
-    '12345678901234567890123456789012345',
-    '0.12345678901234567890123456789012345',
-    '1e99999',
-    '1e6145',
-    '1e-6177',
-    '1.23e-6175',
+  // Bare number rules: Int32/Int64 and exact-roundtrip f64 Double accepted; out-of-range bare numbers rejected (must use $numberDecimal)
+  for (const okNum of [
+    '-0',
+    '-0.0',
+    '-0e1',
+    '9007199254740993',
+    '9223372036854775807',
+    '-9223372036854775808',
+    '1.2300e+40',
+    '1e30',
+    '1.25e-7',
+    '0.000001',
+    '0.10',
+    '2.50',
+    '1e21',
+    '1e-7',
+    '5e-324',
+    '1.7976931348623157e308',
   ]) {
-    assert.equal(isBsonLosslessNumberToken(lossy), false, `Expected precision reject for ${lossy}`);
+    assert.equal(isBsonLosslessNumberToken(okNum), true, `Expected lossless Int64/Double accept for ${okNum}`);
+  }
+  for (const lossy of [
+    '9223372036854775808',
+    '-9223372036854775809',
+    '99999999999999999999999999',
+    '0.1000000000000000055511151231257827',
+    '1.234567890123456789012345',
+    '1e400',
+    '1e-400',
+    '1e99999',
+    '12345678901234567890123456789012345',
+  ]) {
+    assert.equal(isBsonLosslessNumberToken(lossy), false, `Expected bare number reject for ${lossy}`);
     assert.deepEqual(formatMongoDocumentJson(`{"x":${lossy}}`), { ok: false, kind: 'precision', detail: lossy });
   }
 
@@ -627,17 +658,17 @@ test('1.5.0 P0: MongoDB lossless JSON formatter/validator preserves P4 tokens an
   const newKeys = [
     'Duplicate JSON key "{key}"; kept original document',
     'Duplicate JSON key; kept original document',
-    'Number "{value}" exceeds MongoDB Decimal128 lossless range; kept original document',
+    'Number "{value}" cannot be stored losslessly as Int64 or Double; wrap it in {"$numberDecimal": "..."} (kept original document)',
     'Invalid JSON syntax; kept original document',
   ];
   for (const locale of ['en', 'zh-CN', 'zh-TW', 'ja']) {
     updateSettings({ language: locale });
     for (const key of newKeys) {
-      const rendered = tf(key, { key: 'd', value: '1e99999' });
+      const rendered = tf(key, { key: 'd', value: '1e400' });
       assert.ok(rendered.length > 0);
-      assert.ok(!/\{\w+\}/.test(rendered));
+      assert.ok(!/\{[a-z]+\}/.test(rendered));
       if (locale !== 'en') {
-        assert.notEqual(rendered, key.replace('{key}', 'd').replace('{value}', '1e99999'));
+        assert.notEqual(rendered, key.replace('{key}', 'd').replace('{value}', '1e400'));
       }
     }
   }

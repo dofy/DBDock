@@ -37,6 +37,18 @@ export function encodeJsonTreePath(segments: readonly JsonPathSegment[]): string
 }
 
 /**
+ * Check whether an object is a MongoDB numeric Extended JSON wrapper
+ * (`$numberInt`, `$numberLong`, `$numberDouble`, `$numberDecimal`).
+ */
+export function isExtendedJsonNumeric(v: unknown): boolean {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+  const keys = Object.keys(v as Record<string, unknown>);
+  if (keys.length !== 1) return false;
+  const k = keys[0];
+  return k === "$numberInt" || k === "$numberLong" || k === "$numberDouble" || k === "$numberDecimal";
+}
+
+/**
  * Check whether an object is a MongoDB relaxed Extended JSON scalar wrapper
  * (e.g. ObjectId, Date, Decimal128, Long, Regex, Binary, UUID, Timestamp).
  */
@@ -449,52 +461,68 @@ export type MongoDocumentFormatResult =
   | { ok: true; formatted: string }
   | { ok: false; kind: "not-object" | "syntax" | "duplicate-key" | "precision"; detail?: string };
 
-const DECIMAL128_MAX_SIGNIFICAND_DIGITS = 34;
-const DECIMAL128_MAX_SCI_EXP = 6144;
-const DECIMAL128_MIN_QUANTUM = -6176;
-const DECIMAL128_MAX_QUANTUM = 6111;
+const I64_MIN = -9223372036854775808n;
+const I64_MAX = 9223372036854775807n;
 
-/**
- * Determine whether a valid RFC 8259 JSON number token can be represented
- * losslessly in MongoDB BSON (Int32, Int64, exact Double, or IEEE 754 Decimal128)
- * without rounding, overflow, or underflow. Pure string/integer math only —
- * never converts the value through JS Number.
- */
-export function isBsonLosslessNumberToken(raw: string): boolean {
-  const m = /^(-?)(0|[1-9][0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$/.exec(raw);
-  if (!m) return false;
+type CanonicalDecimal =
+  | { zero: true; neg: boolean }
+  | { zero: false; neg: boolean; sig: string; q: bigint };
+
+function parseUnboundedCanonicalDecimal(raw: string): CanonicalDecimal | null {
+  const m = /^([+-]?)(0|[1-9][0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$/.exec(raw);
+  if (!m) return null;
+  const neg = m[1] === "-";
   const intPart = m[2];
   const fracPart = m[3] ?? "";
   const expStr = m[4];
 
-  let exp = 0;
-  if (expStr !== undefined) {
-    const expNeg = expStr.startsWith("-");
-    const expDigits = expStr.replace(/^[+-]/, "").replace(/^0+/, "");
-    if (expDigits.length > 6) return false;
-    exp = expDigits.length ? Number(expDigits) * (expNeg ? -1 : 1) : 0;
-  }
-
   const allDigits = intPart + fracPart;
   const firstNonZero = allDigits.search(/[1-9]/);
   if (firstNonZero === -1) {
-    const q = exp - fracPart.length;
-    return q >= DECIMAL128_MIN_QUANTUM && q <= DECIMAL128_MAX_QUANTUM;
+    return { zero: true, neg };
   }
 
   const trimmedLeading = allDigits.slice(firstNonZero);
-  const trimmedBoth = trimmedLeading.replace(/0+$/, "");
-  if (trimmedBoth.length > DECIMAL128_MAX_SIGNIFICAND_DIGITS) {
-    return false;
+  const sig = trimmedLeading.replace(/0+$/, "");
+  const trailingZeros = trimmedLeading.length - sig.length;
+  const exp = expStr !== undefined ? BigInt(expStr) : 0n;
+  const q = exp - BigInt(fracPart.length) + BigInt(trailingZeros);
+  return { zero: false, neg, sig, q };
+}
+
+/**
+ * Determine whether a valid RFC 8259 bare JSON number token can be stored
+ * losslessly in MongoDB BSON as Int32, Int64, or IEEE-754 Double without
+ * silently coercing to Decimal128 or losing precision/range:
+ * - Bare integers: `-0` (Int32(0)) or signed 64-bit integer (`i64::MIN..=i64::MAX`).
+ *   Out-of-range bare integers must be wrapped explicitly in `{"$numberDecimal": "..."}`.
+ * - Bare fractional/scientific numbers: canonical zero (`±0.0`), or finite non-zero `f64`
+ *   whose shortest round-trip decimal representation matches the input's exact canonical
+ *   decimal value (e.g. `1.2300e+40`, `1e30`, `1.25e-7`, `0.000001`, `0.10`, `5e-324`).
+ *   Higher-precision decimals or out-of-range exponents (`1e400`, `1e-400`, etc.) must be
+ *   wrapped explicitly in `{"$numberDecimal": "..."}`.
+ */
+export function isBsonLosslessNumberToken(raw: string): boolean {
+  const m = /^(-?)(0|[1-9][0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$/.exec(raw);
+  if (!m) return false;
+  const hasDot = m[3] !== undefined;
+  const hasExp = m[4] !== undefined;
+
+  if (!hasDot && !hasExp) {
+    if (raw === "-0") return true;
+    const n = BigInt(raw);
+    return n >= I64_MIN && n <= I64_MAX;
   }
 
-  const qMin = exp - fracPart.length;
-  const trailingZeros = trimmedLeading.length - trimmedBoth.length;
-  const qMax = qMin + trailingZeros;
-  const sciExp = qMax + trimmedBoth.length - 1;
-  if (sciExp > DECIMAL128_MAX_SCI_EXP) return false;
-  if (qMax < DECIMAL128_MIN_QUANTUM) return false;
-  return true;
+  const rawCanon = parseUnboundedCanonicalDecimal(raw);
+  if (!rawCanon) return false;
+  if (rawCanon.zero) return true;
+
+  const f = Number(raw);
+  if (!Number.isFinite(f) || f === 0) return false;
+  const rtCanon = parseUnboundedCanonicalDecimal(String(f));
+  if (!rtCanon || rtCanon.zero) return false;
+  return rtCanon.neg === rawCanon.neg && rtCanon.sig === rawCanon.sig && rtCanon.q === rawCanon.q;
 }
 
 function hasLoneSurrogateInJsonString(rawStringToken: string): boolean {

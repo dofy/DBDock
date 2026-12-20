@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use futures::TryStreamExt;
-use mongodb::bson::{doc, oid::ObjectId, Bson, Decimal128, Document, JavaScriptCodeWithScope};
+use mongodb::bson::{doc, oid::ObjectId, Bson, DateTime, Decimal128, Document, JavaScriptCodeWithScope, Timestamp};
 use mongodb::options::{ClientOptions, FindOptions};
 use mongodb::Client;
 use serde::{Deserialize, Serialize};
@@ -20,7 +20,6 @@ use crate::store::ConnectionConfig;
 
 const MAX_DOCS: i64 = 1000;
 const MAX_JSON_DEPTH: usize = 256;
-const JS_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const DECIMAL128_MAX_SIGNIFICAND_DIGITS: usize = 34;
 const DECIMAL128_MAX_SCI_EXP: i64 = 6144;
 const DECIMAL128_MIN_QUANTUM: i64 = -6176;
@@ -91,36 +90,54 @@ fn enc(s: &str) -> String {
         .collect()
 }
 
-/// Serialize BSON for the WebView using JS-safe relaxed Extended JSON:
-/// Int64 values outside JS safe integer range (`±9007199254740991`) become
-/// `{"$numberLong": "..."}` and `-0.0` becomes `{"$numberDouble": "-0.0"}`,
-/// while Decimal128 stays `{"$numberDecimal": "..."}` so round-trip edits lose zero precision.
-pub fn bson_to_json(b: Bson) -> Value {
+/// Serialize BSON for the WebView using JS-safe Extended JSON:
+/// - All `Bson::Int64` values become `{"$numberLong": "..."}` so safe and unsafe 64-bit
+///   integers alike preserve their exact BSON type and value across edit round-trips.
+/// - All `Bson::Double` values become `{"$numberDouble": "..."}` using shortest round-trip
+///   representation (`ryu`) so IEEE-754 bit patterns (`to_bits()`), scientific/small/integer-valued
+///   doubles, `-0.0`, `NaN`, and `±Infinity` never drift through JS `JSON.parse`/`JSON.stringify`.
+/// - `Bson::Int32` remains a plain JSON number; `Bson::Decimal128` remains `{"$numberDecimal": "..."}`.
+pub fn bson_to_js_safe_json(b: Bson) -> Value {
     match b {
-        Bson::Int64(n) if n.unsigned_abs() > JS_MAX_SAFE_INTEGER => {
-            serde_json::json!({ "$numberLong": n.to_string() })
-        }
-        Bson::Double(f) if f == 0.0 && f.is_sign_negative() => {
-            serde_json::json!({ "$numberDouble": "-0.0" })
+        Bson::Int64(n) => serde_json::json!({ "$numberLong": n.to_string() }),
+        Bson::Double(f) => {
+            let text = if f.is_nan() {
+                "NaN".to_string()
+            } else if f.is_infinite() {
+                if f.is_sign_negative() {
+                    "-Infinity".to_string()
+                } else {
+                    "Infinity".to_string()
+                }
+            } else if f == 0.0 && f.is_sign_negative() {
+                "-0.0".to_string()
+            } else {
+                serde_json::to_string(&f).unwrap_or_else(|_| f.to_string())
+            };
+            serde_json::json!({ "$numberDouble": text })
         }
         Bson::Document(doc) => {
             let mut map = serde_json::Map::with_capacity(doc.len());
             for (k, v) in doc {
-                map.insert(k, bson_to_json(v));
+                map.insert(k, bson_to_js_safe_json(v));
             }
             Value::Object(map)
         }
-        Bson::Array(arr) => Value::Array(arr.into_iter().map(bson_to_json).collect()),
+        Bson::Array(arr) => Value::Array(arr.into_iter().map(bson_to_js_safe_json).collect()),
         Bson::JavaScriptCodeWithScope(js) => serde_json::json!({
             "$code": js.code,
-            "$scope": bson_to_json(Bson::Document(js.scope)),
+            "$scope": bson_to_js_safe_json(Bson::Document(js.scope)),
         }),
         other => other.into_relaxed_extjson(),
     }
 }
 
+pub fn bson_to_json(b: Bson) -> Value {
+    bson_to_js_safe_json(b)
+}
+
 pub fn to_json(d: Document) -> Value {
-    bson_to_json(Bson::Document(d))
+    bson_to_js_safe_json(Bson::Document(d))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -129,26 +146,111 @@ enum CanonicalDecimal {
     NonZero { neg: bool, sig: String, q: i64 },
 }
 
-fn parse_canonical_decimal(raw: &str) -> Result<CanonicalDecimal> {
-    let bytes = raw.as_bytes();
-    if bytes.is_empty() {
-        bail!("number exceeds MongoDB Decimal128 lossless range: {raw}");
+#[derive(Debug, PartialEq, Eq)]
+enum UnboundedCanonicalDecimal {
+    Zero { neg: bool },
+    NonZero { neg: bool, sig: String, q: i128 },
+}
+
+fn is_zero_decimal_text(raw: &str) -> bool {
+    let rest = raw
+        .strip_prefix('-')
+        .or_else(|| raw.strip_prefix('+'))
+        .unwrap_or(raw);
+    let mantissa = rest.split(['e', 'E']).next().unwrap_or("");
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mantissa, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return false;
     }
-    let mut i = 0;
-    let mut neg = false;
-    if bytes[i] == b'-' {
-        neg = true;
-        i += 1;
-    } else if bytes[i] == b'+' {
-        i += 1;
+    int_part.bytes().all(|b| b == b'0') && frac_part.bytes().all(|b| b == b'0')
+}
+
+fn parse_unbounded_canonical_decimal(raw: &str) -> Option<UnboundedCanonicalDecimal> {
+    if raw.is_empty() {
+        return None;
     }
-    let rest = &raw[i..];
+    let (neg, rest) = if let Some(r) = raw.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = raw.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, raw)
+    };
     let (mantissa, exp_str) = match rest.find(['e', 'E']) {
         Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
         None => (rest, None),
     };
-    let (int_part, frac_part) = match mantissa.find('.') {
-        Some(idx) => (&mantissa[..idx], &mantissa[idx + 1..]),
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mantissa, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit()) || !frac_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+
+    let mut all_digits = String::with_capacity(int_part.len() + frac_part.len());
+    all_digits.push_str(int_part);
+    all_digits.push_str(frac_part);
+
+    let Some(first_nz) = all_digits.bytes().position(|b| b != b'0') else {
+        return Some(UnboundedCanonicalDecimal::Zero { neg });
+    };
+
+    let exp: i128 = if let Some(es) = exp_str {
+        if es.is_empty() {
+            return None;
+        }
+        let (exp_neg, digits) = if let Some(d) = es.strip_prefix('-') {
+            (true, d)
+        } else if let Some(d) = es.strip_prefix('+') {
+            (false, d)
+        } else {
+            (false, es)
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let trimmed = digits.trim_start_matches('0');
+        let mag: i128 = if trimmed.is_empty() { 0 } else { trimmed.parse().ok()? };
+        if exp_neg { -mag } else { mag }
+    } else {
+        0
+    };
+
+    let trimmed_leading = &all_digits[first_nz..];
+    let sig_min = trimmed_leading.trim_end_matches('0');
+    let trailing_zeros = (trimmed_leading.len() - sig_min.len()) as i128;
+    let q = exp - frac_part.len() as i128 + trailing_zeros;
+    Some(UnboundedCanonicalDecimal::NonZero {
+        neg,
+        sig: sig_min.to_string(),
+        q,
+    })
+}
+
+fn parse_canonical_decimal(raw: &str) -> Result<CanonicalDecimal> {
+    if raw.is_empty() {
+        bail!("number exceeds MongoDB Decimal128 lossless range: {raw}");
+    }
+    let (neg, rest) = if let Some(r) = raw.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = raw.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, raw)
+    };
+    let (mantissa, exp_str) = match rest.find(['e', 'E']) {
+        Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
+        None => (rest, None),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, f),
         None => (mantissa, ""),
     };
     if int_part.is_empty() && frac_part.is_empty() {
@@ -230,7 +332,7 @@ fn parse_lossless_number(raw: &str) -> Result<Bson> {
     let has_exp = raw.contains(['e', 'E']);
     if !has_dot && !has_exp {
         if raw == "-0" {
-            return parse_decimal128_lossless(raw).map(Bson::Decimal128);
+            return Ok(Bson::Int32(0));
         }
         if let Ok(n) = raw.parse::<i32>() {
             return Ok(Bson::Int32(n));
@@ -238,18 +340,37 @@ fn parse_lossless_number(raw: &str) -> Result<Bson> {
         if let Ok(n) = raw.parse::<i64>() {
             return Ok(Bson::Int64(n));
         }
-        return parse_decimal128_lossless(raw).map(Bson::Decimal128);
+        bail!("number {raw} cannot be stored losslessly as Int64 or Double; use {{\"$numberDecimal\": \"{raw}\"}}");
     }
 
-    if !has_exp {
-        if let Ok(f) = raw.parse::<f64>() {
-            if f.is_finite() && serde_json::to_string(&f).ok().as_deref() == Some(raw) {
-                return Ok(Bson::Double(f));
+    if is_zero_decimal_text(raw) {
+        return Ok(Bson::Double(if raw.starts_with('-') { -0.0 } else { 0.0 }));
+    }
+
+    if let Ok(f) = raw.parse::<f64>() {
+        if f.is_finite() && f != 0.0 {
+            if let Ok(rt) = serde_json::to_string(&f) {
+                if let (Some(a), Some(b)) = (
+                    parse_unbounded_canonical_decimal(raw),
+                    parse_unbounded_canonical_decimal(&rt),
+                ) {
+                    if a == b {
+                        return Ok(Bson::Double(f));
+                    }
+                }
             }
         }
     }
 
-    parse_decimal128_lossless(raw).map(Bson::Decimal128)
+    bail!("number {raw} cannot be stored losslessly as Int64 or Double; use {{\"$numberDecimal\": \"{raw}\"}}")
+}
+
+fn bson_to_u32(v: &Bson) -> Option<u32> {
+    match v {
+        Bson::Int32(n) => u32::try_from(*n).ok(),
+        Bson::Int64(n) => u32::try_from(*n).ok(),
+        _ => None,
+    }
 }
 
 fn maybe_convert_extjson(doc: Document) -> Result<Bson> {
@@ -287,25 +408,49 @@ fn maybe_convert_extjson(doc: Document) -> Result<Bson> {
                         "NaN" => f64::NAN,
                         "Infinity" | "+Infinity" => f64::INFINITY,
                         "-Infinity" => f64::NEG_INFINITY,
-                        _ => s.parse::<f64>().context("document: invalid $numberDouble")?,
+                        _ => {
+                            let parsed = s.parse::<f64>().context("document: invalid $numberDouble")?;
+                            if !parsed.is_finite() {
+                                bail!("document: $numberDouble overflows IEEE-754 double: {s}");
+                            }
+                            if parsed == 0.0 && !is_zero_decimal_text(s) {
+                                bail!("document: $numberDouble underflows non-zero value to zero: {s}");
+                            }
+                            parsed
+                        }
                     };
                     return Ok(Bson::Double(f));
+                }
+                "$date" => {
+                    return match val {
+                        Bson::Int64(ms) => Ok(Bson::DateTime(DateTime::from_millis(*ms))),
+                        Bson::String(iso) => Bson::try_from(serde_json::json!({ "$date": iso }))
+                            .context("document: invalid $date"),
+                        _ => bail!("document: invalid $date"),
+                    };
+                }
+                "$timestamp" => {
+                    let ts = val.as_document().context("document: invalid $timestamp")?;
+                    if ts.len() != 2 {
+                        bail!("document: invalid $timestamp");
+                    }
+                    let time = ts.get("t").and_then(bson_to_u32).context("document: invalid $timestamp")?;
+                    let increment = ts.get("i").and_then(bson_to_u32).context("document: invalid $timestamp")?;
+                    return Ok(Bson::Timestamp(Timestamp { time, increment }));
                 }
                 "$code" => {
                     let s = val.as_str().context("document: invalid $code")?;
                     return Ok(Bson::JavaScriptCode(s.to_string()));
                 }
-                "$date"
-                | "$binary"
+                "$binary"
                 | "$regularExpression"
-                | "$timestamp"
                 | "$uuid"
                 | "$symbol"
                 | "$minKey"
                 | "$maxKey"
                 | "$undefined"
                 | "$dbPointer" => {
-                    let v = bson_to_json(Bson::Document(doc));
+                    let v = bson_to_js_safe_json(Bson::Document(doc));
                     return Bson::try_from(v).context("document: not valid Extended JSON");
                 }
                 _ => {}
@@ -326,7 +471,7 @@ fn maybe_convert_extjson(doc: Document) -> Result<Bson> {
         if (doc.contains_key("$regex") && doc.contains_key("$options"))
             || (doc.contains_key("$binary") && doc.contains_key("$type"))
         {
-            let v = bson_to_json(Bson::Document(doc));
+            let v = bson_to_js_safe_json(Bson::Document(doc));
             return Bson::try_from(v).context("document: not valid Extended JSON");
         }
     }
@@ -377,15 +522,15 @@ impl<'a> LosslessJsonParser<'a> {
             Some(b'[') => self.parse_array(depth + 1),
             Some(b'"') => self.parse_string().map(Bson::String),
             Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            Some(b't') if self.src[self.pos..].starts_with("true") => {
+            Some(b't') if self.bytes.get(self.pos..).is_some_and(|s| s.starts_with(b"true")) => {
                 self.pos += 4;
                 Ok(Bson::Boolean(true))
             }
-            Some(b'f') if self.src[self.pos..].starts_with("false") => {
+            Some(b'f') if self.bytes.get(self.pos..).is_some_and(|s| s.starts_with(b"false")) => {
                 self.pos += 5;
                 Ok(Bson::Boolean(false))
             }
-            Some(b'n') if self.src[self.pos..].starts_with("null") => {
+            Some(b'n') if self.bytes.get(self.pos..).is_some_and(|s| s.starts_with(b"null")) => {
                 self.pos += 4;
                 Ok(Bson::Null)
             }
@@ -394,14 +539,18 @@ impl<'a> LosslessJsonParser<'a> {
     }
 
     fn parse_hex4(&mut self) -> Result<u16> {
-        if self.pos + 4 > self.bytes.len() {
+        let Some(end) = self.pos.checked_add(4) else {
             bail!("invalid JSON syntax: incomplete unicode escape");
-        }
-        let hex = &self.src[self.pos..self.pos + 4];
-        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        };
+        let Some(chunk) = self.bytes.get(self.pos..end) else {
+            bail!("invalid JSON syntax: incomplete unicode escape");
+        };
+        if !chunk.iter().all(|b| b.is_ascii_hexdigit()) {
             bail!("invalid JSON syntax: invalid unicode escape");
         }
-        self.pos += 4;
+        let hex = std::str::from_utf8(chunk)
+            .map_err(|_| anyhow::anyhow!("invalid JSON syntax: invalid unicode escape"))?;
+        self.pos = end;
         u16::from_str_radix(hex, 16).map_err(|_| anyhow::anyhow!("invalid JSON syntax: invalid unicode escape"))
     }
 
@@ -438,13 +587,13 @@ impl<'a> LosslessJsonParser<'a> {
                     b'u' => {
                         let u1 = self.parse_hex4()?;
                         if (0xD800..=0xDBFF).contains(&u1) {
-                            if self.pos + 2 > self.bytes.len()
-                                || self.bytes[self.pos] != b'\\'
-                                || self.bytes[self.pos + 1] != b'u'
-                            {
+                            let Some(pair_end) = self.pos.checked_add(2) else {
+                                bail!("invalid JSON syntax: unpaired UTF-16 surrogate");
+                            };
+                            if self.bytes.get(self.pos..pair_end) != Some(b"\\u") {
                                 bail!("invalid JSON syntax: unpaired UTF-16 surrogate");
                             }
-                            self.pos += 2;
+                            self.pos = pair_end;
                             let u2 = self.parse_hex4()?;
                             if !(0xDC00..=0xDFFF).contains(&u2) {
                                 bail!("invalid JSON syntax: unpaired UTF-16 surrogate");
@@ -460,7 +609,11 @@ impl<'a> LosslessJsonParser<'a> {
                     _ => bail!("invalid JSON syntax: invalid escape sequence"),
                 }
             } else {
-                let ch = self.src[self.pos..].chars().next().context("invalid UTF-8")?;
+                let ch = self
+                    .src
+                    .get(self.pos..)
+                    .and_then(|s| s.chars().next())
+                    .context("invalid UTF-8")?;
                 out.push(ch);
                 self.pos += ch.len_utf8();
             }
@@ -504,7 +657,7 @@ impl<'a> LosslessJsonParser<'a> {
                 self.pos += 1;
             }
         }
-        let raw = &self.src[start..self.pos];
+        let raw = self.src.get(start..self.pos).context("invalid JSON syntax: invalid number")?;
         parse_lossless_number(raw)
     }
 
@@ -587,12 +740,10 @@ pub fn parse_mongo_doc_input(input: MongoDocInput) -> Result<Document> {
 }
 
 fn same_bson_id(a: &Bson, b: &Bson) -> bool {
-    if a == b {
-        return true;
-    }
     match (a, b) {
+        (Bson::Double(x), Bson::Double(y)) => x.to_bits() == y.to_bits(),
         (Bson::Int32(x), Bson::Int64(y)) | (Bson::Int64(y), Bson::Int32(x)) => i64::from(*x) == *y,
-        _ => false,
+        _ => a == b,
     }
 }
 
@@ -1003,62 +1154,85 @@ mod tests {
         let doc = parse_lossless_mongo_doc(p4).unwrap();
         assert_eq!(doc.get("n"), Some(&Bson::Int64(9_007_199_254_740_993)));
         match doc.get("v") {
-            Some(Bson::Decimal128(d)) => assert_eq!(d.to_string(), "1.2300E+40"),
-            other => panic!("expected Decimal128 for 1.2300e+40, got {other:?}"),
+            Some(Bson::Double(f)) => assert_eq!(f.to_bits(), (1.23e40_f64).to_bits()),
+            other => panic!("expected Double(1.23e40) for 1.2300e+40, got {other:?}"),
         }
         assert_eq!(doc.get("s"), Some(&Bson::String("a\\b\"c\n中".to_string())));
 
         let bounds = r#"{
             "i32": 42,
+            "i32Min": -2147483648,
+            "i32Max": 2147483647,
+            "negZeroInt": -0,
+            "negZeroFloat": -0.0,
+            "negZeroExp": -0e1,
+            "negZeroFrac": -0.00,
+            "posZeroFloat": 0.0,
+            "two53": 9007199254740992,
+            "negTwo53": -9007199254740992,
             "negBig": -9007199254740993,
             "i64Max": 9223372036854775807,
             "i64Min": -9223372036854775808,
-            "overI64": 99999999999999999999999999,
-            "hugeExp": 1e400,
-            "negZero": -0,
-            "negZeroFloat": -0.0,
+            "d1e30": 1e30,
+            "d125e_7": 1.25e-7,
+            "dMicro": 0.000001,
+            "dTrail1": 0.10,
+            "dTrail2": 2.50,
+            "d1e21": 1e21,
+            "d1e_7": 1e-7,
+            "dMinSub": 5e-324,
+            "dMax": 1.7976931348623157e308,
             "exactFloat": 1.5,
             "quarter": 0.25,
-            "highPrec": 0.123456789012345678901234567890,
-            "maxExp": 1e6144,
-            "minSub": 1e-6176,
             "emoji": "\ud83d\ude00",
-            "nested": [1, [9007199254740993, {"dec": 1.2300e+40}]]
+            "nested": [1, [9007199254740993, {"d": 1.2300e+40}]]
         }"#;
         let bdoc = parse_lossless_mongo_doc(bounds).unwrap();
         assert_eq!(bdoc.get("i32"), Some(&Bson::Int32(42)));
+        assert_eq!(bdoc.get("i32Min"), Some(&Bson::Int32(i32::MIN)));
+        assert_eq!(bdoc.get("i32Max"), Some(&Bson::Int32(i32::MAX)));
+        assert_eq!(bdoc.get("negZeroInt"), Some(&Bson::Int32(0)));
+        for k in ["negZeroFloat", "negZeroExp", "negZeroFrac"] {
+            match bdoc.get(k) {
+                Some(Bson::Double(f)) => assert_eq!(f.to_bits(), (-0.0_f64).to_bits(), "{k}"),
+                other => panic!("expected Double(-0.0) for {k}, got {other:?}"),
+            }
+        }
+        match bdoc.get("posZeroFloat") {
+            Some(Bson::Double(f)) => assert_eq!(f.to_bits(), (0.0_f64).to_bits()),
+            other => panic!("expected Double(0.0), got {other:?}"),
+        }
+        assert_eq!(bdoc.get("two53"), Some(&Bson::Int64(9_007_199_254_740_992)));
+        assert_eq!(bdoc.get("negTwo53"), Some(&Bson::Int64(-9_007_199_254_740_992)));
         assert_eq!(bdoc.get("negBig"), Some(&Bson::Int64(-9_007_199_254_740_993)));
         assert_eq!(bdoc.get("i64Max"), Some(&Bson::Int64(i64::MAX)));
         assert_eq!(bdoc.get("i64Min"), Some(&Bson::Int64(i64::MIN)));
-        assert_eq!(
-            bdoc.get("overI64").and_then(|v| match v { Bson::Decimal128(d) => Some(d.to_string()), _ => None }).as_deref(),
-            Some("99999999999999999999999999")
-        );
-        assert_eq!(
-            bdoc.get("hugeExp").and_then(|v| match v { Bson::Decimal128(d) => Some(d.to_string()), _ => None }).as_deref(),
-            Some("1E+400")
-        );
-        assert_eq!(
-            bdoc.get("negZero").and_then(|v| match v { Bson::Decimal128(d) => Some(d.to_string()), _ => None }).as_deref(),
-            Some("-0")
-        );
-        match bdoc.get("negZeroFloat") {
-            Some(Bson::Double(f)) => assert!(*f == 0.0 && f.is_sign_negative()),
-            other => panic!("expected Double(-0.0), got {other:?}"),
+        for (k, expected) in [
+            ("d1e30", 1e30_f64),
+            ("d125e_7", 1.25e-7_f64),
+            ("dMicro", 0.000001_f64),
+            ("dTrail1", 0.1_f64),
+            ("dTrail2", 2.5_f64),
+            ("d1e21", 1e21_f64),
+            ("d1e_7", 1e-7_f64),
+            ("dMinSub", 5e-324_f64),
+            ("dMax", f64::MAX),
+            ("exactFloat", 1.5_f64),
+            ("quarter", 0.25_f64),
+        ] {
+            match bdoc.get(k) {
+                Some(Bson::Double(f)) => assert_eq!(f.to_bits(), expected.to_bits(), "bit mismatch for {k}"),
+                other => panic!("expected Double for {k}, got {other:?}"),
+            }
         }
-        assert_eq!(bdoc.get("exactFloat"), Some(&Bson::Double(1.5)));
-        assert_eq!(bdoc.get("quarter"), Some(&Bson::Double(0.25)));
-        assert_eq!(
-            bdoc.get("highPrec").and_then(|v| match v { Bson::Decimal128(d) => Some(d.to_string()), _ => None }).as_deref(),
-            Some("0.123456789012345678901234567890")
-        );
-        assert!(matches!(bdoc.get("maxExp"), Some(Bson::Decimal128(_))));
-        assert!(matches!(bdoc.get("minSub"), Some(Bson::Decimal128(_))));
         assert_eq!(bdoc.get("emoji"), Some(&Bson::String("😀".to_string())));
         let arr = bdoc.get_array("nested").unwrap();
         let inner = arr[1].as_array().unwrap();
         assert_eq!(inner[0], Bson::Int64(9_007_199_254_740_993));
-        assert!(matches!(inner[1].as_document().unwrap().get("dec"), Some(Bson::Decimal128(_))));
+        match inner[1].as_document().unwrap().get("d") {
+            Some(Bson::Double(f)) => assert_eq!(f.to_bits(), (1.23e40_f64).to_bits()),
+            other => panic!("expected Double in nested object, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1066,37 +1240,67 @@ mod tests {
         let raw = r#"{
             "_id": {"$oid": "0123456789abcdef01234567"},
             "at": {"$date": "2026-01-01T00:00:00Z"},
+            "atNeg": {"$date": {"$numberLong": "-1"}},
+            "atZero": {"$date": {"$numberLong": "0"}},
             "big": {"$numberLong": "9007199254740993"},
+            "safeLong": {"$numberLong": "42"},
             "dec": {"$numberDecimal": "1.2300e+40"},
+            "decHuge": {"$numberDecimal": "1e400"},
+            "decInt": {"$numberDecimal": "99999999999999999999999999"},
             "i": {"$numberInt": "7"},
             "d": {"$numberDouble": "3.14"},
+            "dBit": {"$numberDouble": "1000000000000000128"},
+            "dInf": {"$numberDouble": "Infinity"},
+            "dNegInf": {"$numberDouble": "-Infinity"},
+            "dNan": {"$numberDouble": "NaN"},
+            "dNegZero": {"$numberDouble": "-0.0"},
             "re": {"$regularExpression": {"pattern": "^abc$", "options": "i"}},
-            "ts": {"$timestamp": {"t": 100, "i": 2}},
+            "ts": {"$timestamp": {"t": 3000000000, "i": 2}},
             "bin": {"$binary": {"base64": "AQID", "subType": "00"}}
         }"#;
         let doc = parse_lossless_mongo_doc(raw).unwrap();
         assert_eq!(doc.get("_id"), Some(&Bson::ObjectId(ObjectId::parse_str("0123456789abcdef01234567").unwrap())));
         assert!(matches!(doc.get("at"), Some(Bson::DateTime(_))));
+        assert_eq!(doc.get("atNeg"), Some(&Bson::DateTime(DateTime::from_millis(-1))));
+        assert_eq!(doc.get("atZero"), Some(&Bson::DateTime(DateTime::from_millis(0))));
         assert_eq!(doc.get("big"), Some(&Bson::Int64(9_007_199_254_740_993)));
+        assert_eq!(doc.get("safeLong"), Some(&Bson::Int64(42)));
         match doc.get("dec") {
             Some(Bson::Decimal128(d)) => assert_eq!(d.to_string(), "1.2300E+40"),
             other => panic!("expected Decimal128, got {other:?}"),
         }
+        match doc.get("decHuge") {
+            Some(Bson::Decimal128(d)) => assert_eq!(d.to_string(), "1E+400"),
+            other => panic!("expected Decimal128(1E+400), got {other:?}"),
+        }
+        match doc.get("decInt") {
+            Some(Bson::Decimal128(d)) => assert_eq!(d.to_string(), "99999999999999999999999999"),
+            other => panic!("expected Decimal128, got {other:?}"),
+        }
         assert_eq!(doc.get("i"), Some(&Bson::Int32(7)));
         assert_eq!(doc.get("d"), Some(&Bson::Double(3.14)));
+        match doc.get("dBit") {
+            Some(Bson::Double(f)) => assert_eq!(f.to_bits(), 0x43abc16d674ec801_u64),
+            other => panic!("expected Double(0x43abc16d674ec801), got {other:?}"),
+        }
+        assert_eq!(doc.get("dInf"), Some(&Bson::Double(f64::INFINITY)));
+        assert_eq!(doc.get("dNegInf"), Some(&Bson::Double(f64::NEG_INFINITY)));
+        assert!(matches!(doc.get("dNan"), Some(Bson::Double(f)) if f.is_nan()));
+        assert!(matches!(doc.get("dNegZero"), Some(Bson::Double(f)) if f.to_bits() == (-0.0_f64).to_bits()));
         assert!(matches!(doc.get("re"), Some(Bson::RegularExpression(_))));
-        assert!(matches!(doc.get("ts"), Some(Bson::Timestamp(_))));
+        assert_eq!(doc.get("ts"), Some(&Bson::Timestamp(Timestamp { time: 3_000_000_000, increment: 2 })));
         assert!(matches!(doc.get("bin"), Some(Bson::Binary(_))));
     }
 
     #[test]
-    fn lossless_rejects_duplicates_non_objects_invalid_json_and_precision_overflow() {
-        // Duplicate keys (top-level, nested, array-nested, escape-equivalent)
+    fn lossless_rejects_duplicates_non_objects_invalid_json_bare_overflow_and_multibyte_escapes() {
+        // Duplicate keys (top-level, nested, array-nested, escape-equivalent, multibyte)
         for dup in [
             r#"{"d":1,"d":2}"#,
             r#"{"a":{"k":1,"k":2}}"#,
             r#"{"arr":[{"k":1,"k":2}]}"#,
             r#"{"a":1,"\u0061":2}"#,
+            r#"{"中":1,"中":2}"#,
         ] {
             let err = parse_lossless_mongo_doc(dup).unwrap_err().to_string();
             assert!(err.contains("duplicate JSON key"), "expected duplicate key error for {dup}, got {err}");
@@ -1108,23 +1312,51 @@ mod tests {
             assert!(err.contains("document must be a JSON object"), "expected non-object error for {non_obj}, got {err}");
         }
 
-        // Precision / exponent overflow
-        for lossy in [
-            r#"{"x":12345678901234567890123456789012345}"#,
-            r#"{"x":0.12345678901234567890123456789012345}"#,
+        // Out-of-i64 bare integers & non-f64-roundtrip bare decimals must NOT silently coerce to Decimal128
+        for bare_reject in [
+            r#"{"x":9223372036854775808}"#,
+            r#"{"x":-9223372036854775809}"#,
+            r#"{"x":99999999999999999999999999}"#,
+            r#"{"x":0.1000000000000000055511151231257827}"#,
+            r#"{"x":1.234567890123456789012345}"#,
+            r#"{"x":1e400}"#,
+            r#"{"x":1e-400}"#,
             r#"{"x":1e99999}"#,
-            r#"{"x":1e6145}"#,
-            r#"{"x":1e-6177}"#,
-            r#"{"x":1.23e-6175}"#,
-            r#"{"x":{"$numberDecimal":"1e99999"}}"#,
+            r#"{"x":12345678901234567890123456789012345}"#,
         ] {
-            let err = parse_lossless_mongo_doc(lossy).unwrap_err().to_string();
-            assert!(err.contains("Decimal128"), "expected Decimal128 error for {lossy}, got {err}");
+            let err = parse_lossless_mongo_doc(bare_reject).unwrap_err().to_string();
+            assert!(err.contains("$numberDecimal"), "expected $numberDecimal guidance for {bare_reject}, got {err}");
         }
 
-        // Invalid syntax / escapes / surrogates / depth
+        // Explicit $numberDecimal overflow / precision rejection
+        for bad_dec in [
+            r#"{"x":{"$numberDecimal":"1e6145"}}"#,
+            r#"{"x":{"$numberDecimal":"1e-6177"}}"#,
+            r#"{"x":{"$numberDecimal":"0e6112"}}"#,
+            r#"{"x":{"$numberDecimal":"12345678901234567890123456789012345"}}"#,
+        ] {
+            let err = parse_lossless_mongo_doc(bad_dec).unwrap_err().to_string();
+            assert!(err.contains("Decimal128"), "expected Decimal128 error for {bad_dec}, got {err}");
+        }
+
+        // Explicit $numberDouble overflow / non-zero underflow rejection
+        for bad_dbl in [
+            r#"{"x":{"$numberDouble":"1e400"}}"#,
+            r#"{"x":{"$numberDouble":"-1e400"}}"#,
+            r#"{"x":{"$numberDouble":"1e-400"}}"#,
+            r#"{"x":{"$numberDouble":"-1e-400"}}"#,
+        ] {
+            let err = parse_lossless_mongo_doc(bad_dbl).unwrap_err().to_string();
+            assert!(err.contains("$numberDouble"), "expected $numberDouble error for {bad_dbl}, got {err}");
+        }
+
+        // Invalid syntax / escapes / surrogates / multibyte UTF-8 escapes (must return Err, never panic) / depth
         let deep = format!("{}{}{}", r#"{"a":"#.repeat(260), "1", "}".repeat(260));
         for bad in [
+            r#"{"s":"\u00中"}"#,
+            r#"{"s":"\u00"}"#,
+            r#"{"s":"\uD800\u00中"}"#,
+            r#"{"s":"\中"}"#,
             r#"{"s":"\x"}"#,
             "{\"s\":\"raw\nnewline\"}",
             r#"{"s":"\ud800"}"#,
@@ -1133,44 +1365,155 @@ mod tests {
             r#"{"a":1} trailing"#,
             deep.as_str(),
         ] {
-            assert!(parse_lossless_mongo_doc(bad).is_err(), "expected syntax error for {bad}");
+            assert!(parse_lossless_mongo_doc(bad).is_err(), "expected syntax error without panic for {bad}");
         }
     }
 
     #[test]
-    fn read_path_preserves_unsafe_int64_decimal128_and_roundtrips_losslessly() {
+    fn read_path_preserves_all_doubles_int64s_ids_and_scopes_bit_exactly() {
+        let d_1e30 = 1e30_f64;
+        assert_eq!(d_1e30.to_bits(), 0x46293e5939a08cea_u64);
+        let d_sensitive = f64::from_bits(0x43abc16d674ec801_u64);
+
+        let scope = doc! {
+            "bigLong": Bson::Int64(9_007_199_254_740_993),
+            "safeLong": Bson::Int64(42),
+            "dbl": Bson::Double(d_1e30),
+            "sensitive": Bson::Double(d_sensitive),
+        };
         let original = doc! {
-            "_id": Bson::Int64(9_007_199_254_740_993),
-            "safe": Bson::Int64(42),
+            "_id": Bson::Double(d_1e30),
+            "note": "A",
+            "i32": Bson::Int32(7),
+            "safeLong": Bson::Int64(42),
+            "bigLong": Bson::Int64(9_007_199_254_740_993),
             "bigNeg": Bson::Int64(-9_007_199_254_740_993),
             "minI64": Bson::Int64(i64::MIN),
+            "dPlain": Bson::Double(3.14),
+            "d1e30": Bson::Double(d_1e30),
+            "dMax": Bson::Double(f64::MAX),
+            "dMinSub": Bson::Double(5e-324),
+            "dSmall": Bson::Double(1.25e-7),
+            "dMicro": Bson::Double(0.000001),
+            "dOne": Bson::Double(1.0),
+            "dZero": Bson::Double(0.0),
+            "dNegZero": Bson::Double(-0.0),
+            "dSensitive": Bson::Double(d_sensitive),
+            "dInf": Bson::Double(f64::INFINITY),
+            "dNegInf": Bson::Double(f64::NEG_INFINITY),
+            "dNan": Bson::Double(f64::NAN),
             "dec": Bson::Decimal128(Decimal128::from_str("1.2300e+40").unwrap()),
-            "negZero": Bson::Double(-0.0),
-            "nested": [Bson::Int64(9_007_199_254_740_993)],
+            "arr": [
+                Bson::Double(d_1e30),
+                Bson::Double(d_sensitive),
+                Bson::Int64(42),
+                Bson::Int64(9_007_199_254_740_993),
+            ],
+            "nested": doc! {
+                "d": Bson::Double(1.25e-7),
+                "l": Bson::Int64(42),
+            },
+            "js": Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope {
+                code: "function() { return 1; }".to_string(),
+                scope,
+            }),
             "text": "a\\b\"c\n中",
         };
+
+        // Verify wire format wraps ALL Int64 as $numberLong and ALL Double as $numberDouble while keeping Int32 bare
         let wire = to_json(original.clone());
-        assert_eq!(wire["_id"], serde_json::json!({ "$numberLong": "9007199254740993" }));
-        assert_eq!(wire["safe"], serde_json::json!(42));
+        assert_eq!(wire["i32"], serde_json::json!(7));
+        assert_eq!(wire["safeLong"], serde_json::json!({ "$numberLong": "42" }));
+        assert_eq!(wire["bigLong"], serde_json::json!({ "$numberLong": "9007199254740993" }));
         assert_eq!(wire["bigNeg"], serde_json::json!({ "$numberLong": "-9007199254740993" }));
         assert_eq!(wire["minI64"], serde_json::json!({ "$numberLong": "-9223372036854775808" }));
-        assert_eq!(wire["dec"], serde_json::json!({ "$numberDecimal": "1.2300E+40" }));
-        assert_eq!(wire["negZero"], serde_json::json!({ "$numberDouble": "-0.0" }));
-        assert_eq!(wire["nested"][0], serde_json::json!({ "$numberLong": "9007199254740993" }));
+        assert_eq!(wire["dNegZero"], serde_json::json!({ "$numberDouble": "-0.0" }));
+        assert_eq!(wire["dInf"], serde_json::json!({ "$numberDouble": "Infinity" }));
+        assert_eq!(wire["dNegInf"], serde_json::json!({ "$numberDouble": "-Infinity" }));
+        assert_eq!(wire["dNan"], serde_json::json!({ "$numberDouble": "NaN" }));
+        assert!(wire["d1e30"].get("$numberDouble").is_some());
+        assert!(wire["dSensitive"].get("$numberDouble").is_some());
+        assert!(wire["_id"].get("$numberDouble").is_some());
 
-        // Simulate IPC string round-trip back through DocEditor -> mongo_replace
-        let wire_text = serde_json::to_string_pretty(&wire).unwrap();
-        let input: MongoDocInput = serde_json::from_value(Value::String(wire_text)).unwrap();
-        let reparsed = parse_mongo_doc_input(input).unwrap();
-        assert_eq!(reparsed.get("_id"), Some(&Bson::Int64(9_007_199_254_740_993)));
-        assert_eq!(reparsed.get("bigNeg"), Some(&Bson::Int64(-9_007_199_254_740_993)));
-        assert_eq!(reparsed.get("minI64"), Some(&Bson::Int64(i64::MIN)));
-        assert_eq!(reparsed.get("dec"), original.get("dec"));
-        match reparsed.get("negZero") {
-            Some(Bson::Double(f)) => assert!(*f == 0.0 && f.is_sign_negative()),
-            other => panic!("expected Double(-0.0) after roundtrip, got {other:?}"),
+        // Simulate editing only `note` from "A" to "B", both compact (direct save) and pretty (formatted save)
+        let mut edited_wire = wire.clone();
+        edited_wire["note"] = Value::String("B".to_string());
+        for wire_text in [
+            serde_json::to_string(&edited_wire).unwrap(),
+            serde_json::to_string_pretty(&edited_wire).unwrap(),
+        ] {
+            let input: MongoDocInput = serde_json::from_value(Value::String(wire_text)).unwrap();
+            let reparsed = parse_mongo_doc_input(input).unwrap();
+            assert_eq!(reparsed.get("note"), Some(&Bson::String("B".to_string())));
+            assert_eq!(reparsed.get("i32"), Some(&Bson::Int32(7)));
+            assert_eq!(reparsed.get("safeLong"), Some(&Bson::Int64(42)));
+            assert_eq!(reparsed.get("bigLong"), Some(&Bson::Int64(9_007_199_254_740_993)));
+            assert_eq!(reparsed.get("bigNeg"), Some(&Bson::Int64(-9_007_199_254_740_993)));
+            assert_eq!(reparsed.get("minI64"), Some(&Bson::Int64(i64::MIN)));
+            assert_eq!(reparsed.get("dec"), original.get("dec"));
+            assert_eq!(reparsed.get("text"), original.get("text"));
+
+            for (field, expected_bits) in [
+                ("_id", d_1e30.to_bits()),
+                ("dPlain", 3.14_f64.to_bits()),
+                ("d1e30", 0x46293e5939a08cea_u64),
+                ("dMax", f64::MAX.to_bits()),
+                ("dMinSub", 5e-324_f64.to_bits()),
+                ("dSmall", 1.25e-7_f64.to_bits()),
+                ("dMicro", 0.000001_f64.to_bits()),
+                ("dOne", 1.0_f64.to_bits()),
+                ("dZero", 0.0_f64.to_bits()),
+                ("dNegZero", (-0.0_f64).to_bits()),
+                ("dSensitive", 0x43abc16d674ec801_u64),
+                ("dInf", f64::INFINITY.to_bits()),
+                ("dNegInf", f64::NEG_INFINITY.to_bits()),
+            ] {
+                match reparsed.get(field) {
+                    Some(Bson::Double(f)) => assert_eq!(f.to_bits(), expected_bits, "bit drift on {field}"),
+                    other => panic!("expected Double for {field}, got {other:?}"),
+                }
+            }
+            assert!(matches!(reparsed.get("dNan"), Some(Bson::Double(f)) if f.is_nan()));
+
+            // Nested array, nested doc, and JavaScriptCodeWithScope.scope all preserve exact types & bits
+            let arr = reparsed.get_array("arr").unwrap();
+            assert_eq!(arr[0].as_f64().unwrap().to_bits(), 0x46293e5939a08cea_u64);
+            assert_eq!(arr[1].as_f64().unwrap().to_bits(), 0x43abc16d674ec801_u64);
+            assert_eq!(arr[2], Bson::Int64(42));
+            assert_eq!(arr[3], Bson::Int64(9_007_199_254_740_993));
+            let nested = reparsed.get_document("nested").unwrap();
+            assert_eq!(nested.get_f64("d").unwrap().to_bits(), 1.25e-7_f64.to_bits());
+            assert_eq!(nested.get("l"), Some(&Bson::Int64(42)));
+            match reparsed.get("js") {
+                Some(Bson::JavaScriptCodeWithScope(js)) => {
+                    assert_eq!(js.scope.get("bigLong"), Some(&Bson::Int64(9_007_199_254_740_993)));
+                    assert_eq!(js.scope.get("safeLong"), Some(&Bson::Int64(42)));
+                    assert_eq!(js.scope.get_f64("dbl").unwrap().to_bits(), 0x46293e5939a08cea_u64);
+                    assert_eq!(js.scope.get_f64("sensitive").unwrap().to_bits(), 0x43abc16d674ec801_u64);
+                }
+                other => panic!("expected JavaScriptCodeWithScope, got {other:?}"),
+            }
         }
-        assert_eq!(reparsed.get("text"), original.get("text"));
+
+        // Primary key (_id / insertedId) round-trip identity check across Double and Int64 _ids
+        for id_bson in [
+            Bson::Double(1.25e-7),
+            Bson::Double(0.000001),
+            Bson::Double(d_1e30),
+            Bson::Double(d_sensitive),
+            Bson::Double(-0.0),
+            Bson::Int64(42),
+            Bson::Int64(9_007_199_254_740_993),
+        ] {
+            let wire_id = bson_to_js_safe_json(id_bson.clone());
+            let doc_wire = to_json(doc! { "_id": id_bson.clone(), "note": "B" });
+            let parsed_doc = parse_lossless_mongo_doc(&serde_json::to_string(&doc_wire).unwrap()).unwrap();
+            let filter = id_filter(wire_id).unwrap();
+            assert!(
+                same_bson_id(parsed_doc.get("_id").unwrap(), filter.get("_id").unwrap()),
+                "id_filter/same_bson_id failed for {id_bson:?}"
+            );
+        }
         assert!(same_bson_id(&Bson::Int32(1), &Bson::Int64(1)));
         assert!(!same_bson_id(&Bson::Int64(9_007_199_254_740_993), &Bson::Int64(9_007_199_254_740_992)));
     }
