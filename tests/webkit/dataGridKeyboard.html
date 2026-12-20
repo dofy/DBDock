@@ -72,7 +72,10 @@
     return { r: rowIndex, c: colIndex, cell, tr };
   }
 
-  function assertSelectedVisible(label) {
+  let executedSamples = 0;
+  let totalExpectedSamples = 0;
+
+  function assertSelectedVisible(label, expectEditor = false) {
     const scroll = document.querySelector(".grid-scroll");
     const stickyTh = document.querySelector("table.grid thead th.rownum");
     const cell = document.querySelector("tbody td.sel");
@@ -93,13 +96,32 @@
       cellRect.left >= visibleLeft - 1 && cellRect.right <= visibleRight + 1,
       `${label}: cell horizontal [${cellRect.left.toFixed(1)}, ${cellRect.right.toFixed(1)}] outside visible [${visibleLeft.toFixed(1)}, ${visibleRight.toFixed(1)}]`,
     );
-    const cx = Math.min(Math.max(cellRect.left + cellRect.width / 2, visibleLeft + 1), visibleRight - 1);
-    const cy = Math.min(Math.max(cellRect.top + cellRect.height / 2, visibleTop + 1), visibleBottom - 1);
+
+    let targetEl = cell;
+    let targetRect = cellRect;
+    if (expectEditor) {
+      const textarea = cell.querySelector("textarea.cell-input");
+      assert(textarea && document.activeElement === textarea, `${label}: expected focused textarea.cell-input`);
+      const taRect = textarea.getBoundingClientRect();
+      assert(
+        taRect.top >= visibleTop - 1 && taRect.bottom <= visibleBottom + 1 && taRect.left >= visibleLeft - 1 && taRect.right <= visibleRight + 1,
+        `${label}: textarea bounds outside visible grid`,
+      );
+      targetEl = textarea;
+      targetRect = taRect;
+    }
+
+    const cx = Math.min(Math.max(targetRect.left + targetRect.width / 2, visibleLeft + 1), visibleRight - 1);
+    const cy = Math.min(Math.max(targetRect.top + targetRect.height / 2, visibleTop + 1), visibleBottom - 1);
+    totalExpectedSamples++;
+    assert(cx >= 0 && cx < window.innerWidth && cy >= 0 && cy < window.innerHeight, `${label}: sample outside real viewport`);
     const hit = document.elementFromPoint(cx, cy);
-    assert(
-      hit && (hit === cell || cell.contains(hit)),
-      `${label}: elementFromPoint(${cx.toFixed(1)}, ${cy.toFixed(1)}) hit ${hit?.tagName}.${hit?.className} instead of selected cell`,
-    );
+    executedSamples++;
+    if (expectEditor) {
+      assert(hit === targetEl, `${label}: elementFromPoint hit ${hit?.tagName}.${hit?.className} instead of textarea.cell-input`);
+    } else {
+      assert(hit && (hit === cell || cell.contains(hit)), `${label}: elementFromPoint hit ${hit?.tagName}.${hit?.className} instead of selected cell`);
+    }
   }
 
   try {
@@ -468,7 +490,7 @@
       "Tab across deleted rows & virtual window did not mount and focus row 26 col 0 editor",
     );
     await nextFrame();
-    assertSelectedVisible("virtual Tab across deleted rows");
+    assertSelectedVisible("virtual Tab across deleted rows", true);
     press(ed, "Escape");
     await discardPending();
 
@@ -579,6 +601,7 @@
     assert(nameCell.classList.contains("null") && nameCell.querySelector(".cell-null-pill")?.textContent === "NULL",
       "Explicit Set NULL did not convert empty string back to NULL");
 
+    assert(executedSamples === totalExpectedSamples && executedSamples > 0, `Hit-test mismatch: ${executedSamples}/${totalExpectedSamples}`);
     flushSync(() => root.unmount());
     window.webkit.messageHandlers.result.postMessage("ok");
   } catch (error) {

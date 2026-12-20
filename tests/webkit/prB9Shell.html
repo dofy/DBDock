@@ -225,7 +225,8 @@
   let pendingRedisSelect = null;
   let redisScanMode = "immediate"; // "immediate" | "defer" | "empty"
   let pendingRedisScan = null;
-  let redisGetMode = "ok"; // "ok" | "hash" | "gone" | "error"
+  let redisCustomKeys = null;
+  let redisGetMode = "ok"; // "ok" | "hash" | "gone" | "error" | "non-key-error"
   let redisCommandMode = "ok"; // "ok" | "reject" | "timeout"
 
   const mongoDocs = Array.from({ length: 8 }, (_, i) => ({
@@ -283,7 +284,7 @@
           return Promise.resolve({ db: redisCurrentDb, dbsize: 2 });
         }
         case "redis_scan": {
-          const keys = redisScanMode === "empty" ? [] : makeRedisKeys(redisCurrentDb);
+          const keys = redisScanMode === "empty" ? [] : (redisCustomKeys ?? makeRedisKeys(redisCurrentDb));
           if (redisScanMode === "defer") {
             return new Promise((resolve) => {
               pendingRedisScan = { resolve: (overrideKeys) => resolve({ cursor: 0, keys: overrideKeys ?? keys }) };
@@ -297,6 +298,9 @@
           }
           if (redisGetMode === "error") {
             return Promise.reject("connection reset by peer");
+          }
+          if (redisGetMode === "non-key-error") {
+            return Promise.reject("ERR encryption key not found");
           }
           if (redisGetMode === "hash") {
             return Promise.resolve({
@@ -1328,6 +1332,11 @@
     redisScanMode = "immediate";
     redisGetMode = "hash";
     redisCommandMode = "ok";
+    const goneKeyIds = ["db0:alpha", "", "a\nb", "x\ry", "one\u2028two"];
+    redisCustomKeys = [
+      ...goneKeyIds.map((id) => ({ id, key: id, type: "hash", ttl: 120_000 })),
+      { id: "db0:alive", key: "db0:alive", type: "string", ttl: 300_000 },
+    ];
 
     const copied = [];
     Object.defineProperty(navigator, "clipboard", {
@@ -1366,62 +1375,75 @@
       ),
     );
 
-    const firstKeyBtn = await waitFor(() => document.querySelector('button[data-key-id="db0:alpha"]'), "initial key btn");
-    flushSync(() => firstKeyBtn.click());
-    await waitFor(() => document.querySelector(".key-pane")?.textContent.includes("needle"), "initial hash value needle");
+    const findKeyBtn = (id) => [...document.querySelectorAll("button[data-key-id]")].find((b) => b.dataset.keyId === id);
+    await waitFor(() => findKeyBtn("db0:alpha") && findKeyBtn("") && findKeyBtn("a\nb") && findKeyBtn("x\ry") && findKeyBtn("one\u2028two"), "special key buttons");
 
-    // (a) Reload returns "key ... does not exist" -> stale value cleared, localized gone notice shown,
-    //     Copy key & Copy value disabled with 0 clipboard writes, Reload stays enabled!
-    redisGetMode = "gone";
-    const reloadBtn = document.querySelector('.redis-key-actions button[aria-label="Reload"]');
-    assert(reloadBtn && !reloadBtn.disabled, "Reload button missing");
-    flushSync(() => reloadBtn.click());
+    // (a) Test standard, empty "", and multiline (\n, \r, \u2028) keys returning "key <name> does not exist"
+    for (const keyId of goneKeyIds) {
+      redisGetMode = "hash";
+      const btn = findKeyBtn(keyId);
+      assert(btn, `Key button missing for ${JSON.stringify(keyId)}`);
+      flushSync(() => btn.click());
+      await waitFor(() => document.querySelector(".key-pane")?.textContent.includes("needle"), `initial hash needle for ${JSON.stringify(keyId)}`);
 
-    const goneBanner = await waitFor(() => document.querySelector('.redis-key-error[data-state="gone"]'), "gone banner missing");
-    const keyPaneText = document.querySelector(".key-pane").textContent;
-    assert(!keyPaneText.includes("needle") && !keyPaneText.includes("other"), `Stale hash values leaked into gone pane: ${keyPaneText}`);
-    assert(goneBanner.textContent.includes("Key no longer exists"), `Expected English gone text, got: ${goneBanner.textContent}`);
+      redisGetMode = "gone";
+      const reloadBtn = document.querySelector('.redis-key-actions button[aria-label="Reload"]');
+      assert(reloadBtn && !reloadBtn.disabled, `Reload button missing for ${JSON.stringify(keyId)}`);
+      flushSync(() => reloadBtn.click());
 
-    const actions = [...document.querySelectorAll(".redis-key-actions button")];
-    assert(actions.length === 4, `Expected 4 action buttons, got ${actions.length}`);
-    assert(actions[0].disabled, "Copy key must be disabled for gone key");
-    assert(actions[1].disabled, "Copy value must be disabled for gone key");
-    assert(!actions[2].disabled, "Reload must remain enabled for gone key");
-    assert(actions[3].disabled, "Delete must be disabled for gone key");
+      const goneBanner = await waitFor(() => document.querySelector('.redis-key-error[data-state="gone"]'), `gone banner missing for ${JSON.stringify(keyId)}`);
+      const keyPaneText = document.querySelector(".key-pane").textContent;
+      assert(!keyPaneText.includes("needle") && !keyPaneText.includes("other"), `Stale hash values leaked for ${JSON.stringify(keyId)}: ${keyPaneText}`);
+      assert(goneBanner.textContent.includes("Key no longer exists"), `Expected English gone text for ${JSON.stringify(keyId)}, got: ${goneBanner.textContent}`);
 
-    const beforeCopy = copied.length;
-    flushSync(() => {
-      actions[0].click();
-      actions[1].click();
-    });
-    assert(copied.length === beforeCopy, `Disabled copy buttons wrote to clipboard: ${JSON.stringify(copied)}`);
+      const actions = [...document.querySelectorAll(".redis-key-actions button")];
+      assert(actions.length === 4, `Expected 4 action buttons, got ${actions.length}`);
+      assert(actions[0].disabled, `Copy key must be disabled for gone key ${JSON.stringify(keyId)}`);
+      assert(actions[1].disabled, `Copy value must be disabled for gone key ${JSON.stringify(keyId)}`);
+      assert(!actions[2].disabled, `Reload must remain enabled for gone key ${JSON.stringify(keyId)}`);
+      assert(actions[3].disabled, `Delete must be disabled for gone key ${JSON.stringify(keyId)}`);
 
-    // Verify 4-locale live localization of gone state (zh-CN, zh-TW, ja, back to en)
-    flushSync(() => updateSettings({ language: "zh-CN", vim: false }));
-    assert(document.querySelector('.redis-key-error[data-state="gone"]').textContent.includes("键已不存在"), "Missing zh-CN gone translation");
-    flushSync(() => updateSettings({ language: "zh-TW", vim: false }));
-    assert(document.querySelector('.redis-key-error[data-state="gone"]').textContent.includes("鍵已不存在"), "Missing zh-TW gone translation");
-    flushSync(() => updateSettings({ language: "ja", vim: false }));
-    assert(document.querySelector('.redis-key-error[data-state="gone"]').textContent.includes("キーは存在しません"), "Missing ja gone translation");
-    flushSync(() => updateSettings({ language: "en", vim: false }));
+      const beforeCopy = copied.length;
+      flushSync(() => {
+        actions[0].click();
+        actions[1].click();
+      });
+      assert(copied.length === beforeCopy, `Disabled copy buttons wrote to clipboard for ${JSON.stringify(keyId)}: ${JSON.stringify(copied)}`);
 
-    // Switching to another key or reloading once key returns restores normal detail
+      // Verify 4-locale live localization of gone state
+      flushSync(() => updateSettings({ language: "zh-CN", vim: false }));
+      assert(document.querySelector('.redis-key-error[data-state="gone"]').textContent.includes("键已不存在"), `Missing zh-CN gone for ${JSON.stringify(keyId)}`);
+      flushSync(() => updateSettings({ language: "zh-TW", vim: false }));
+      assert(document.querySelector('.redis-key-error[data-state="gone"]').textContent.includes("鍵已不存在"), `Missing zh-TW gone for ${JSON.stringify(keyId)}`);
+      flushSync(() => updateSettings({ language: "ja", vim: false }));
+      assert(document.querySelector('.redis-key-error[data-state="gone"]').textContent.includes("キーは存在しません"), `Missing ja gone for ${JSON.stringify(keyId)}`);
+      flushSync(() => updateSettings({ language: "en", vim: false }));
+    }
+
+    // Switching to another existing key recovers cleanly
+    redisGetMode = "ok";
+    flushSync(() => findKeyBtn("db0:alive").click());
+    await waitFor(() => document.querySelector(".key-pane")?.textContent.includes('{"ok": true}') || document.querySelector(".key-pane")?.textContent.includes('"ok": true'), "Switching to existing key did not recover");
+
+    // Reloading once a gone key returns restores normal detail
     redisGetMode = "hash";
-    flushSync(() => document.querySelector('.redis-key-actions button[aria-label="Reload"]').click());
+    flushSync(() => findKeyBtn("db0:alpha").click());
     await waitFor(() => document.querySelector(".key-pane")?.textContent.includes("needle"), "Reload restored hash value");
 
-    // (b) Control: Reload returns a normal transient error -> MUST preserve old value "needle" + Retry button + Copy enabled!
-    redisGetMode = "error";
-    flushSync(() => document.querySelector('.redis-key-actions button[aria-label="Reload"]').click());
-    const transientErr = await waitFor(
-      () => document.querySelector('.redis-key-error:not([data-state="gone"])'),
-      "transient reload error banner missing",
-    );
-    assert(transientErr.textContent.includes("connection reset"), `Unexpected transient error: ${transientErr.textContent}`);
-    assert(transientErr.querySelector("button")?.textContent.includes("Retry"), "Transient error missing Retry button");
-    assert(document.querySelector(".key-pane").textContent.includes("needle"), "Transient error must preserve existing value");
-    const liveActions = [...document.querySelectorAll(".redis-key-actions button")];
-    assert(!liveActions[0].disabled && !liveActions[1].disabled, "Copy buttons must stay enabled on transient error");
+    // (b) Controls: normal transient error & non-key "ERR encryption key not found" MUST preserve old value "needle" + Retry + Copy enabled!
+    for (const errMode of ["error", "non-key-error"]) {
+      redisGetMode = errMode;
+      flushSync(() => document.querySelector('.redis-key-actions button[aria-label="Reload"]').click());
+      const transientErr = await waitFor(
+        () => document.querySelector('.redis-key-error:not([data-state="gone"])'),
+        `${errMode} banner missing`,
+      );
+      assert(transientErr.querySelector("button")?.textContent.includes("Retry"), `${errMode} missing Retry button`);
+      assert(document.querySelector(".key-pane").textContent.includes("needle"), `${errMode} must preserve existing value`);
+      const liveActions = [...document.querySelectorAll(".redis-key-actions button")];
+      assert(!liveActions[0].disabled && !liveActions[1].disabled, `${errMode} must keep copy buttons enabled`);
+    }
+    redisCustomKeys = null;
     redisGetMode = "ok";
   }
 

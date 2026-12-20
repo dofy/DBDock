@@ -68,6 +68,9 @@
     return { r, c, cell, tr };
   }
 
+  let executedSamples = 0;
+  let totalExpectedSamples = 0;
+
   function assertSelectedVisible(label, expectEditor = false) {
     const scroll = document.querySelector(".grid-scroll");
     const stickyTh = document.querySelector("table.grid thead th.rownum");
@@ -89,19 +92,48 @@
       cellRect.left >= visibleLeft - 1 && cellRect.right <= visibleRight + 1,
       `${label}: horizontal [${cellRect.left.toFixed(1)}, ${cellRect.right.toFixed(1)}] outside [${visibleLeft.toFixed(1)}, ${visibleRight.toFixed(1)}]`,
     );
-    // 3-point hit-test strictly inside the visible cell/editor (only when within WKWebView frame 800x500)
-    const targetEl = expectEditor ? cell.querySelector(".cell-input") : cell;
-    assert(targetEl, `${label}: expected target element missing`);
-    const y = Math.min(Math.max(cellRect.top + cellRect.height / 2, visibleTop + 1), visibleBottom - 1);
-    const leftX = Math.max(cellRect.left + 4, visibleLeft + 1);
-    const midX = Math.min(Math.max(cellRect.left + cellRect.width / 2, visibleLeft + 1), visibleRight - 1);
-    const rightX = Math.min(cellRect.right - 4, visibleRight - 1);
+
+    let targetEl = cell;
+    let targetRect = cellRect;
+    if (expectEditor) {
+      const textarea = cell.querySelector("textarea.cell-input");
+      assert(textarea, `${label}: expected textarea.cell-input inside selected cell`);
+      assert(document.activeElement === textarea, `${label}: document.activeElement must be textarea.cell-input`);
+      const taRect = textarea.getBoundingClientRect();
+      assert(
+        taRect.top >= visibleTop - 1 && taRect.bottom <= visibleBottom + 1,
+        `${label}: textarea vertical [${taRect.top.toFixed(1)}, ${taRect.bottom.toFixed(1)}] outside [${visibleTop.toFixed(1)}, ${visibleBottom.toFixed(1)}]`,
+      );
+      assert(
+        taRect.left >= visibleLeft - 1 && taRect.right <= visibleRight + 1,
+        `${label}: textarea horizontal [${taRect.left.toFixed(1)}, ${taRect.right.toFixed(1)}] outside [${visibleLeft.toFixed(1)}, ${visibleRight.toFixed(1)}]`,
+      );
+      targetEl = textarea;
+      targetRect = taRect;
+    }
+
+    // 3-point hit-test: ZERO silent skips — every sample MUST lie within the real WKWebView viewport!
+    const y = Math.min(Math.max(targetRect.top + targetRect.height / 2, visibleTop + 1), visibleBottom - 1);
+    const leftX = Math.max(targetRect.left + 4, visibleLeft + 1);
+    const midX = Math.min(Math.max(targetRect.left + targetRect.width / 2, visibleLeft + 1), visibleRight - 1);
+    const rightX = Math.min(targetRect.right - 4, visibleRight - 1);
     for (const x of [leftX, midX, rightX]) {
-      if (x >= 0 && x < window.innerWidth && y >= 0 && y < window.innerHeight) {
-        const hit = document.elementFromPoint(x, y);
+      totalExpectedSamples++;
+      assert(
+        x >= 0 && x < window.innerWidth && y >= 0 && y < window.innerHeight,
+        `${label}: sample (${x.toFixed(1)}, ${y.toFixed(1)}) outside real viewport ${window.innerWidth}x${window.innerHeight}`,
+      );
+      const hit = document.elementFromPoint(x, y);
+      executedSamples++;
+      if (expectEditor) {
         assert(
-          hit && (hit === targetEl || cell.contains(hit)),
-          `${label}: elementFromPoint(${x.toFixed(1)}, ${y.toFixed(1)}) hit ${hit?.tagName}.${hit?.className} instead of ${targetEl.tagName}.${targetEl.className}`,
+          hit === targetEl,
+          `${label}: elementFromPoint(${x.toFixed(1)}, ${y.toFixed(1)}) hit ${hit?.tagName}.${hit?.className} instead of textarea.cell-input`,
+        );
+      } else {
+        assert(
+          hit && (hit === cell || cell.contains(hit)),
+          `${label}: elementFromPoint(${x.toFixed(1)}, ${y.toFixed(1)}) hit ${hit?.tagName}.${hit?.className} instead of selected cell`,
         );
       }
     }
@@ -228,12 +260,20 @@
     }
 
     // =========================================================================
-    // PART A + B across both 1280x800 (en/light) and 760x480 (ja/dark)
+    // Run in the REAL host WKWebView viewport requested via ?viewport=1280x800 or 760x480
     // =========================================================================
-    const configs = [
-      { key: "1280-light-en", width: 1280, height: 800, lang: "en", theme: "light" },
-      { key: "760-dark-ja", width: 760, height: 480, lang: "ja", theme: "dark" },
-    ];
+    const viewportParam = new URLSearchParams(location.search).get("viewport") || `${window.innerWidth}x${window.innerHeight}`;
+    const allConfigs = {
+      "1280x800": { key: "1280-light-en", width: 1280, height: 800, lang: "en", theme: "light" },
+      "760x480": { key: "760-dark-ja", width: 760, height: 480, lang: "ja", theme: "dark" },
+    };
+    const cfg = allConfigs[viewportParam];
+    assert(cfg, `Unsupported viewport param: ${viewportParam}`);
+    assert(
+      window.innerWidth === cfg.width && window.innerHeight === cfg.height,
+      `Host WKWebView viewport mismatch: expected ${cfg.width}x${cfg.height}, got ${window.innerWidth}x${window.innerHeight}`,
+    );
+    const configs = [cfg];
 
     for (const cfg of configs) {
       updateSettings({ language: cfg.lang, theme: cfg.theme });
@@ -328,7 +368,7 @@
         `${cfg.key}: forward Tab [1,1]->[1,2]`,
       );
       await nextFrame();
-      assertSelectedVisible(`${cfg.key} forward`);
+      assertSelectedVisible(`${cfg.key} forward`, true);
 
       // 2. reverse: [1, 2] -> Shift+Tab -> [1, 1]
       press(ed, "Tab", { shiftKey: true });
@@ -340,7 +380,7 @@
         `${cfg.key}: reverse Shift+Tab [1,2]->[1,1]`,
       );
       await nextFrame();
-      assertSelectedVisible(`${cfg.key} reverse`);
+      assertSelectedVisible(`${cfg.key} reverse`, true);
       press(ed, "Escape");
       await waitFor(() => !document.querySelector(".cell-input"), `${cfg.key}: close after reverse`);
 
@@ -362,7 +402,7 @@
         `${cfg.key}: wrap Tab [1,39]->[2,0]`,
       );
       await nextFrame();
-      assertSelectedVisible(`${cfg.key} wrap`);
+      assertSelectedVisible(`${cfg.key} wrap`, true);
 
       // 5. back-wrap: edit [2, 0] -> Shift+Tab -> [1, 39]
       press(ed, "Tab", { shiftKey: true });
@@ -374,7 +414,7 @@
         `${cfg.key}: back-wrap Shift+Tab [2,0]->[1,39]`,
       );
       await nextFrame();
-      assertSelectedVisible(`${cfg.key} back-wrap`);
+      assertSelectedVisible(`${cfg.key} back-wrap`, true);
       press(ed, "Escape");
       await waitFor(() => !document.querySelector(".cell-input"), `${cfg.key}: close after back-wrap`);
 
@@ -478,6 +518,11 @@
         assertSelectedVisible(`${cfg.key} sticky-th PageUp at 2184`);
       }
     }
+
+    assert(
+      executedSamples === totalExpectedSamples && executedSamples >= 30,
+      `Hit-test sampling mismatch: executed=${executedSamples}, expected=${totalExpectedSamples}`,
+    );
 
     flushSync(() => root.unmount());
     window.webkit.messageHandlers.result.postMessage("ok");
