@@ -423,6 +423,7 @@ fn maybe_convert_extjson(doc: Document) -> Result<Bson> {
                 }
                 "$date" => {
                     return match val {
+                        Bson::Int32(ms) => Ok(Bson::DateTime(DateTime::from_millis(i64::from(*ms)))),
                         Bson::Int64(ms) => Ok(Bson::DateTime(DateTime::from_millis(*ms))),
                         Bson::String(iso) => Bson::try_from(serde_json::json!({ "$date": iso }))
                             .context("document: invalid $date"),
@@ -1516,5 +1517,41 @@ mod tests {
         }
         assert!(same_bson_id(&Bson::Int32(1), &Bson::Int64(1)));
         assert!(!same_bson_id(&Bson::Int64(9_007_199_254_740_993), &Bson::Int64(9_007_199_254_740_992)));
+    }
+
+    #[test]
+    fn lossless_date_accepts_int32_and_int64_millis_and_rejects_non_integers() {
+        for (raw, expected_ms) in [
+            (r#"{"x":{"$date":-2147483648}}"#, -2_147_483_648_i64),
+            (r#"{"x":{"$date":-1}}"#, -1_i64),
+            (r#"{"x":{"$date":0}}"#, 0_i64),
+            (r#"{"x":{"$date":1}}"#, 1_i64),
+            (r#"{"x":{"$date":2147483647}}"#, 2_147_483_647_i64),
+            (r#"{"x":{"$date":-2147483649}}"#, -2_147_483_649_i64),
+            (r#"{"x":{"$date":2147483648}}"#, 2_147_483_648_i64),
+            (r#"{"x":{"$date":9223372036854775807}}"#, i64::MAX),
+        ] {
+            let doc = parse_lossless_mongo_doc(raw).unwrap();
+            assert_eq!(
+                doc.get("x"),
+                Some(&Bson::DateTime(DateTime::from_millis(expected_ms))),
+                "unexpected DateTime for {raw}"
+            );
+        }
+
+        let bare_zero = parse_lossless_mongo_doc(r#"{"x":{"$date":0}}"#).unwrap();
+        let long_zero = parse_lossless_mongo_doc(r#"{"x":{"$date":{"$numberLong":"0"}}}"#).unwrap();
+        assert_eq!(bare_zero.get("x"), long_zero.get("x"));
+
+        for invalid in [
+            r#"{"x":{"$date":1.5}}"#,
+            r#"{"x":{"$date":0.0}}"#,
+            r#"{"x":{"$date":true}}"#,
+            r#"{"x":{"$date":null}}"#,
+            r#"{"x":{"$date":{"$numberDecimal":"0"}}}"#,
+        ] {
+            let err = parse_lossless_mongo_doc(invalid).unwrap_err().to_string();
+            assert!(err.contains("invalid $date"), "expected invalid $date error for {invalid}, got {err}");
+        }
     }
 }
