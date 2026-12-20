@@ -668,3 +668,28 @@ export const backendMessages: Record<string, readonly [string, string, string]> 
   'Connections.plist is not an array': ['Connections.plist 不是数组', 'Connections.plist 不是陣列', 'Connections.plist が配列ではありません'],
   'read ~/.ssh/config': ['读取 ~/.ssh/config 失败', '讀取 ~/.ssh/config 失敗', '~/.ssh/config の読み取りに失敗しました'],
 };
+
+// Lane B PR-B5
+Object.assign(extraMessages, {
+  "Open AI settings": ["打开 AI 设置", "開啟 AI 設定", "AI 設定を開く"],
+  "AI model not configured": ["尚未配置 AI 模型", "尚未設定 AI 模型", "AI モデルが未設定です"],
+  "Drafting SQL…": ["正在起草 SQL…", "正在起草 SQL…", "SQL を作成中…"],
+  "Reviewing SQL…": ["等待确认 SQL…", "等待確認 SQL…", "SQL を確認中…"],
+  "Draft kept after query changed": ["编辑器已变更，已保留生成的草稿", "編輯器已變更，已保留產生的草稿", "エディタ変更後も下書きを保持しました"],
+  "Draft kept for manual insertion": ["已保留草稿，请手动插入", "已保留草稿，請手動插入", "手動挿入用に下書きを保持しました"],
+  "Preserved SQL draft": ["已保留的 SQL 草稿", "已保留的 SQL 草稿", "保持中の SQL 下書き"],
+  "The query changed while generating. Your SQL draft is preserved below.": ["生成期间编辑器内容已变动，已生成的 SQL 草稿保留如下，可直接复制或在新查询中打开。", "產生期間編輯器內容已變動，已產生的 SQL 草稿保留如下，可直接複製或在新查詢中開啟。", "生成中にエディタの内容が変更されました。生成された SQL 下書きを下に保持しています。"],
+  "Draft could not be inserted automatically. Copy it or open it in a new query.": ["无法自动插入当前位置，请复制或在新查询中打开以下草稿。", "無法自動插入目前位置，請複製或在新查詢中開啟以下草稿。", "現在位置に自動挿入できませんでした。コピーするか新規クエリで開いてください。"],
+  "Selection or query changed. Review the updated target below and submit again.": ["选区或 SQL 已变更，请核对下方更新后的目标后重新提交。", "選取範圍或 SQL 已變更，請確認下方更新後的目標後重新提交。", "選択範囲または SQL が変更されました。下の更新された対象を確認して再送信してください。"],
+  "Copy SQL": ["复制 SQL", "複製 SQL", "SQL をコピー"],
+  "Open in new query": ["新查询打开", "新查詢開啟", "新規クエリで開く"],
+  "Back to bottom": ["回到底部", "回到最底端", "最下部へ戻る"],
+  "New reply · Back to bottom": ["有新回复 · 回到底部", "有新回覆 · 回到最底端", "新着あり · 最下部へ"],
+  "Switch reference to {target} and start a new chat?": ["将参考表切换为「{target}」并开始新对话？", "將參考資料表切換為「{target}」並開始新對話？", "参照先を「{target}」に変更して新しいチャットを開始しますか？"],
+  "Current conversation history will be cleared.": ["当前对话记录将被清空，未发送的输入会保留。", "目前對話紀錄將被清空，未傳送的輸入會保留。", "現在の会話履歴は消去されます。未送信の入力は保持されます。"],
+  "Start new chat": ["开始新对话", "開始新對話", "新しいチャットを開始"],
+  "Confirm reference change": ["确认切换参考表", "確認切換參考資料表", "参照先の変更を確認"],
+  "Copy code": ["复制代码", "複製程式碼", "コードをコピー"],
+  "Code": ["代码", "程式碼", "コード"],
+  "Elapsed {seconds}s": ["已用时 {seconds} 秒", "已耗時 {seconds} 秒", "経過 {seconds} 秒"],
+});

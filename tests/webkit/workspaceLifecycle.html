@@ -184,19 +184,55 @@
           return Promise.resolve(structuredClone(debugState));
         case "debug_log_detail": return Promise.resolve({ request: JSON.stringify(debugBody), output: "SELECT 42" });
         case "ask_database": {
-          const reply = { answer: args.question === "How many rows?" ? null : "The table has an id column.", tableCount: 2, viewCount: 0,
-            sources: [{ table: "first", columns: [{ column: "id", type: "integer", key: "PRI" }],
+          const longTable = "t_" + "a".repeat(57) + "_end";
+          const reply = { answer: args.question === "How many rows?" ? null
+            : args.question === "Rich markdown"
+              ? "Summary for `first` with <script>alert(1)<" + "/script>:\n\n- Primary key `id`\n- Indexed column `name`\n\n1. Inspect rows\n2. Filter by id\n\n```sql\nSELECT id, name\nFROM first\nORDER BY id DESC;\n```\n\n```json\n{\"table\": \"first\"}\n```"
+            : args.question === "Spaced fence and loose list"
+              ? "``` sql\nSELECT id FROM first;\n```\nExplanation after SQL fence.\n``` json\n{\"a\": 1}\n```\n\n3. Third item\n\n4. Fourth item"
+            : args.question.startsWith("Long turn")
+              ? args.question + "\n\n" + Array.from({ length: 14 }, (_, i) => `- Detail line ${i + 1} for \`${args.question}\``).join("\n")
+            : args.question.startsWith("Turn ")
+              ? `${args.question} summary line.\nDetails for \`${args.question}\`.\nExtra context for scrolling.`
+            : "The table has an id column.", tableCount: 2, viewCount: 0,
+            sources: [{ table: scenario === "assist-chat-regressions" ? longTable : "first",
+              columns: scenario === "assist-chat-regressions"
+                ? [
+                  { column: "col_" + "c".repeat(55) + "_pk", type: "integer", key: "PRI" },
+                  ...Array.from({ length: 24 }, (_, idx) => ({ column: "column_" + idx, type: "text", key: "" })),
+                ]
+                : [{ column: "id", type: "integer", key: "PRI" }],
               indexes: [{ index: "idx_id" }], foreignKeys: [] }] };
-          if (args.question === "Wait") return new Promise(resolve => { finishAiDraft = () => resolve(reply); });
+          if (args.question === "Wait" || args.question === "Wait long") return new Promise(resolve => { finishAiDraft = () => resolve(reply); });
           if (args.question === "Error") return Promise.reject("The reference disappeared");
+          if (args.question === "Auth error") return Promise.reject("AI service returned HTTP 401");
           return Promise.resolve(reply);
         }
         case "generate_sql_draft": {
+          const longTable = "t_" + "a".repeat(57) + "_end";
           if (scenario === "workbench") return Promise.resolve({ sql: "SELECT category, n FROM first", summary: "Show counts.",
             validation: { context: ["first"], readQuery: true } });
-          const draft = { sql: "SELECT 42", summary: "Return a constant." };
+          const draft = {
+            sql: scenario === "assist-draft-regressions" && args.edit ? "changed" : "SELECT 42",
+            summary: "Return a constant.",
+            validation: scenario === "assist-closed-loop"
+              ? { context: ["first", "second"], readQuery: true }
+              : scenario === "assist-draft-regressions"
+                ? { context: [longTable], readQuery: true }
+                : undefined,
+          };
           if (args.prompt === "Missing book table") return Promise.resolve({issue: "Could not match the request to the schema.", detail: "Missing Book\rSELECT 1;\nDROP TABLE Book"});
           if (args.prompt === "Explain this") return Promise.resolve({answer: "This returns one row."});
+          if (args.prompt === "Auth fail once" || args.prompt === "Auth fail unpinned") {
+            const attempts = ipc("generate_sql_draft").filter(call => call.prompt === args.prompt).length;
+            if (attempts === 1) return Promise.reject("AI service returned HTTP 401");
+            return Promise.resolve(draft);
+          }
+          if (args.prompt === "Fail selection once") {
+            const attempts = ipc("generate_sql_draft").filter(call => call.prompt === "Fail selection once").length;
+            if (attempts === 1) return Promise.reject("AI service returned HTTP 401");
+            return Promise.resolve(draft);
+          }
           if (args.prompt === "Wait" || scenario === "draft-shortcuts") return new Promise(resolve => { finishAiDraft = (reply = draft) => resolve(reply); });
           if (debugState.enabled) {
             debugBody = { model: "fixture", system: "Generate a SQL draft.", messages: [
@@ -218,9 +254,12 @@
         case "sql_schemas": return Promise.resolve(["public"]);
         case "sql_databases": return Promise.resolve(["fixture"]);
         case "sql_tables": {
+          const longTable = "t_" + "a".repeat(57) + "_end";
           const tables = scenario === "catalog-pages"
             ? Array.from({ length: 501 }, (_, n) => "table" + n)
-            : ["first", "second"];
+            : (scenario === "assist-draft-regressions" || scenario === "assist-chat-regressions")
+              ? ["first", longTable]
+              : ["first", "second"];
           const names = args.offset == null ? tables : tables
             .filter(name => args.search.split(/\s+/).every(part => name.includes(part)))
             .slice(args.offset, args.offset + 251);
@@ -1494,7 +1533,10 @@
       reference.value = "first";
       reference.dispatchEvent(new Event("change", { bubbles: true }));
     });
-    assert(!reply() && field().value === "Only this table", "Changing reference should clear history but keep the unsent question");
+    const confirmBox = await waitFor(() => panel().querySelector(".chat-ref-confirm"), "Changing reference with history must ask for confirmation");
+    assert(reply() && field().value === "Only this table", "Reference change cleared history before confirmation");
+    click(confirmBox.querySelector("button.primary"));
+    assert(!reply() && field().value === "Only this table", "Confirming reference change should clear history and keep the unsent question");
     click(submit());
     await waitFor(reply, "No answer with a selected reference");
     assert(request().table === "first" && !request().history.length, "Unrelated chat crossed reference scopes");
@@ -2291,6 +2333,590 @@
     assert(activePane().querySelector(".pending-bar"), "Cancelling the confirmation discarded the pending edit");
   }
 
+  async function assistClosedLoop() {
+    let copiedText = "";
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async value => { copiedText = value; } },
+    });
+    await openWorkspace();
+    const first = editor();
+    menuAction("ai-draft");
+    const draftPanel = () => find(".sql-assist");
+    const draftInput = () => draftPanel()?.querySelector("textarea");
+    await waitFor(draftInput, "AI draft panel did not open");
+
+    // 1. Draft mode Stop cancellation with echoed prompt & spinner
+    finishAiDraft = null;
+    fillTextarea(draftInput(), "Wait");
+    click(draftPanel().querySelector('button[type="submit"]'));
+    const lateStopped = await waitFor(() => finishAiDraft, "Draft request did not start");
+    const stopId = ipc("generate_sql_draft").at(-1).requestId;
+    assert(draftPanel().querySelector(".assist-question")?.textContent === "Wait", "Pending draft did not echo current prompt");
+    assert(draftPanel().querySelector(".assist-pending .loading-spinner"), "Pending draft missing spinner");
+    const stopBtn = await waitFor(() => draftPanel().querySelector(".assist-stop"), "Draft mode missing Stop button");
+    click(stopBtn);
+    await waitFor(() => ipc("cancel_browser_request").some(c => c.requestId === stopId), "Draft Stop did not cancel request");
+    lateStopped();
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    assert(!draftPanel().querySelector(".assist-pending") && draftInput().value === "Wait" && !first.state.doc.length,
+      "Stopped draft leaked into editor or cleared prompt");
+    assert(document.activeElement === draftInput(), "Stop did not return focus to prompt textarea");
+
+    // 2. Conflict draft preservation when editor changes during generation
+    finishAiDraft = null;
+    click(draftPanel().querySelector('button[type="submit"]'));
+    const finishConflict = await waitFor(() => finishAiDraft, "Conflict draft did not start");
+    first.dispatch({ changes: { from: 0, insert: "-- edited while generating\nSELECT 1;" } });
+    const editedDoc = first.state.doc.toString();
+    finishConflict();
+    const conflict = await waitFor(() => draftPanel().querySelector(".assist-conflict[role=alert]"), "Conflict draft card missing");
+    assert(first.state.doc.toString() === editedDoc, "Stale draft overwrote modified editor");
+    assert(conflict.querySelector(".assist-sql-code")?.textContent.includes("SELECT 42"), "Conflict card lost generated SQL");
+    assert(conflict.querySelectorAll(".assist-table-pill").length === 2, "Conflict card missing reference table capsules");
+    const copyConflictBtn = buttonWithText(conflict, "Copy SQL");
+    click(copyConflictBtn);
+    await waitFor(() => copiedText.includes("SELECT 42") && copyConflictBtn.textContent.includes("Copied"), "Copy SQL failed on conflict card");
+    click(buttonWithText(conflict, "Open in new query"));
+    await waitFor(() => editor() !== first && editor().state.doc.toString().includes("SELECT 42"), "Open in new query failed from conflict card");
+
+    // 3. Error retry + Open AI settings + unconfigured model empty state
+    selectTab("Query 1");
+    menuAction("ai-draft");
+    await waitFor(draftInput, "AI draft did not reopen");
+    fillTextarea(draftInput(), "Auth fail once");
+    click(draftPanel().querySelector('button[type="submit"]'));
+    const errCard = await waitFor(() => draftPanel().querySelector(".assist-error[role=alert]"), "Auth error card missing");
+    const openSettingsBtn = buttonWithText(errCard, "Open AI settings");
+    assert(openSettingsBtn, "Credential error missing Open AI settings shortcut");
+    click(openSettingsBtn);
+    const settingsModal = await waitFor(() => find(".settings-backdrop"), "Open AI settings did not open Settings");
+    click(settingsModal.querySelector('button[aria-label="Close"]'));
+    await waitFor(() => !find(".settings-backdrop"), "Settings did not close");
+    click(errCard.querySelector(".assist-retry"));
+    await waitFor(() => first.state.doc.toString().includes("SELECT 42"), "Retry did not recover from transient error");
+
+    menuAction("ai-draft");
+    await waitFor(draftInput, "AI draft did not reopen for unconfigured test");
+    flushSync(() => updateSettings({ ai: { ...defaultAiProfile, model: "" } }));
+    const unconfigured = await waitFor(() => draftPanel().querySelector(".assist-unconfigured"), "Missing unconfigured model empty state in draft mode");
+    assert(buttonWithText(unconfigured, "Open AI settings"), "Unconfigured empty state missing settings CTA");
+    click(find(".assist-modes button:last-child"));
+    await waitFor(() => find(".database-chat .assist-unconfigured"), "Missing unconfigured model empty state in chat mode");
+    flushSync(() => updateSettings({ ai: { ...defaultAiProfile, model: "fixture" } }));
+
+    // 4. Chat fenced code blocks (copy + open in new query), lists, XSS safety & localized PK aria-label
+    const chatPanel = () => find(".database-chat");
+    const chatInput = () => chatPanel()?.querySelector("textarea");
+    const chatSubmit = () => chatPanel()?.querySelector('button[type="submit"]');
+    fillTextarea(chatInput(), "Rich markdown");
+    click(chatSubmit());
+    await waitFor(() => chatPanel()?.querySelectorAll(".chat-code-block").length === 2, "Chat did not render both fenced code blocks");
+    assert(chatPanel().querySelectorAll("script").length === 0, "Unsafe HTML script tag rendered in chat");
+    assert(chatPanel().querySelector(".assist-answer ul") && chatPanel().querySelector(".assist-answer ol"), "Chat lists did not render");
+    const [sqlBlock, jsonBlock] = [...chatPanel().querySelectorAll(".chat-code-block")];
+    assert(sqlBlock.querySelector(".chat-code-open") && !jsonBlock.querySelector(".chat-code-open"), "Only SQL fence should offer Open in new query");
+    copiedText = "";
+    click(sqlBlock.querySelector(".chat-code-copy"));
+    await waitFor(() => copiedText.includes("SELECT id, name") && sqlBlock.querySelector(".chat-code-copy").textContent.includes("Copied"), "Code block copy failed");
+    click(chatPanel().querySelector(".chat-evidence summary"));
+    const pkBadge = await waitFor(() => chatPanel().querySelector(".chat-pk-badge"), "PK badge missing");
+    assert(pkBadge.getAttribute("aria-label") === "Primary key", "PK badge missing accessible name");
+    const tabsBefore = document.querySelectorAll(".sql-tab-select").length;
+    click(sqlBlock.querySelector(".chat-code-open"));
+    await waitFor(() => document.querySelectorAll(".sql-tab-select").length === tabsBefore + 1 && editor().state.doc.toString().includes("ORDER BY id DESC"),
+      "Code block Open in new query failed");
+
+    // 4. Smart scroll: never hijack user scroll-up + floating Back to bottom pill
+    selectTab("Query 1");
+    menuAction("ai-draft");
+    await waitFor(() => chatPanel()?.querySelector(".assist-thread"), "Chat panel did not return");
+    for (let i = 1; i <= 3; i++) {
+      fillTextarea(chatInput(), "Long turn " + i);
+      click(chatSubmit());
+      await waitFor(() => chatPanel().querySelectorAll("article").length === i + 1, "Long turn " + i + " missing");
+    }
+    const thread = chatPanel().querySelector(".assist-thread");
+    assert(thread.scrollHeight > thread.clientHeight + 40, "Chat thread did not overflow to test smart scroll");
+    finishAiDraft = null;
+    fillTextarea(chatInput(), "Wait long");
+    click(chatSubmit());
+    const finishLateChat = await waitFor(() => finishAiDraft, "Pending chat turn did not start");
+    // User scrolls up to read history while reply is in flight
+    thread.scrollTop = 0;
+    flushSync(() => thread.dispatchEvent(new Event("scroll")));
+    await waitFor(() => chatPanel().querySelector(".chat-scroll-bottom"), "Back to bottom pill did not appear on scroll-up");
+    finishLateChat();
+    await waitFor(() => chatPanel().querySelectorAll("article").length === 5, "New turn did not arrive");
+    assert(thread.scrollTop === 0, "Smart scroll hijacked user scroll position on new reply");
+    const pill = chatPanel().querySelector(".chat-scroll-bottom");
+    assert(pill && pill.textContent.includes("New reply"), "Floating pill did not indicate new reply");
+    click(pill);
+    assert(thread.scrollTop + thread.clientHeight >= thread.scrollHeight - 2, "Clicking Back to bottom did not jump to bottom");
+    assert(!chatPanel().querySelector(".chat-scroll-bottom"), "Back to bottom pill remained visible at bottom");
+
+    // 6. ReferencePicker light confirmation + layered Escape
+    const refSelect = chatPanel().querySelector(".assist-schema select");
+    flushSync(() => {
+      refSelect.value = "second";
+      refSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await waitFor(() => chatPanel().querySelector(".chat-ref-confirm"), "Reference switch confirmation missing");
+    // Esc dismisses confirmation first without closing the drawer
+    flushSync(() => chatPanel().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+    assert(chatPanel() && !chatPanel().querySelector(".chat-ref-confirm") && chatPanel().querySelectorAll("article").length === 5,
+      "Esc should cancel reference confirmation without closing drawer or clearing history");
+
+    // 7. 320px drawer width zero-overflow across all 4 languages
+    chatPanel().style.width = "320px";
+    flushSync(() => {
+      refSelect.value = "second";
+      refSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    for (const language of ["en", "zh-CN", "zh-TW", "ja"]) {
+      flushSync(() => updateSettings({ language }));
+      const box = chatPanel();
+      assert(box.scrollWidth <= box.clientWidth, "Chat 320px overflow in " + language);
+    }
+    updateSettings({ language: "en" });
+    click(chatPanel().querySelector(".chat-ref-confirm button.primary"));
+    assert(chatPanel().querySelectorAll("article").length === 0 && refSelect.value === "second", "Confirmed reference change did not reset chat");
+    // Esc now closes the drawer and returns focus to editor
+    flushSync(() => chatPanel().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+    assert(!find(".sql-assist") && document.activeElement === first.contentDOM, "Escape did not close drawer and restore focus to editor");
+  }
+
+  async function assistDraftRegressions() {
+    const flushTask = () => new Promise(resolve => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => resolve();
+      ch.port2.postMessage(0);
+    });
+    const quickWait = async (fn, message) => {
+      for (let tick = 0; tick < 12; tick++) {
+        const value = fn();
+        if (value) return value;
+        await flushTask();
+      }
+      return waitFor(fn, message);
+    };
+    let denyNextCopy = false;
+    const copied = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async value => {
+          if (denyNextCopy) {
+            denyNextCopy = false;
+            throw new Error("Clipboard denied");
+          }
+          copied.push(value);
+        },
+      },
+    });
+    await openWorkspace();
+    const first = editor();
+    const draftPanel = () => find(".sql-assist");
+    const chatPanel = () => find(".database-chat");
+    const draftInput = () => draftPanel()?.querySelector("textarea");
+
+    // P1 #2: Draft Retry must stay bound to original selection/doc snapshot and never silently retarget
+    const sampleSql = "SELECT alpha, beta FROM first;";
+    first.dispatch({
+      changes: { from: 0, to: first.state.doc.length, insert: sampleSql },
+      selection: { anchor: sampleSql.indexOf("alpha"), head: sampleSql.indexOf("alpha") + 5 },
+    });
+    menuAction("ai-draft");
+    await quickWait(draftInput, "Draft panel missing");
+    click(draftPanel().querySelector(".assist-compose details summary"));
+    assert(draftPanel().querySelector(".assist-compose pre").textContent === "alpha", "Initial selected SQL preview wrong");
+    fillTextarea(draftInput(), "Fail selection once");
+    click(draftPanel().querySelector('button[type="submit"]'));
+    const failCard = await quickWait(() => draftPanel().querySelector(".assist-error[role=alert]"), "Selection failure card missing");
+    assert(ipc("generate_sql_draft").length === 1 && ipc("generate_sql_draft")[0].edit.sql === "alpha", "First attempt wrong target");
+    // User selects beta WITHOUT focusing the prompt textarea, then clicks Retry
+    first.dispatch({
+      selection: { anchor: sampleSql.indexOf("beta"), head: sampleSql.indexOf("beta") + 4 },
+    });
+    click(failCard.querySelector(".assist-retry"));
+    assert(ipc("generate_sql_draft").length === 1, "Retry silently sent AI request for changed selection");
+    assert(first.state.doc.toString() === sampleSql, "Retry modified SQL when selection changed");
+    assert(draftPanel().querySelector(".assist-compose pre").textContent === "beta", "Retry did not update visible preview to new selection");
+    assert(!draftPanel().querySelector(".assist-retry"), "Stale Retry button should disappear after target changed");
+    // Now user explicitly submits with beta preview visible
+    click(draftPanel().querySelector('button[type="submit"]'));
+    await quickWait(() => ipc("generate_sql_draft").length === 2, "Explicit resubmit failed");
+    assert(ipc("generate_sql_draft")[1].edit.sql === "beta", "Explicit resubmit did not target beta");
+    await quickWait(() => first.state.doc.toString().includes("changed") && find('.sql-assist-trigger[aria-expanded="false"]'), "Explicit resubmit did not apply");
+
+    // P1 #1 (Draft receipt copy failure) + P2 #5 (63-char table name in receipt at 320px across 4 languages)
+    await new Promise(r => setTimeout(r, 0));
+    click(find(".sql-assist-trigger"));
+    await quickWait(draftInput, "Draft did not reopen");
+    click(draftPanel().querySelector(".assist-pin"));
+    draftPanel().style.width = "320px";
+    for (const language of ["en", "zh-CN", "zh-TW", "ja"]) {
+      flushSync(() => updateSettings({ language }));
+      const panelRect = draftPanel().getBoundingClientRect();
+      const copyBtn = draftPanel().querySelector(".assist-copy-inline");
+      assert(draftPanel().scrollWidth <= draftPanel().clientWidth, "Draft receipt outer overflow in " + language);
+      assert(draftPanel().querySelector(".assist-thread").scrollWidth <= draftPanel().querySelector(".assist-thread").clientWidth,
+        "Draft receipt inner thread overflow in " + language);
+      assert(copyBtn.getBoundingClientRect().right <= panelRect.right + 1, "Draft receipt Copy SQL pushed off-screen in " + language);
+    }
+    flushSync(() => updateSettings({ language: "en" }));
+    fillTextarea(draftInput(), "unsent draft");
+    const draftsBeforeCopyErr = ipc("generate_sql_draft").length;
+    const docBeforeCopyErr = first.state.doc.toString();
+    denyNextCopy = true;
+    click(draftPanel().querySelector(".assist-copy-inline"));
+    const copyErr = await quickWait(() => draftPanel().querySelector(".assist-error[role=alert]"), "Draft copy error missing");
+    assert(draftPanel().querySelector(".assist-receipt"), "Copy error hid receipt");
+    const copiedBeforeRetry = copied.length;
+    click(copyErr.querySelector(".assist-retry"));
+    await quickWait(() => copied.length === copiedBeforeRetry + 1 && !draftPanel().querySelector(".assist-error"), "Draft copy retry did not retry clipboard");
+    assert(ipc("generate_sql_draft").length === draftsBeforeCopyErr, "Draft copy retry fired AI generate_sql_draft");
+    assert(first.state.doc.toString() === docBeforeCopyErr && draftInput().value === "unsent draft", "Draft copy retry modified editor or unsent prompt");
+
+    // P1 #3: Conflict draft must survive focus, mode switch (Chat <-> Draft), and copy retry
+    finishAiDraft = null;
+    fillTextarea(draftInput(), "Wait");
+    click(draftPanel().querySelector('button[type="submit"]'));
+    const finishConflict = await quickWait(() => finishAiDraft, "Conflict wait did not start");
+    // P2 #9: Honest waiting text — never fakes "Validating"
+    assert(draftPanel().querySelector(".assist-pending-stage").textContent === "Drafting SQL…", "Pending text should be honest Drafting SQL…");
+    assert(!draftPanel().querySelector(".assist-pending-stage").textContent.includes("Validating"), "Pending text falsely claimed Validating");
+    first.dispatch({ changes: { from: 0, insert: "-- edited\n" } });
+    finishConflict();
+    await quickWait(() => draftPanel().querySelector(".assist-conflict[role=alert]"), "Conflict card missing");
+    // Focus prompt textarea (triggers refreshTarget) -> conflict card MUST survive!
+    flushSync(() => draftInput().focus());
+    assert(draftPanel().querySelector(".assist-conflict"), "Focusing textarea wiped preserved conflict draft");
+    // Switch to Chat and back to Draft -> conflict card MUST survive!
+    click(find(".assist-modes button:last-child"));
+    await quickWait(chatPanel, "Chat did not open");
+    click(find(".assist-modes button:first-child"));
+    await quickWait(draftPanel, "Draft did not return");
+    assert(draftPanel().querySelector(".assist-conflict .assist-sql-code")?.textContent.includes("SELECT 42"), "Mode switch lost conflict draft");
+    // Conflict card 320px 63-char table name zero-overflow across 4 languages
+    for (const language of ["en", "zh-CN", "zh-TW", "ja"]) {
+      flushSync(() => updateSettings({ language }));
+      assert(draftPanel().scrollWidth <= draftPanel().clientWidth, "Conflict outer overflow in " + language);
+      assert(draftPanel().querySelector(".assist-thread").scrollWidth <= draftPanel().querySelector(".assist-thread").clientWidth,
+        "Conflict thread overflow in " + language);
+    }
+    flushSync(() => updateSettings({ language: "en" }));
+    // Conflict copy error Retry retries clipboard only and keeps conflict card
+    const draftsBeforeConflictCopy = ipc("generate_sql_draft").length;
+    denyNextCopy = true;
+    click(buttonWithText(draftPanel().querySelector(".assist-conflict"), "Copy SQL"));
+    const conflictCopyErr = await quickWait(() => draftPanel().querySelector(".assist-error[role=alert]"), "Conflict copy error missing");
+    assert(draftPanel().querySelector(".assist-conflict"), "Conflict copy error hid conflict card");
+    const copiedBeforeConflictRetry = copied.length;
+    click(conflictCopyErr.querySelector(".assist-retry"));
+    await quickWait(() => copied.length === copiedBeforeConflictRetry + 1 && !draftPanel().querySelector(".assist-error"), "Conflict copy retry failed");
+    assert(ipc("generate_sql_draft").length === draftsBeforeConflictCopy && draftPanel().querySelector(".assist-conflict"),
+      "Conflict copy retry triggered AI or dropped conflict card");
+    click(buttonWithText(draftPanel().querySelector(".assist-conflict"), "Open in new query"));
+    await quickWait(() => editor() !== first && editor().state.doc.toString().includes("SELECT 42"), "Conflict Open in new query failed after focus & mode switch");
+    selectTab("Query 1");
+
+    // P1 #4: 760x480 narrow/short window with expanded Business glossary + busy Stop always in viewport
+    document.documentElement.style.width = "760px";
+    document.documentElement.style.height = "480px";
+    document.body.style.width = "760px";
+    document.body.style.height = "480px";
+    find("#root").style.width = "760px";
+    find("#root").style.height = "480px";
+    const glossarySummary = draftPanel().querySelector(".assist-options details summary");
+    click(glossarySummary);
+    await flushTask();
+    const compose = draftPanel().querySelector(".assist-compose");
+    const destRect = draftPanel().querySelector(".assist-destinations").getBoundingClientRect();
+    assert(destRect.bottom <= 481, "Draft submit buttons clipped below 760x480 viewport: bottom=" + destRect.bottom);
+    const saveGlossaryBtn = buttonWithText(compose, "Save glossary");
+    compose.scrollTop = compose.scrollHeight;
+    assert(saveGlossaryBtn.getBoundingClientRect().bottom <= compose.getBoundingClientRect().bottom + 2, "Save glossary unreachable in 760x480");
+    finishAiDraft = null;
+    fillTextarea(draftInput(), "Wait");
+    click(draftPanel().querySelector('button[type="submit"]'));
+    await quickWait(() => finishAiDraft, "760x480 busy draft did not start");
+    const stopRect = draftPanel().querySelector(".assist-stop").getBoundingClientRect();
+    assert(stopRect.top >= 0 && stopRect.bottom <= 481 && stopRect.height > 0,
+      "Stop button clipped or hidden in 760x480 with expanded glossary: " + JSON.stringify(stopRect));
+    click(draftPanel().querySelector(".assist-stop"));
+    await quickWait(() => !draftPanel().querySelector(".assist-pending"), "760x480 Stop failed");
+    click(glossarySummary);
+
+    // P2-A: Retry success must not clear a newer unsent prompt (pinned & unpinned)
+    fillTextarea(draftInput(), "Auth fail once");
+    click(draftPanel().querySelector('button[type="submit"]'));
+    const pinFailCard = await quickWait(() => draftPanel().querySelector(".assist-error[role=alert]"), "Pinned retry failure missing");
+    fillTextarea(draftInput(), "unsent second task");
+    const draftsBeforePinRetry = ipc("generate_sql_draft").length;
+    click(pinFailCard.querySelector(".assist-retry"));
+    await quickWait(() => ipc("generate_sql_draft").length === draftsBeforePinRetry + 1 && !draftPanel().querySelector(".assist-pending"), "Pinned retry did not complete");
+    assert(ipc("generate_sql_draft").at(-1).prompt === "Auth fail once", "Pinned retry sent newer unsent prompt instead of failed prompt");
+    assert(draftInput().value === "unsent second task", "Pinned retry cleared user's newer unsent prompt");
+
+    // Unpinned retry also preserves newer unsent prompt
+    click(draftPanel().querySelector(".assist-pin"));
+    fillTextarea(draftInput(), "Auth fail unpinned");
+    click(draftPanel().querySelector('button[type="submit"]'));
+    const unpinFailCard = await quickWait(() => draftPanel().querySelector(".assist-error[role=alert]"), "Unpinned retry failure missing");
+    fillTextarea(draftInput(), "unsent unpinned task");
+    const draftsBeforeUnpinRetry = ipc("generate_sql_draft").length;
+    click(unpinFailCard.querySelector(".assist-retry"));
+    await quickWait(() => ipc("generate_sql_draft").length === draftsBeforeUnpinRetry + 1 && find('.sql-assist-trigger[aria-expanded="false"]'), "Unpinned retry did not close drawer");
+    assert(ipc("generate_sql_draft").at(-1).prompt === "Auth fail unpinned", "Unpinned retry sent wrong prompt");
+    await new Promise(r => setTimeout(r, 0));
+    click(find(".sql-assist-trigger"));
+    await quickWait(draftInput, "Draft did not reopen after unpinned retry");
+    assert(draftInput().value === "unsent unpinned task", "Unpinned retry cleared newer unsent prompt");
+    click(draftPanel().querySelector(".assist-pin"));
+
+    // P2-D: Review SQL modal stops drafting timer and replaces Drafting SQL / Stop with Reviewing SQL
+    click(draftPanel().querySelector('.assist-options input[type="checkbox"]'));
+    fillTextarea(draftInput(), "Review immediately");
+    click(draftPanel().querySelector('button[type="submit"]'));
+    const reviewModal = await quickWait(() => find(".feedback-dialog[open]"), "Review SQL modal did not open");
+    assert(!draftPanel().querySelector(".assist-stop"), "Stop button remained visible during Review SQL modal");
+    assert(!draftPanel().querySelector(".assist-elapsed"), "Drafting timer remained active during Review SQL modal");
+    assert(draftPanel().querySelector(".assist-pending-stage")?.textContent === "Reviewing SQL…",
+      "Expected Reviewing SQL… status during review dialog, got: " + draftPanel().querySelector(".assist-pending-stage")?.textContent);
+    assert(draftPanel().querySelector('button[type="submit"]').disabled, "Submit button must stay disabled while review dialog is open");
+    click(buttonWithText(reviewModal, "Cancel"));
+    await quickWait(() => !find(".feedback-dialog[open]") && !draftPanel().querySelector(".assist-pending"), "Review cancel did not clear reviewing state");
+    click(draftPanel().querySelector('.assist-options input[type="checkbox"]'));
+
+    // P2 #7 + PR-A3 host-compatible test: capture-phase claim & menu fallback counting
+    flushSync(() => updateSettings({ ai: { ...defaultAiProfile, model: "" } }));
+    const sectionEvents = [];
+    let menuSettingsCount = 0;
+    const countMenu = e => { if (e.detail === "settings") menuSettingsCount++; };
+    const claimSettings = e => {
+      sectionEvents.push({ cancelable: e.cancelable, section: e.detail?.section });
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    };
+    const observeSection = e => {
+      sectionEvents.push({ cancelable: e.cancelable, section: e.detail?.section });
+    };
+    window.addEventListener("dbdock:menu", countMenu, true);
+    window.addEventListener("dbdock:open-settings-section", claimSettings, true);
+    click(buttonWithText(draftPanel().querySelector(".assist-unconfigured"), "Open AI settings"));
+    assert(sectionEvents.length === 1 && sectionEvents[0].cancelable && sectionEvents[0].section === "ai", "Draft Open AI settings contract failed");
+    assert(menuSettingsCount === 0, "Claimed Draft Open AI settings dispatched fallback dbdock:menu");
+    click(find(".assist-modes button:last-child"));
+    await quickWait(() => chatPanel()?.querySelector(".assist-unconfigured"), "Chat unconfigured missing");
+    click(buttonWithText(chatPanel().querySelector(".assist-unconfigured"), "Open AI settings"));
+    assert(sectionEvents.length === 2 && sectionEvents[1].cancelable && sectionEvents[1].section === "ai", "Chat Open AI settings contract failed");
+    assert(menuSettingsCount === 0, "Claimed Chat Open AI settings dispatched fallback dbdock:menu");
+    window.removeEventListener("dbdock:open-settings-section", claimSettings, true);
+    window.addEventListener("dbdock:open-settings-section", observeSection, true);
+    click(buttonWithText(chatPanel().querySelector(".assist-unconfigured"), "Open AI settings"));
+    const settingsModal = await quickWait(() => find(".settings-backdrop"), "Open AI settings did not open Settings");
+    await quickWait(() => settingsModal.querySelector(".preference-ai"), "PR-A3 host did not route directly to AI service section");
+    assert(sectionEvents.length === 3 && sectionEvents[2].cancelable && sectionEvents[2].section === "ai", "Host-delivered section event missing");
+    assert(menuSettingsCount === 0, "PR-A3 claimed event should not fall back to dbdock:menu");
+    click(settingsModal.querySelector('button[aria-label="Close"]'));
+    await quickWait(() => !find(".settings-backdrop"), "Settings did not close");
+    window.removeEventListener("dbdock:open-settings-section", observeSection, true);
+    window.removeEventListener("dbdock:menu", countMenu, true);
+  }
+
+  async function assistChatRegressions() {
+    const longTable = "t_" + "a".repeat(57) + "_end";
+    let denyNextCopy = false;
+    const copied = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async value => {
+          if (denyNextCopy) {
+            denyNextCopy = false;
+            throw new Error("Clipboard denied");
+          }
+          copied.push(value);
+        },
+      },
+    });
+    await openWorkspace();
+    document.documentElement.style.width = "760px";
+    document.documentElement.style.height = "480px";
+    document.body.style.width = "760px";
+    document.body.style.height = "480px";
+    find("#root").style.width = "760px";
+    find("#root").style.height = "480px";
+
+    menuAction("ai-draft");
+    await waitFor(() => find(".assist-modes"), "AI panel missing");
+    click(find(".assist-modes button:last-child"));
+    const draftPanel = () => find(".sql-assist:not(.database-chat)");
+    const chatPanel = () => find(".database-chat");
+    const chatInput = () => chatPanel()?.querySelector("textarea");
+    await waitFor(chatInput, "Chat panel missing");
+
+    // P2 #8: Spaced ``` sql fence + loose/offset ordered list in Chat DOM
+    fillTextarea(chatInput(), "Spaced fence and loose list");
+    click(chatPanel().querySelector('button[type="submit"]'));
+    await waitFor(() => chatPanel()?.querySelectorAll(".chat-code-block").length === 2, "Spaced fence did not produce 2 code blocks");
+    const [spacedSql, spacedJson] = [...chatPanel().querySelectorAll(".chat-code-block")];
+    assert(spacedSql.querySelector(".chat-code-body").textContent === "SELECT id FROM first;", "Spaced SQL fence content wrong");
+    assert(spacedJson.querySelector(".chat-code-body").textContent === '{"a": 1}', "Second JSON fence swallowed or wrong");
+    assert(chatPanel().querySelector(".chat-paragraph").textContent === "Explanation after SQL fence.", "Prose after spaced fence was swallowed");
+    const ol = chatPanel().querySelector(".assist-answer ol");
+    assert(ol && ol.start === 3 && ol.querySelectorAll("li").length === 2, "Loose offset ordered list lost start=3 or split");
+
+    // P1 #1 (Chat copy failure Retry must NOT send unsent question)
+    fillTextarea(chatInput(), "unsent question");
+    const asksBeforeCopy = ipc("ask_database").length;
+    denyNextCopy = true;
+    click(spacedSql.querySelector(".chat-code-copy"));
+    const chatCopyErr = await waitFor(() => chatPanel().querySelector(".assist-error[role=alert]"), "Chat copy error missing");
+    const copiedBeforeChatRetry = copied.length;
+    click(chatCopyErr.querySelector(".assist-retry"));
+    await waitFor(() => copied.length === copiedBeforeChatRetry + 1 && !chatPanel().querySelector(".assist-error"), "Chat copy retry did not write to clipboard");
+    assert(copied.at(-1) === "SELECT id FROM first;", "Chat copy retry wrote wrong text");
+    assert(ipc("ask_database").length === asksBeforeCopy, "Chat copy retry called ask_database");
+    assert(chatInput().value === "unsent question", "Chat copy retry consumed unsent question");
+    fillTextarea(chatInput(), "");
+
+    // P2 #5: 63-char long table name in Chat ReferencePicker confirmation & expanded Evidence at 320px across 4 languages
+    chatPanel().style.width = "320px";
+    click(chatPanel().querySelector(".chat-evidence summary"));
+    const refSel = chatPanel().querySelector(".assist-schema select");
+    flushSync(() => {
+      refSel.value = longTable;
+      refSel.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await waitFor(() => chatPanel().querySelector(".chat-ref-confirm"), "Long table confirm missing");
+    for (const language of ["en", "zh-CN", "zh-TW", "ja"]) {
+      flushSync(() => updateSettings({ language }));
+      assert(chatPanel().scrollWidth <= chatPanel().clientWidth, "Chat 320px long table outer overflow in " + language);
+      assert(chatPanel().querySelector(".assist-compose").scrollWidth <= chatPanel().querySelector(".assist-compose").clientWidth,
+        "Chat 320px long table compose overflow in " + language);
+      assert(chatPanel().querySelector(".assist-thread").scrollWidth <= chatPanel().querySelector(".assist-thread").clientWidth,
+        "Chat 320px long evidence thread overflow in " + language);
+      assert(chatPanel().querySelector(".chat-ref-confirm strong").textContent.includes(longTable),
+        "Long table name truncated in confirmation title in " + language);
+    }
+    flushSync(() => updateSettings({ language: "en" }));
+    click(buttonWithText(chatPanel().querySelector(".chat-ref-confirm"), "Cancel"));
+
+    // P2-B & P2-C: Strict unread (only delivered replies) + persisted Schema context open state across mode/tab switch
+    const flushTask = () => new Promise(resolve => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => resolve();
+      ch.port2.postMessage(0);
+    });
+    for (let i = 1; i <= 3; i++) {
+      fillTextarea(chatInput(), "Turn " + i);
+      click(chatPanel().querySelector('button[type="submit"]'));
+      for (let tick = 0; tick < 8 && chatPanel().querySelectorAll("article").length < i + 1; tick++) await flushTask();
+      await waitFor(() => chatPanel().querySelectorAll("article").length === i + 1, "Initial Turn " + i + " missing");
+    }
+    // Expand Schema context on turn 1 and scroll column_14 to the top of the viewport
+    const turn1 = chatPanel().querySelector('article[data-turn-id="1"]');
+    const turn1Details = turn1.querySelector(".chat-evidence");
+    click(turn1Details.querySelector("summary"));
+    await waitFor(() => turn1Details.open, "Turn 1 Schema context did not open");
+    const logForEvidence = chatPanel().querySelector(".assist-thread");
+    const col14 = [...turn1Details.querySelectorAll("code")].find(el => el.textContent === "column_14");
+    assert(col14, "column_14 missing from Schema context");
+    logForEvidence.scrollTop = logForEvidence.scrollTop + (col14.getBoundingClientRect().top - logForEvidence.getBoundingClientRect().top) - 6;
+    flushSync(() => logForEvidence.dispatchEvent(new Event("scroll")));
+    await waitFor(() => chatPanel().querySelector(".chat-scroll-bottom"), "Back to bottom pill missing after scrolling to column_14");
+    assert(!chatPanel().querySelector(".chat-scroll-bottom").textContent.includes("New reply"), "Scrolled up without new reply must not show New reply");
+
+    // P2-B: Sending a pending request, stopping it, or failing must NOT show New reply
+    finishAiDraft = null;
+    fillTextarea(chatInput(), "Wait");
+    click(chatPanel().querySelector('button[type="submit"]'));
+    const lateStoppedChat = await waitFor(() => finishAiDraft, "Pending chat did not start");
+    assert(!chatPanel().querySelector(".chat-scroll-bottom").textContent.includes("New reply"), "Pending request falsely showed New reply");
+    click(chatPanel().querySelector(".chat-actions button"));
+    lateStoppedChat();
+    await flushTask();
+    assert(!chatPanel().querySelector(".chat-scroll-bottom").textContent.includes("New reply"), "Stopped chat request falsely kept New reply");
+    fillTextarea(chatInput(), "Error");
+    click(chatPanel().querySelector('button[type="submit"]'));
+    await waitFor(() => chatPanel().querySelector(".assist-error[role=alert]"), "Chat failure did not render");
+    assert(!chatPanel().querySelector(".chat-scroll-bottom").textContent.includes("New reply"), "Failed chat request falsely showed New reply");
+    fillTextarea(chatInput(), "");
+
+    // P2-C: Switch Draft -> Chat and Tab 2 -> Tab 1 must keep Schema context expanded and column_14 visible at top
+    click(find(".assist-modes button:first-child"));
+    await waitFor(draftPanel, "Switch to Draft failed");
+    click(find(".assist-modes button:last-child"));
+    await waitFor(() => chatPanel()?.querySelector('article[data-turn-id="1"] .chat-evidence'), "Switch back to Chat failed");
+    const afterModeDetails = chatPanel().querySelector('article[data-turn-id="1"] .chat-evidence');
+    const afterModeLog = chatPanel().querySelector(".assist-thread");
+    const afterModeCol14 = [...afterModeDetails.querySelectorAll("code")].find(el => el.textContent === "column_14");
+    assert(afterModeDetails.open, "Schema context collapsed after mode switch");
+    assert(afterModeCol14.getBoundingClientRect().top >= afterModeLog.getBoundingClientRect().top - 4
+      && afterModeCol14.getBoundingClientRect().bottom <= afterModeLog.getBoundingClientRect().bottom + 4,
+      "column_14 lost visibility after mode switch");
+    click(find('.sql-tab-bar button[aria-label="New query"]'));
+    await waitFor(() => find('.sql-tab-select[aria-label="Query 2"][aria-pressed=true]'), "Query 2 did not open");
+    selectTab("Query 1");
+    await waitFor(() => chatPanel()?.querySelector('article[data-turn-id="1"] .chat-evidence'), "Returning to Query 1 failed");
+    const afterTabDetails = chatPanel().querySelector('article[data-turn-id="1"] .chat-evidence');
+    const afterTabLog = chatPanel().querySelector(".assist-thread");
+    const afterTabCol14 = [...afterTabDetails.querySelectorAll("code")].find(el => el.textContent === "column_14");
+    assert(afterTabDetails.open, "Schema context collapsed after tab switch");
+    assert(afterTabCol14.getBoundingClientRect().top >= afterTabLog.getBoundingClientRect().top - 4
+      && afterTabCol14.getBoundingClientRect().bottom <= afterTabLog.getBoundingClientRect().bottom + 4,
+      "column_14 lost visibility after tab switch");
+
+    // Scroll back to bottom and fill up to 24 turns to verify truncation anchor + real unread preservation
+    click(chatPanel().querySelector(".chat-scroll-bottom"));
+    for (let i = 4; i <= 23; i++) {
+      fillTextarea(chatInput(), "Turn " + i);
+      click(chatPanel().querySelector('button[type="submit"]'));
+      for (let tick = 0; tick < 8 && chatPanel().querySelectorAll("article").length < i + 1; tick++) {
+        await flushTask();
+      }
+      await waitFor(() => chatPanel().querySelectorAll("article").length === i + 1, "Turn " + i + " missing");
+    }
+    const log = chatPanel().querySelector(".assist-thread");
+    const targetArticle = chatPanel().querySelector('article[data-turn-id="5"]');
+    log.scrollTop = targetArticle.offsetTop + 12;
+    flushSync(() => log.dispatchEvent(new Event("scroll")));
+    await waitFor(() => chatPanel().querySelector(".chat-scroll-bottom"), "Scroll pill missing before 25th turn");
+    // Ensure floating pill never escapes above chat-thread-wrap onto chat-scope in 760x480
+    const wrapRect = chatPanel().querySelector(".chat-thread-wrap").getBoundingClientRect();
+    const pillRect = chatPanel().querySelector(".chat-scroll-bottom").getBoundingClientRect();
+    assert(pillRect.top >= wrapRect.top - 1, "Floating scroll pill overlapped scope bar");
+    // Send 25th turn while scrolled up (forces 24-turn head truncation, dropping turn 0!)
+    fillTextarea(chatInput(), "Turn 24");
+    click(chatPanel().querySelector('button[type="submit"]'));
+    await waitFor(() => !chatPanel().querySelector(".assist-pending") && !chatPanel().querySelector('article[data-turn-id="0"]'), "25th turn truncation did not occur");
+    const anchorAfterTrunc = chatPanel().querySelector('article[data-turn-id="5"]');
+    assert(Math.abs(log.scrollTop - (anchorAfterTrunc.offsetTop + 12)) <= 2,
+      "24-turn truncation shifted reading anchor: scrollTop=" + log.scrollTop + " expected=" + (anchorAfterTrunc.offsetTop + 12));
+    assert(chatPanel().querySelector(".chat-scroll-bottom")?.textContent.includes("New reply"),
+      "24-turn truncation failed to show New reply unread badge");
+    // P2-B: Cancelling a subsequent request must NOT clear previously delivered unread New reply
+    finishAiDraft = null;
+    fillTextarea(chatInput(), "Wait");
+    click(chatPanel().querySelector('button[type="submit"]'));
+    await waitFor(() => finishAiDraft, "Second wait did not start");
+    click(chatPanel().querySelector(".chat-actions button"));
+    await flushTask();
+    assert(chatPanel().querySelector(".chat-scroll-bottom")?.textContent.includes("New reply"),
+      "Stopping a later request cleared existing real unread New reply");
+    // Mode switch Draft -> Chat must restore anchored turn 5 instead of resetting to 0
+    click(find(".assist-modes button:first-child"));
+    await waitFor(draftPanel, "Switch to Draft failed");
+    click(find(".assist-modes button:last-child"));
+    await waitFor(() => chatPanel()?.querySelector('article[data-turn-id="5"]'), "Switch back to Chat failed");
+    const restoredLog = chatPanel().querySelector(".assist-thread");
+    const restoredAnchor = chatPanel().querySelector('article[data-turn-id="5"]');
+    assert(Math.abs(restoredLog.scrollTop - (restoredAnchor.offsetTop + 12)) <= 2,
+      "Mode switch lost scroll anchor: scrollTop=" + restoredLog.scrollTop + " expected=" + (restoredAnchor.offsetTop + 12));
+  }
+
   try {
     updateSettings({ language: "en", vim: false });
     if (scenario === "card-badge") {
@@ -2299,7 +2925,7 @@
     }
     const root = createRoot(find("#root"));
     flushSync(() => root.render(createElement(App)));
-    const cases = { "assist-chat": assistantChat, "assist-pin": assistantTabs, "assist-background": assistantTabs, "assist-review": assistantTabs, workbench, "toolbar-geometry": toolbarGeometry, "catalog-pages": catalogPages, "sql-preferences": sqlPreferences, "query-ownership": queryOwnership, "settings-layout": settingsLayout, "draft-shortcuts": draftShortcuts, "request-log": requestLog, "statement-highlight": statementHighlight, "external-drafts": externalDrafts, "card-badge": cardBadge, reconnect, "reconnect-table": reconnectAfterTableReadFailure, "table-pagination": tablePagination, "row-details": rowDetails, "close-table": closeTable, "switch-tabs": switchTabs, "menu-shortcuts": menuAndShortcuts,
+    const cases = { "assist-chat": assistantChat, "assist-closed-loop": assistClosedLoop, "assist-draft-regressions": assistDraftRegressions, "assist-chat-regressions": assistChatRegressions, "assist-pin": assistantTabs, "assist-background": assistantTabs, "assist-review": assistantTabs, workbench, "toolbar-geometry": toolbarGeometry, "catalog-pages": catalogPages, "sql-preferences": sqlPreferences, "query-ownership": queryOwnership, "settings-layout": settingsLayout, "draft-shortcuts": draftShortcuts, "request-log": requestLog, "statement-highlight": statementHighlight, "external-drafts": externalDrafts, "card-badge": cardBadge, reconnect, "reconnect-table": reconnectAfterTableReadFailure, "table-pagination": tablePagination, "row-details": rowDetails, "close-table": closeTable, "switch-tabs": switchTabs, "menu-shortcuts": menuAndShortcuts,
       "edit-group": editGroup, "drag-group": dragGroup, "drag-multiple": dragMultiple, "group-tip": groupTip, "group-ime": groupIme, "vim-insert-cursor": vimInsertCursor,
       "connection-scope": connectionScope, "shell-layers": shellLayers, "session-tabs": sessionTabs,
       "transaction-pooler": transactionPooler, "palettes-focus": palettesAndFocus, "save-reload": saveConnectionAndReload, "quit-guard": quitGuard, "app-update": appUpdate,
