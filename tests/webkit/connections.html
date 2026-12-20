@@ -1,0 +1,265 @@
+<!doctype html>
+<meta charset="utf-8">
+<div id="root"></div>
+<script type="module">
+  import { createElement as h } from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import { updateSettings } from "../../src/settings";
+  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { TransferDialog } from "../../src/components/TransferDialog";
+  import { ImportDialog } from "../../src/components/ImportDialog";
+  import { SshHostsDialog } from "../../src/components/SshHostsDialog";
+  import { ConnectionForm } from "../../src/components/ConnectionForm";
+  import { TableTransfer } from "../../src/components/TableTransfer";
+  import "../../src/styles.css";
+
+  const find = selector => document.querySelector(selector);
+  const assert = (pass, message) => { if (!pass) throw Error(message); };
+  const root = createRoot(find("#root"));
+  let sequence = 0;
+  const close = () => root.render(null);
+  const render = (component, options = {}) => flushSync(() => root.render(h(FeedbackDialogProvider, { key: ++sequence },
+    h(component, { onClose: close, onDone: close, onImported() {}, onBusy() {}, ...options }))));
+  async function wait(test, message) {
+    for (let attempt = 0; attempt < 150; attempt++) {
+      if (test()) return;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    throw Error(message);
+  }
+  const button = label => [...document.querySelectorAll("button")].find(b => b.textContent.trim() === label);
+  const click = node => {
+    const control = typeof node === "string" ? button(node) : node;
+    assert(control && !control.matches(":disabled"), "Expected enabled " + (typeof node === "string" ? node : "control"));
+    flushSync(() => control.click());
+  };
+  const fill = (el, value) => flushSync(() => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value").set.call(el, value);
+    el.dispatchEvent(new Event(el.matches("select") ? "change" : "input", { bubbles: true }));
+  });
+  const key = (key, el = document.activeElement, options = {}) => flushSync(() =>
+    el.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options })));
+  const submit = () => click(find(".modal-footer .primary"));
+  const answer = async accept => {
+    await wait(() => find("dialog[open]"), "Confirmation missing");
+    assert(document.activeElement.textContent === "Cancel", "Unsafe default focus");
+    click(find("dialog footer button:" + (accept ? "last" : "first") + "-child"));
+    await wait(() => !find("dialog[open]") && !find('[aria-busy="true"]'), "Confirmation stayed busy");
+  };
+
+  const calls = [];
+  const count = name => calls.filter(n => n === name).length;
+  const exports = [];
+  const unexpected = [];
+  let finishImport, stopExport, importedWithPass = false;
+  const sample = crypto.randomUUID();
+  window.__TAURI_INTERNALS__ = {
+    async invoke(name, args) {
+      calls.push(name);
+      switch (name) {
+        case "plugin:dialog|open": return "fixture.csv";
+        case "plugin:dialog|save": return "fixture.json";
+        case "export_connections":
+          exports.push({ include: args.includeSecrets, encrypted: args.passphrase === sample, plain: args.passphrase === undefined });
+          return 1;
+        case "tableplus_file": return null;
+        case "detect_import_file": {
+          const encrypted = count(name) !== 2;
+          return { format: "dbdock", encrypted, count: encrypted ? null : 2 };
+        }
+        case "import_text": return { skipped: [], added: 0, updated: 1, withSecrets: 0 };
+        case "import_file":
+          importedWithPass = args.passphrase === sample;
+          return new Promise(resolve => { finishImport = () => resolve({
+          skipped: ["unsupported fixture"], added: 1, updated: 0, withSecrets: 0,
+        }); });
+        case "ssh_config_hosts":
+          if (count(name) === 1) throw Error("fixture alias error");
+          return [{ alias: "demo" }];
+        case "test_connection": return "fixture";
+        case "ssh_hosts_list":
+          if (count(name) === 1) throw Error("fixture list error");
+          return ["main", "second"].map(alias => ({ alias, hostName: "", user: "", port: "", identityFile: "", proxyJump: "", other: [], comments: [] }));
+        case "ssh_config_raw": return "# fixture";
+        case "read_table_file": return "unmapped,second\na,b";
+        case "sql_import_rows": return 1;
+        case "begin_browser_request": return;
+        case "sql_export_table": return new Promise((_, reject) => { stopExport = reject; });
+        case "cancel_browser_request": return stopExport("cancelled");
+        default: unexpected.push(name); throw Error("Unexpected IPC");
+      }
+    },
+  };
+
+  async function exportCases() {
+    const show = () => render(TransferDialog, { ids: ["fixture"], scope: "1 PROD" });
+    const include = () => find('input[id$=include]');
+    const encrypt = () => find('input[id$=encrypt]');
+    const pass = () => find('input[id$=pass]');
+    show();
+    assert(!include().checked && !encrypt().checked, "Unsafe defaults");
+    click(include());
+    assert(encrypt().checked && pass(), "Encryption not enabled");
+    submit();
+    assert(!count("plugin:dialog|save") && document.activeElement === pass(), "Empty passphrase downgraded");
+    fill(pass(), sample);
+    submit();
+    assert(document.activeElement.matches('[id$=repeat][aria-invalid=true]') && !exports.length, "Mismatch bypass");
+    click(include());
+    assert(!pass() && !encrypt().checked, "Hidden encryption retained");
+    submit();
+    await wait(() => exports.length === 1, "Metadata export failed");
+    assert(!exports[0].include && exports[0].plain, "Hidden fields sent");
+    show();
+    click(include());
+    fill(pass(), sample);
+    fill(find('input[id$=repeat]'), sample);
+    submit();
+    await wait(() => exports.length === 2, "Protected export failed");
+    assert(exports[1].include && exports[1].encrypted, "Export lost encryption");
+    show();
+    click(include());
+    click(encrypt());
+    submit();
+    await answer(false);
+    assert(count("plugin:dialog|save") === 2 && exports.length === 2, "Plaintext refusal bypass");
+    submit();
+    await answer(true);
+    assert(exports.length === 3 && exports[2].include && exports[2].plain, "Explicit plaintext confirmation failed");
+    show();
+    click(encrypt());
+    fill(pass(), sample);
+    fill(find('input[id$=repeat]'), sample);
+    submit();
+    await wait(() => exports.length === 4, "Metadata encryption failed");
+    assert(!exports[3].include && exports[3].encrypted, "Metadata encryption enabled credential export");
+  }
+
+  async function importCases() {
+    render(ImportDialog);
+    click(find(".import-source"));
+    await wait(() => find("#import-pass"), "Missing encrypted preview");
+    const input = find("#import-pass");
+    key("Enter", input);
+    fill(input, sample);
+    key("Enter", input, { isComposing: true });
+    key("Enter", input, { repeat: true });
+    assert(!count("import_file"), "Invalid Enter wrote data");
+    click("Change file…");
+    await answer(true);
+    await wait(() => !find("#import-pass") && find(".transfer-scope"), "File change failed");
+    assert(!count("import_file") && find(".transfer-scope").textContent.includes("2 connection(s)"), "File selection wrote data");
+    submit();
+    key("Escape");
+    assert(find(".modal-footer .primary").disabled && count("import_file") === 1, "Import not guarded");
+    assert(!importedWithPass, "Old password retained after changing files");
+    finishImport();
+    await wait(() => find("details[open]"), "Partial import details missing");
+    assert(!find(".modal-footer .primary") && find("details").textContent.includes("unsupported fixture"), "Report allows replay");
+    render(ImportDialog);
+    click(find(".import-source"));
+    await wait(() => find("#import-pass"), "Missing encrypted preview");
+    fill(find("#import-pass"), sample);
+    key("Enter", find("#import-pass"));
+    key("Enter", find("#import-pass"));
+    assert(count("import_file") === 2 && importedWithPass, "Encrypted import repeated or missing passphrase");
+    finishImport();
+    await wait(() => find("details[open]"), "Missing encrypted result");
+    render(ImportDialog);
+    click("Paste URLs or .env");
+    await wait(() => find("textarea"), "Paste tab missing");
+    fill(find("textarea"), "# comment");
+    assert(find(".modal-footer .primary").disabled, "Comment-only import allowed");
+    fill(find("textarea"), "postgres://example.invalid/demo");
+    click("From a file");
+    await answer(false);
+    assert(find("textarea").value && !count("import_text"), "Switch lost pasted content");
+    submit();
+    await wait(() => !find("textarea"), "Paste import did not complete");
+    assert(count("import_text") === 1, "Paste import count");
+  }
+
+  async function formCases() {
+    render(ConnectionForm, { groups: [] });
+    const port = find(".port");
+    fill(port, "65536");
+    submit();
+    assert(document.activeElement === port && port.ariaInvalid === "true" && !count("save_connection"), "Port validation failed");
+    fill(port, "3306");
+    click("Test");
+    await wait(() => find(".status.ok"), "Test result missing");
+    fill(port, "3307");
+    assert(!find(".status.ok"), "Stale test result");
+    click(find(".ssh-head input"));
+    await wait(() => button("Retry"), "Aliases treated as empty");
+    click("Retry");
+    await wait(() => !button("Hosts").disabled, "Alias retry failed");
+    click("Cancel");
+    await answer(false);
+    assert(port.value === "3307", "Cancel discarded draft");
+    key("Escape");
+    await answer(true);
+    render(SshHostsDialog, { conns: [] });
+    await wait(() => button("Retry"), "SSH load failure missing");
+    click("Retry");
+    await wait(() => find(".host-entry"), "SSH retry failed");
+    const alias = find('.ssh-hosts-edit input');
+    fill(alias, "draft");
+    click(document.querySelectorAll(".host-entry")[1]);
+    await answer(false);
+    assert(alias.value === "draft", "Host switch discarded draft");
+    click("Raw file");
+    await answer(false);
+    assert(!count("ssh_config_raw"), "Raw switch ignored rejection");
+    click("New host");
+    await answer(true);
+    await wait(() => alias.value === "", "New host did not clear discarded draft");
+    fill(alias, "bad alias");
+    click("Add host");
+    assert(document.activeElement === alias && !count("ssh_host_save"), "Invalid host submitted");
+  }
+
+  async function tableCases() {
+    const props = { mode: "import", table: "notes", sessionId: "demo", columns: ["id", "value"], schema: "public", connectionName: "fixture", env: "production" };
+    render(TableTransfer, props);
+    click("Choose CSV or JSON");
+    await wait(() => find(".table-mapping"), "No table preview");
+    assert(find(".status.bad") && find(".modal-footer .primary").disabled && find(".env-production"), "Zero column import available");
+    const [a,b] = document.querySelectorAll(".table-mapping select");
+    fill(a, "id");
+    fill(b, "id");
+    assert(find(".modal-footer .primary").disabled, "Duplicate mapping allowed");
+    fill(b, "value");
+    submit();
+    await answer(false);
+    assert(!count("sql_import_rows"), "Cancelled table write");
+    submit();
+    await answer(true);
+    assert(count("sql_import_rows") === 1, "Table write count");
+    render(TableTransfer, { ...props, mode: "export" });
+    submit();
+    await wait(() => button("Cancel export"), "Export cannot cancel");
+    key("Escape");
+    click("Cancel export");
+    await wait(() => !find('[aria-busy="true"]'), "Cancel export stalled");
+    assert(count("cancel_browser_request") === 1 && !find(".status.bad"), "Export not cancelled");
+    key("Escape");
+    await wait(() => !find(".modal"), "Idle table transfer did not close");
+  }
+
+  try {
+    updateSettings({ language: "en", vim: false });
+    const scenario = new URLSearchParams(location.search).get("case");
+    if (scenario === "forms") await formCases();
+    else if (scenario === "table") await tableCases();
+    else {
+      await exportCases();
+      await importCases();
+    }
+    assert(!unexpected.length, "Unexpected IPC " + unexpected.join(", "));
+    window.webkit.messageHandlers.result.postMessage("ok");
+  } catch (error) {
+    window.webkit.messageHandlers.result.postMessage(error.message + "\n" + error.stack);
+  }
+</script>

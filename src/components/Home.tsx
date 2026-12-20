@@ -11,11 +11,11 @@ import { ResultEmpty } from "./DataGrid";
 import { PromptDialog } from "./Dialogs";
 import { useToast } from "./Toast";
 import { TransferDialog } from "./TransferDialog";
-import { ImportDialog, type ImportReport } from "./ImportDialog";
+import { ImportDialog } from "./ImportDialog";
 import { SshHostsDialog } from "./SshHostsDialog";
 import { HealthDialog } from "./HealthDialog";
 import { clearAllHealth, clearHealth, healthSnapshot, latestHealth, subscribeHealth } from "../healthHistory";
-import { Activity, AlertCircle, Check, CheckCircle2, Database, FileUp, Folder, FolderInput, FolderPlus, GripVertical, Inbox, ListChecks, MoreHorizontal, PenLine, Pencil, Plug, Plus, SquareCheck, SquareMinus, Trash2, X } from "lucide-react";
+import { Activity, AlertCircle, Check, CheckCircle2, ChevronDown, ChevronRight, Database, FileUp, Folder, FolderInput, FolderPlus, GripVertical, Inbox, ListChecks, MoreHorizontal, PenLine, Pencil, Plug, Plus, SquareCheck, SquareMinus, Trash2, X } from "lucide-react";
 
 const SEP = " / ";
 /** null = all connections, "" = ungrouped, otherwise a group path (includes subgroups). */
@@ -58,6 +58,8 @@ type Dialog =
   | { kind: "health"; connections: ConnectionConfig[]; sequence: number };
 
 interface Props {
+  active: boolean;
+  initialLoad: "loading" | "ready" | { error: string };
   action?: MenuAction | null;
   onActionHandled: (action: MenuAction) => void;
   conns: ConnectionConfig[];
@@ -68,7 +70,7 @@ interface Props {
   onEdit: (c: ConnectionConfig | { newInGroup: string }) => void;
 }
 
-export function Home({ conns, groups, reload, connecting, onConnect, onEdit, action, onActionHandled }: Props) {
+export function Home({ active, initialLoad, conns, groups, reload, connecting, onConnect, onEdit, action, onActionHandled }: Props) {
   const toast = useToast();
   const { groupDragTipDismissed } = useSettings();
   const { ask } = useFeedbackDialog();
@@ -77,7 +79,21 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
   const [envFilter, setEnvFilter] = useState<string | null>(null);
   const [sel, setSel] = useState<GroupSel>(null);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
-  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [selection, setPicked] = useState<Set<string>>(new Set());
+  const byId = new Map(conns.map(c => [c.id, c]));
+  const picked = new Set([...selection].filter(id => byId.has(id)));
+  const [treeFocus, setTreeFocus] = useState<GroupSel>(null);
+  const retry = useRef<{ id: string; button: HTMLElement } | null>(null);
+  const connect = (c: ConnectionConfig, button: HTMLElement) => {
+    retry.current = { id: c.id, button };
+    onConnect(c);
+  };
+  useEffect(() => {
+    const source = retry.current;
+    if (!source || connecting.includes(source.id)) return;
+    retry.current = null;
+    if (active && !topLayer() && !document.activeElement?.closest(".session-tabs")) source.button.focus();
+  }, [active, connecting]);
   const [menu, setMenu] = useState<({ id: string } | { group: string }) & { anchor: HTMLElement; x: number; y: number } | null>(null);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [hover, setHover] = useState<{ target: GroupSel; conflict: boolean }>();
@@ -89,7 +105,7 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
 
   // Native menu actions that belong to the home screen.
   useEffect(() => {
-    if (!action) return;
+    if (!active || !action) return;
     onActionHandled(action);
     switch (action.id) {
       case "import":
@@ -108,7 +124,7 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
     }
     // Only react to new actions.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [action, onActionHandled]);
+  }, [active, action, onActionHandled]);
 
   // Forget a selected group that no longer exists.
   useEffect(() => {
@@ -116,6 +132,7 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
   }, [groups, sel]);
 
   useEffect(() => {
+    if (!active) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" && e.key !== "f") return;
       if (e.defaultPrevented || isImeKey(e) || inEditor(e) || topLayer()) return;
@@ -129,15 +146,22 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [query]);
+  }, [active, query]);
 
-  const run = async (fn: () => Promise<unknown>, ok?: string) => {
+  // Keep drag and delete requests mutually exclusive through the list refresh.
+  const changing = useRef(false);
+  const [mutating, setMutating] = useState(false);
+  const mutate = async (fn: () => Promise<void>) => {
+    if (changing.current) return;
+    changing.current = true;
+    setMutating(true);
     try {
       await fn();
-      if (ok) toast("ok", ok);
-      await reload();
     } catch (e) {
       toast("error", errText(e));
+    } finally {
+      changing.current = false;
+      setMutating(false);
     }
   };
 
@@ -152,6 +176,15 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
     (c) => (envFilter === null || (c.env || "") === envFilter) && (!q || `${c.group} ${c.name} ${c.env} ${c.kind} ${target(c)} ${c.ssh.enabled ? c.ssh.host : ""}`.toLowerCase().includes(q)),
   );
 
+  const visible = new Set(shown.map(c => c.id));
+  const visiblePicked = [...picked].filter(id => visible.has(id));
+  const hidden = picked.size - visiblePicked.length;
+  const scope = (ids: string[]) => tf("{count} connection(s) · {hidden} hidden · {prod} PROD", {
+    count: ids.length, hidden: ids.filter(id => !visible.has(id)).length,
+    prod: ids.filter(id => byId.get(id)?.env === "production").length,
+  });
+  const groupScope = (group: string) => scope(conns.filter(c => within(c.group, group)).map(c => c.id));
+  const allIds = conns.map(c => c.id);
   const sections = useMemo(() => {
     const m = new Map<string, ConnectionConfig[]>();
     for (const c of [...shown].sort((a, b) => (a.group || "￿").localeCompare(b.group || "￿") || a.name.localeCompare(b.name)))
@@ -163,6 +196,47 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
   const treeRows = groups.filter((g) => !groups.some((p) => p !== g && within(g, p) && collapsed.has(p)));
   const hasChildren = (g: string) => groups.some((x) => x !== g && within(x, g));
 
+  const rows = [null, ...treeRows, ""];
+  const stop = rows.includes(treeFocus) ? treeFocus : null;
+  const toggleGroup = (group: string) => setCollapsed(current => {
+    const next = new Set(current);
+    if (next.has(group)) next.delete(group);
+    else next.add(group);
+    return next;
+  });
+  const treeItem = (group: GroupSel) => ({
+    className: "tree-target",
+    role: "treeitem",
+    "aria-keyshortcuts": group ? "Shift+F10" : undefined,
+    "aria-level": group ? depth(group) + 1 : 1,
+    "aria-selected": sel === group,
+    "aria-expanded": group && hasChildren(group) ? !collapsed.has(group) : undefined,
+    tabIndex: stop === group ? 0 : -1,
+    onFocus: () => setTreeFocus(group),
+    onClick: () => { setTreeFocus(group); setSel(group); },
+    onKeyDown: (e: React.KeyboardEvent<HTMLButtonElement>) => {
+      if (e.target !== e.currentTarget || isImeKey(e.nativeEvent)) return;
+      const index = rows.indexOf(group);
+      let next = index;
+      if (e.key === "ArrowUp") next--;
+      else if (e.key === "ArrowDown") next++;
+      else if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = rows.length - 1;
+      else if (e.key === "Enter" || e.key === " ") setSel(group);
+      else if (group && e.key === "ArrowRight") {
+        if (collapsed.has(group)) toggleGroup(group);
+        else if (hasChildren(group)) next++;
+      } else if (group && e.key === "ArrowLeft") {
+        if (hasChildren(group) && !collapsed.has(group)) toggleGroup(group);
+        else if (group.includes(SEP)) next = rows.indexOf(group.slice(0, group.lastIndexOf(SEP)));
+      } else if (group && (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey))) {
+        e.currentTarget.parentElement?.querySelector<HTMLButtonElement>(".more")?.click();
+      } else return;
+      e.preventDefault();
+      if (index !== next) e.currentTarget.closest(".tree")?.querySelectorAll<HTMLElement>('[role="treeitem"]')[next]?.focus();
+    },
+  });
+
   const togglePick = (id: string) =>
     setPicked((p) => {
       const n = new Set(p);
@@ -171,13 +245,16 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
       return n;
     });
 
-  const deleteConnections = async (ids: string[]) => {
+  const deleteConnections = (ids: string[]) => mutate(async () => {
     const names = conns.filter((c) => ids.includes(c.id)).map((c) => c.name);
     const msg = ids.length === 1 ? tf('Delete connection "{name}" and its saved passwords?', { name: names[0] }) : `${tf("Delete {count} connections and their saved passwords?", { count: ids.length })}\n\n${names.join(", ")}`;
-    if (!(await ask(msg, { title: t("Delete"), kind: "danger", okLabel: t("Delete") }))) return;
-    await run(async () => { await api.deleteConnections(ids); clearHealth(ids); }, ids.length === 1 ? tf("Deleted {name}", { name: names[0] }) : tf("Deleted {count} connections", { count: ids.length }));
-    setPicked(new Set());
-  };
+    if (!(await ask(msg, { target: scope(ids), title: t("Delete"), kind: "danger", okLabel: t("Delete") }))) return;
+    await api.deleteConnections(ids);
+    clearHealth(ids);
+    toast("ok", ids.length === 1 ? tf("Deleted {name}", { name: names[0] }) : tf("Deleted {count} connections", { count: ids.length }));
+    setPicked(current => new Set([...current].filter(id => !ids.includes(id))));
+    await reload();
+  });
 
   const startDrag = (e: React.DragEvent, item: DragItem) => {
     // Keep names, paths and connection IDs out of the system drag payload.
@@ -205,7 +282,11 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
     return count;
   };
 
-  const moveItem = async (item: DragItem, path: string) => {
+  const moveItem = (item: DragItem, path: string) => mutate(async () => {
+    const target = item.kind === "group" ? groupScope(item.path) : scope(item.ids);
+    if (!await ask(tf("Move to {group}?", { group: path || t("Ungrouped") }), {
+      target, title: t("Move"), okLabel: t("Move"),
+    })) return;
     if (item.kind === "group") {
       await relocateGroup(item.path, path);
       toast("ok", tf("Moved group to {path}", { path }));
@@ -215,10 +296,10 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
       setPicked(new Set());
       toast("ok", tf("Moved {count} to {group}", { count: moved, group: path || t("Ungrouped") }));
     }
-  };
+  });
 
   const dropProps = (target: GroupSel) => {
-    const path = dropPath(dragging, target);
+    const path = mutating ? null : dropPath(dragging, target);
     const conflict = dragging?.kind === "group" && path !== null && groups.includes(path);
     const highlight = hover?.target === target ? (conflict ? "drop-conflict" : "drop") : "";
     return {
@@ -239,29 +320,16 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
         e.preventDefault();
         e.stopPropagation();
         endDrag();
-        void moveItem(dragging, path).catch(error => toast("error", errText(error)));
+        void moveItem(dragging, path);
       },
     };
   };
 
-  const imported = (r: ImportReport) => {
-    setDialog(null);
-    clearAllHealth();
-    const parts = [tf("{count} new", { count: r.added }), tf("{count} updated", { count: r.updated })];
-    if (r.withSecrets) parts.push(tf("{count} with passwords", { count: r.withSecrets }));
-    let msg = tf("Imported from {source}: {details}", { source: r.source.split(" · ")[0], details: parts.join(", ") });
-    if (r.skipped.length) msg += `. ${tf("Skipped: {details}", { details: r.skipped.join(", ") })}`;
-    if (r.passwordsNotImported) msg += `. ${t("Passwords are not readable from that app; enter each once.")}`;
-    toast(r.skipped.length ? "info" : "ok", msg);
-    void reload();
-  };
-
   const title = sel === null ? t("All connections") : sel === "" ? t("Ungrouped") : sel;
   const pickedIds = [...picked];
+  const showTip = groups.length > 0 && !groupDragTipDismissed;
   // Keep selection order, including connections hidden by the current filter.
-  const previewConnections = pickedIds.slice(0, 3)
-    .map(id => conns.find(c => c.id === id))
-    .filter(c => c !== undefined);
+  const previewConnections = pickedIds.slice(0, 3).map(id => byId.get(id)!);
   const remaining = picked.size - previewConnections.length;
   const dragCount = dragging?.kind === "connections" ? dragging.ids.length : 0;
   const dropLabel = dragCount > 1 ? tf("Move {count} here", { count: dragCount }) : t("Drop here");
@@ -277,7 +345,7 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
       : tf("Release to move to {group}", { group: hover.target === null ? t("Top level") : hover.target || t("Ungrouped") });
 
   return (
-    <div className={`home-view ${dragging ? "drag-active" : ""} ${dragCount > 1 ? "drag-multiple" : ""}`}>
+    <div aria-busy={mutating || initialLoad === "loading"} className={`home-view ${dragging ? "drag-active" : ""} ${dragCount > 1 ? "drag-multiple" : ""}`}>
       {/* WebKit needs a rendered element before dragstart takes its snapshot. */}
       {picked.size > 1 && (
         <div ref={dragPreview} className="connection-drag-preview" aria-hidden="true">
@@ -285,7 +353,7 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
             <div className="drag-stack-heading">{t("Connections")}<b>{picked.size}</b></div>
             {previewConnections.map(c => (
               <div className="drag-stack-item" key={c.id}>
-                <DbIcon kind={c.kind} size={18} />
+                <DbIcon kind={c.kind} size={16} />
                 <span className="drag-stack-name" dir="auto">{c.name}</span>
               </div>
             ))}
@@ -295,21 +363,24 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
       )}
       <aside className="home-side">
         <div className="search-box">
-          <input ref={searchRef} className="search" placeholder={t("Search  ⌘F")} value={query} onChange={(e) => setQuery(e.target.value)} aria-label={t("Search connections")} />
+          <label className="connection-label" htmlFor="home-search">{t("Search connections")}</label>
+          <input ref={searchRef} className="search" id="home-search" placeholder={t("Search  ⌘F")} value={query} onChange={(e) => setQuery(e.target.value)} aria-label={t("Search connections")} />
           {query && (
             <button className="clear" onClick={() => setQuery("")} aria-label={t("Clear search")}>
               <X size={12} />
             </button>
           )}
         </div>
-        <ul className="tree">
-          <li {...dropProps(null)} onClick={() => setSel(null)}>
-            <span className="tree-icon"><Database size={14} aria-hidden="true" /></span>
-            <span className="tree-name">{t("All connections")}</span>
-            <span className="count">{conns.length}</span>
-            {dropMark(null)}
+        <ul className="tree" role="tree" aria-label={t("Groups")}>
+          <li role="presentation" {...dropProps(null)}>
+            <button {...treeItem(null)}>
+              <span className="tree-icon"><Database size={14} aria-hidden="true" /></span>
+              <span className="tree-name">{t("All connections")}</span>
+              <span className="count">{conns.length}</span>
+              {dropMark(null)}
+            </button>
           </li>
-          <li className="tree-head">
+          <li className="tree-head" role="presentation">
             <span>{t("Groups")}</span>
             <button className="icon-btn" title={t("New group")} onClick={e => { e.currentTarget.focus(); setDialog({ kind: "new-group", parent: sel && sel !== "" ? sel : "" }); }}>
               <FolderPlus size={14} />
@@ -321,8 +392,8 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
               draggable
               onDragStart={(e) => startDrag(e, { kind: "group", path: g })}
               onDragEnd={endDrag}
-              style={{ paddingLeft: 8 + depth(g) * 14 }}
-              onClick={() => setSel(g)}
+              style={{ paddingLeft: 8 + Math.min(depth(g), 5) * 14 }}
+              role="presentation"
               onContextMenu={(e) => {
                 e.preventDefault();
                 setMenu({ group: g, anchor: e.currentTarget.querySelector("button.more")!, x: e.clientX, y: e.clientY });
@@ -331,26 +402,22 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
             >
               <button
                 className={`caret ${hasChildren(g) ? "" : "none"}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setCollapsed((c) => {
-                    const n = new Set(c);
-                    if (n.has(g)) n.delete(g);
-                    else n.add(g);
-                    return n;
-                  });
-                }}
+                aria-label={g} aria-expanded={!collapsed.has(g)} tabIndex={-1}
+                onClick={e => { e.stopPropagation(); setTreeFocus(g); toggleGroup(g); }}
               >
-                {collapsed.has(g) ? "▸" : "▾"}
+                {collapsed.has(g) ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
               </button>
-              <span className="tree-icon"><Folder size={14} aria-hidden="true" /></span>
-              <span className="tree-name" title={g}>
-                {leaf(g)}
-              </span>
-              <span className="count">{groupCount(g)}</span>
-              {dropMark(g)}
+              <button {...treeItem(g)}>
+                <span className="tree-icon"><Folder size={14} aria-hidden="true" /></span>
+                <span className="tree-name" title={g}>
+                  {leaf(g)}
+                </span>
+                <span className="count">{groupCount(g)}</span>
+                {dropMark(g)}
+              </button>
               <button
-                className="icon-btn more"
+                className="icon-btn more" tabIndex={stop === g ? 0 : -1}
+                aria-label={t("Group actions") + " · " + g}
                 title={t("Group actions")} aria-haspopup="menu" aria-expanded={!!menu && "group" in menu && menu.group === g}
                 onClick={(e) => {
                   e.stopPropagation();
@@ -363,16 +430,18 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
               </button>
             </li>
           ))}
-          <li onClick={() => setSel("")} {...dropProps("")}>
-            <span className="caret none" />
-            <span className="tree-icon"><Inbox size={14} aria-hidden="true" /></span>
-            <span className="tree-name muted">{t("Ungrouped")}</span>
-            <span className="count">{ungrouped}</span>
-            {dropMark("")}
+          <li role="presentation" {...dropProps("")}>
+            <button {...treeItem("")}>
+              <span className="caret none" />
+              <span className="tree-icon"><Inbox size={14} aria-hidden="true" /></span>
+              <span className="tree-name muted">{t("Ungrouped")}</span>
+              <span className="count">{ungrouped}</span>
+              {dropMark("")}
+            </button>
           </li>
         </ul>
         <span className="drag-announcement" role="status">{dragStatus}</span>
-        {groups.length > 0 && !groupDragTipDismissed && (
+        {showTip && (
           <div className="side-hint" role="note">
             <div className="side-hint-head">
               <FolderInput size={16} aria-hidden="true" />
@@ -398,39 +467,34 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
           <button className="primary" onClick={e => { e.currentTarget.focus(); onEdit({ newInGroup: sel ?? "" }); }}>
             <Plus size={14} />{t("New connection")} </button>
         </div>
-        {shown.length > 0 && <p className="drag-instruction"><GripVertical size={14} aria-hidden="true" />{t("Hover over a connection card, then drag its handle to a group on the left.")}</p>}
-        <div className="env-filter">
+        {!showTip && shown.length > 0 && <p className="drag-instruction"><GripVertical size={14} aria-hidden="true" />{t("Hover over a connection card, then drag its handle to a group on the left.")}</p>}
+        <div className="env-filter" role="group" aria-label={t("Environment")}>
           <button className={`chip env-all ${envFilter === null ? "on" : ""}`} aria-pressed={envFilter === null} onClick={() => setEnvFilter(null)}>
              {t("All")} {inGroup.length}
           </button>
           {[...ENVS, ""]
-            .filter((e) => envCounts.has(e))
+            .filter((e) => envCounts.has(e) || envFilter === e)
             .map((e) => (
               <button key={e || "none"} className={`chip env-chip env-${e || "none"} ${envFilter === e ? "on" : ""}`} aria-pressed={envFilter === e} onClick={() => setEnvFilter(envFilter === e ? null : e)}>
-                {e ? t(ENV_LABEL[e]) : t("untagged")} {envCounts.get(e)}
+                {e ? t(ENV_LABEL[e]) : t("untagged")} {envCounts.get(e) ?? 0}
               </button>
             ))}
         </div>
 
         {picked.size > 0 && (
           <div className="bulk-bar">
-            <button className="icon-btn bulk-clear" onClick={() => setPicked(new Set())} title={t("Clear selection (Esc)")} aria-label={t("Clear selection")}>
-              <X size={14} />
-            </button>
-            <b>{picked.size}  {t("selected")}</b>
-            {picked.size < shown.length ? (
-              <button className="link" onClick={() => setPicked(new Set(shown.map((c) => c.id)))}>
-                 {t("Select all")} {shown.length}
-              </button>
-            ) : (
-              <button className="link" onClick={() => setPicked(new Set())}>
-                 {t("Select none")} </button>
-            )}
+            <b role="status">{tf("{count} selected ({hidden} hidden)", { count: picked.size, hidden })}</b>
+            {visiblePicked.length < shown.length && <button className="link" onClick={() => setPicked(new Set([...picked, ...visible]))}>
+              {t("Select all visible")}
+            </button>}
+            {hidden > 0 && <button className="link" onClick={() => setPicked(new Set(visiblePicked))}>
+              {t("Clear hidden")}
+            </button>}
             <span className="spacer" />
             <button onClick={e => { e.currentTarget.focus(); openHealth(conns.filter((c) => picked.has(c.id))); }}><Activity size={14} />{tf("Check selected ({count})", { count: picked.size })}</button>
-            <button onClick={e => { e.currentTarget.focus(); setDialog({ kind: "move", ids: pickedIds }); }}><FolderInput size={14} />{t("Move to group…")}</button>
+            <button disabled={mutating} onClick={e => { e.currentTarget.focus(); setDialog({ kind: "move", ids: pickedIds }); }}><FolderInput size={14} />{t("Move to group…")}</button>
             <button onClick={e => { e.currentTarget.focus(); setDialog({ kind: "export", ids: pickedIds }); }}><FileUp size={14} />{t("Export…")}</button>
-            <button className="danger" onClick={() => void deleteConnections(pickedIds)}>
+            <button disabled={mutating} className="danger" onClick={() => void deleteConnections(pickedIds)}>
               <Trash2 size={14} />{t("Delete")} </button>
             <button onClick={() => setPicked(new Set())} title="Esc">
               <X size={14} />
@@ -442,60 +506,62 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
           className="home-scroll"
           onClick={(e) => {
             // Clicks on the background (not on a card or a section title) clear the selection.
-            if (picked.size && !(e.target as HTMLElement).closest(".card, .section-title")) setPicked(new Set());
+            if (picked.size && !(e.target as HTMLElement).closest(".card, .section-title, button")) setPicked(new Set());
           }}
         >
           {sections.map(([group, items]) => (
             <section key={group || "-"} className="conn-group">
               {(sections.length > 1 || group !== sel) && (
-                <h3 className="section-title" onClick={() => setSel(group)}>
+                <button className="section-title ghost" onClick={() => setSel(group)}>
                   {group || t("Ungrouped")}
-                </h3>
+                </button>
               )}
               <div className="card-grid">
                 {items.map((c) => (
-                  <div
+                  <article
                     key={c.id}
+                    role="group" aria-label={c.name}
                     className={`card ${c.env === "production" ? "is-prod" : ""} ${picked.has(c.id) ? "picked" : ""} ${picked.size ? "picking" : ""}`}
                     draggable
                     onDragStart={(e) => startDrag(e, { kind: "connections", ids: picked.has(c.id) ? pickedIds : [c.id] })}
                     onDragEnd={endDrag}
-                    onClick={() => togglePick(c.id)}
-                    onDoubleClick={() => !picked.size && onConnect(c)}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       setMenu({ id: c.id, anchor: e.currentTarget.querySelector('button[aria-haspopup="menu"]')!, x: e.clientX, y: e.clientY });
                     }}
                   >
-                    <span className="card-icon-slot">
-                      <DbIcon kind={c.kind} size={36} />
-                      <span className="card-drag-handle" title={t("Drag this connection to a group")} aria-label={t("Drag this connection to a group")} role="img"><GripVertical size={16} aria-hidden="true" /></span>
-                    </span>
-                    <div className="card-text">
-                      <div className="card-title">
-                        <b title={c.name}>{c.name}</b>
-                        <EnvBadge env={c.env} />
-                      </div>
-                      <div className="card-sub mono" title={target(c)}>
-                        {target(c)}
-                      </div>
-                      {c.ssh.enabled && (
-                        <div className="card-sub mono" title={`SSH ${c.ssh.user}@${c.ssh.host}`}>
-                          <span className="ssh-tag">SSH</span>
-                          {c.ssh.user ? `${c.ssh.user}@` : ""}
-                          {c.ssh.host}
-                        </div>
-                      )}
-                      {(() => { const last = latestHealth(c, health); if (!last) return null; const date = new Date(last.checkedAt); const locale = document.documentElement.lang || undefined; const checked = date.toLocaleString(locale); const shortTime = date.toLocaleString(locale, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }); const label = `${t(last.status === "ok" ? "Connected" : "Failed")} · ${tf("Last checked: {time}", { time: checked })}`; return (
-                        <div className={`card-health ${last.status}`} role="img" title={label} aria-label={label}>
-                          {last.status === "ok" ? <CheckCircle2 size={12} aria-hidden="true" /> : <AlertCircle size={12} aria-hidden="true" />}
-                          <span className="card-health-time" aria-hidden="true">{shortTime}</span>
-                        </div>
-                      ); })()}
-                    </div>
-                    <div className="card-actions" role="group" onDoubleClick={(e) => {
-                      if ((e.target as Element).closest("button")) e.stopPropagation();
-                    }}>
+                    <button type="button" className="card-face" aria-pressed={picked.has(c.id)}
+                      aria-label={tf("Select {name}", { name: c.name })}
+                      onClick={() => togglePick(c.id)}
+                      onDoubleClick={e => !picked.size && connect(c, e.currentTarget)}>
+                      <span className="card-icon-slot">
+                        <DbIcon kind={c.kind} size={34} />
+                        <span className="card-drag-handle" title={t("Drag this connection to a group")} aria-label={t("Drag this connection to a group")} role="img"><GripVertical size={16} aria-hidden="true" /></span>
+                      </span>
+                      <span className="card-text">
+                        <span className="card-title">
+                          <b title={c.name}>{c.name}</b>
+                          <EnvBadge env={c.env} />
+                        </span>
+                        <span className="card-sub mono" title={target(c)}>
+                          {target(c)}
+                        </span>
+                        {c.ssh.enabled && (
+                          <span className="card-sub mono" title={`SSH ${c.ssh.user}@${c.ssh.host}`}>
+                            <span className="ssh-tag">SSH</span>
+                            {c.ssh.user ? `${c.ssh.user}@` : ""}
+                            {c.ssh.host}
+                          </span>
+                        )}
+                        {(() => { const last = latestHealth(c, health); if (!last) return null; const date = new Date(last.checkedAt); const locale = document.documentElement.lang || undefined; const checked = date.toLocaleString(locale); const shortTime = date.toLocaleString(locale, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }); const label = `${t(last.status === "ok" ? "Connected" : "Failed")} · ${tf("Last checked: {time}", { time: checked })}`; return (
+                          <span className={`card-health ${last.status}`} role="img" title={label} aria-label={label}>
+                            {last.status === "ok" ? <CheckCircle2 size={12} aria-hidden="true" /> : <AlertCircle size={12} aria-hidden="true" />}
+                            <span className="card-health-time" aria-hidden="true">{shortTime}</span>
+                          </span>
+                        ); })()}
+                      </span>
+                    </button>
+                    <div className="card-actions" role="group">
                       <div className="card-secondary">
                         <button type="button" className="icon-btn" title={t("Edit")} aria-label={t("Edit")}
                           onClick={(e) => { e.stopPropagation(); e.currentTarget.focus(); onEdit(c); }}>
@@ -508,15 +574,15 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
                             const anchor = e.currentTarget.getBoundingClientRect();
                             setMenu(menu?.anchor === e.currentTarget ? null : { id: c.id, anchor: e.currentTarget, x: anchor.right - 190, y: anchor.bottom + 4 });
                           }}>
-                          <MoreHorizontal size={15} aria-hidden="true" />
+                          <MoreHorizontal size={14} aria-hidden="true" />
                         </button>
                         <button
                           type="button"
-                          className="pick"
+                          className="pick" tabIndex={-1}
                           role="checkbox"
                           aria-checked={picked.has(c.id)}
-                          aria-label={`Select ${c.name}`}
-                          title={picked.has(c.id) ? t("Deselect") : t("Select (⌘-click also works)")}
+                          aria-label={tf("Select {name}", { name: c.name })}
+                          title={picked.has(c.id) ? t("Deselect") : t("Select")}
                           onClick={(e) => {
                             e.stopPropagation();
                             togglePick(c.id);
@@ -525,31 +591,37 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
                           <Check size={12} strokeWidth={3} aria-hidden="true" />
                         </button>
                       </div>
-                      <button type="button" className="card-connect" disabled={connecting.includes(c.id)}
-                        onClick={(e) => { e.stopPropagation(); onConnect(c); }}>
-                        <Plug size={13} aria-hidden="true" />
+                      <button type="button" className="card-connect" aria-label={tf("Connect to {name}", { name: c.name })} disabled={connecting.includes(c.id)}
+                        onClick={(e) => { e.stopPropagation(); connect(c, e.currentTarget); }}>
+                        <Plug size={14} aria-hidden="true" />
                         {connecting.includes(c.id) ? t("Connecting…") : t("Connect")}
                       </button>
                     </div>
-                  </div>
+                  </article>
                 ))}
               </div>
             </section>
           ))}
-          {!conns.length ? (
-            <ResultEmpty illustrated title={t("No connections yet")} detail={t("Create a database connection or import your saved connections.")} />
-          ) : !shown.length && (
-            <div className="empty">
-              {t("No connections match.")}{" "}
-              {(query || envFilter !== null) && (
-                <button className="link" onClick={() => {
-                  setQuery("");
-                  setEnvFilter(null);
-                }}>
-                  {t("Clear filters")}
-                </button>
-              )}
+          {initialLoad === "loading" ? (
+            <div className="loading-grid" role="status" aria-label={t("Loading…")}>
+              {Array.from({ length: 10 }, (_, i) => <div key={i} className="loading-grid-row" />)}
             </div>
+          ) : typeof initialLoad === "object" ? (
+            <div role="alert" className="status bad">{initialLoad.error} <button onClick={() => void reload()}>{t("Retry")}</button></div>
+          ) : !conns.length && sel === null ? (
+            <ResultEmpty illustrated title={t("No connections yet")} detail={t("Create a database connection or import your saved connections.")}
+              action={<div className="row">
+                <button className="primary" onClick={e => { e.currentTarget.focus(); onEdit({ newInGroup: "" }); }}>{t("New connection")}</button>
+                <button onClick={e => { e.currentTarget.focus(); setDialog({ kind: "import" }); }}>{t("Import connections")}</button>
+              </div>} />
+          ) : !inGroup.length ? (
+            <ResultEmpty title={t("This group is empty.")} action={<button onClick={e => { e.currentTarget.focus(); onEdit({ newInGroup: sel ?? "" }); }}>{t("New connection")}</button>} />
+          ) : !shown.length && (
+            <ResultEmpty title={t("No connections match.")} action={<button className="link" onClick={() => {
+              setQuery("");
+              setEnvFilter(null);
+              searchRef.current?.focus();
+            }}>{t("Clear filters")}</button>} />
           )}
         </div>
       </section>
@@ -563,7 +635,7 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
                 const close = () => setMenu(null);
                 return (
                   <>
-                    <button role="menuitem" tabIndex={-1} onClick={() => (close(), onConnect(c))}><Plug size={14} />{t("Connect")}</button>
+                    <button role="menuitem" tabIndex={-1} onClick={() => (close(), connect(c, menu.anchor))}><Plug size={14} />{t("Connect")}</button>
                     <button role="menuitem" tabIndex={-1} onClick={() => (close(), onEdit(c))}><Pencil size={14} />{t("Edit…")}</button>
                     <button role="menuitem" tabIndex={-1} onClick={() => (close(), setDialog({ kind: "move", ids: picked.has(c.id) ? pickedIds : [c.id] }))}><FolderInput size={14} />{t("Move to group…")}</button>
                     <button role="menuitem" tabIndex={-1} onClick={() => (close(), togglePick(c.id))}>
@@ -619,7 +691,7 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
           label={t("New path")}
           initial={dialog.path}
           options={groups.filter((g) => !within(g, dialog.path))}
-          hint={<>{t("Subgroups and")} {groupCount(dialog.path)}  {t("connection(s) move along. Put a parent in front to nest it, e.g. Work /")} {leaf(dialog.path)}.</>}
+          hint={<>{groupScope(dialog.path)}<br />{t("Subgroups and")} {groupCount(dialog.path)}  {t("connection(s) move along. Put a parent in front to nest it, e.g. Work /")} {leaf(dialog.path)}.</>}
           confirm={t("Rename")}
           onClose={() => setDialog(null)}
           onSubmit={async (v) => {
@@ -638,7 +710,7 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
           placeholder={t("empty = Ungrouped")}
           options={groups.filter((g) => !within(g, dialog.path))}
           allowEmpty
-          hint={t("Subgroups are removed too. Connections are kept and moved; nothing is deleted from the databases.")}
+          hint={<>{groupScope(dialog.path)}<br />{t("Subgroups are removed too. Connections are kept and moved; nothing is deleted from the databases.")}</>}
           confirm={t("Delete group")}
           danger
           onClose={() => setDialog(null)}
@@ -655,6 +727,7 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
         <PromptDialog
           title={tf("Move {count} connection(s)", { count: dialog.ids.length })}
           label={t("To group")}
+          hint={scope(dialog.ids)}
           initial={dialog.ids.length === 1 ? (conns.find((c) => c.id === dialog.ids[0])?.group ?? "") : sel ?? ""}
           placeholder={t("empty = Ungrouped; a new name creates the group")}
           options={groups}
@@ -681,10 +754,11 @@ export function Home({ conns, groups, reload, connecting, onConnect, onEdit, act
         await reload();
         toast("ok", tf("Deleted {name}", { name: c.name }));
       }} />}
-      {dialog?.kind === "import" && <ImportDialog onClose={() => setDialog(null)} onDone={imported} />}
+      {dialog?.kind === "import" && <ImportDialog onClose={() => setDialog(null)} onImported={() => { clearAllHealth(); void reload(); }} />}
       {dialog?.kind === "export" && (
         <TransferDialog
-          mode={{ kind: "export", ids: dialog.ids }}
+          ids={dialog.ids ?? allIds}
+          scope={[t(dialog.ids ? "Export connections" : "All connections"), scope(dialog.ids ?? allIds)].join(" · ")}
           onClose={() => setDialog(null)}
           onDone={(msg) => {
             setDialog(null);

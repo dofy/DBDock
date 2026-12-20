@@ -1,5 +1,5 @@
 import { Modal } from "./Modal";
-import { errText } from "../api";
+import { useConnectionAction } from "./connectionActions";
 import { t } from "../i18n";
 import { useId, useRef, useState, type ReactNode } from "react";
 
@@ -22,38 +22,31 @@ interface PromptProps {
 /** Small modal with one text field and optional suggestions. */
 export function PromptDialog({ title, label, initial = "", placeholder, hint, options, confirm, danger, allowEmpty, onSubmit, onClose }: PromptProps) {
   const [v, setV] = useState(initial);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { busy, run, error, setError, errorRef } = useConnectionAction();
   const inputId = useId();
   const composing = useRef(false);
 
-  const submit = async () => {
-    if (busy || (!allowEmpty && !v.trim())) return;
-    setBusy(true);
-    try {
-      await onSubmit(v.trim());
-    } catch (e) {
-      setError(errText(e));
-      setBusy(false);
-    }
+  const submit = () => {
+    if (!allowEmpty && !v.trim()) return;
+    return run("submit", async () => { await onSubmit(v.trim()); });
   };
 
   const filtered = options?.filter((o) => o.toLowerCase().includes(v.toLowerCase())).slice(0, 12);
 
   return (
-    <Modal title={title} className="small" busy={busy} dirty={initial !== v} onClose={onClose} footer={<>
+    <Modal title={title} className="small" busy={busy} dirty={initial !== v} onClose={onClose} footer={dismiss => <>
           <span className="spacer" />
-          <button onClick={onClose} disabled={busy}>{t("Cancel")}</button>
+          <button onClick={dismiss} disabled={busy}>{t("Cancel")}</button>
           <button className={danger ? "danger-solid" : "primary"} disabled={busy || (!allowEmpty && !v.trim())} onClick={() => void submit()}>
             {confirm}
           </button>
         </>}>
         <label className="field-label" htmlFor={inputId}>{label}</label>
         <input
-          id={inputId} data-initial-focus
+          id={inputId} data-initial-focus disabled={busy} aria-invalid={!!error}
           value={v}
           placeholder={placeholder}
-          onChange={(e) => { setV(e.target.value); setError(null); }}
+          onChange={(e) => { setV(e.target.value); setError(""); }}
           onCompositionStart={() => { composing.current = true; }}
           onCompositionEnd={() => { composing.current = false; }}
           onKeyDown={(e) => {
@@ -69,14 +62,14 @@ export function PromptDialog({ title, label, initial = "", placeholder, hint, op
         {!!filtered?.length && (
           <div className="suggest">
             {filtered.map((o) => (
-              <button key={o} className={`suggest-item ${o === v ? "on" : ""}`} onClick={() => setV(o)}>
+              <button key={o} disabled={busy} className={`suggest-item ${o === v ? "on" : ""}`} onClick={() => setV(o)}>
                 {o}
               </button>
             ))}
           </div>
         )}
         {hint && <p className="hint">{hint}</p>}
-        {error && <div className="status bad">{error}</div>}
+        {error && <div className="status bad" role="alert" tabIndex={-1} ref={errorRef}>{error}</div>}
     </Modal>
   );
 }

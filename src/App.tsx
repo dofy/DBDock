@@ -85,7 +85,7 @@ function Shell() {
     catalog, setCatalog, navigation, recordVisit, pruneConnectionHistory, toggleFavoriteTarget, navigate: navigateToTarget,
   } = useAppPalettes(connect);
   const {
-    conns, groups, editing, setEditing, reload, openNewConnection, openNewConnectionFromUrl, closeEditor, onSaved,
+    initialLoad, conns, groups, editing, setEditing, reload, openNewConnection, openNewConnectionFromUrl, closeEditor, onSaved,
   } = useConnectionProfiles(pruneConnectionHistory);
   const navigate = (target: NavigationTarget) => navigateToTarget(conns, target);
   const [sqlHistory] = useState(() => new SqlHistory());
@@ -134,7 +134,7 @@ function Shell() {
       </header>
 
       <div {...sessionPanel(null)} className="session" hidden={active !== null}>
-        {active === null && <Home action={homeAction} onActionHandled={consumeHomeAction} conns={conns} groups={groups} reload={reload} connecting={connecting.filter((item) => !item.database).map(({ conn }) => conn.id)} onConnect={(c) => void connect(c)} onEdit={setEditing} />}
+        <Home active={active === null} initialLoad={initialLoad} action={homeAction} onActionHandled={consumeHomeAction} conns={conns} groups={groups} reload={reload} connecting={connecting.filter((item) => !item.database).map(({ conn }) => conn.id)} onConnect={(c) => void connect(c)} onEdit={setEditing} />
       </div>
 
       {connecting.map(({ key, conn, database, stage }) => <div key={key} {...sessionPanel(pendingConnectionTabId(key))} className="session connecting-workspace" hidden={active !== pendingConnectionTabId(key)}>
