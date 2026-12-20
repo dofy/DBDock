@@ -68,7 +68,7 @@ pub(crate) async fn mongo_insert(
     session_id: String,
     db: String,
     coll: String,
-    doc: Value,
+    doc: mongo_db::MongoDocInput,
 ) -> CmdResult<Value> {
     let s = state.sessions.get(&session_id)?;
     mongo(&s)?.insert(&db, &coll, doc).await.map_err(err)
@@ -81,7 +81,7 @@ pub(crate) async fn mongo_replace(
     db: String,
     coll: String,
     id: Value,
-    doc: Value,
+    doc: mongo_db::MongoDocInput,
 ) -> CmdResult<()> {
     let s = state.sessions.get(&session_id)?;
     mongo(&s)?.replace(&db, &coll, id, doc).await.map_err(err)

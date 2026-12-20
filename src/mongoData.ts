@@ -1,4 +1,5 @@
 import type { Doc } from "./api";
+import { tryFormatJson } from "./tableViewHelpers";
 import {
   buildVariableOffsets,
   computeVariableVirtualWindow,
@@ -33,6 +34,18 @@ export type JsonPathSegment = string | number;
  */
 export function encodeJsonTreePath(segments: readonly JsonPathSegment[]): string {
   return JSON.stringify(segments);
+}
+
+/**
+ * Check whether an object is a MongoDB numeric Extended JSON wrapper
+ * (`$numberInt`, `$numberLong`, `$numberDouble`, `$numberDecimal`).
+ */
+export function isExtendedJsonNumeric(v: unknown): boolean {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+  const keys = Object.keys(v as Record<string, unknown>);
+  if (keys.length !== 1) return false;
+  const k = keys[0];
+  return k === "$numberInt" || k === "$numberLong" || k === "$numberDouble" || k === "$numberDecimal";
 }
 
 /**
@@ -444,16 +457,317 @@ export function normalizeMongoObjectInput(raw: string): string {
   return "";
 }
 
-/** Validate and pretty-print a strict JSON document for DocEditor. */
-export function parseAndFormatDocument(text: string): { ok: true; doc: Doc; formatted: string } | { ok: false; kind: "not-object" | "syntax"; detail?: string } {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch (e) {
-    return { ok: false, kind: "syntax", detail: e instanceof Error ? e.message : String(e) };
+export type MongoDocumentFormatResult =
+  | { ok: true; formatted: string }
+  | { ok: false; kind: "not-object" | "syntax" | "duplicate-key" | "precision"; detail?: string };
+
+const I64_MIN = -9223372036854775808n;
+const I64_MAX = 9223372036854775807n;
+
+type CanonicalDecimal =
+  | { zero: true; neg: boolean }
+  | { zero: false; neg: boolean; sig: string; q: bigint };
+
+function parseUnboundedCanonicalDecimal(raw: string): CanonicalDecimal | null {
+  const m = /^([+-]?)(0|[1-9][0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$/.exec(raw);
+  if (!m) return null;
+  const neg = m[1] === "-";
+  const intPart = m[2];
+  const fracPart = m[3] ?? "";
+  const expStr = m[4];
+
+  const allDigits = intPart + fracPart;
+  const firstNonZero = allDigits.search(/[1-9]/);
+  if (firstNonZero === -1) {
+    return { zero: true, neg };
   }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+
+  const trimmedLeading = allDigits.slice(firstNonZero);
+  const sig = trimmedLeading.replace(/0+$/, "");
+  const trailingZeros = trimmedLeading.length - sig.length;
+  const exp = expStr !== undefined ? BigInt(expStr) : 0n;
+  const q = exp - BigInt(fracPart.length) + BigInt(trailingZeros);
+  return { zero: false, neg, sig, q };
+}
+
+/**
+ * Determine whether a valid RFC 8259 bare JSON number token can be stored
+ * losslessly in MongoDB BSON as Int32, Int64, or IEEE-754 Double without
+ * silently coercing to Decimal128 or losing precision/range:
+ * - Bare integers: `-0` (Int32(0)) or signed 64-bit integer (`i64::MIN..=i64::MAX`).
+ *   Out-of-range bare integers must be wrapped explicitly in `{"$numberDecimal": "..."}`.
+ * - Bare fractional/scientific numbers: canonical zero (`±0.0`), or finite non-zero `f64`
+ *   whose shortest round-trip decimal representation matches the input's exact canonical
+ *   decimal value (e.g. `1.2300e+40`, `1e30`, `1.25e-7`, `0.000001`, `0.10`, `5e-324`).
+ *   Higher-precision decimals or out-of-range exponents (`1e400`, `1e-400`, etc.) must be
+ *   wrapped explicitly in `{"$numberDecimal": "..."}`.
+ */
+export function isBsonLosslessNumberToken(raw: string): boolean {
+  const m = /^(-?)(0|[1-9][0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$/.exec(raw);
+  if (!m) return false;
+  const hasDot = m[3] !== undefined;
+  const hasExp = m[4] !== undefined;
+
+  if (!hasDot && !hasExp) {
+    if (raw === "-0") return true;
+    const n = BigInt(raw);
+    return n >= I64_MIN && n <= I64_MAX;
+  }
+
+  const rawCanon = parseUnboundedCanonicalDecimal(raw);
+  if (!rawCanon) return false;
+  if (rawCanon.zero) return true;
+
+  const f = Number(raw);
+  if (!Number.isFinite(f) || f === 0) return false;
+  const rtCanon = parseUnboundedCanonicalDecimal(String(f));
+  if (!rtCanon || rtCanon.zero) return false;
+  return rtCanon.neg === rawCanon.neg && rtCanon.sig === rawCanon.sig && rtCanon.q === rawCanon.q;
+}
+
+function hasLoneSurrogateInJsonString(rawStringToken: string): boolean {
+  // rawStringToken includes surrounding quotes and has already passed RFC 8259 lexing.
+  const end = rawStringToken.length - 1;
+  for (let i = 1; i < end; i++) {
+    const ch = rawStringToken.charCodeAt(i);
+    if (ch === 0x5c) {
+      const esc = rawStringToken.charCodeAt(i + 1);
+      if (esc === 0x75) {
+        const unit = parseInt(rawStringToken.slice(i + 2, i + 6), 16);
+        if (unit >= 0xd800 && unit <= 0xdbff) {
+          // High surrogate must be followed immediately by a \uDC00-\uDFFF low surrogate escape.
+          if (i + 11 < end && rawStringToken.charCodeAt(i + 6) === 0x5c && rawStringToken.charCodeAt(i + 7) === 0x75) {
+            const low = parseInt(rawStringToken.slice(i + 8, i + 12), 16);
+            if (low >= 0xdc00 && low <= 0xdfff) {
+              i += 11;
+              continue;
+            }
+          }
+          return true;
+        }
+        if (unit >= 0xdc00 && unit <= 0xdfff) {
+          return true;
+        }
+        i += 5;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch >= 0xd800 && ch <= 0xdbff) {
+      const next = i + 1 < end ? rawStringToken.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+        continue;
+      }
+      return true;
+    }
+    if (ch >= 0xdc00 && ch <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function decodeValidJsonString(rawStringToken: string): string {
+  const end = rawStringToken.length - 1;
+  let out = "";
+  for (let i = 1; i < end; i++) {
+    const ch = rawStringToken.charCodeAt(i);
+    if (ch === 0x5c) {
+      i++;
+      const esc = rawStringToken.charCodeAt(i);
+      switch (esc) {
+        case 0x22: out += '"'; break;
+        case 0x5c: out += "\\"; break;
+        case 0x2f: out += "/"; break;
+        case 0x62: out += "\b"; break;
+        case 0x66: out += "\f"; break;
+        case 0x6e: out += "\n"; break;
+        case 0x72: out += "\r"; break;
+        case 0x74: out += "\t"; break;
+        case 0x75:
+          out += String.fromCharCode(parseInt(rawStringToken.slice(i + 1, i + 5), 16));
+          i += 4;
+          break;
+      }
+    } else {
+      out += rawStringToken[i];
+    }
+  }
+  return out;
+}
+
+/**
+ * Scan raw JSON text (which already failed tryFormatJson with duplicate-key) to
+ * identify the first duplicate decoded object key name for error reporting.
+ */
+function findFirstDuplicateKey(source: string): string | undefined {
+  const len = source.length;
+  let i = 0;
+  type Frame =
+    | { kind: "object"; expectKey: boolean; keys: Set<string> }
+    | { kind: "array" };
+  const stack: Frame[] = [];
+
+  while (i < len) {
+    const ch = source.charCodeAt(i);
+    if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) {
+      i++;
+      continue;
+    }
+    if (ch === 0x7b) {
+      stack.push({ kind: "object", expectKey: true, keys: new Set() });
+      i++;
+      continue;
+    }
+    if (ch === 0x7d) {
+      stack.pop();
+      i++;
+      continue;
+    }
+    if (ch === 0x5b) {
+      stack.push({ kind: "array" });
+      i++;
+      continue;
+    }
+    if (ch === 0x5d) {
+      stack.pop();
+      i++;
+      continue;
+    }
+    if (ch === 0x2c) {
+      const top = stack[stack.length - 1];
+      if (top && top.kind === "object") top.expectKey = true;
+      i++;
+      continue;
+    }
+    if (ch === 0x3a) {
+      const top = stack[stack.length - 1];
+      if (top && top.kind === "object") top.expectKey = false;
+      i++;
+      continue;
+    }
+    if (ch === 0x22) {
+      const start = i;
+      i++;
+      while (i < len) {
+        const c = source.charCodeAt(i);
+        if (c === 0x5c) {
+          i += 2;
+          continue;
+        }
+        if (c === 0x22) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      const top = stack[stack.length - 1];
+      if (top && top.kind === "object" && top.expectKey) {
+        const decoded = decodeValidJsonString(source.slice(start, i));
+        if (top.keys.has(decoded)) return decoded;
+        top.keys.add(decoded);
+        top.expectKey = false;
+      }
+      continue;
+    }
+    i++;
+  }
+  return undefined;
+}
+
+/**
+ * Inspect a formatted RFC 8259 JSON string token-by-token to verify every
+ * string is valid UTF-8 (no unpaired UTF-16 surrogates) and every number token
+ * can be stored losslessly in MongoDB BSON.
+ */
+function inspectFormattedMongoTokens(formatted: string): { ok: true } | { ok: false; kind: "syntax" | "precision"; detail?: string } {
+  const len = formatted.length;
+  let i = 0;
+  while (i < len) {
+    const ch = formatted.charCodeAt(i);
+    if (ch === 0x22) {
+      const start = i;
+      i++;
+      while (i < len) {
+        const c = formatted.charCodeAt(i);
+        if (c === 0x5c) {
+          i += 2;
+          continue;
+        }
+        if (c === 0x22) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      if (hasLoneSurrogateInJsonString(formatted.slice(start, i))) {
+        return { ok: false, kind: "syntax" };
+      }
+      continue;
+    }
+    if (ch === 0x2d || (ch >= 0x30 && ch <= 0x39)) {
+      const start = i;
+      i++;
+      while (i < len) {
+        const c = formatted.charCodeAt(i);
+        if (
+          (c >= 0x30 && c <= 0x39)
+          || c === 0x2e
+          || c === 0x65
+          || c === 0x45
+          || c === 0x2b
+          || c === 0x2d
+        ) {
+          i++;
+        } else {
+          break;
+        }
+      }
+      const numRaw = formatted.slice(start, i);
+      if (!isBsonLosslessNumberToken(numRaw)) {
+        return { ok: false, kind: "precision", detail: numRaw };
+      }
+      continue;
+    }
+    i++;
+  }
+  return { ok: true };
+}
+
+/**
+ * Strictly validate and losslessly pretty-print a MongoDB JSON document at the
+ * token level. Never routes numbers or strings through JSON.parse / JSON.stringify,
+ * preserving big integers, high-precision decimals, scientific notation, string
+ * escapes, and key order byte-for-byte while rejecting non-object roots, invalid
+ * syntax/escapes, duplicate keys (including nested and escape-equivalent keys),
+ * and numbers outside MongoDB BSON lossless precision.
+ */
+export function formatMongoDocumentJson(text: string): MongoDocumentFormatResult {
+  const formatted = tryFormatJson(text);
+  if (!formatted.ok) {
+    if (formatted.reason === "duplicate-key") {
+      return { ok: false, kind: "duplicate-key", detail: findFirstDuplicateKey(text) };
+    }
+    return { ok: false, kind: "syntax" };
+  }
+  if (!formatted.formatted.startsWith("{")) {
     return { ok: false, kind: "not-object" };
   }
-  return { ok: true, doc: parsed as Doc, formatted: JSON.stringify(parsed, null, 2) };
+  const inspected = inspectFormattedMongoTokens(formatted.formatted);
+  if (!inspected.ok) {
+    return inspected;
+  }
+  return { ok: true, formatted: formatted.formatted };
+}
+
+/** Validate a MongoDB JSON document losslessly before saving or inserting. */
+export function validateMongoDocumentJson(text: string): MongoDocumentFormatResult {
+  return formatMongoDocumentJson(text);
+}
+
+/** Backwards-compatible lossless document validator and formatter for DocEditor. */
+export function parseAndFormatDocument(text: string): MongoDocumentFormatResult {
+  return formatMongoDocumentJson(text);
 }

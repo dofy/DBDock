@@ -299,8 +299,8 @@ export const api = {
   mongoFind: (args: { sessionId: string; db: string; coll: string; filter?: string; sort?: string; projection?: string; skip: number; limit: number }) =>
     invoke<{ docs: Doc[]; hasMore: boolean; elapsedMs: number }>("mongo_find", args),
   mongoCount: (sessionId: string, db: string, coll: string, filter?: string) => invoke<number>("mongo_count", { sessionId, db, coll, filter }),
-  mongoInsert: (sessionId: string, db: string, coll: string, doc: unknown) => invoke<unknown>("mongo_insert", { sessionId, db, coll, doc }),
-  mongoReplace: (sessionId: string, db: string, coll: string, id: unknown, doc: unknown) => invoke<void>("mongo_replace", { sessionId, db, coll, id, doc }),
+  mongoInsert: (sessionId: string, db: string, coll: string, doc: string) => invoke<unknown>("mongo_insert", { sessionId, db, coll, doc }),
+  mongoReplace: (sessionId: string, db: string, coll: string, id: unknown, doc: string) => invoke<void>("mongo_replace", { sessionId, db, coll, id, doc }),
   mongoDelete: (sessionId: string, db: string, coll: string, ids: unknown[]) => invoke<number>("mongo_delete", { sessionId, db, coll, ids }),
   mongoIndexes: (sessionId: string, db: string, coll: string) => invoke<Doc[]>("mongo_indexes", { sessionId, db, coll }),
   mongoShell: (sessionId: string, db: string, line: string) =>

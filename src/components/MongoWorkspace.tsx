@@ -13,7 +13,7 @@ import {
 import CodeMirror, { type ReactCodeMirrorRef } from "@uiw/react-codemirror";
 import { javascript } from "@codemirror/lang-javascript";
 import { EditorView, keymap } from "@codemirror/view";
-import { Prec } from "@codemirror/state";
+import { Prec, Transaction } from "@codemirror/state";
 import { useFeedbackDialog } from "./FeedbackDialog";
 import { api, errText, type Doc, type SessionInfo } from "../api";
 import { useToast } from "./Toast";
@@ -44,13 +44,16 @@ import {
   computeVirtualWindow,
   computeVisibleRange,
   flattenJsonTree,
+  formatMongoDocumentJson,
+  isExtendedJsonNumeric,
   MONGO_JSON_CARD_ESTIMATE,
   MONGO_JSON_CARD_GAP,
   MONGO_TABLE_ROW_HEIGHT,
   MONGO_TREE_ROW_HEIGHT,
   normalizeMongoObjectInput,
-  parseAndFormatDocument,
+  validateMongoDocumentJson,
   validateMongoObjectInput,
+  type MongoDocumentFormatResult,
   type MongoInputErrorKind,
 } from "../mongoData";
 import {
@@ -137,6 +140,24 @@ function mongoInputErrorText(kind: MongoInputErrorKind): string {
       return t("Unbalanced brackets or braces");
     case "unclosed-comment":
       return t("Unclosed block comment");
+  }
+}
+
+function mongoDocumentErrorText(result: Extract<MongoDocumentFormatResult, { ok: false }>): string {
+  switch (result.kind) {
+    case "not-object":
+      return tf("Invalid JSON: {error}", { error: t("a document must be a JSON object") });
+    case "duplicate-key":
+      return result.detail !== undefined
+        ? tf('Duplicate JSON key "{key}"; kept original document', { key: result.detail })
+        : t("Duplicate JSON key; kept original document");
+    case "precision":
+      return tf(
+        'Number "{value}" cannot be stored losslessly as Int64 or Double; wrap it in {"$numberDecimal": "..."} (kept original document)',
+        { value: result.detail ?? "" },
+      );
+    case "syntax":
+      return t("Invalid JSON syntax; kept original document");
   }
 }
 
@@ -422,7 +443,7 @@ function DocTable({
                         className={
                           v === undefined || v === null
                             ? "null"
-                            : typeof v === "number"
+                            : typeof v === "number" || isExtendedJsonNumeric(v)
                               ? "num"
                               : typeof v === "boolean"
                                 ? "mongo-bool"
@@ -1004,8 +1025,8 @@ function DocEditor({
   isNew: boolean;
   dark: boolean;
   externalBusy: boolean;
-  onSave: (d: Doc) => Promise<{ insertedId?: unknown }>;
-  onPromotedToEdit: (editorId: number, insertedId: unknown, savedDoc: Doc) => void;
+  onSave: (docJson: string) => Promise<{ insertedId?: unknown }>;
+  onPromotedToEdit: (editorId: number, insertedId: unknown) => void;
   onSavedClose: (editorId: number) => void;
   onDelete?: (editorId: number) => Promise<void>;
   onClose: () => void;
@@ -1016,6 +1037,7 @@ function DocEditor({
   const initialFormatted = useMemo(() => JSON.stringify(initial, null, 2), [initial]);
   const [baselineText, setBaselineText] = useState(initialFormatted);
   const [text, setText] = useState(initialFormatted);
+  const textRef = useRef(initialFormatted);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const editorHostRef = useRef<HTMLDivElement>(null);
@@ -1068,6 +1090,7 @@ function DocEditor({
 
   const handleEditorChange = useCallback((next: string) => {
     draftRevRef.current++;
+    textRef.current = next;
     setText(next);
     setError(null);
   }, []);
@@ -1089,46 +1112,53 @@ function DocEditor({
 
   const formatJson = () => {
     if (isBusy) return;
-    const parsed = parseAndFormatDocument(text);
-    if (!parsed.ok) {
-      const detail = parsed.kind === "not-object" ? t("a document must be a JSON object") : parsed.detail ?? "";
-      setError(tf("Invalid JSON: {error}", { error: detail }));
-      return;
-    }
     const content = editorHostRef.current?.querySelector(".cm-content");
     const view = content ? EditorView.findFromDOM(content as HTMLElement) : null;
-    if (view && view.state.doc.toString() !== parsed.formatted) {
-      view.dispatch({
-        changes: { from: 0, to: view.state.doc.length, insert: parsed.formatted },
-      });
+    const currentText = view ? view.state.doc.toString() : textRef.current;
+    const parsed = formatMongoDocumentJson(currentText);
+    if (!parsed.ok) {
+      setError(mongoDocumentErrorText(parsed));
+      return;
     }
-    draftRevRef.current++;
-    setText(parsed.formatted);
+    if (view) {
+      if (view.state.doc.toString() !== parsed.formatted) {
+        view.dispatch({
+          changes: { from: 0, to: view.state.doc.length, insert: parsed.formatted },
+          annotations: Transaction.userEvent.of("format"),
+        });
+      }
+    } else if (currentText !== parsed.formatted) {
+      draftRevRef.current++;
+      textRef.current = parsed.formatted;
+      setText(parsed.formatted);
+    }
     setError(null);
   };
 
   const save = async () => {
     if (savingRef.current || isBusy) return;
-    const parsed = parseAndFormatDocument(text);
-    if (!parsed.ok) {
-      const detail = parsed.kind === "not-object" ? t("a document must be a JSON object") : parsed.detail ?? "";
-      return setError(tf("Invalid JSON: {error}", { error: detail }));
+    const content = editorHostRef.current?.querySelector(".cm-content");
+    const view = content ? EditorView.findFromDOM(content as HTMLElement) : null;
+    const currentText = view ? view.state.doc.toString() : textRef.current;
+    const validated = validateMongoDocumentJson(currentText);
+    if (!validated.ok) {
+      return setError(mongoDocumentErrorText(validated));
     }
     const saveRev = draftRevRef.current;
-    const saveText = text;
+    const saveText = currentText;
     const wasNew = isNew;
     savingRef.current = true;
     setError(null);
     setBusy(true);
     try {
-      const res = await onSave(parsed.doc);
+      const res = await onSave(saveText);
       if (!mountedRef.current) return;
       // If edits occurred while the save request was in flight, keep the editor open
       // and preserve the dirty marker; if it was an insert, promote to edit mode with
       // the returned insertedId so a subsequent Save updates instead of duplicating.
       if (draftRevRef.current !== saveRev) {
         if (wasNew && res.insertedId !== undefined) {
-          onPromotedToEdit(editorId, res.insertedId, parsed.doc);
+          onPromotedToEdit(editorId, res.insertedId);
         }
         setBaselineText(saveText);
         setBusy(false);
@@ -1374,7 +1404,7 @@ function CollectionView({
 
   const saveDocument = async (
     target: { id: number; doc: Doc; isNew: boolean },
-    nextDoc: Doc,
+    nextDocJson: string,
   ): Promise<{ insertedId?: unknown }> => {
     if (mutatingRef.current) return {};
     mutatingRef.current = true;
@@ -1382,10 +1412,10 @@ function CollectionView({
     try {
       let insertedId: unknown;
       if (target.isNew) {
-        insertedId = await api.mongoInsert(sessionId, db, coll, nextDoc);
+        insertedId = await api.mongoInsert(sessionId, db, coll, nextDocJson);
         toast("ok", t("Inserted 1 document"));
       } else {
-        await api.mongoReplace(sessionId, db, coll, target.doc._id, nextDoc);
+        await api.mongoReplace(sessionId, db, coll, target.doc._id, nextDocJson);
         toast("ok", t("Saved"));
       }
       await load();
@@ -1396,10 +1426,10 @@ function CollectionView({
     }
   };
 
-  const promoteInsertToEdit = useCallback((editorId: number, insertedId: unknown, savedDoc: Doc) => {
+  const promoteInsertToEdit = useCallback((editorId: number, insertedId: unknown) => {
     setEditing((prev) =>
       prev && prev.id === editorId
-        ? { ...prev, isNew: false, doc: { _id: insertedId, ...savedDoc } }
+        ? { ...prev, isNew: false, doc: { ...prev.doc, _id: insertedId } }
         : prev,
     );
   }, []);

@@ -810,3 +810,20 @@ Object.assign(extraMessages, {
   'Heads up: "{command}" may change server access control or loaded modules.': ['提示：“{command}”可能更改服务器访问权限或已加载模块。', '提示：「{command}」可能變更伺服器存取權限或已載入模組。', '注意: 「{command}」はサーバーのアクセス権限や読み込み済みモジュールを変更する可能性があります。'],
   'Risk notice: "{command}" is an administrative command and may change server access control or loaded modules.': ['风险提示：“{command}”属于管理命令，可能更改服务器访问控制或已加载模块。', '風險提示：「{command}」屬於管理命令，可能變更伺服器存取控制或已載入模組。', 'リスク注意: 「{command}」は管理コマンドで、サーバーのアクセス制御や読み込み済みモジュールを変更する可能性があります。'],
 });
+
+// 1.5.0 Fix: Mongo lossless
+Object.assign(extraMessages, {
+  'Duplicate JSON key "{key}"; kept original document': ['JSON 存在重复键“{key}”，已保留原文档', 'JSON 存在重複鍵「{key}」，已保留原文件', 'JSON に重複するキー「{key}」があるため、元のドキュメントを保持しました'],
+  'Duplicate JSON key; kept original document': ['JSON 存在重复键，已保留原文档', 'JSON 存在重複鍵，已保留原文件', 'JSON に重複するキーがあるため、元のドキュメントを保持しました'],
+  'Number "{value}" cannot be stored losslessly as Int64 or Double; wrap it in {"$numberDecimal": "..."} (kept original document)': ['数值“{value}”无法无损存为 Int64 或 Double，请改用 {"$numberDecimal": "..."} 包装（已保留原文档）', '數值「{value}」無法無損存為 Int64 或 Double，請改用 {"$numberDecimal": "..."} 包裝（已保留原文件）', '数値「{value}」は Int64 または Double として無損失保存できないため、{"$numberDecimal": "..."} で指定してください（元のドキュメントを保持しました）'],
+  'Invalid JSON syntax; kept original document': ['JSON 语法无效，已保留原文档', 'JSON 語法無效，已保留原文件', 'JSON の構文が無効なため、元のドキュメントを保持しました'],
+});
+
+Object.assign(backendMessages, {
+  'duplicate JSON key': ['JSON 存在重复键', 'JSON 存在重複鍵', 'JSON に重複するキーがあります'],
+  'cannot be stored losslessly as Int64 or Double; use {"$numberDecimal": "..."}': ['数值无法无损存为 Int64 或 Double，请改用 {"$numberDecimal": "..."} 包装', '數值無法無損存為 Int64 或 Double，請改用 {"$numberDecimal": "..."} 包裝', '数値は Int64 または Double として無損失保存できないため、{"$numberDecimal": "..."} を使用してください'],
+  'number exceeds MongoDB Decimal128 lossless range': ['数值超出 MongoDB Decimal128 无损表示范围', '數值超出 MongoDB Decimal128 無損表示範圍', '数値が MongoDB Decimal128 の無損失表現範囲を超えています'],
+  'document: $numberDouble overflows IEEE-754 double': ['$numberDouble 数值超出 IEEE-754 双精度范围', '$numberDouble 數值超出 IEEE-754 雙精度範圍', '$numberDouble の数値が IEEE-754 倍精度の範囲を超えています'],
+  'document: $numberDouble underflows non-zero value to zero': ['$numberDouble 非零数值下溢为 0', '$numberDouble 非零數值下溢為 0', '$numberDouble の非ゼロ数値が 0 にアンダーフローしました'],
+  'document must be a JSON object': ['文档必须是 JSON 对象', '文件必須是 JSON 物件', 'ドキュメントは JSON オブジェクトにしてください'],
+});
