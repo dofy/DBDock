@@ -1,0 +1,442 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>PR-B7 shared CodeMirror semantic theme regression</title>
+  <style>
+    html, body, #root { width: 100%; height: 100%; margin: 0; }
+    .harness { display: grid; grid-template-rows: 260px auto 140px; gap: 8px; height: 100%; padding: 8px; box-sizing: border-box; background: var(--surface-0); }
+    .harness-query { display: flex; min-height: 0; border: 1px solid var(--border-default); border-radius: var(--radius-sm); overflow: hidden; }
+    .harness-query .sql-workspace { flex: 1; display: flex; min-width: 0; min-height: 0; }
+    .harness-inline { display: flex; align-items: center; gap: 8px; }
+    .harness-code { min-height: 0; border: 1px solid var(--border-default); border-radius: var(--radius-sm); overflow: hidden; }
+  </style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+  window.addEventListener("error", e => {
+    window.webkit?.messageHandlers?.result?.postMessage("PAGE ERROR: " + (e.error?.stack || e.message));
+  });
+  window.addEventListener("unhandledrejection", e => {
+    window.webkit?.messageHandlers?.result?.postMessage("UNHANDLED REJECTION: " + (e.reason?.stack || e.reason));
+  });
+  // Windowless WKWebView has no macOS key window, so document.hasFocus() returns
+  // false; stub it in this test fixture so CodeMirror exercises focused states.
+  document.hasFocus = () => true;
+</script>
+<script type="module">
+  import { createElement, useState } from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import { closeCompletion, startCompletion } from "@codemirror/autocomplete";
+  import { EditorSelection } from "@codemirror/state";
+  import { EditorView } from "@codemirror/view";
+  import { QueryView } from "../../src/components/QueryView";
+  import { SqlInput } from "../../src/components/SqlInput";
+  import { CodeEditor, hasActiveVimWriteHandler } from "../../src/components/CodeEditor";
+  import { ToastProvider } from "../../src/components/Toast";
+  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { EditorQueue } from "../../src/editorQueue";
+  import { createCompletionCatalog } from "../../src/sqlCompletionCatalog";
+  import { updateSettings } from "../../src/settings";
+  import "../../src/styles.css";
+
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+  let stage = "init";
+  const nextTick = () => new Promise(resolve => {
+    const ch = new MessageChannel();
+    ch.port1.onmessage = () => resolve();
+    ch.port2.postMessage(null);
+  });
+  const waitFor = async (check, message, timeoutMs = 4000) => {
+    const deadline = performance.now() + timeoutMs;
+    while (performance.now() < deadline) {
+      const result = check();
+      if (result) return result;
+      await nextTick();
+    }
+    throw new Error(`[${stage}] ${message}`);
+  };
+
+  function parseRgba(cssColor) {
+    const rgb = cssColor.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+    if (rgb) {
+      return [Math.round(Number(rgb[1])), Math.round(Number(rgb[2])), Math.round(Number(rgb[3])), rgb[4] === undefined ? 1 : Number(rgb[4])];
+    }
+    const srgb = cssColor.match(/color\(\s*srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+))?\s*\)/i);
+    if (srgb) {
+      return [
+        Math.round(Number(srgb[1]) * 255),
+        Math.round(Number(srgb[2]) * 255),
+        Math.round(Number(srgb[3]) * 255),
+        srgb[4] === undefined ? 1 : Number(srgb[4]),
+      ];
+    }
+    throw new Error(`Unsupported computed color: ${cssColor}`);
+  }
+  function blendOver(fg, bg) {
+    const a = fg[3];
+    return [
+      Math.round(fg[0] * a + bg[0] * (1 - a)),
+      Math.round(fg[1] * a + bg[1] * (1 - a)),
+      Math.round(fg[2] * a + bg[2] * (1 - a)),
+    ];
+  }
+  function luminance([r, g, b]) {
+    const [rl, gl, bl] = [r, g, b].map(v => {
+      const c = v / 255;
+      return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * rl + 0.7152 * gl + 0.0722 * bl;
+  }
+  function contrast(fgCss, bgCss) {
+    const bg = parseRgba(bgCss).slice(0, 3);
+    const fg = blendOver(parseRgba(fgCss), bg);
+    const a = luminance(fg), b = luminance(bg);
+    return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+  }
+  function resolveTokenColor(tokenName) {
+    const probe = document.createElement("div");
+    probe.style.color = `var(${tokenName})`;
+    probe.style.backgroundColor = `var(${tokenName})`;
+    probe.style.display = "none";
+    document.body.appendChild(probe);
+    const value = getComputedStyle(probe).color;
+    probe.remove();
+    return value;
+  }
+  function sameRgb(a, b, tolerance = 1) {
+    const pa = parseRgba(a), pb = parseRgba(b);
+    return Math.abs(pa[0] - pb[0]) <= tolerance
+      && Math.abs(pa[1] - pb[1]) <= tolerance
+      && Math.abs(pa[2] - pb[2]) <= tolerance;
+  }
+
+  const SAMPLE_SQL = [
+    "-- Fetch active accounts with fallback",
+    "SELECT id, COALESCE(email, 'unknown') AS contact, CAST(score AS INTEGER)",
+    "FROM users",
+    "WHERE (status = 'active' AND score >= 42 AND deleted_at IS NULL AND verified = TRUE)",
+    "ORDER BY id DESC;",
+    "",
+    "SELECT COUNT(*) AS total_orders FROM orders;",
+  ].join("\n");
+
+  const SAMPLE_JSON = '{\n  "host": "db.internal",\n  "port": 5432,\n  "tls": true\n}';
+
+  try {
+    updateSettings({ language: "en", vim: false, sqlEditorShare: 62 });
+    const queue = new EditorQueue();
+    const completionCatalog = createCompletionCatalog(
+      async () => ({
+        users: [
+          { name: "id", dataType: "integer", nullable: false },
+          { name: "email", dataType: "text", nullable: false },
+          { name: "status", dataType: "text", nullable: false },
+          { name: "score", dataType: "integer", nullable: true },
+          { name: "deleted_at", dataType: "timestamptz", nullable: true },
+          { name: "verified", dataType: "boolean", nullable: false },
+        ],
+        orders: [
+          { name: "id", dataType: "integer", nullable: false },
+          { name: "user_id", dataType: "integer", nullable: false },
+          { name: "total", dataType: "numeric", nullable: false },
+        ],
+      }),
+      async () => ({ schemas: ["public"], searchPath: ["public"] }),
+      async () => [],
+    );
+
+    const root = createRoot(document.querySelector("#root"));
+    let setThemeDark;
+    let setShowCode;
+
+    function Harness() {
+      const [dark, setDark] = useState(false);
+      const [sql, setSql] = useState(SAMPLE_SQL);
+      const [where, setWhere] = useState("us");
+      const [jsonDoc, setJsonDoc] = useState(SAMPLE_JSON);
+      const [showCode, setShow] = useState(true);
+      setThemeDark = (next) => {
+        document.documentElement.dataset.theme = next ? "dark" : "";
+        setDark(next);
+      };
+      setShowCode = setShow;
+      return createElement(ToastProvider, null,
+        createElement(FeedbackDialogProvider, null,
+          createElement("div", { className: "harness" },
+            createElement("div", { className: "harness-query" },
+              createElement("div", { className: "sql-workspace" },
+                createElement(QueryView, {
+                  queue,
+                  onBusy() {},
+                  sessionId: "sess-b7",
+                  canCancelQuery: true,
+                  protection: "none",
+                  connectionName: "local-pg",
+                  database: "app",
+                  env: "local",
+                  kind: "postgres",
+                  history: [],
+                  visible: true,
+                  focusRequest: 0,
+                  assistant: null,
+                  onExecuted() {},
+                  value: sql,
+                  onChange: setSql,
+                  completionCatalog,
+                  completionRevision: 1,
+                  onCompletionChanged() {},
+                  dark,
+                }),
+              ),
+            ),
+            createElement("div", { className: "harness-inline" },
+              createElement("button", { id: "outside-btn", type: "button" }, "Outside"),
+              createElement(SqlInput, {
+                kind: "postgres",
+                table: "users",
+                columns: ["user_id", "username", "email"],
+                value: where,
+                onChange: setWhere,
+                onSubmit() {},
+                dark,
+              }),
+            ),
+            showCode && createElement("div", { className: "harness-code" },
+              createElement(CodeEditor, {
+                value: jsonDoc,
+                onChange: setJsonDoc,
+                language: "json",
+                onSave() {},
+                dark,
+                ariaLabel: "JSON document",
+              }),
+            ),
+          ),
+        ),
+      );
+    }
+
+    flushSync(() => root.render(createElement(Harness)));
+
+    const queryEditorEl = await waitFor(() => document.querySelector(".harness-query .cm-editor"), "QueryView editor did not mount");
+    const queryView = EditorView.findFromDOM(queryEditorEl);
+    const sqlInputEl = await waitFor(() => document.querySelector(".sql-input .cm-editor"), "SqlInput did not mount");
+    const sqlInputView = EditorView.findFromDOM(sqlInputEl);
+    const codeEditorEl = await waitFor(() => document.querySelector(".code-editor .cm-editor"), "CodeEditor did not mount");
+    const codeView = EditorView.findFromDOM(codeEditorEl);
+    const outsideBtn = document.querySelector("#outside-btn");
+    const focusView = (view) => {
+      view.focus();
+      if (!view.dom.classList.contains("cm-focused")) {
+        view.contentDOM.dispatchEvent(new FocusEvent("focus"));
+      }
+    };
+    const blurView = (view) => {
+      outsideBtn.focus();
+      if (view.dom.classList.contains("cm-focused")) {
+        view.contentDOM.dispatchEvent(new FocusEvent("blur"));
+      }
+    };
+
+    const findTokenSpan = (container, text) =>
+      [...container.querySelectorAll(".cm-line span")].find(el => el.textContent.trim() === text);
+
+    async function verifyTheme(mode) {
+      const dark = mode === "dark";
+      stage = `${mode}:theme-switch`;
+      flushSync(() => setThemeDark(dark));
+      await waitFor(
+        () => queryView.state.facet(EditorView.darkTheme) === dark
+          && sqlInputView.state.facet(EditorView.darkTheme) === dark
+          && codeView.state.facet(EditorView.darkTheme) === dark,
+        `${mode}: editors did not switch darkTheme facet to ${dark}`,
+      );
+
+      const expectedEditorBg = resolveTokenColor("--editor-bg");
+      const expectedFg = resolveTokenColor("--text-primary");
+      const expectedGutterBg = resolveTokenColor("--editor-gutter-bg");
+      const expectedSecondary = resolveTokenColor("--text-secondary");
+      const expectedPopoverBg = resolveTokenColor("--surface-elevated");
+      const expectedSel = resolveTokenColor("--sel");
+      const expectedAccent = resolveTokenColor("--accent");
+      const expectedFocusRing = resolveTokenColor("--focus-ring");
+
+      // 1. Editor chrome & typography
+      const edStyle = getComputedStyle(queryEditorEl);
+      assert(sameRgb(edStyle.backgroundColor, expectedEditorBg), `${mode}: QueryView bg mismatch (${edStyle.backgroundColor} vs ${expectedEditorBg})`);
+      assert(sameRgb(edStyle.color, expectedFg), `${mode}: QueryView fg mismatch (${edStyle.color} vs ${expectedFg})`);
+      assert(edStyle.fontSize === "13px", `${mode}: QueryView font-size expected 13px, got ${edStyle.fontSize}`);
+      assert(getComputedStyle(codeEditorEl).fontSize === "13px", `${mode}: CodeEditor font-size expected 13px, got ${getComputedStyle(codeEditorEl).fontSize}`);
+      assert(getComputedStyle(sqlInputEl).fontSize === "12px", `${mode}: SqlInput font-size expected 12px, got ${getComputedStyle(sqlInputEl).fontSize}`);
+      assert(sameRgb(getComputedStyle(sqlInputEl).backgroundColor, expectedEditorBg), `${mode}: SqlInput bg mismatch`);
+      assert(getComputedStyle(codeEditorEl).backgroundColor && sameRgb(getComputedStyle(codeEditorEl).backgroundColor, expectedEditorBg), `${mode}: CodeEditor bg mismatch`);
+      assert(contrast(edStyle.color, edStyle.backgroundColor) >= 4.5, `${mode}: editor text contrast below 4.5`);
+      assert(contrast(expectedFocusRing, edStyle.backgroundColor) >= 3.0, `${mode}: focus ring contrast below 3.0`);
+
+      // 2. Gutters (present on QueryView/CodeEditor, hidden on SqlInput)
+      const gutter = queryEditorEl.querySelector(".cm-gutters");
+      assert(gutter, `${mode}: QueryView gutter missing`);
+      assert(sameRgb(getComputedStyle(gutter).backgroundColor, expectedGutterBg), `${mode}: gutter bg mismatch`);
+      assert(sameRgb(getComputedStyle(gutter).color, expectedSecondary), `${mode}: gutter fg mismatch`);
+      assert(!sqlInputEl.querySelector(".cm-gutters"), `${mode}: SqlInput should not render line-number gutters`);
+
+      // 3. Active line only paints when editor is focused
+      stage = `${mode}:active-line`;
+      blurView(queryView);
+      const blurredActiveLine = await waitFor(
+        () => {
+          const el = queryEditorEl.querySelector(".cm-activeLine");
+          return el && parseRgba(getComputedStyle(el).backgroundColor)[3] === 0 ? el : null;
+        },
+        `${mode}: unfocused active line should be transparent`,
+      );
+      assert(blurredActiveLine, `${mode}: active line element missing`);
+
+      focusView(queryView);
+      const focusedActiveLine = await waitFor(
+        () => {
+          const el = queryEditorEl.querySelector(".cm-activeLine");
+          return el && parseRgba(getComputedStyle(el).backgroundColor)[3] > 0 ? el : null;
+        },
+        `${mode}: focused active line should paint --editor-active-line`,
+      );
+      assert(focusedActiveLine, `${mode}: focused active line missing`);
+      assert(getComputedStyle(queryEditorEl).outlineStyle === "solid", `${mode}: focused QueryView should show focus outline`);
+
+      // 4. Statement highlight consumes --editor-statement-tint
+      const selectPos = queryView.state.doc.toString().indexOf("SELECT id");
+      queryView.dispatch({ selection: EditorSelection.cursor(selectPos + 2) });
+      const stmtEl = await waitFor(() => queryEditorEl.querySelector(".cm-sql-statement-line, .cm-sql-statement-part"), `${mode}: SQL statement highlight missing`);
+      assert(getComputedStyle(stmtEl).backgroundImage !== "none", `${mode}: SQL statement highlight missing background-image`);
+
+      // 5. SQL syntax tokens & live 8-bit sRGB contrast
+      const syntaxPairs = [
+        ["SELECT", "--syntax-keyword"],
+        ["'active'", "--syntax-string"],
+        ["42", "--syntax-number"],
+        ["-- Fetch active accounts with fallback", "--syntax-comment"],
+        ["INTEGER", "--syntax-type"],
+        ["NULL", "--syntax-null"],
+        [">=", "--syntax-operator"],
+      ];
+      for (const [sample, token] of syntaxPairs) {
+        const span = await waitFor(() => findTokenSpan(queryEditorEl, sample), `${mode}: missing syntax span for ${sample}`);
+        const actual = getComputedStyle(span).color;
+        const expected = resolveTokenColor(token);
+        assert(sameRgb(actual, expected), `${mode}: ${sample} color ${actual} != ${token} (${expected})`);
+        const ratio = contrast(actual, edStyle.backgroundColor);
+        assert(ratio >= 4.5, `${mode}: ${sample} (${token}) contrast ${ratio.toFixed(2)} < 4.5`);
+      }
+
+      // 6. Bracket matching & selection background
+      stage = `${mode}:bracket-and-selection`;
+      const parenIdx = queryView.state.doc.toString().indexOf("(status");
+      queryView.dispatch({ selection: EditorSelection.cursor(parenIdx) });
+      const matchingBracket = await waitFor(() => queryEditorEl.querySelector(".cm-matchingBracket"), `${mode}: matching bracket did not highlight`);
+      assert(parseRgba(getComputedStyle(matchingBracket).backgroundColor)[3] > 0, `${mode}: matching bracket background transparent`);
+
+      queryView.dispatch({ selection: EditorSelection.range(parenIdx + 1, parenIdx + 7) });
+      const selBg = await waitFor(() => queryEditorEl.querySelector(".cm-selectionBackground"), `${mode}: selection background did not render`);
+      assert(sameRgb(getComputedStyle(selBg).backgroundColor, resolveTokenColor("--editor-selection"), 2), `${mode}: selection bg mismatch`);
+
+      // 7. JSON syntax tokens in CodeEditor
+      const jsonKey = await waitFor(() => findTokenSpan(codeEditorEl, '"host"'), `${mode}: JSON key span missing`);
+      const jsonStr = await waitFor(() => findTokenSpan(codeEditorEl, '"db.internal"'), `${mode}: JSON string span missing`);
+      const jsonNum = await waitFor(() => findTokenSpan(codeEditorEl, "5432"), `${mode}: JSON number span missing`);
+      assert(sameRgb(getComputedStyle(jsonKey).color, resolveTokenColor("--syntax-keyword")), `${mode}: JSON key should use --syntax-keyword`);
+      assert(sameRgb(getComputedStyle(jsonStr).color, resolveTokenColor("--syntax-string")), `${mode}: JSON string should use --syntax-string`);
+      assert(sameRgb(getComputedStyle(jsonNum).color, resolveTokenColor("--syntax-number")), `${mode}: JSON number should use --syntax-number`);
+
+      // 8. Autocomplete popover on QueryView (background, selected row, indicator, matched text contrast)
+      stage = `${mode}:autocomplete`;
+      const fromPos = queryView.state.doc.toString().indexOf("users") + 2;
+      queryView.dispatch({ selection: EditorSelection.cursor(fromPos) });
+      startCompletion(queryView);
+      const tooltip = await waitFor(() => document.querySelector(".query-tooltip-host .cm-tooltip-autocomplete"), `${mode}: QueryView autocomplete did not open`);
+      const selectedItem = await waitFor(() => tooltip.querySelector("li[aria-selected]"), `${mode}: autocomplete selected item missing`);
+      assert(sameRgb(getComputedStyle(tooltip).backgroundColor, expectedPopoverBg), `${mode}: autocomplete popover bg mismatch`);
+      assert(sameRgb(getComputedStyle(selectedItem).backgroundColor, expectedSel), `${mode}: autocomplete selected item bg mismatch`);
+      assert(sameRgb(getComputedStyle(selectedItem).borderLeftColor, expectedAccent), `${mode}: autocomplete selected left indicator mismatch`);
+      assert(contrast(getComputedStyle(selectedItem).color, getComputedStyle(selectedItem).backgroundColor) >= 4.5, `${mode}: autocomplete selected text contrast below 4.5`);
+      const matched = selectedItem.querySelector(".cm-completionMatchedText");
+      if (matched) {
+        assert(sameRgb(getComputedStyle(matched).color, expectedAccent), `${mode}: matched text color mismatch`);
+        assert(contrast(getComputedStyle(matched).color, getComputedStyle(selectedItem).backgroundColor) >= 4.5, `${mode}: matched text contrast below 4.5`);
+      }
+      closeCompletion(queryView);
+
+      // 9. Search panel theme & no horizontal overflow (open via Mod-f)
+      stage = `${mode}:search-panel`;
+      queryView.focus();
+      queryView.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "f", code: "KeyF", metaKey: true, bubbles: true, cancelable: true }));
+      const searchPanel = await waitFor(() => queryEditorEl.querySelector(".cm-panel.cm-search"), `${mode}: search panel did not open`);
+      const searchStyle = getComputedStyle(searchPanel);
+      assert(sameRgb(searchStyle.backgroundColor, expectedPopoverBg), `${mode}: search panel bg mismatch`);
+      assert(sameRgb(searchStyle.color, expectedFg), `${mode}: search panel fg mismatch`);
+      const searchBtn = searchPanel.querySelector("button.cm-button");
+      assert(getComputedStyle(searchBtn).backgroundImage === "none", `${mode}: search button kept legacy gradient`);
+      assert(searchPanel.scrollWidth <= searchPanel.clientWidth + 1, `${mode}: search panel overflowed horizontally`);
+      searchPanel.querySelector('button[name="close"]').click();
+      await waitFor(() => !queryEditorEl.querySelector(".cm-panel.cm-search"), `${mode}: search panel did not close`);
+
+      // 10. SqlInput tooltip mounts on document.body outside clipped container
+      stage = `${mode}:sql-input-tooltip`;
+      focusView(sqlInputView);
+      sqlInputView.dispatch({ selection: EditorSelection.cursor(sqlInputView.state.doc.length) });
+      startCompletion(sqlInputView);
+      const bodyTooltip = await waitFor(
+        () => [...document.querySelectorAll(".cm-tooltip-autocomplete")].find(el => !el.closest(".sql-input") && !el.closest(".query-tooltip-host")),
+        `${mode}: SqlInput tooltip did not mount on document.body`,
+      );
+      assert(sameRgb(getComputedStyle(bodyTooltip).backgroundColor, expectedPopoverBg), `${mode}: SqlInput tooltip bg mismatch`);
+      closeCompletion(sqlInputView);
+    }
+
+    await verifyTheme("light");
+    await verifyTheme("dark");
+
+    // 11. PR-B3 regression checks: Esc+Tab escape in QueryView, SqlInput Tab release, and Vim fat-cursor/writeHandler
+    stage = "pr-b3-regressions";
+    queryView.focus();
+    queryView.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+    const escapedTab = new KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true, cancelable: true });
+    queryView.contentDOM.dispatchEvent(escapedTab);
+    assert(!escapedTab.defaultPrevented, "QueryView PR-B3 Esc+Tab focus escape regressed");
+
+    sqlInputView.focus();
+    const sqlTab = new KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true, cancelable: true });
+    sqlInputView.contentDOM.dispatchEvent(sqlTab);
+    assert(!sqlTab.defaultPrevented, "SqlInput PR-B3 Tab release regressed");
+
+    flushSync(() => updateSettings({ vim: true }));
+    const vimCodeEl = await waitFor(() => document.querySelector(".code-editor.vim-on .cm-editor"), "Vim CodeEditor did not mount");
+    const vimView = EditorView.findFromDOM(vimCodeEl);
+    vimView.contentDOM.focus();
+    focusView(vimView);
+    if (!hasActiveVimWriteHandler()) vimView.contentDOM.dispatchEvent(new FocusEvent("focus"));
+    assert(hasActiveVimWriteHandler(), "Vim writeHandler did not register");
+    const fatCursor = await waitFor(() => vimCodeEl.querySelector(".cm-fat-cursor"), "Vim fat cursor did not render");
+    await waitFor(
+      () => sameRgb(getComputedStyle(fatCursor).backgroundColor, resolveTokenColor("--accent")),
+      `Vim fat cursor should use --accent (focused=${vimCodeEl.classList.contains("cm-focused")}, bg=${getComputedStyle(fatCursor).backgroundColor})`,
+    );
+    const fatFg = getComputedStyle(fatCursor).color;
+    assert(sameRgb(fatFg, resolveTokenColor("--accent-fg")), `Vim fat cursor text should use --accent-fg (fg=${fatFg}, expected=${resolveTokenColor("--accent-fg")})`);
+    assert(document.querySelector(".query-toolbar .vim-badge.static"), "QueryView static VIM badge missing");
+    assert(document.querySelector(".code-editor .vim-badge"), "CodeEditor VIM badge missing");
+
+    flushSync(() => setShowCode(false));
+    assert(!hasActiveVimWriteHandler(), "Unmounting Vim CodeEditor leaked writeHandler");
+
+    window.webkit.messageHandlers.result.postMessage("ok");
+  } catch (error) {
+    window.webkit.messageHandlers.result.postMessage(String(error) + "\n" + String(error?.stack ?? ""));
+  }
+</script>
+</body>
+</html>

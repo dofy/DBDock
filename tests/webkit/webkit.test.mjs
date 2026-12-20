@@ -117,6 +117,7 @@ for (const [fixture, name] of [
   ["nosqlWorkspace.html?case=virtual-table", "keeps Mongo table End, sticky header visibility and table/tree tabIndex=0 accurate"],
   ["nosqlWorkspace.html?case=virtual-json-redis", "keeps tall JSON first bottom scroll and JSON/Redis visible tabIndex=0 accurate without focus steal"],
   ["nosqlWorkspace.html?case=narrow-layout", "keeps MongoDB toolbar actions and Redis key names within 760x480 across EN, JA, ZH-CN and ZH-TW"],
+  ["editorTheme.html", "PR-B7: shared semantic CodeMirror theme covers syntax, popovers, search, SqlInput, contrast and PR-B3 regressions"],
 ]) {
   test("WebKit " + name, { skip: !macOS }, async () => {
     const path = fixture.includes(".html") ? fixture : "workspaceLifecycle.html?case=" + fixture;

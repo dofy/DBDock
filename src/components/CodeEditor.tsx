@@ -7,6 +7,7 @@ import { EditorView, keymap, ViewPlugin, type ViewUpdate } from "@codemirror/vie
 import { json } from "@codemirror/lang-json";
 import { t } from "../i18n";
 import { tabFocusEscapeExtension } from "../editorFocus";
+import { createEditorTheme } from "../editorTheme";
 import { useDarkMode, useSettings } from "../settings";
 
 // Ex commands are global in the Vim plugin: `:w` resolves the invoking or last
@@ -187,7 +188,7 @@ export function CodeEditor({ value, onChange, language = "plain", onSave, dark, 
         value={value}
         onChange={onChange}
         extensions={extensions}
-        theme={isDark ? "dark" : "light"}
+        theme={createEditorTheme(isDark)}
         height="100%"
         autoFocus={autoFocus}
         placeholder={placeholder}

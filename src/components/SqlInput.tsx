@@ -2,8 +2,9 @@ import { useMemo, useRef } from "react";
 import CodeMirror from "@uiw/react-codemirror";
 import { EditorState, Prec } from "@codemirror/state";
 import { acceptCompletion } from "@codemirror/autocomplete";
-import { EditorView } from "@codemirror/view";
+import { EditorView, tooltips } from "@codemirror/view";
 import type { Kind } from "../api";
+import { createEditorTheme } from "../editorTheme";
 import { t } from "../i18n";
 import { sqlExtensions } from "../sqlComplete";
 
@@ -28,6 +29,7 @@ export function SqlInput({ kind, table, columns, value, onChange, onSubmit, plac
   const extensions = useMemo(
     () => [
       ...sqlExtensions(kind, { [table]: columns }, table),
+      ...(typeof document !== "undefined" ? [tooltips({ parent: document.body })] : []),
       EditorView.contentAttributes.of({ "aria-label": label }),
       Prec.highest(EditorView.domEventHandlers({
         keydown: (event, view) => {
@@ -47,7 +49,7 @@ export function SqlInput({ kind, table, columns, value, onChange, onSubmit, plac
       onChange={onChange}
       extensions={extensions}
       placeholder={placeholder}
-      theme={dark ? "dark" : "light"}
+      theme={createEditorTheme(dark)}
       indentWithTab={false}
       basicSetup={{ lineNumbers: false, foldGutter: false, highlightActiveLine: false, highlightActiveLineGutter: false }}
     />
