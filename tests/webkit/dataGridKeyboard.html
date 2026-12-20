@@ -74,11 +74,11 @@
 
   function assertSelectedVisible(label) {
     const scroll = document.querySelector(".grid-scroll");
-    const thead = document.querySelector("table.grid thead");
+    const stickyTh = document.querySelector("table.grid thead th.rownum");
     const cell = document.querySelector("tbody td.sel");
-    assert(scroll && thead && cell, `${label}: missing grid elements`);
+    assert(scroll && stickyTh && cell, `${label}: missing grid elements`);
     const vpRect = scroll.getBoundingClientRect();
-    const headRect = thead.getBoundingClientRect();
+    const headRect = stickyTh.getBoundingClientRect();
     const cellRect = cell.getBoundingClientRect();
     const visibleTop = Math.max(vpRect.top, headRect.bottom);
     const visibleBottom = vpRect.top + scroll.clientHeight;
@@ -86,12 +86,19 @@
       cellRect.top >= visibleTop - 1 && cellRect.bottom <= visibleBottom + 1,
       `${label}: cell vertical [${cellRect.top.toFixed(1)}, ${cellRect.bottom.toFixed(1)}] outside visible body [${visibleTop.toFixed(1)}, ${visibleBottom.toFixed(1)}]`,
     );
-    const rownumRect = cell.parentElement?.querySelector("td.rownum")?.getBoundingClientRect();
-    const visibleLeft = rownumRect ? Math.max(vpRect.left, rownumRect.right) : vpRect.left;
+    const rownumRect = (cell.parentElement?.querySelector("td.rownum") ?? stickyTh).getBoundingClientRect();
+    const visibleLeft = Math.max(vpRect.left, rownumRect.right);
     const visibleRight = vpRect.left + scroll.clientWidth;
     assert(
       cellRect.left >= visibleLeft - 1 && cellRect.right <= visibleRight + 1,
       `${label}: cell horizontal [${cellRect.left.toFixed(1)}, ${cellRect.right.toFixed(1)}] outside visible [${visibleLeft.toFixed(1)}, ${visibleRight.toFixed(1)}]`,
+    );
+    const cx = Math.min(Math.max(cellRect.left + cellRect.width / 2, visibleLeft + 1), visibleRight - 1);
+    const cy = Math.min(Math.max(cellRect.top + cellRect.height / 2, visibleTop + 1), visibleBottom - 1);
+    const hit = document.elementFromPoint(cx, cy);
+    assert(
+      hit && (hit === cell || cell.contains(hit)),
+      `${label}: elementFromPoint(${cx.toFixed(1)}, ${cy.toFixed(1)}) hit ${hit?.tagName}.${hit?.className} instead of selected cell`,
     );
   }
 
@@ -465,21 +472,84 @@
     press(ed, "Escape");
     await discardPending();
 
-    // 2c. NULL vs Empty String ("") round-trip verification (UI dirty state + IPC payload + Preview SQL)
-    //     Row 0 name starts as "Name 1". Set to NULL -> preview verifies { name: null }.
-    //     Then enter editor on that NULL cell, commit "" -> preview verifies { name: "" } (NOT null!).
+    // 2c. Spec B-10 NULL vs Empty String ("") safety + explicit Set NULL / Set empty string actions:
+    //     (i) Untouched Enter, Tab, and blur on a stored NULL cell MUST keep NULL (0 pending changes)!
+    press(vTbody, "Home", { ctrlKey: true });
+    await waitFor(() => selectedCoords()?.r === 0 && selectedCoords()?.c === 0, "Reset to (0,0)");
+    // Move to row 1 note (stored NULL in DB)
+    press(vTbody, "ArrowDown");
+    press(vTbody, "ArrowRight"); // name
+    press(vTbody, "ArrowRight"); // payload (binary read-only)
+    await waitFor(() => selectedCoords()?.r === 1 && selectedCoords()?.c === 2, "Move to binary payload");
+    const nullBtn = document.querySelector('button[aria-label="Set the selected cell to NULL"]');
+    const emptyBtn = document.querySelector('button[aria-label="Set empty string"]');
+    assert(nullBtn && emptyBtn, "Explicit NULL and Set empty string toolbar buttons missing");
+    assert(nullBtn.disabled && emptyBtn.disabled, "NULL and Set empty string must be disabled on binary column");
+
+    press(vTbody, "ArrowRight"); // note (stored NULL)
+    await waitFor(() => selectedCoords()?.r === 1 && selectedCoords()?.c === 3, "Move to stored NULL note");
+    assert(!nullBtn.disabled && !emptyBtn.disabled, "NULL and Set empty string must be enabled on editable cell");
+
+    const row1NoteCell = document.querySelector('tr[aria-rowindex="3"] td:nth-child(5)');
+    // Untouched Enter on stored NULL -> stays NULL, 0 pending changes
+    press(vTbody, "Enter");
+    ed = await waitFor(() => document.querySelector('.cell-input[aria-label="note"]'), "Stored NULL editor did not open");
+    assert(ed.value === "", "Expected empty textarea for NULL");
+    press(ed, "Enter");
+    await waitFor(() => !document.querySelector(".cell-input"), "Untouched Enter did not close editor");
+    assert(!row1NoteCell.classList.contains("dirty") && row1NoteCell.classList.contains("null") && !document.querySelector(".pending-bar"),
+      "Untouched Enter on NULL must NOT convert NULL into empty string");
+
+    // Untouched Tab on stored NULL -> stays NULL, 0 pending changes
+    press(vTbody, "Enter");
+    ed = await waitFor(() => document.querySelector('.cell-input[aria-label="note"]'), "Stored NULL editor reopen failed");
+    press(ed, "Tab");
+    ed = await waitFor(() => document.querySelector('.cell-input[aria-label="tag"]'), "Untouched Tab did not advance to tag");
+    assert(!row1NoteCell.classList.contains("dirty") && row1NoteCell.classList.contains("null") && !document.querySelector(".pending-bar"),
+      "Untouched Tab on NULL must NOT convert NULL into empty string");
+    press(ed, "Escape");
+
+    // Untouched blur on stored NULL -> stays NULL, 0 pending changes
+    press(vTbody, "ArrowLeft");
+    await waitFor(() => selectedCoords()?.r === 1 && selectedCoords()?.c === 3, "Back to stored NULL note");
+    press(vTbody, "Enter");
+    ed = await waitFor(() => document.querySelector('.cell-input[aria-label="note"]'), "Stored NULL editor for blur failed");
+    flushSync(() => pageSizeInput.focus());
+    await waitFor(() => !document.querySelector(".cell-input"), "Blur did not close editor");
+    assert(!row1NoteCell.classList.contains("dirty") && row1NoteCell.classList.contains("null") && !document.querySelector(".pending-bar"),
+      "Untouched blur on NULL must NOT convert NULL into empty string");
+
+    // (ii) Explicit typing in NULL cell then clearing to "" + Enter commits ""
+    vTbody.focus();
+    press(vTbody, "Enter");
+    ed = await waitFor(() => document.querySelector('.cell-input[aria-label="note"]'), "Stored NULL editor for type+clear failed");
+    fillTextarea(ed, "temp");
+    fillTextarea(ed, "");
+    press(ed, "Enter");
+    await waitFor(() => !document.querySelector(".cell-input"), "Touched empty Enter did not close editor");
+    assert(row1NoteCell.classList.contains("dirty") && !row1NoteCell.classList.contains("null") && row1NoteCell.textContent === "",
+      "Typing then clearing to '' on NULL must commit empty string");
+    const touchedEmptyPreview = await triggerPreviewChanges();
+    assert(
+      JSON.stringify(touchedEmptyPreview.changes) === JSON.stringify([{ op: "update", key: { id: 2 }, version: "v-2", set: { note: "" } }]),
+      `Expected touched NULL -> '' payload, got ${JSON.stringify(touchedEmptyPreview.changes)}`,
+    );
+    await discardPending();
+
+    // (iii) Explicit keyboard-accessible Set NULL & Set empty string toolbar buttons round-trip
     press(vTbody, "Home", { ctrlKey: true });
     await waitFor(() => selectedCoords()?.r === 0 && selectedCoords()?.c === 0, "Reset to (0,0)");
     press(vTbody, "ArrowRight");
     await waitFor(() => selectedCoords()?.r === 0 && selectedCoords()?.c === 1, "Move to (0,1) name");
 
-    const nullBtn = document.querySelector('button[aria-label="Set the selected cell to NULL"]');
-    assert(nullBtn && !nullBtn.disabled, "NULL button unavailable");
-    flushSync(() => nullBtn.click());
     const nameCell = document.querySelector('tr[aria-rowindex="2"] td:nth-child(3)');
+    // Focus and activate explicit Set NULL button
+    nullBtn.focus();
+    assert(document.activeElement === nullBtn, "Set NULL button must be keyboard focusable");
+    flushSync(() => nullBtn.click());
     assert(
       nameCell.classList.contains("dirty") && nameCell.classList.contains("null") && nameCell.querySelector(".cell-null-pill")?.textContent === "NULL",
-      "Setting cell to NULL did not render dirty NULL pill",
+      "Explicit Set NULL did not render dirty NULL pill",
     );
     const nullPreview = await triggerPreviewChanges();
     assert(
@@ -488,16 +558,13 @@
     );
     assert(nullPreview.sqlText.includes('"name" = NULL'), `Expected NULL in SQL preview, got: ${nullPreview.sqlText}`);
 
-    // Now enter inline edit on the NULL cell and press Enter to commit empty string ""
-    vTbody.focus();
-    press(vTbody, "Enter");
-    ed = await waitFor(() => document.querySelector('.cell-input[aria-label="name"]'), "NULL cell editor did not open");
-    assert(ed.value === "", `Expected empty textarea when editing NULL, got "${ed.value}"`);
-    press(ed, "Enter");
-    await waitFor(() => !document.querySelector(".cell-input"), "Enter did not close NULL->empty editor");
+    // Focus and activate explicit Set empty string button -> converts NULL to ""
+    emptyBtn.focus();
+    assert(document.activeElement === emptyBtn, "Set empty string button must be keyboard focusable");
+    flushSync(() => emptyBtn.click());
     assert(
       nameCell.classList.contains("dirty") && !nameCell.classList.contains("null") && !nameCell.querySelector(".cell-null-pill") && nameCell.textContent === "",
-      `Expected dirty empty string cell without NULL pill, got class="${nameCell.className}" text="${nameCell.textContent}"`,
+      `Explicit Set empty string did not clear NULL pill, got class="${nameCell.className}" text="${nameCell.textContent}"`,
     );
     const emptyPreview = await triggerPreviewChanges();
     assert(
@@ -506,36 +573,11 @@
     );
     assert(emptyPreview.sqlText.includes("\"name\" = ''"), `Expected '' in SQL preview, got: ${emptyPreview.sqlText}`);
 
-    // Also verify row 1 note (stored NULL in DB):
-    // - Tabbing past untouched stored NULL must NOT overwrite NULL with ""
-    // - Editing stored NULL with input("") + Tab MUST commit "" (dirty, non-null payload)
-    await discardPending();
-    flushSync(() => document.querySelector('tr[aria-rowindex="3"] td:nth-child(3)').dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
-    ed = await waitFor(() => document.querySelector('.cell-input[aria-label="name"]'), "Row 1 name editor missing");
-    press(ed, "Tab"); // -> lands on row 1 note (stored NULL)
-    ed = await waitFor(() => document.querySelector('.cell-input[aria-label="note"]'), "Row 1 note editor missing");
-    press(ed, "Tab"); // -> untouched Tab past stored NULL -> lands on tag
-    ed = await waitFor(() => document.querySelector('.cell-input[aria-label="tag"]'), "Row 1 tag editor missing");
-    const row1NoteCell = document.querySelector('tr[aria-rowindex="3"] td:nth-child(5)');
-    assert(
-      !row1NoteCell.classList.contains("dirty") && row1NoteCell.classList.contains("null"),
-      "Untouched Tab traversal must NOT convert stored NULL into empty string",
-    );
-    // Shift+Tab back to stored NULL note, dispatch input(""), then Tab to commit ""!
-    press(ed, "Tab", { shiftKey: true });
-    ed = await waitFor(() => document.querySelector('.cell-input[aria-label="note"]'), "Shift+Tab back to row 1 note failed");
-    fillTextarea(ed, "");
-    press(ed, "Tab");
-    await waitFor(() => document.querySelector('.cell-input[aria-label="tag"]'), "Tab after editing NULL->'' failed");
-    assert(
-      row1NoteCell.classList.contains("dirty") && !row1NoteCell.classList.contains("null") && row1NoteCell.textContent === "",
-      "Explicit input('') + Tab on stored NULL did not commit empty string",
-    );
-    const storedNullPreview = await triggerPreviewChanges();
-    assert(
-      JSON.stringify(storedNullPreview.changes) === JSON.stringify([{ op: "update", key: { id: 2 }, version: "v-2", set: { note: "" } }]),
-      `Expected stored NULL -> "" update payload, got ${JSON.stringify(storedNullPreview.changes)}`,
-    );
+    // Explicit Set NULL button converts "" back to NULL
+    nullBtn.focus();
+    flushSync(() => nullBtn.click());
+    assert(nameCell.classList.contains("null") && nameCell.querySelector(".cell-null-pill")?.textContent === "NULL",
+      "Explicit Set NULL did not convert empty string back to NULL");
 
     flushSync(() => root.unmount());
     window.webkit.messageHandlers.result.postMessage("ok");

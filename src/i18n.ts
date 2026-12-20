@@ -158,7 +158,7 @@ export function tfPlural(
   count: number | bigint,
   singular: string,
   plural: string,
-  values: Record<string, string | number> = { count: Number(count) },
+  values: Record<string, string | number> = { count: String(count) },
 ): string {
   return tf(count === 1 || count === 1n ? singular : plural, values);
 }

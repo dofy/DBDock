@@ -847,4 +847,6 @@ Object.assign(extraMessages, {
   ' · truncated to {count} row': [' · 已截断至 {count} 行', ' · 已截斷至 {count} 列', ' · {count} 行に制限'],
   'Key no longer exists': ['键已不存在', '鍵已不存在', 'キーは存在しません'],
   'This key may have expired or been deleted.': ['该键可能已过期或被删除。', '該鍵可能已過期或被刪除。', 'このキーは有効期限切れか削除された可能性があります。'],
+  'Set empty string': ['设为空字符串', '設為空字串', '空文字列に設定'],
+  'Empty': ['空串', '空字串', '空文字'],
 });

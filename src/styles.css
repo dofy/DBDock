@@ -4549,4 +4549,10 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
     padding: var(--space-1) var(--space-2);
   }
 }
+.table-empty-glyph {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  line-height: 1;
+}
 /* === End Lane B 1.5.0 Regression Fixes === */

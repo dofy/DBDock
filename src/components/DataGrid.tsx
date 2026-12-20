@@ -95,15 +95,21 @@ function show(v: Cell | undefined): string {
   return String(v);
 }
 
+function stickyHeaderRect(vp: HTMLDivElement): DOMRect | null {
+  const th = vp.querySelector("thead th.rownum") ?? vp.querySelector("thead th");
+  return th ? th.getBoundingClientRect() : null;
+}
+
 function revealCellInViewport(vp: HTMLDivElement, cell: HTMLTableCellElement): boolean {
   const vpRect = vp.getBoundingClientRect();
   const cellRect = cell.getBoundingClientRect();
   if (vpRect.width <= 0 || vpRect.height <= 0 || cellRect.width <= 0 || cellRect.height <= 0) return false;
 
-  const theadRect = vp.querySelector("thead")?.getBoundingClientRect();
-  const visibleTop = theadRect && theadRect.height > 0 ? Math.max(vpRect.top, theadRect.bottom) : vpRect.top;
+  const thRect = stickyHeaderRect(vp);
+  const visibleTop = thRect && thRect.height > 0 ? Math.max(vpRect.top, thRect.bottom) : vpRect.top;
   const visibleBottom = vpRect.top + vp.clientHeight;
-  const rownumRect = cell.parentElement?.querySelector("td.rownum")?.getBoundingClientRect();
+  const rownumEl = cell.parentElement?.querySelector("td.rownum") ?? vp.querySelector("thead th.rownum");
+  const rownumRect = rownumEl?.getBoundingClientRect();
   const visibleLeft = rownumRect && rownumRect.width > 0 ? Math.max(vpRect.left, rownumRect.right) : vpRect.left;
   const visibleRight = vpRect.left + vp.clientWidth;
 
@@ -141,27 +147,26 @@ function CellEditor({ initial, label, r, c, datasetKey, datasetGen, rowKey, onDo
   latestValue.current = v;
   const touched = useRef(false);
   const finished = useRef(false);
-  const resolveCommitValue = (value: string, explicitCommit: boolean): Cell | undefined => {
+  const resolveCommitValue = (value: string): Cell | undefined => {
+    // Untouched Enter/Tab/Shift+Tab/blur never implicitly mutates NULL or DEFAULT into "".
+    if (!touched.current) return undefined;
     if (value !== init) return value;
-    // Allow converting NULL -> "" when explicitly committed (Enter) or edited/touched,
-    // while keeping untouched Tab/blur traversal from silently overwriting NULL or DEFAULT.
-    if (initial === null && (explicitCommit || touched.current)) return "";
-    if (initial === undefined && touched.current) return "";
+    if (initial === null || initial === undefined) return "";
     return undefined;
   };
-  const finish = (value: Cell | undefined, restoreFocus: boolean, explicitCommit = false) => {
+  const finish = (value: Cell | undefined, restoreFocus: boolean) => {
     if (finished.current) return;
     finished.current = true;
     if (value === undefined) {
       onDone(undefined, restoreFocus);
       return;
     }
-    onDone(resolveCommitValue(String(value), explicitCommit), restoreFocus);
+    onDone(resolveCommitValue(String(value)), restoreFocus);
   };
   const finishTab = (direction: 1 | -1) => {
     if (finished.current) return;
     finished.current = true;
-    const committed = resolveCommitValue(latestValue.current, false);
+    const committed = resolveCommitValue(latestValue.current);
     if (onTab) onTab(committed, direction);
     else onDone(committed, true);
   };
@@ -169,7 +174,7 @@ function CellEditor({ initial, label, r, c, datasetKey, datasetGen, rowKey, onDo
   finishRef.current = finish;
   const ref = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
-    ref.current?.focus();
+    ref.current?.focus({ preventScroll: true });
     ref.current?.select();
   }, []);
   useEffect(() => {
@@ -181,7 +186,7 @@ function CellEditor({ initial, label, r, c, datasetKey, datasetGen, rowKey, onDo
       r,
       c,
       element: () => ref.current,
-      commit: (restoreFocus: boolean) => finishRef.current(latestValue.current, restoreFocus, false),
+      commit: (restoreFocus: boolean) => finishRef.current(latestValue.current, restoreFocus),
     };
     registerEditor(handle);
     return () => registerEditor(null, handle);
@@ -195,7 +200,7 @@ function CellEditor({ initial, label, r, c, datasetKey, datasetGen, rowKey, onDo
       rows={1}
       onInput={() => { touched.current = true; }}
       onChange={(e) => { touched.current = true; setV(e.target.value); }}
-      onBlur={() => finish(latestValue.current, false, false)}
+      onBlur={() => finish(latestValue.current, false)}
       onKeyDown={(e) => {
         // Enter saves, Shift/Alt+Enter inserts a newline, Tab/Shift+Tab commits and advances, Escape cancels.
         if (isImeKey(e.nativeEvent)) return;
@@ -207,10 +212,10 @@ function CellEditor({ initial, label, r, c, datasetKey, datasetGen, rowKey, onDo
         }
         if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
           e.preventDefault();
-          finish(latestValue.current, true, true);
+          finish(latestValue.current, true);
         } else if (e.key === "Escape") {
           e.preventDefault();
-          finish(undefined, true, false);
+          finish(undefined, true);
         }
         e.stopPropagation();
       }}
@@ -616,7 +621,8 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
     if (revealCell.current) {
       if (windowed && hasSel && sel && (sel.r < firstRow || sel.r >= endRow || !selectedCell.current) && viewport.current) {
         const vp = viewport.current;
-        const headerHeight = vp.querySelector("thead")?.getBoundingClientRect().height || GRID_ROW_HEIGHT;
+        const thRect = stickyHeaderRect(vp);
+        const headerHeight = thRect && thRect.height > 0 ? thRect.height : GRID_ROW_HEIGHT;
         const visibleBodyHeight = Math.max(GRID_ROW_HEIGHT, vp.clientHeight - headerHeight);
         const rowTop = sel.r * GRID_ROW_HEIGHT;
         const rowBottom = rowTop + GRID_ROW_HEIGHT;
@@ -713,7 +719,9 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
                 moveTo(e.ctrlKey || e.metaKey ? result.rows.length - 1 : curR, columns.length - 1);
               } else if (e.key === "PageUp" || e.key === "PageDown") {
                 const vp = viewport.current;
-                const visibleBodyHeight = vp ? Math.max(GRID_ROW_HEIGHT, vp.clientHeight - GRID_ROW_HEIGHT) : GRID_ROW_HEIGHT;
+                const thRect = vp ? stickyHeaderRect(vp) : null;
+                const headerHeight = thRect && thRect.height > 0 ? thRect.height : GRID_ROW_HEIGHT;
+                const visibleBodyHeight = vp ? Math.max(GRID_ROW_HEIGHT, vp.clientHeight - headerHeight) : GRID_ROW_HEIGHT;
                 const pageStep = Math.max(1, Math.floor(visibleBodyHeight / GRID_ROW_HEIGHT));
                 moveTo(e.key === "PageDown" ? curR + pageStep : curR - pageStep, curC);
               } else if (e.key === "Enter" && hasSel && sel && editing?.canEdit(sel.c) && editing.rowState(sel.r) !== "deleted") {

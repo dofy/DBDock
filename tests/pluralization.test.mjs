@@ -129,12 +129,15 @@ test("tfPlural formats count 0, 1, 2 across all 4 locales without English '1 ...
           assert.notEqual(rendered, item.en[n], `${locale} (${n}) fell back to English for "${item.plural}"`);
         }
       }
-      // Also verify bigint 1n triggers singular properly
+      // Also verify bigint 1n triggers singular properly and large bigints keep exact digits
       if (locale === "en") {
         assert.equal(tfPlural(1n, item.singular, item.plural, item.values(1)), item.en[1]);
         assert.equal(tfPlural(2n, item.singular, item.plural, item.values(2)), item.en[2]);
       }
     }
+    const big = tfPlural(9007199254740993n, "{count} key", "{count} keys");
+    assert.ok(big.includes("9007199254740993"), `${locale}: bigint lost precision: "${big}"`);
+    assert.ok(!big.includes("9007199254740992"), `${locale}: bigint rounded to float: "${big}"`);
   }
   updateSettings({ language: "en" });
 });

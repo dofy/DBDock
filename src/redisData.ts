@@ -408,7 +408,7 @@ export function formatRedisTtl(ttl: number, expiredLabel: string): string {
   return fmtTtl(ttl);
 }
 
-const REDIS_KEY_MISSING_RE = /\b(?:does not exist|no such key|key not found)\b/i;
+const REDIS_KEY_MISSING_RE = /(?:^|:\s*)key\s+.+\s+does not exist\b|\bno such key\b|\bkey not found\b/i;
 
 /** Detect backend errors indicating a Redis key expired or was deleted. */
 export function isRedisKeyMissingError(error: unknown): boolean {

@@ -68,27 +68,43 @@
     return { r, c, cell, tr };
   }
 
-  function assertSelectedVisible(label) {
+  function assertSelectedVisible(label, expectEditor = false) {
     const scroll = document.querySelector(".grid-scroll");
-    const thead = document.querySelector("table.grid thead");
+    const stickyTh = document.querySelector("table.grid thead th.rownum");
     const cell = document.querySelector("tbody td.sel");
-    assert(scroll && thead && cell, `${label}: missing elements`);
+    assert(scroll && stickyTh && cell, `${label}: missing elements`);
     const vpRect = scroll.getBoundingClientRect();
-    const headRect = thead.getBoundingClientRect();
+    const headRect = stickyTh.getBoundingClientRect();
     const cellRect = cell.getBoundingClientRect();
     const visibleTop = Math.max(vpRect.top, headRect.bottom);
     const visibleBottom = vpRect.top + scroll.clientHeight;
     assert(
       cellRect.top >= visibleTop - 1 && cellRect.bottom <= visibleBottom + 1,
-      `${label}: vertical [${cellRect.top.toFixed(1)}, ${cellRect.bottom.toFixed(1)}] outside [${visibleTop.toFixed(1)}, ${visibleBottom.toFixed(1)}]`,
+      `${label}: vertical [${cellRect.top.toFixed(1)}, ${cellRect.bottom.toFixed(1)}] outside sticky-th body [${visibleTop.toFixed(1)}, ${visibleBottom.toFixed(1)}]`,
     );
-    const rownumRect = cell.parentElement?.querySelector("td.rownum")?.getBoundingClientRect();
-    const visibleLeft = rownumRect ? Math.max(vpRect.left, rownumRect.right) : vpRect.left;
+    const rownumRect = (cell.parentElement?.querySelector("td.rownum") ?? stickyTh).getBoundingClientRect();
+    const visibleLeft = Math.max(vpRect.left, rownumRect.right);
     const visibleRight = vpRect.left + scroll.clientWidth;
     assert(
       cellRect.left >= visibleLeft - 1 && cellRect.right <= visibleRight + 1,
       `${label}: horizontal [${cellRect.left.toFixed(1)}, ${cellRect.right.toFixed(1)}] outside [${visibleLeft.toFixed(1)}, ${visibleRight.toFixed(1)}]`,
     );
+    // 3-point hit-test strictly inside the visible cell/editor (only when within WKWebView frame 800x500)
+    const targetEl = expectEditor ? cell.querySelector(".cell-input") : cell;
+    assert(targetEl, `${label}: expected target element missing`);
+    const y = Math.min(Math.max(cellRect.top + cellRect.height / 2, visibleTop + 1), visibleBottom - 1);
+    const leftX = Math.max(cellRect.left + 4, visibleLeft + 1);
+    const midX = Math.min(Math.max(cellRect.left + cellRect.width / 2, visibleLeft + 1), visibleRight - 1);
+    const rightX = Math.min(cellRect.right - 4, visibleRight - 1);
+    for (const x of [leftX, midX, rightX]) {
+      if (x >= 0 && x < window.innerWidth && y >= 0 && y < window.innerHeight) {
+        const hit = document.elementFromPoint(x, y);
+        assert(
+          hit && (hit === targetEl || cell.contains(hit)),
+          `${label}: elementFromPoint(${x.toFixed(1)}, ${y.toFixed(1)}) hit ${hit?.tagName}.${hit?.className} instead of ${targetEl.tagName}.${targetEl.className}`,
+        );
+      }
+    }
   }
 
   try {
@@ -238,6 +254,17 @@
       const tbody = document.querySelector("tbody");
       const scroll = document.querySelector(".grid-scroll");
 
+      // Verify table toolbar stays single-row without overflow even with Set empty string button at 760x480
+      const tableToolbar = document.querySelector(".table-toolbar");
+      assert(
+        tableToolbar.scrollWidth <= tableToolbar.clientWidth + 1,
+        `${cfg.key}: table toolbar overflowed (${tableToolbar.scrollWidth} > ${tableToolbar.clientWidth})`,
+      );
+      for (const btn of tableToolbar.querySelectorAll(".table-tools button")) {
+        const rect = btn.getBoundingClientRect();
+        assert(Math.round(rect.height) === 28, `${cfg.key}: toolbar button height ${rect.height} !== 28`);
+      }
+
       // --- Part A: Item 11 layout guard (clean + dirty across cols 36..39) ---
       const selectCol = async (colIdx, label) => {
         // Select row 0 col 0, jump End to col 39, then ArrowLeft to colIdx
@@ -383,14 +410,73 @@
       flushSync(() => row80Cell.click());
       await waitFor(() => selectedCoords()?.r === 80 && selectedCoords()?.c === 1, `${cfg.key}: at [80,1]`);
       await nextFrame();
-      const expectedUpStep = Math.max(1, Math.floor((scroll.clientHeight - 28) / 28));
-      press(tbody, "PageUp");
+      const stickyThHeight = document.querySelector("table.grid thead th.rownum").getBoundingClientRect().height || 28;
+      const expectedUpStep = Math.max(1, Math.floor((scroll.clientHeight - stickyThHeight) / 28));
+      press(document.activeElement, "PageUp");
       await waitFor(
         () => selectedCoords()?.r === 80 - expectedUpStep && selectedCoords()?.c === 1,
         `${cfg.key}: PageUp expected [80-${expectedUpStep}=${80 - expectedUpStep}, 1]`,
       );
       await nextFrame();
       assertSelectedVisible(`${cfg.key} PageUp`);
+
+      // 9. Codex sticky-th regression #1: scrollTop=2240 (row 80 is first visible row below sticky th),
+      //    select [80, 1], dispatch ArrowUp on activeElement -> [79, 1] MUST NOT hide behind sticky th!
+      scroll.scrollTop = 2240;
+      scroll.scrollLeft = 0;
+      scroll.dispatchEvent(new Event("scroll"));
+      const row80FirstVis = await waitFor(() => document.querySelector('tr[aria-rowindex="82"] td:nth-child(3)'), `${cfg.key}: row 80 at 2240`);
+      flushSync(() => row80FirstVis.click());
+      await waitFor(() => selectedCoords()?.r === 80 && selectedCoords()?.c === 1 && document.activeElement === tbody, `${cfg.key}: [80,1] focused`);
+      press(document.activeElement, "ArrowUp");
+      await waitFor(() => selectedCoords()?.r === 79 && selectedCoords()?.c === 1, `${cfg.key}: ArrowUp [80,1]->[79,1]`);
+      await nextFrame();
+      assertSelectedVisible(`${cfg.key} sticky-th ArrowUp [80,1]->[79,1]`);
+
+      // 10. Codex sticky-th regression #2: scrollTop=2240, select [80, 0], press Enter then Shift+Tab on activeElement ->
+      //     [79, 39] inline .cell-input MUST be focused, fully visible below sticky th, hit-tested, and zero unintended writes!
+      scroll.scrollTop = 2240;
+      scroll.scrollLeft = 0;
+      scroll.dispatchEvent(new Event("scroll"));
+      const row80Col0 = await waitFor(() => document.querySelector('tr[aria-rowindex="82"] td:nth-child(2)'), `${cfg.key}: row 80 col 0 at 2240`);
+      flushSync(() => row80Col0.click());
+      await waitFor(() => selectedCoords()?.r === 80 && selectedCoords()?.c === 0 && document.activeElement === tbody, `${cfg.key}: [80,0] focused`);
+      press(document.activeElement, "Enter");
+      ed = await waitFor(() => document.querySelector('.cell-input[aria-label="id"]'), `${cfg.key}: [80,0] editor opened`);
+      assert(document.activeElement === ed, `${cfg.key}: [80,0] editor not focused`);
+      press(document.activeElement, "Tab", { shiftKey: true });
+      ed = await waitFor(
+        () => {
+          const el = document.querySelector(".cell-input");
+          return el && document.activeElement === el && selectedCoords()?.r === 79 && selectedCoords()?.c === 39 ? el : null;
+        },
+        `${cfg.key}: Shift+Tab from [80,0] to [79,39] editor`,
+      );
+      await nextFrame();
+      assertSelectedVisible(`${cfg.key} sticky-th Shift+Tab [80,0]->[79,39]`, true);
+      assert(!document.querySelector(".pending-bar"), `${cfg.key}: untouched Shift+Tab created unexpected pending edit`);
+      press(document.activeElement, "Escape");
+      await waitFor(() => !document.querySelector(".cell-input"), `${cfg.key}: Escape closed [79,39]`);
+
+      // 11. Codex sticky-th regression #3: 760x480 scrollTop=2184, select [80, 1], press PageUp on activeElement ->
+      //     target cell MUST be strictly below sticky th and pass 3-point elementFromPoint!
+      if (cfg.width === 760) {
+        scroll.scrollTop = 2184;
+        scroll.scrollLeft = 0;
+        scroll.dispatchEvent(new Event("scroll"));
+        const r80Narrow = await waitFor(() => document.querySelector('tr[aria-rowindex="82"] td:nth-child(3)'), `${cfg.key}: row 80 at 2184`);
+        flushSync(() => r80Narrow.click());
+        await waitFor(() => selectedCoords()?.r === 80 && selectedCoords()?.c === 1 && document.activeElement === tbody, `${cfg.key}: [80,1] at 2184`);
+        await nextFrame();
+        const step2184 = Math.max(1, Math.floor((scroll.clientHeight - stickyThHeight) / 28));
+        press(document.activeElement, "PageUp");
+        await waitFor(
+          () => selectedCoords()?.r === 80 - step2184 && selectedCoords()?.c === 1,
+          `${cfg.key}: PageUp from 2184 expected [80-${step2184}, 1]`,
+        );
+        await nextFrame();
+        assertSelectedVisible(`${cfg.key} sticky-th PageUp at 2184`);
+      }
     }
 
     flushSync(() => root.unmount());
