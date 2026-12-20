@@ -1,10 +1,13 @@
 import { backendErrorSummary, t, tf } from "../i18n";
-import { AlignLeft, ChevronDown, CircleAlert, Copy, FileDown, FileUp, History, ListTree, Play, Square } from "lucide-react";
+import { AlertTriangle, AlignLeft, ChevronDown, FileDown, FileUp, History, ListTree, Play, RotateCw, Square } from "lucide-react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { useFeedbackDialog } from "./FeedbackDialog";
+import { isImeKey, topLayer } from "../layers";
 import { selectedOrCurrentStatement } from "../sqlStatement";
 import { executingStatement, sqlStatementHighlight } from "../sqlStatementHighlight";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { tabFocusEscapeExtension } from "../editorFocus";
+import { parseSqlErrorLocation, resolveDocumentErrorLocation } from "../sqlErrorLocation";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import CodeMirror, { type ReactCodeMirrorRef } from "@uiw/react-codemirror";
 import { EditorView, keymap, tooltips } from "@codemirror/view";
 import { getCM, Vim } from "@replit/codemirror-vim";
@@ -16,6 +19,7 @@ import type { CompletionCatalog } from "../sqlCompletionCatalog";
 import { QueryOutput } from "./QueryOutput";
 import { ResultEmpty } from "./DataGrid";
 import { ExecutionPlanView } from "./ExecutionPlanView";
+import { InlineErrorCard } from "./InlineErrorCard";
 import { querySqlExtensions } from "../sqlComplete";
 import { clampSqlEditorShare, DEFAULT_SQL_EDITOR_SHARE, MAX_SQL_EDITOR_SHARE, MIN_SQL_EDITOR_SHARE, updateSettings, useSettings } from "../settings";
 import { vimExtension } from "./CodeEditor";
@@ -46,7 +50,7 @@ const darkSqlTheme = sqlTheme(true);
 
 interface Props {
   queue: EditorQueue;
-  onBusy: (busy: boolean) => void;
+  onBusy: (busy: boolean, queued?: boolean) => void;
   sessionId: string;
   canCancelQuery: boolean;
   protection: SqlProtection;
@@ -67,10 +71,56 @@ interface Props {
   dark: boolean;
 }
 
+type ExecutionMode = "all" | "selection" | "statement";
+
+interface ExecutionOrigin {
+  sql: string;
+  doc: string;
+  range: { from: number; to: number };
+  mode: ExecutionMode;
+  time: string;
+  canExportAll: boolean;
+}
+
+interface ErrorContext {
+  sql: string;
+  doc: string;
+  rangeFrom: number;
+  rangeTo: number;
+  planMode?: PlanMode;
+}
+
 type PlanState =
   | { mode: PlanMode; status: "running" }
   | { mode: PlanMode; status: "ready"; plan: ExecutionPlan }
-  | { mode: PlanMode; status: "error"; error: string };
+  | { mode: PlanMode; status: "error"; error: string; ctx: ErrorContext };
+
+function formatLiveElapsed(ms: number): string {
+  const tenths = Math.floor(Math.max(0, ms) / 100);
+  if (tenths < 600) return `${(tenths / 10).toFixed(1)}s`;
+  const totalSeconds = Math.floor(tenths / 10);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
+}
+
+/** Isolated 100ms live timer so ticks never re-render the SQL editor or result grid. */
+function LiveElapsedText({ active }: { active: boolean }) {
+  const [ms, setMs] = useState(0);
+  useEffect(() => {
+    if (!active) {
+      setMs(0);
+      return;
+    }
+    const startedAt = performance.now();
+    setMs(0);
+    const timer = window.setInterval(() => {
+      setMs(Math.max(0, Math.round(performance.now() - startedAt)));
+    }, 100);
+    return () => window.clearInterval(timer);
+  }, [active]);
+  return <>{formatLiveElapsed(ms)}</>;
+}
 
 export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection, connectionName, database, env, kind, history, visible, focusRequest, assistant, onExecuted, value, onChange, completionCatalog, completionRevision, onCompletionChanged, dark }: Props) {
   const [results, setResults] = useState<QueryResult[]>([]);
@@ -78,16 +128,71 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
   const [showPlan, setShowPlan] = useState(false);
   const [active, setActive] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [errorContext, setErrorContext] = useState<ErrorContext | null>(null);
   const [running, setRunning] = useState(false);
+  const [runningSnapshot, setRunningSnapshot] = useState(false);
   const [queued, setQueued] = useState(false);
-  const [origin, setOrigin] = useState<{ sql: string; doc: string; time: string; all: boolean }>();
+  const [queuePosition, setQueuePosition] = useState(0);
+  const [origin, setOrigin] = useState<ExecutionOrigin>();
   const [progress, setProgress] = useState<number | null>(null);
+  const resultStripRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!showPlan) {
+      resultStripRef.current?.querySelector(".chip.on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }, [active, results.length, showPlan]);
+  const docRevRef = useRef(0);
+  const [docRev, setDocRev] = useState(0);
+  const valueRef = useRef(value);
+  valueRef.current = value;
+  const activeExecutionRef = useRef<{
+    sql: string;
+    originRange: { from: number; to: number };
+    view?: EditorView | null;
+    lastDoc?: string;
+    lastDocRev?: number;
+    lastHighlight?: { from: number; to: number };
+    matchedAtExecute?: boolean;
+  } | null>(null);
   const job = useRef<QueryJob | null>(null);
+  const onBusyRef = useRef(onBusy);
+  onBusyRef.current = onBusy;
+  const syncActiveExecution = useCallback((docOverride?: string, force = false) => {
+    const activeExec = activeExecutionRef.current;
+    if (!activeExec) return false;
+    const view = ref.current?.view ?? activeExec.view;
+    const doc = docOverride ?? view?.state.doc.toString() ?? valueRef.current;
+    const { originRange, sql } = activeExec;
+    const matches = originRange.from >= 0
+      && originRange.to <= doc.length
+      && doc.slice(originRange.from, originRange.to) === sql;
+    const nextHighlight = matches ? originRange : { from: 0, to: 0 };
+    setRunningSnapshot(!matches);
+    if (view && ref.current?.view === view) {
+      const prev = activeExec.lastHighlight;
+      const revChanged = activeExec.lastDocRev !== docRevRef.current;
+      const docChanged = activeExec.lastDoc !== doc;
+      if (force || revChanged || docChanged || !prev || prev.from !== nextHighlight.from || prev.to !== nextHighlight.to) {
+        activeExec.lastHighlight = nextHighlight;
+        activeExec.lastDoc = doc;
+        activeExec.lastDocRev = docRevRef.current;
+        view.dispatch({ effects: executingStatement.of(nextHighlight) });
+      }
+    }
+    return matches;
+  }, []);
+  useLayoutEffect(() => {
+    syncActiveExecution();
+  }, [value, docRev, queued, syncActiveExecution]);
   const submit = async <T,>(work: (id: string) => Promise<T>, stop = (id: string) => api.cancel(sessionId, id)) => {
-    const item = queue.submit(work, stop, setQueued);
+    const item = queue.submit(work, stop, (isQueued) => {
+      setQueued(isQueued);
+      onBusyRef.current(true, isQueued);
+      syncActiveExecution(undefined, true);
+    }, setQueuePosition);
     job.current = item;
     try { return await item.promise; }
-    finally { job.current = null; setQueued(false); }
+    finally { job.current = null; setQueued(false); setQueuePosition(0); }
   };
   const [elapsed, setElapsed] = useState<number | null>(null);
   const [format, setFormat] = useState<ExportFormat>("csv");
@@ -95,6 +200,18 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
   const assistFocus = assistant?.focusRequest != null;
   const [hasSelection, setHasSelection] = useState(false);
   const [showRunOptions, setShowRunOptions] = useState(false);
+  const [runMenuBelow, setRunMenuBelow] = useState(false);
+  const runMenuRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!visible) setShowRunOptions(false);
+  }, [visible]);
+  useEffect(() => {
+    const el = runMenuRef.current;
+    if (!showRunOptions || !el) return;
+    const dismiss = () => setShowRunOptions(false);
+    el.addEventListener("dbdock:dismiss-menu", dismiss);
+    return () => el.removeEventListener("dbdock:dismiss-menu", dismiss);
+  }, [showRunOptions]);
   const [showHistory, setShowHistory] = useState(false);
   const historyButton = useRef<HTMLButtonElement>(null);
   const toast = useToast();
@@ -112,15 +229,26 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
   const resize = useRef<{ pointerId: number; startY: number; height: number; share: number } | null>(null);
   const [pendingShare, setPendingShare] = useState<number | null>(null);
 
+  const lastHandledFocusToken = useRef(0);
   useEffect(() => {
-    if (!visible || assistFocus) return;
+    // Only focus the editor for an explicit, unconsumed focusRequest token.
+    // Delay marking the token consumed until focus actually succeeds so React
+    // StrictMode double-effect cleanup or delayed editor mount never drops it.
+    if (!visible || assistFocus || !focusRequest || focusRequest === lastHandledFocusToken.current) return;
+    let cancelled = false;
     const frame = requestAnimationFrame(() => {
-      const view = ref.current?.view;
-      if (!view || view.dom.closest("[hidden]")) return;
-      const overlays = document.querySelectorAll(".modal-backdrop, .palette-backdrop, .feedback-dialog[open]");
-      if (Array.from(overlays).some((overlay) => !overlay.closest("[hidden]"))) return;
+      if (cancelled) return;
+      const view = ref.current?.view ?? editor;
+      if (!view) return;
+      if (view.dom.closest("[hidden]") || topLayer() || document.activeElement?.closest(".sql-tab-rename-input")) {
+        lastHandledFocusToken.current = focusRequest;
+        return;
+      }
 
       view.focus();
+      if (view.hasFocus || view.contentDOM.contains(document.activeElement)) {
+        lastHandledFocusToken.current = focusRequest;
+      }
       if (initiallyFocused.current) return;
       initiallyFocused.current = true;
       // New blank SQL tabs are ready for typing even when Vim is enabled.
@@ -129,8 +257,11 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
         if (cm?.state.vim && !cm.state.vim.insertMode) Vim.handleKey(cm, "i", "user");
       }
     });
-    return () => cancelAnimationFrame(frame);
-  }, [visible, focusRequest, assistFocus]);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+    };
+  }, [visible, focusRequest, assistFocus, editor]);
 
   const sqlTarget = (all = false) => {
     const view = ref.current?.view;
@@ -139,7 +270,90 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
     const range = all ? { from: 0, to: doc.length } : selectedOrCurrentStatement(doc, selection?.from ?? 0, selection?.to ?? 0, kind);
     if (typeof range === "string") return range;
     const text = typeof doc === "string" ? doc.slice(range.from, range.to) : doc.sliceString(range.from, range.to);
-    return { range, text, view };
+    const mode: ExecutionMode = all ? "all" : selection && !selection.empty ? "selection" : "statement";
+    return { range, text, view, mode };
+  };
+  const executeTarget = async (target: {
+    text: string;
+    originRange: { from: number; to: number };
+    highlightRange: { from: number; to: number };
+    isSnapshot: boolean;
+    mode: ExecutionMode;
+    view?: EditorView | null;
+    docSnapshot: string;
+  }) => {
+    if (executing.current || exporting || protection === "browseOnly" || !target.text.trim()) return;
+    const { text, view, originRange, highlightRange, isSnapshot, mode, docSnapshot } = target;
+    executing.current = true;
+    onBusy(true);
+    activeExecutionRef.current = {
+      sql: text,
+      originRange,
+      view,
+      lastDoc: view?.state.doc.toString() ?? valueRef.current,
+      lastDocRev: docRevRef.current,
+      lastHighlight: highlightRange,
+      matchedAtExecute: !isSnapshot,
+    };
+    // Pin highlightRange (empty {0,0} for mismatched historical snapshots so
+    // sqlStatementHighlight suppresses cursor-statement fallback highlighting).
+    view?.dispatch({ effects: executingStatement.of(highlightRange) });
+    let t0: number | undefined;
+    let metadataChanged = true;
+    try {
+      const confirmed = protection === "confirm" && await api.sqlNeedsConfirmation(sessionId, text);
+      if (confirmed && !(await confirmSqlWrite(ask, {
+        connectionName, env, object: database, sql: text,
+        title: t("Confirm SQL execution"), action: t("Run"),
+        summary: t(mode === "all" ? "Run all SQL (⇧⌘↵)" : mode === "selection" ? "Run selected SQL" : "Run current statement"),
+      }))) return;
+      setRunning(true);
+      syncActiveExecution(undefined, true);
+      setShowPlan(false);
+      setError(null);
+      setErrorContext(null);
+      const { results: r, metadataChanged: changed, canExportAll } = await submit(id => {
+        const matchedNow = syncActiveExecution(undefined, true);
+        if (activeExecutionRef.current) activeExecutionRef.current.matchedAtExecute = matchedNow;
+        onExecuted(text);
+        t0 = performance.now();
+        return api.execute(sessionId, text, confirmed, id);
+      });
+      setOrigin({
+        sql: text,
+        doc: docSnapshot,
+        range: originRange,
+        mode,
+        time: new Date().toLocaleTimeString(),
+        canExportAll,
+      });
+      metadataChanged = changed;
+      setResults(r);
+      // Show the last result that has rows, like most clients.
+      const idx = r.map((x) => x.columns.length > 0).lastIndexOf(true);
+      setActive(idx >= 0 ? idx : Math.max(0, r.length - 1));
+    } catch (e) {
+      if (e instanceof QueueCancelled) return;
+      const liveDoc = (ref.current?.view ?? view)?.state.doc.toString() ?? valueRef.current;
+      const matchesNow = originRange.from >= 0 && originRange.to <= liveDoc.length
+        && liveDoc.slice(originRange.from, originRange.to) === text;
+      const matchedAtExecute = activeExecutionRef.current?.matchedAtExecute ?? !isSnapshot;
+      setError(errorDiagnostic(e));
+      setErrorContext(matchedAtExecute && matchesNow ? { sql: text, doc: liveDoc, rangeFrom: originRange.from, rangeTo: originRange.to } : null);
+      setResults([]);
+      setOrigin(undefined);
+    } finally {
+      activeExecutionRef.current = null;
+      if (view && ref.current?.view === view) view.dispatch({ effects: executingStatement.of(null) });
+      executing.current = false;
+      onBusy(false);
+      if (t0 !== undefined) {
+        setElapsed(Math.round(performance.now() - t0));
+        onCompletionChanged(metadataChanged);
+      }
+      setRunning(false);
+      setRunningSnapshot(false);
+    }
   };
   const run = async (all = false) => {
     setShowRunOptions(false);
@@ -150,50 +364,35 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
       return;
     }
     if (current === "empty" || !current.text.trim()) return;
-    const { text, view, range } = current;
-    const selected = view?.state.selection.main.empty === false;
-    const doc = view?.state.doc.toString() ?? value;
-    executing.current = true;
-    onBusy(true);
-    view?.dispatch({ effects: executingStatement.of(range) });
-    let t0: number | undefined;
-    let metadataChanged = true;
-    try {
-      const confirmed = protection === "confirm" && await api.sqlNeedsConfirmation(sessionId, text);
-      if (confirmed && !(await confirmSqlWrite(ask, {
-        connectionName, env, object: database, sql: text,
-        title: t("Confirm SQL execution"), action: t("Run"),
-        summary: t(all ? "Run all SQL (⇧⌘↵)" : selected ? "Run selected SQL" : "Run current statement"),
-      }))) return;
-      setRunning(true);
-      setShowPlan(false);
-      setError(null);
-      const { results: r, metadataChanged: changed, canExportAll } = await submit(id => {
-        onExecuted(text);
-        t0 = performance.now();
-        return api.execute(sessionId, text, confirmed, id);
-      });
-      setOrigin({ sql: text, doc, time: new Date().toLocaleTimeString(), all: canExportAll });
-      metadataChanged = changed;
-      setResults(r);
-      // Show the last result that has rows, like most clients.
-      const idx = r.map((x) => x.columns.length > 0).lastIndexOf(true);
-      setActive(idx >= 0 ? idx : Math.max(0, r.length - 1));
-    } catch (e) {
-      if (e instanceof QueueCancelled) return;
-      setError(errorDiagnostic(e));
-      setResults([]);
-      setOrigin(undefined);
-    } finally {
-      if (view && ref.current?.view === view) view.dispatch({ effects: executingStatement.of(null) });
-      executing.current = false;
-      onBusy(false);
-      if (t0 !== undefined) {
-        setElapsed(Math.round(performance.now() - t0));
-        onCompletionChanged(metadataChanged);
-      }
-      setRunning(false);
-    }
+    const docSnapshot = current.view?.state.doc.toString() ?? value;
+    await executeTarget({
+      text: current.text,
+      originRange: current.range,
+      highlightRange: current.range,
+      isSnapshot: false,
+      mode: current.mode,
+      view: current.view,
+      docSnapshot,
+    });
+  };
+  const rerunOrigin = async () => {
+    setShowRunOptions(false);
+    if (!origin || executing.current || exporting || protection === "browseOnly") return;
+    const view = ref.current?.view;
+    const currentDoc = view?.state.doc.toString() ?? value;
+    // Keep origin.range immutable across repeated reruns; only highlight it
+    // when the original SQL still sits intact at that exact range.
+    const matchesCurrentDoc = origin.range.to <= currentDoc.length
+      && currentDoc.slice(origin.range.from, origin.range.to) === origin.sql;
+    await executeTarget({
+      text: origin.sql,
+      originRange: origin.range,
+      highlightRange: matchesCurrentDoc ? origin.range : { from: 0, to: 0 },
+      isSnapshot: !matchesCurrentDoc,
+      mode: origin.mode,
+      view,
+      docSnapshot: origin.doc,
+    });
   };
   const explain = async (mode: PlanMode) => {
     setShowRunOptions(false);
@@ -204,6 +403,7 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
       return;
     }
     const { text, view, range } = current;
+    const docSnapshot = view?.state.doc.toString() ?? value;
     executing.current = true;
     onBusy(true);
     view?.dispatch({ effects: executingStatement.of(range) });
@@ -225,7 +425,12 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
       setPlan({ mode, status: "ready", plan });
     } catch (e) {
       if (e instanceof QueueCancelled) { setShowPlan(false); return; }
-      setPlan({ mode, status: "error", error: errorDiagnostic(e) });
+      setPlan({
+        mode,
+        status: "error",
+        error: errorDiagnostic(e),
+        ctx: { sql: text, doc: docSnapshot, rangeFrom: range.from, rangeTo: range.to, planMode: mode },
+      });
     } finally {
       if (view && ref.current?.view === view) view.dispatch({ effects: executingStatement.of(null) });
       if (submitted && mode === "analyze") onCompletionChanged(true);
@@ -311,21 +516,35 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
     if (sqlEditorShare !== adjusted) updateSettings({ sqlEditorShare: adjusted });
   };
   const editorLabel = t("SQL editor");
+  const vimExt = useMemo(() => (vimOn ? [vimExtension(() => void runRef.current())] : []), [vimOn]);
+  const focusExt = useMemo(() => tabFocusEscapeExtension(), []);
   const extensions = useMemo(
     () => [
-      // Handle ⌘I before Vim can consume it as an editor command.
+      // Handle ⌘I and platform Mod-Enter / Mod-Shift-Enter with IME protection.
+      // Strictly follow platform Mod (Meta on macOS, Ctrl elsewhere) so Ctrl+Enter
+      // on macOS never triggers SQL execution.
       Prec.highest(EditorView.domEventHandlers({
-        keydown(event) {
-          // A held draft-generation shortcut may repeat after focus returns to the SQL editor.
-          if (event.repeat && event.metaKey && event.key === "Enter") return true;
-          if (event.isComposing || !event.metaKey || event.ctrlKey || event.altKey || event.shiftKey ||
+        keydown(event, view) {
+          if (isImeKey(event) || view.composing) return false;
+          const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform);
+          const isMod = isMac
+            ? (event.metaKey && !event.ctrlKey && !event.altKey)
+            : (event.ctrlKey && !event.metaKey && !event.altKey);
+          if (isMod && event.key === "Enter") {
+            event.preventDefault();
+            if (!event.repeat) void runRef.current(event.shiftKey);
+            return true;
+          }
+          if (!event.metaKey || event.ctrlKey || event.altKey || event.shiftKey ||
               event.key.toLowerCase() !== "i") return false;
+          event.preventDefault();
           if (!event.repeat) void formatRef.current();
           return true;
         },
       })),
       // Vim handles `:w` and its editing commands.
-      ...(vimOn ? [vimExtension(() => void runRef.current())] : []),
+      ...vimExt,
+      focusExt,
       ...querySqlExtensions(kind, completionCatalog),
       ...(protection === "browseOnly" ? [] : [sqlStatementHighlight(kind)]),
       // Keep popups outside the editor's clipped scrolling pane, including in WebKit.
@@ -338,21 +557,10 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
             preventDefault: true,
             run: () => { void saveRef.current(); return true; },
           },
-          {
-            key: "Mod-Shift-Enter",
-            run: () => { void runRef.current(true); return true; },
-          },
-          {
-            key: "Mod-Enter",
-            run: () => {
-              void runRef.current(false);
-              return true;
-            },
-          },
         ]),
       ),
     ],
-    [kind, completionCatalog, completionRevision, tooltipHost, vimOn, editorLabel, protection],
+    [kind, completionCatalog, completionRevision, tooltipHost, vimExt, focusExt, editorLabel, protection],
   );
 
   const cur = results[active];
@@ -360,22 +568,93 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
   const focusEditor = () => ref.current?.view?.focus();
   const editSql = protection !== "browseOnly" && <button type="button" onClick={focusEditor}>{t("Back to SQL editor")}</button>;
   const emptyResult = <ResultEmpty illustrated title={t("No rows to display")} detail={t("Review the SQL or adjust its conditions and run it again.")} action={editSql} />;
-  const copyError = async () => {
-    if (error === null) return;
-    try {
-      await navigator.clipboard.writeText(error);
-      toast("ok", t("Error details copied"));
-    } catch {
-      toast("error", t("Could not copy the error details"));
-    }
+  const jumpToOffset = (offset: number) => {
+    const view = ref.current?.view;
+    if (!view) return;
+    const clamped = Math.max(0, Math.min(offset, view.state.doc.length));
+    view.dispatch({
+      selection: EditorSelection.cursor(clamped),
+      scrollIntoView: true,
+    });
+    view.focus();
   };
+  const resolveErrorJump = (rawError: string | null, ctx: ErrorContext | null) => {
+    if (!rawError || !ctx) return undefined;
+    const parsed = parseSqlErrorLocation(rawError, {
+      kind,
+      executedSql: ctx.sql,
+      planMode: ctx.planMode,
+    });
+    if (!parsed) return undefined;
+    const docText = ref.current?.view?.state.doc.toString() ?? value;
+    return resolveDocumentErrorLocation(docText, parsed, ctx.rangeFrom, ctx.rangeTo, ctx.doc);
+  };
+  const queryErrorLoc = useMemo(() => resolveErrorJump(error, errorContext), [error, errorContext, value, kind]);
+  const planErrorLoc = useMemo(
+    () => (plan?.status === "error" ? resolveErrorJump(plan.error, plan.ctx) : undefined),
+    [plan, value, kind],
+  );
+  const toggleRunMenu = () => {
+    setShowRunOptions((prev) => {
+      const next = !prev;
+      if (next && runOptionsButton.current) {
+        const rect = runOptionsButton.current.getBoundingClientRect();
+        const spaceAbove = rect.top;
+        const spaceBelow = window.innerHeight - rect.bottom;
+        setRunMenuBelow(spaceAbove < 120 || spaceBelow >= spaceAbove);
+      }
+      return next;
+    });
+  };
+  const queuedLabel = queuePosition > 1 ? tf("Queued (#{position})", { position: queuePosition }) : t("Queued");
+  const runningPrefix = runningSnapshot ? t("Running previous SQL snapshot") : t("Running…");
+  const queuedDisplay = runningSnapshot ? `${queuedLabel} · ${t("Running previous SQL snapshot")}` : queuedLabel;
+  const uncancellableReason = running && !queued && !canCancelQuery ? t("This database cannot cancel a running query") : null;
+  const viewSwitch = plan ? (
+    <div className="seg pill query-view-switch" role="group" aria-label={t("SQL output")}>
+      <button type="button" className={!showPlan ? "on" : undefined} aria-pressed={!showPlan} onClick={() => setShowPlan(false)}>{t("Query results")}</button>
+      <button type="button" className={showPlan ? "on" : undefined} aria-pressed={showPlan} onClick={() => setShowPlan(true)}>{t("Execution plan")}</button>
+    </div>
+  ) : null;
+  const resultTabs = error === null && results.length > 1 ? (
+    <div ref={resultStripRef} className="query-output-tabs query-result-strip" role="group" aria-label={t("Query results")}>
+      {results.map((r, i) => (
+        <button key={i} type="button" className={`chip${i === active ? " on" : ""}`} aria-pressed={i === active} onClick={() => setActive(i)}>
+          {r.columns.length ? tf("Result {number} ({count})", { number: i + 1, count: r.rows.length }) : `#${i + 1} (${r.rowsAffected ?? 0})`}
+        </button>
+      ))}
+    </div>
+  ) : null;
+  const resultLeading = (viewSwitch || resultTabs) ? (
+    <>
+      {viewSwitch}
+      {viewSwitch && resultTabs && <span className="result-heading-divider" aria-hidden="true" />}
+      {resultTabs}
+    </>
+  ) : undefined;
+  const staleBanner = origin && origin.doc !== value && !running ? (
+    <div className="query-stale-banner stale-sql" role="status">
+      <AlertTriangle size={14} aria-hidden="true" />
+      <span>{t("SQL changed · previous result")}</span>
+      <div className="query-stale-actions">
+        <button type="button" className="link" onClick={() => void message([connectionName, database, origin.time].filter(Boolean).join(" · "), { title: t("Show executed SQL"), preview: origin.sql })}>
+          {t("Show executed SQL")}
+        </button>
+        {protection !== "browseOnly" && (
+          <button type="button" disabled={exporting} title={origin.sql} onClick={() => void rerunOrigin()}>
+            <RotateCw size={13} aria-hidden="true" />{t("Run again")}
+          </button>
+        )}
+      </div>
+    </div>
+  ) : undefined;
   const exportResult = async (all = false) => {
     if (!cur?.columns.length || exporting) return;
     if (executing.current) return;
     onBusy(true);
     setExporting(true);
     try {
-      if (all && (!origin?.all || !(await ask(t("Run the original query again? The data or session may have changed."), { title: t("Export all rows"), preview: origin.sql, target: connectionName, okLabel: t("Export all rows") })))) return;
+      if (all && (!origin?.canExportAll || !(await ask(t("Run the original query again? The data or session may have changed."), { title: t("Export all rows"), preview: origin.sql, target: connectionName, okLabel: t("Export all rows") })))) return;
       if (!all && origin && origin.doc !== value && !(await ask(t("Export the previous result? The editor has changed."), { preview: origin.sql }))) return;
       const path = await save({ defaultPath: `result-${active + 1}.${format}`, filters: [{ name: format.toUpperCase(), extensions: [format] }] });
       if (!path) return;
@@ -410,7 +689,11 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
       <div className="editor" id={editorId}>
         <CodeMirror ref={ref} onCreateEditor={setEditor} value={value} onChange={onChange} onUpdate={(update) => {
           if (update.selectionSet || update.docChanged) setHasSelection(!update.state.selection.main.empty);
-        }} extensions={extensions} theme={dark ? darkSqlTheme : lightSqlTheme} height="100%" basicSetup={{ foldGutter: false }} />
+          if (update.docChanged) {
+            docRevRef.current += 1;
+            if (activeExecutionRef.current) setDocRev(docRevRef.current);
+          }
+        }} extensions={extensions} theme={dark ? darkSqlTheme : lightSqlTheme} height="100%" indentWithTab={false} basicSetup={{ foldGutter: false }} />
       </div>
       <div className="query-tooltip-host" ref={setTooltipHost} />
       <div className="toolbar query-toolbar" ref={toolbar}>
@@ -425,10 +708,24 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
           }} onBlur={(event) => {
             if (!event.currentTarget.contains(event.relatedTarget)) setShowRunOptions(false);
           }} onKeyDown={(event) => {
-            if (event.key === "Escape" && showRunOptions) {
+            if (!showRunOptions || isImeKey(event.nativeEvent)) return;
+            if (event.key === "Escape") {
+              event.preventDefault();
               event.stopPropagation();
               runOptionsButton.current?.focus();
               setShowRunOptions(false);
+              return;
+            }
+            if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
+              const items = Array.from(runMenuRef.current?.querySelectorAll<HTMLButtonElement>("button:enabled") ?? []);
+              if (!items.length) return;
+              const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+              if (idx < 0) return;
+              event.preventDefault();
+              const next = event.key === "Home" ? 0
+                : event.key === "End" ? items.length - 1
+                : (idx + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+              items[next]?.focus();
             }
           }}>
             <button className="primary" title={`${runScope} (⌘↵)`} aria-label={`${t("Run")} · ${runScope}`} disabled={exporting || protection === "browseOnly"} onClick={() => void run(false)}>
@@ -437,21 +734,21 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
             <button ref={runOptionsButton} className="primary query-run-toggle" aria-label={t("Run options")} aria-expanded={showRunOptions}
               disabled={exporting || protection === "browseOnly"} onClick={(event) => {
                 event.currentTarget.focus();
-                setShowRunOptions(!showRunOptions);
+                toggleRunMenu();
               }} onKeyDown={(event) => {
-                if (event.key !== "ArrowDown") return;
+                if (isImeKey(event.nativeEvent) || event.key !== "ArrowDown") return;
                 event.preventDefault();
                 if (showRunOptions) runAllButton.current?.focus();
-                else setShowRunOptions(true);
+                else toggleRunMenu();
               }}>
               <ChevronDown size={14} aria-hidden="true" />
             </button>
-            {showRunOptions && <div className="query-run-options">
-              <button ref={runAllButton} autoFocus title={t("Run all SQL (⇧⌘↵)")} onClick={() => {
+            {showRunOptions && <div ref={runMenuRef} role="menu" aria-label={t("Run options")} className={`menu query-run-options${runMenuBelow ? " open-below" : ""}`}>
+              <button ref={runAllButton} role="menuitem" autoFocus title={t("Run all SQL (⇧⌘↵)")} onClick={() => {
                 runOptionsButton.current?.focus();
                 void run(true);
               }}><span>{t("Run all")}</span><kbd>⇧⌘↵</kbd></button>
-              {(kind === "postgres" || kind === "mysql") && <button type="button" disabled={!value.trim()} onClick={() => {
+              {(kind === "postgres" || kind === "mysql") && <button type="button" role="menuitem" disabled={!value.trim()} onClick={() => {
                 runOptionsButton.current?.focus();
                 void explain("analyze");
               }}>{t("Analyze query…")}</button>}
@@ -472,8 +769,8 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
           <button ref={historyButton} type="button" title={t("Query history")} aria-label={t("Query history")} onClick={() => setShowHistory(true)}><History size={14} /></button>
         </div>
         {vimOn && <span className="vim-badge static">VIM</span>}
-        {protection !== "browseOnly" && <span className="muted query-hint" title={runScope}>
-          {queued ? t("Queued") : running ? t("Running…") : runScope}
+        {protection !== "browseOnly" && <span className={`muted query-hint${running || queued ? " is-active" : ""}`} title={uncancellableReason ?? (queued ? queuedDisplay : running ? runningPrefix : runScope)}>
+          {queued ? queuedDisplay : running ? <>{runningPrefix} <LiveElapsedText active={running && !queued} /></> : runScope}
         </span>}
       </div>
       <div
@@ -531,52 +828,75 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
         }}
       />
       <div className="results" aria-busy={running}>
-        {plan && <div className="toolbar query-result-tabs plan-tabs" role="group" aria-label={t("SQL output")}>
-          <button type="button" className={`chip${!showPlan ? " on" : ""}`} aria-pressed={!showPlan} onClick={() => setShowPlan(false)}>{t("Query results")}</button>
-          <button type="button" className={`chip${showPlan ? " on" : ""}`} aria-pressed={showPlan} onClick={() => setShowPlan(true)}>{t("Execution plan")}</button>
-        </div>}
-        {showPlan && plan ? plan.status === "ready" ? <ExecutionPlanView plan={plan.plan} mode={plan.mode} />
-          : plan.status === "running" ? <ResultEmpty title={t("Waiting for the execution plan…")} />
-          : <div className="query-feedback"><div className="query-error" role="alert">
-            <strong>{t("Could not generate the execution plan")}</strong><pre>{plan.error}</pre>
-          </div></div>
-          : <>
-        {error === null && results.length > 1 && <div className="toolbar query-result-tabs" role="group" aria-label={t("Query results")}>
-          {results.map((r, i) => (
-            <button key={i} className={`chip ${i === active ? "on" : ""}`} aria-pressed={i === active} onClick={() => setActive(i)}>
-              {r.columns.length ? tf("Result {number}", { number: i + 1 }) : `#${i + 1} (${r.rowsAffected ?? 0})`}
-            </button>
-          ))}
-        </div>}
-        {error !== null ? (
-          <div className="query-feedback">
-            <div className="query-error">
-              <div className="query-error-summary" role="alert">
-                <CircleAlert size={16} aria-hidden="true" />
-                <div>
-                  <strong>{t("Query failed")}</strong>
-                  <p>{backendErrorSummary(error) ?? t("Review the SQL and check the error details.")}</p>
-                </div>
-              </div>
-              <details key={error}>
-                <summary>{t("Error details")}</summary>
-                <button type="button" onClick={() => void copyError()}><Copy size={14} aria-hidden="true" />{t("Copy details")}</button>
-                <pre>{error}</pre>
-              </details>
-              {editSql}
+        {running && (
+          <div className="query-running-overlay" role="status" aria-live="polite">
+            <div className="query-progress-track" aria-hidden="true">
+              <div className={`query-progress-bar${queued ? " is-queued" : ""}`} />
+            </div>
+            <div className="query-running-banner">
+              <span className="loading-spinner" aria-hidden="true" />
+              <strong className="query-running-status">
+                {queued ? queuedDisplay : <>{runningPrefix} <LiveElapsedText active={running && !queued} /></>}
+              </strong>
+              {uncancellableReason && <span className="query-uncancellable-note">{uncancellableReason}</span>}
             </div>
           </div>
+        )}
+        {showPlan && plan ? plan.status === "ready" ? <ExecutionPlanView plan={plan.plan} mode={plan.mode} leading={viewSwitch} />
+          : plan.status === "running" ? (
+            <>
+              <div className="toolbar plan-toolbar">{viewSwitch}<strong>{plan.mode === "analyze" ? "EXPLAIN ANALYZE" : "EXPLAIN"}</strong></div>
+              <ResultEmpty title={t("Waiting for the execution plan…")} />
+            </>
+          )
+          : (
+            <>
+              <div className="toolbar plan-toolbar">{viewSwitch}<strong>{plan.mode === "analyze" ? "EXPLAIN ANALYZE" : "EXPLAIN"}</strong></div>
+              <InlineErrorCard
+                title={t("Could not generate the execution plan")}
+                summary={backendErrorSummary(plan.error)}
+                detail={plan.error}
+                location={planErrorLoc ? { line: planErrorLoc.line, column: planErrorLoc.column } : undefined}
+                onJumpToLocation={planErrorLoc ? () => jumpToOffset(planErrorLoc.offset) : undefined}
+                action={editSql}
+              />
+            </>
+          )
+          : <>
+        {error !== null ? (
+          <>
+            {viewSwitch && <div className="toolbar query-result-tabs plan-tabs">{viewSwitch}</div>}
+            <InlineErrorCard
+              title={t("Query failed")}
+              summary={backendErrorSummary(error)}
+              detail={error}
+              location={queryErrorLoc ? { line: queryErrorLoc.line, column: queryErrorLoc.column } : undefined}
+              onJumpToLocation={queryErrorLoc ? () => jumpToOffset(queryErrorLoc.offset) : undefined}
+              action={editSql}
+            />
+          </>
         ) : cur ? (
           <>
-            <QueryOutput result={cur} elapsed={elapsed} emptyState={!cur.rows.length && !cur.rowsAffected ? emptyResult : undefined} />
+            <QueryOutput
+              result={cur}
+              elapsed={elapsed}
+              emptyState={!cur.rows.length && !cur.rowsAffected ? emptyResult : undefined}
+              leading={resultLeading}
+              banner={staleBanner}
+              dimmed={running}
+              exportAllAction={cur.truncated && origin?.canExportAll && progress === null ? (
+                <button type="button" className="result-export-all" disabled={running || exporting} onClick={() => void exportResult(true)}>
+                  {t("Export all rows")}
+                </button>
+              ) : undefined}
+            />
             <div className="statusbar query-result-status">
-              {origin && <button type="button" className={origin.doc !== value ? "stale-sql" : "link"} title={t("Show executed SQL")}
+              {origin && <button type="button" className="link" title={t("Show executed SQL")}
                 onClick={() => void message([connectionName, database, origin.time].filter(Boolean).join(" · "), { title: t("Show executed SQL"), preview: origin.sql })}>
-                {origin.doc !== value ? t("SQL changed · previous result") : origin.time}
+                {origin.time}
               </button>}
               {cur.columns.length > 0 && <div className="export-result">
-                {progress !== null ? <button className="danger" onClick={cancel}>{queued ? t("Queued") : progress} · {t("Cancel")}</button> :
-                  cur.truncated && origin?.all && <button disabled={running || exporting} onClick={() => void exportResult(true)}>{t("Export all rows")}</button>}
+                {progress !== null && <button className="danger" onClick={cancel}>{queued ? t("Queued") : progress} · {t("Cancel")}</button>}
                 <select aria-label={t("Export format")} disabled={exporting} value={format} onChange={(e) => setFormat(e.target.value as ExportFormat)}>
                   <option value="csv">CSV</option>
                   <option value="json">JSON</option>
@@ -589,7 +909,7 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
           </>
         ) : (
           <div className="query-feedback">
-            {running ? <ResultEmpty title={queued ? t("Queued") : t("Running…")} /> : elapsed !== null ? emptyResult : protection === "browseOnly"
+            {running ? null : elapsed !== null ? emptyResult : protection === "browseOnly"
               ? <ResultEmpty title={t("This connection is in browse-only mode")} detail={t("Open a table from the sidebar to view data.")} />
               : <ResultEmpty illustrated title={t("Run SQL to see results")} />}
           </div>

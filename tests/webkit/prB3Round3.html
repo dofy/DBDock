@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>PR-B3 Round 3 regressions: Mac Mod keys, live snapshot sync, session/inactive-close/StrictMode focus</title></head>
+<body>
+<div id="root"></div>
+<script type="module">
+  import { StrictMode, createElement, useRef, useState } from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import { EditorView } from "@codemirror/view";
+  import { getCM } from "@replit/codemirror-vim";
+  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { ToastProvider } from "../../src/components/Toast";
+  import { SqlWorkspace } from "../../src/components/SqlWorkspace";
+  import { SqlHistory } from "../../src/sqlHistory";
+  import { updateSettings } from "../../src/settings";
+  import "../../src/styles.css";
+
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+  const waitFor = async (check, message, tries = 30) => {
+    for (let i = 0; i < tries; i++) {
+      const value = check();
+      if (value) return value;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    throw new Error(message);
+  };
+  const waitFrames = async () => {
+    await new Promise(resolve => setTimeout(resolve, 48));
+  };
+  const click = (el, label = "element") => {
+    assert(el, `Missing clickable element: ${label}`);
+    flushSync(() => el.click());
+  };
+
+  const caseName = new URLSearchParams(location.search).get("case") || "all";
+  const executedSqls = [];
+  const pendingResolvers = [];
+  let holdCount = 0;
+
+  window.__TAURI_INTERNALS__ = {
+    invoke(cmd, args) {
+      if (cmd === "sql_schemas") return Promise.resolve(["public"]);
+      if (cmd === "sql_tables") return Promise.resolve([{ name: "users", kind: "table" }]);
+      if (cmd === "sql_completion_session") return Promise.resolve({ schemas: ["public"], searchPath: ["public"] });
+      if (cmd === "sql_columns") return Promise.resolve({});
+      if (cmd === "sql_completion_foreign_keys") return Promise.resolve([]);
+      if (cmd === "sql_structure") {
+        return Promise.resolve({
+          columns: ["name", "type", "key"],
+          rows: [["id", "integer", "PRI"]],
+          rowsAffected: null,
+          truncated: false,
+          elapsedMs: 1,
+        });
+      }
+      if (cmd === "sql_table_data") {
+        return Promise.resolve({
+          sql: "SELECT * FROM users",
+          result: { columns: ["id"], rows: [[1]], rowsAffected: null, truncated: false, elapsedMs: 1 },
+          hasMore: false,
+          rowVersions: ["v1"],
+        });
+      }
+      if (cmd === "sql_execute") {
+        executedSqls.push(args.sql);
+        const payload = {
+          canExportAll: true,
+          metadataChanged: false,
+          results: [{ columns: ["ok"], rows: [[1]], rowsAffected: null, truncated: false, elapsedMs: 2 }],
+        };
+        if (holdCount > 0) {
+          holdCount--;
+          return new Promise(resolve => { pendingResolvers.push(() => resolve(payload)); });
+        }
+        return Promise.resolve(payload);
+      }
+      if (cmd === "get_ai_profile") return Promise.resolve({ provider: "openai", baseUrl: "", model: "", hasKey: false });
+      return Promise.resolve(null);
+    },
+    transformCallback() { return 1; },
+  };
+
+  try {
+    const root = createRoot(document.querySelector("#root"));
+    const history = new SqlHistory();
+
+    let setVisibleExternal = null;
+    function Harness({ strict = false, sid = "r3-1" }) {
+      const dirtyTabs = useRef(new Map());
+      const [visible, setVisible] = useState(true);
+      setVisibleExternal = setVisible;
+      const inner = createElement("div", { style: { width: "900px", height: "600px", display: "flex" }, hidden: !visible },
+        createElement(FeedbackDialogProvider, null,
+          createElement(ToastProvider, null,
+            createElement(SqlWorkspace, {
+              session: {
+                sessionId: sid,
+                kind: "postgres",
+                serverVersion: "16.0",
+                defaultSchema: "public",
+                sqlProtection: "automatic",
+                canCancelQuery: true,
+              },
+              connectionId: "r3-c1",
+              connectionName: "Round3 DB",
+              database: "appdb",
+              env: "local",
+              history,
+              visible,
+              showQuick: false,
+              onCatalog() {},
+              onNavigate() {},
+              onVisit() {},
+              onDraftOpened() {},
+              showTabNumbers: false,
+              dark: false,
+              dirtyTabs,
+            }),
+          ),
+        ),
+      );
+      return strict ? createElement(StrictMode, null, inner) : inner;
+    }
+
+    const activePane = () => [...document.querySelectorAll(".tab-pane")].find(el => !el.hidden);
+    const activeEditor = () => EditorView.findFromDOM(activePane().querySelector(".cm-editor"));
+    const highlightedText = () => [
+      ...activePane().querySelectorAll(".cm-sql-statement-line"),
+      ...activePane().querySelectorAll(".cm-sql-statement-part"),
+    ].map(el => el.textContent).join("");
+    const waitRunBtn = (label) => waitFor(() => activePane().querySelector('.query-run button[aria-label^="Run ·"]'), `Run button (${label})`);
+
+    // === Case 1: Mac platform Mod shortcuts (normal + Vim) ===
+    if (caseName === "all" || caseName === "mac-keys") {
+      try {
+        Object.defineProperty(navigator, "platform", { value: "MacIntel", configurable: true });
+      } catch { /* macOS WKWebView is already MacIntel */ }
+      assert(/Mac/i.test(navigator.platform), `Expected Mac platform, got ${navigator.platform}`);
+
+      updateSettings({ language: "en", vim: false, theme: "light" });
+      flushSync(() => root.render(createElement(Harness, { sid: "r3-keys" })));
+      const ed = await waitFor(() => activeEditor(), "Editor did not mount");
+      const twoStmts = "DELETE FROM sample;\nSELECT 2;";
+      ed.dispatch({
+        changes: { from: 0, to: ed.state.doc.length, insert: twoStmts },
+        selection: { anchor: 0 },
+      });
+      ed.focus();
+      await waitFrames();
+
+      // Normal editor on MacIntel: Ctrl+Enter and Ctrl+Shift+Enter must trigger 0 executions.
+      ed.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true }));
+      ed.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+      await waitFrames();
+      assert(executedSqls.length === 0, `Mac Ctrl+Enter triggered execution in normal editor: ${JSON.stringify(executedSqls)}`);
+
+      // Meta+Enter executes current statement; Meta+Shift+Enter executes all SQL.
+      ed.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true, cancelable: true }));
+      await waitFor(() => executedSqls.length === 1, "Mac Meta+Enter did not execute");
+      assert(executedSqls[0] === "DELETE FROM sample;", `Unexpected Meta+Enter SQL: ${executedSqls[0]}`);
+      await waitRunBtn("after meta+enter");
+
+      ed.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+      await waitFor(() => executedSqls.length === 2, "Mac Meta+Shift+Enter did not execute");
+      assert(executedSqls[1] === twoStmts, `Unexpected Meta+Shift+Enter SQL: ${executedSqls[1]}`);
+      await waitRunBtn("after meta+shift+enter");
+
+      // Vim editor on MacIntel: Ctrl+Enter and Ctrl+Shift+Enter must trigger 0 executions.
+      flushSync(() => updateSettings({ vim: true }));
+      await waitFrames();
+      const edVim = activeEditor();
+      edVim.dispatch({ selection: { anchor: 0 } });
+      edVim.focus();
+      edVim.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true }));
+      edVim.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+      await waitFrames();
+      assert(executedSqls.length === 2, `Mac Ctrl+Enter triggered execution in Vim editor: ${JSON.stringify(executedSqls)}`);
+
+      edVim.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true, cancelable: true }));
+      await waitFor(() => executedSqls.length === 3, "Mac Meta+Enter did not execute in Vim editor");
+      assert(executedSqls[2] === "DELETE FROM sample;", `Unexpected Vim Meta+Enter SQL: ${executedSqls[2]}`);
+      await waitRunBtn("after vim meta+enter");
+      flushSync(() => updateSettings({ vim: false }));
+    }
+
+    // === Case 2: Live snapshot highlight & status sync while queued and running ===
+    if (caseName === "all" || caseName === "live-snapshot") {
+      updateSettings({ language: "en", vim: false, theme: "light" });
+      flushSync(() => root.render(createElement(Harness, { sid: "r3-queue" })));
+      const ed = await waitFor(() => activeEditor(), "Editor did not mount");
+      const baseSql = "SELECT 0; DELETE FROM sample WHERE id=1; SELECT 3;";
+      const selStart = baseSql.indexOf("DELETE FROM sample WHERE id=1;");
+      const selEnd = selStart + "DELETE FROM sample WHERE id=1;".length;
+      ed.dispatch({
+        changes: { from: 0, to: ed.state.doc.length, insert: baseSql },
+        selection: { anchor: selEnd, head: selStart }, // reverse selection [10, 40)
+      });
+      const baseCount = executedSqls.length;
+      click(await waitRunBtn("seed Q1 origin"), "seed Q1 origin");
+      await waitFor(() => executedSqls.length === baseCount + 1, "Seed Q1 origin failed");
+      assert(executedSqls[baseCount] === "DELETE FROM sample WHERE id=1;", `Unexpected seed SQL: ${executedSqls[baseCount]}`);
+      await waitRunBtn("after seed Q1");
+
+      // Open Q2, hold SELECT 77; in queue.
+      click(document.querySelector('.sql-tab-bar button[aria-label="New query"]'), "open Q2");
+      const ed2 = await waitFor(() => activeEditor(), "Q2 editor missing");
+      ed2.dispatch({ changes: { from: 0, to: ed2.state.doc.length, insert: "SELECT 77;" } });
+      holdCount = 2; // hold Q2 and Q1 rerun
+      click(await waitRunBtn("run Q2 held"), "run Q2 held");
+      await waitFor(() => pendingResolvers.length === 1, "Q2 did not hold");
+
+      // Switch back to Q1, append comment, click Run again -> Queued with matching range [10, 40).
+      click(document.querySelectorAll(".sql-tab-select")[0], "switch to Q1");
+      const q1Ed = activeEditor();
+      q1Ed.dispatch({ changes: { from: q1Ed.state.doc.length, to: q1Ed.state.doc.length, insert: "\n-- note" } });
+      const rerunBtn = await waitFor(() => activePane().querySelector(".query-stale-actions button:last-child"), "Run again missing");
+      click(rerunBtn, "Run again queued");
+      await waitFor(() => activePane().querySelector(".query-running-status")?.textContent.includes("Queued"), "Q1 did not enter Queued");
+      assert(highlightedText() === "DELETE FROM sample WHERE id=1;", `Expected matching highlight while queued, got: ${highlightedText()}`);
+
+      // Edit id=1 -> id=5 while Q1 is still queued -> highlight must clear and status must show snapshot!
+      const oneIdx = q1Ed.state.doc.toString().indexOf("id=1") + 3;
+      q1Ed.dispatch({ changes: { from: oneIdx, to: oneIdx + 1, insert: "5" } });
+      await waitFor(() => highlightedText() === "" && activePane().querySelector(".query-running-status")?.textContent.includes("Running previous SQL snapshot"),
+        `Queued edit did not clear highlight & show snapshot (hl="${highlightedText()}", status="${activePane().querySelector(".query-running-status")?.textContent}")`);
+
+      // Release Q2 -> Q1 dequeues and sends original id=1, highlight stays empty, status shows snapshot!
+      pendingResolvers.shift()();
+      await waitFor(() => executedSqls.length === baseCount + 3 && pendingResolvers.length === 1, "Q1 did not dequeue");
+      assert(executedSqls[baseCount + 2] === "DELETE FROM sample WHERE id=1;", `Q1 executed wrong SQL after edit: ${executedSqls[baseCount + 2]}`);
+      assert(highlightedText() === "", `Highlight should remain cleared after dequeue, got: ${highlightedText()}`);
+      assert(activePane().querySelector(".query-running-status")?.textContent.includes("Running previous SQL snapshot"),
+        `Expected snapshot status while running, got: ${activePane().querySelector(".query-running-status")?.textContent}`);
+
+      // Restore id=5 -> id=1 while still running -> highlight must return to [10, 40) and snapshot label clears!
+      q1Ed.dispatch({ changes: { from: oneIdx, to: oneIdx + 1, insert: "1" } });
+      await waitFor(() => highlightedText() === "DELETE FROM sample WHERE id=1;" && !activePane().querySelector(".query-running-status")?.textContent.includes("snapshot"),
+        `Restoring original text while running did not restore highlight (hl="${highlightedText()}", status="${activePane().querySelector(".query-running-status")?.textContent}")`);
+      pendingResolvers.shift()();
+      await waitRunBtn("after Q1 rerun 1");
+
+      // Reverse case: start queued with mismatched id=5, restore id=1 BEFORE dequeue -> restores highlight before & after dequeue!
+      click(document.querySelectorAll(".sql-tab-select")[1], "switch to Q2");
+      holdCount = 2;
+      click(await waitRunBtn("run Q2 held 2"), "run Q2 held 2");
+      await waitFor(() => pendingResolvers.length === 1, "Q2 #2 did not hold");
+
+      click(document.querySelectorAll(".sql-tab-select")[0], "switch to Q1 #2");
+      q1Ed.dispatch({ changes: { from: oneIdx, to: oneIdx + 1, insert: "5" } });
+      const rerunBtn2 = await waitFor(() => activePane().querySelector(".query-stale-actions button:last-child"), "Run again #2 missing");
+      click(rerunBtn2, "Run again queued mismatched");
+      await waitFor(() => activePane().querySelector(".query-running-status")?.textContent.includes("Running previous SQL snapshot"),
+        "Mismatched queued rerun did not show snapshot status");
+      assert(highlightedText() === "", `Mismatched queued rerun should not highlight, got: ${highlightedText()}`);
+
+      // Restore id=1 BEFORE Q2 resolves -> highlight must switch back immediately!
+      q1Ed.dispatch({ changes: { from: oneIdx, to: oneIdx + 1, insert: "1" } });
+      await waitFor(() => highlightedText() === "DELETE FROM sample WHERE id=1;" && !activePane().querySelector(".query-running-status")?.textContent.includes("snapshot"),
+        `Restoring text before dequeue did not restore highlight (hl="${highlightedText()}", status="${activePane().querySelector(".query-running-status")?.textContent}")`);
+
+      pendingResolvers.shift()(); // finish Q2
+      await waitFor(() => executedSqls.length === baseCount + 5 && pendingResolvers.length === 1, "Q1 #2 did not dequeue");
+      assert(highlightedText() === "DELETE FROM sample WHERE id=1;", "Highlight lost on dequeue after pre-dequeue restore");
+      assert(!activePane().querySelector(".query-running-status")?.textContent.includes("snapshot"),
+        "Snapshot label reappeared on dequeue despite matching text");
+      pendingResolvers.shift()();
+      await waitRunBtn("after Q1 rerun 2");
+    }
+
+    // === Case 2: Session visible toggle, inactive tab close, mixed/batch cycle, & StrictMode focus ===
+    if (caseName === "all" || caseName === "session-and-strict") {
+      updateSettings({ language: "en", vim: false, theme: "light" });
+      flushSync(() => root.render(createElement(Harness, { sid: "r3-focus" })));
+      await waitFrames();
+
+      // 2a. Session switch away (visible=false) and back (visible=true) recovers Q1 editor focus (not BODY).
+      const q1Ed = await waitFor(() => activeEditor(), "Q1 editor missing");
+      q1Ed.focus();
+      await waitFrames();
+      assert(activePane().contains(document.activeElement), "Q1 editor should be focused initially");
+      flushSync(() => setVisibleExternal(false));
+      document.body.focus();
+      await waitFrames();
+      flushSync(() => setVisibleExternal(true));
+      await waitFrames();
+      assert(activePane().querySelector(".cm-content").contains(document.activeElement),
+        `Session return lost editor focus: active=${document.activeElement?.tagName}.${document.activeElement?.className}`);
+
+      // 2b. Q3 active, right-click Q1 -> Close tab: focus must NOT fall to BODY.
+      const addBtn = () => document.querySelector('.sql-tab-bar button[aria-label="New query"]');
+      click(addBtn(), "open Q2");
+      click(addBtn(), "open Q3");
+      await waitFrames();
+      const q1Tab = document.querySelectorAll(".tab[data-tab-id]")[0];
+      flushSync(() => q1Tab.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 60, clientY: 40 })));
+      const closeItem = await waitFor(() => [...document.querySelectorAll(".sql-tab-context-menu [role='menuitem']")].find(b => b.textContent.trim() === "Close tab"), "Close tab item missing");
+      click(closeItem, "Close Q1 while Q3 active");
+      await waitFrames();
+      assert(document.querySelectorAll(".tab[data-tab-id]").length === 2, "Expected 2 tabs after closing Q1");
+      assert(document.activeElement !== document.body && document.querySelector(".sql-workspace").contains(document.activeElement),
+        `Closing inactive Q1 dropped focus to ${document.activeElement?.tagName}`);
+
+      // Reverse: Q2 (first remaining) active, right-click Q3 -> Close tab, then ArrowRight navigates!
+      click(addBtn(), "open Q4"); // tabs: Q2, Q3, Q4
+      click(document.querySelectorAll(".sql-tab-select")[0], "select Q2");
+      await waitFrames();
+      const q4Tab = document.querySelectorAll(".tab[data-tab-id]")[2];
+      flushSync(() => q4Tab.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 200, clientY: 40 })));
+      const closeItem2 = await waitFor(() => [...document.querySelectorAll(".sql-tab-context-menu [role='menuitem']")].find(b => b.textContent.trim() === "Close tab"), "Close tab item 2 missing");
+      click(closeItem2, "Close Q4 while Q2 active");
+      await waitFrames();
+      assert(document.activeElement === document.querySelectorAll(".sql-tab-select")[0],
+        `Expected focus on active Q2 tab button after closing inactive Q4, got ${document.activeElement?.tagName}.${document.activeElement?.className}`);
+      flushSync(() => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true })));
+      await waitFrames();
+      assert(document.activeElement === document.querySelectorAll(".sql-tab-select")[1],
+        "ArrowRight after closing inactive tab did not move to next tab");
+
+      // 2c. Mixed tab cycling (Query -> Table focuses Table button) & same-batch double cycle.
+      const usersItem = await waitFor(() => document.querySelector('.sidebar .list button.link[title="users"]'), "users table button missing");
+      click(usersItem, "open users table"); // tabs: Q2, Q3, users
+      await waitFor(() => document.querySelectorAll(".sql-tab-select").length === 3, "users tab did not open");
+      click(document.querySelectorAll(".sql-tab-select")[0], "select Q2 before cycle");
+      await waitFrames();
+      // Same-batch double cycle (Q2 -> Q3 -> users) in a single flushSync!
+      flushSync(() => {
+        window.dispatchEvent(new CustomEvent("dbdock:cycle-database-tab", { detail: { sessionId: "r3-focus", direction: 1 } }));
+        window.dispatchEvent(new CustomEvent("dbdock:cycle-database-tab", { detail: { sessionId: "r3-focus", direction: 1 } }));
+      });
+      await waitFrames();
+      const tableBtn = document.querySelectorAll(".sql-tab-select")[2];
+      assert(tableBtn.getAttribute("aria-pressed") === "true", "Same-batch double cycle did not reach 3rd tab (users)");
+      assert(document.activeElement === tableBtn, `Cycling onto table tab did not focus table button: ${document.activeElement?.tagName}.${document.activeElement?.className}`);
+
+      // 2d. StrictMode new query tab focus & empty Vim insert mode.
+      flushSync(() => root.render(null));
+      flushSync(() => root.render(createElement(Harness, { strict: true, sid: "r3-strict" })));
+      await waitFrames();
+      assert(activePane().querySelector(".cm-content").contains(document.activeElement),
+        `StrictMode initial Q1 did not focus editor: ${document.activeElement?.tagName}`);
+
+      // Home on Q1 tab button, then new-sql-tab in StrictMode -> must focus Q2 editor!
+      const strictQ1Btn = document.querySelectorAll(".sql-tab-select")[0];
+      strictQ1Btn.focus();
+      flushSync(() => strictQ1Btn.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true })));
+      await waitFrames();
+      flushSync(() => window.dispatchEvent(new CustomEvent("dbdock:database-action", { detail: { sessionId: "r3-strict", action: "new-sql-tab" } })));
+      await waitFrames();
+      assert(document.querySelectorAll(".tab[data-tab-id]").length === 2, "StrictMode new-sql-tab did not create Q2");
+      assert(activePane().querySelector(".cm-content").contains(document.activeElement),
+        `StrictMode new-sql-tab lost editor focus: ${document.activeElement?.tagName}.${document.activeElement?.className}`);
+
+      // Empty Vim tab in StrictMode must focus editor and enter insert mode.
+      flushSync(() => updateSettings({ vim: true }));
+      flushSync(() => window.dispatchEvent(new CustomEvent("dbdock:database-action", { detail: { sessionId: "r3-strict", action: "new-sql-tab" } })));
+      await waitFrames();
+      assert(activePane().querySelector(".cm-content").contains(document.activeElement),
+        `StrictMode Vim new tab did not focus editor: ${document.activeElement?.tagName}`);
+      const strictVimCm = getCM(activeEditor());
+      assert(strictVimCm?.state?.vim?.insertMode === true, "StrictMode blank Vim tab did not enter insert mode");
+    }
+
+    window.webkit.messageHandlers.result.postMessage("ok");
+  } catch (error) {
+    window.webkit.messageHandlers.result.postMessage("error: " + (error?.message || String(error)) + "\n" + (error?.stack || ""));
+  }
+</script>
+</body>
+</html>

@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>PR-B3 focus intent & snapshot highlight regressions</title></head>
+<body>
+<div id="root"></div>
+<script type="module">
+  import { createElement, useRef } from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import { EditorView } from "@codemirror/view";
+  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { ToastProvider } from "../../src/components/Toast";
+  import { SqlWorkspace } from "../../src/components/SqlWorkspace";
+  import { SqlHistory } from "../../src/sqlHistory";
+  import { updateSettings } from "../../src/settings";
+  import "../../src/styles.css";
+
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+  const waitFor = async (check, message, tries = 25) => {
+    for (let i = 0; i < tries; i++) {
+      const value = check();
+      if (value) return value;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    throw new Error(message);
+  };
+  const waitFrames = async () => {
+    await new Promise(resolve => setTimeout(resolve, 48));
+  };
+  const click = (el, label = "element") => {
+    assert(el, `Missing clickable element: ${label}`);
+    flushSync(() => el.click());
+  };
+
+  const caseName = new URLSearchParams(location.search).get("case") || "all";
+  const executedSqls = [];
+  let holdNext = false;
+  let pendingResolve = null;
+
+  window.__TAURI_INTERNALS__ = {
+    invoke(cmd, args) {
+      if (cmd === "sql_schemas") return Promise.resolve(["public"]);
+      if (cmd === "sql_tables") return Promise.resolve([{ name: "users", kind: "table" }]);
+      if (cmd === "sql_completion_session") return Promise.resolve({ schemas: ["public"], searchPath: ["public"] });
+      if (cmd === "sql_columns") return Promise.resolve({});
+      if (cmd === "sql_completion_foreign_keys") return Promise.resolve([]);
+      if (cmd === "sql_execute") {
+        executedSqls.push(args.sql);
+        const payload = {
+          canExportAll: true,
+          metadataChanged: false,
+          results: [{ columns: ["ok"], rows: [[1]], rowsAffected: null, truncated: false, elapsedMs: 2 }],
+        };
+        if (holdNext) {
+          holdNext = false;
+          return new Promise(resolve => { pendingResolve = () => resolve(payload); });
+        }
+        return Promise.resolve(payload);
+      }
+      if (cmd === "sql_execution_plan") {
+        return Promise.resolve({
+          format: "sqliteTree",
+          result: { columns: ["detail"], rows: [["SCAN users"]], rowsAffected: null, truncated: false, elapsedMs: 1 },
+        });
+      }
+      if (cmd === "get_ai_profile") return Promise.resolve({ provider: "openai", baseUrl: "", model: "", hasKey: false });
+      return Promise.resolve(null);
+    },
+    transformCallback() { return 1; },
+  };
+
+  try {
+    updateSettings({ language: "en", vim: false, theme: "light" });
+    const root = createRoot(document.querySelector("#root"));
+    const history = new SqlHistory();
+
+    function Harness() {
+      const dirtyTabs = useRef(new Map());
+      return createElement("div", { style: { width: "900px", height: "600px", display: "flex" } },
+        createElement(FeedbackDialogProvider, null,
+          createElement(ToastProvider, null,
+            createElement(SqlWorkspace, {
+              session: {
+                sessionId: "fs-1",
+                kind: "postgres",
+                serverVersion: "16.0",
+                defaultSchema: "public",
+                sqlProtection: "automatic",
+                canCancelQuery: true,
+              },
+              connectionId: "fs-c1",
+              connectionName: "Focus DB",
+              database: "appdb",
+              env: "local",
+              history,
+              visible: true,
+              showQuick: false,
+              onCatalog() {},
+              onNavigate() {},
+              onVisit() {},
+              onDraftOpened() {},
+              showTabNumbers: false,
+              dark: false,
+              dirtyTabs,
+            }),
+          ),
+        ),
+      );
+    }
+
+    flushSync(() => root.render(createElement(Harness)));
+    const activePane = () => [...document.querySelectorAll(".tab-pane")].find(el => !el.hidden);
+    const activeEditor = () => EditorView.findFromDOM(activePane().querySelector(".cm-editor"));
+    const highlightedLines = () => [...activePane().querySelectorAll(".cm-sql-statement-line")].map(el => el.textContent);
+    const waitRunBtn = (label) => waitFor(() => activePane().querySelector('.query-run button[aria-label^="Run ·"]'), `Run button (${label})`);
+
+    // === 1. Immutable origin.range & historical snapshot highlight suppression ===
+    if (caseName === "all" || caseName === "snapshot") {
+    const ed1 = await waitFor(() => activeEditor(), "Initial editor did not mount");
+    const threeLines = "SELECT 1;\nDELETE FROM other;\nSELECT 3;";
+    const delStart = threeLines.indexOf("DELETE FROM other;");
+    const delEnd = delStart + "DELETE FROM other;".length;
+    ed1.dispatch({
+      changes: { from: 0, to: ed1.state.doc.length, insert: threeLines },
+      selection: { anchor: delStart, head: delEnd },
+    });
+
+    // Call 1: execute selected DELETE
+    click(await waitRunBtn("call1"), "call1");
+    await waitFor(() => executedSqls.length === 1, "Call 1 did not execute");
+    assert(executedSqls[0] === "DELETE FROM other;", `Call 1 SQL mismatch: ${executedSqls[0]}`);
+    await new Promise(r => setTimeout(r, 30));
+    await waitRunBtn("after call1");
+
+    // Call 2: replace entire doc with SELECT 1; and click Run again while holding IPC
+    ed1.dispatch({
+      changes: { from: 0, to: ed1.state.doc.length, insert: "SELECT 1;" },
+      selection: { anchor: 2 },
+    });
+    const rerun1 = await waitFor(() => activePane().querySelector(".query-stale-actions button:last-child"), "Run again 1 missing");
+    holdNext = true;
+    click(rerun1, "Run again 1");
+    await waitFor(() => pendingResolve && activePane().querySelector(".query-running-overlay"), "Call 2 did not hold");
+    assert(executedSqls[1] === "DELETE FROM other;", `Call 2 SQL mismatch: ${executedSqls[1]}`);
+    assert(highlightedLines().length === 0 && !activePane().querySelector(".cm-sql-statement-part"),
+      `Item 1 regression: running historical snapshot highlighted unrelated SQL: ${JSON.stringify(highlightedLines())}`);
+    assert(activePane().querySelector(".query-running-status")?.textContent.includes("Running previous SQL snapshot"),
+      "Missing historical snapshot status message");
+    pendingResolve();
+    pendingResolve = null;
+    await waitRunBtn("after call2");
+
+    // Call 3: restore original 3 lines + trailing comment, cursor on line 1 (SELECT 1;), click Run again
+    const restored = threeLines + "\n-- note";
+    ed1.dispatch({
+      changes: { from: 0, to: ed1.state.doc.length, insert: restored },
+      selection: { anchor: 2 },
+    });
+    const rerun2 = await waitFor(() => activePane().querySelector(".query-stale-actions button:last-child"), "Run again 2 missing");
+    holdNext = true;
+    click(rerun2, "Run again 2");
+    await waitFor(() => pendingResolve && activePane().querySelector(".query-running-overlay"), "Call 3 did not hold");
+    assert(executedSqls[2] === "DELETE FROM other;", `Call 3 SQL mismatch: ${executedSqls[2]}`);
+    assert(JSON.stringify(highlightedLines()) === JSON.stringify(["DELETE FROM other;"]),
+      `Item 1 regression: restored original range did not highlight DELETE, got ${JSON.stringify(highlightedLines())}`);
+    assert(!activePane().querySelector(".query-running-status")?.textContent.includes("snapshot"),
+      "In-place restored range should not show snapshot mismatch label");
+    pendingResolve();
+    pendingResolve = null;
+    await waitRunBtn("after call3");
+
+    // Verify .seg.pill styling when execution plan exists
+    click([...activePane().querySelectorAll(".query-toolbar button")].find(b => b.textContent.includes("Explain")), "Explain");
+    const segPill = await waitFor(() => activePane().querySelector(".seg.pill.query-view-switch"), "Missing .seg.pill view switch");
+    assert(getComputedStyle(segPill).backgroundColor === "rgb(236, 238, 242)", `Unexpected .seg.pill track bg: ${getComputedStyle(segPill).backgroundColor}`);
+    }
+
+    // === 2 & 4. One-shot focus intent & stable menu/rename focus return ===
+    if (caseName === "all" || caseName === "focus") {
+    const addBtn = () => document.querySelector('.sql-tab-bar button[aria-label="New query"]');
+    click(addBtn(), "open Q2");
+    click(addBtn(), "open Q3");
+
+    // Focus Q3 tab button, press Home -> focus stays on Q1 tab button
+    const tabBtns = () => [...document.querySelectorAll(".sql-tab-select")];
+    tabBtns()[2].focus();
+    flushSync(() => tabBtns()[2].dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true })));
+    await waitFrames();
+    assert(document.activeElement === tabBtns()[0], "Home did not keep focus on Q1 tab button");
+
+    // Dispatch A1 new-sql-tab -> Q4 active AND Q4 editor focused
+    flushSync(() => window.dispatchEvent(new CustomEvent("dbdock:database-action", { detail: { sessionId: "fs-1", action: "new-sql-tab" } })));
+    await waitFrames();
+    assert(tabBtns().length === 4 && tabBtns()[3].getAttribute("aria-pressed") === "true", "Q4 not activated");
+    assert(document.activeElement === activeEditor().contentDOM, "Item 2 regression: new-sql-tab after Home failed to focus Q4 editor");
+
+    // Verify All open tabs focuses current active item (Q4, index 3) AND Esc restores focus stably across >= 2 rAFs!
+    const allTrigger = document.querySelector(".sql-tab-all");
+    click(allTrigger, "open All tabs");
+    const allMenu = await waitFor(() => document.querySelector(".sql-tab-all-menu"), "All open tabs menu missing");
+    assert(allMenu, "All open tabs menu missing");
+    await waitFrames();
+    assert(document.activeElement?.getAttribute("aria-current") === "true", "All open tabs did not focus current active tab item");
+
+    // === 4. Menu Esc/Tab, Context menu Esc, F2 -> Esc, Double-click -> Enter keep focus across >= 2 rAFs ===
+    flushSync(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+    assert(!document.querySelector(".sql-tab-all-menu"), "All menu did not close on Esc");
+    await waitFrames();
+    assert(document.activeElement === allTrigger, `Item 4 regression: Esc on All-tabs menu lost trigger focus to ${document.activeElement?.className}`);
+
+    click(allTrigger, "reopen All tabs for Tab close");
+    assert(document.querySelector(".sql-tab-all-menu"), "All menu did not reopen");
+    flushSync(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true })));
+    assert(!document.querySelector(".sql-tab-all-menu"), "All menu did not close on Tab");
+    await waitFrames();
+    assert(document.activeElement === allTrigger, `Item 4 regression: Tab on All-tabs menu lost trigger focus to ${document.activeElement?.className}`);
+
+    // Right-click Q2 while Q4 is active -> Esc keeps focus on Q2 tab button across >= 2 rAFs
+    const q2Tab = document.querySelectorAll(".sql-workspace-tab")[1];
+    flushSync(() => q2Tab.dispatchEvent(new MouseEvent("contextmenu", { clientX: 160, clientY: 40, bubbles: true, cancelable: true })));
+    assert(document.querySelector(".sql-tab-context-menu"), "Context menu did not open");
+    flushSync(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+    assert(!document.querySelector(".sql-tab-context-menu"), "Context menu did not close");
+    await waitFrames();
+    assert(document.activeElement === tabBtns()[1], `Item 4 regression: Esc on context menu lost Q2 button focus to ${document.activeElement?.className}`);
+
+    // F2 -> Esc on Q2 keeps focus on Q2 tab button across >= 2 rAFs, then ArrowRight moves to Q3
+    flushSync(() => tabBtns()[1].dispatchEvent(new KeyboardEvent("keydown", { key: "F2", bubbles: true, cancelable: true })));
+    const f2Input = await waitFor(() => document.querySelector(".sql-tab-rename-input"), "F2 rename input did not open");
+    flushSync(() => f2Input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+    await waitFor(() => !document.querySelector(".sql-tab-rename-input"), "F2 Esc did not close rename");
+    await waitFrames();
+    assert(document.activeElement === tabBtns()[1], `Item 4 regression: F2->Esc lost Q2 tab focus to ${document.activeElement?.className}`);
+    flushSync(() => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true })));
+    await waitFrames();
+    assert(document.activeElement === tabBtns()[2], "ArrowRight after F2->Esc did not move to Q3");
+
+    // Double-click Q3 -> type "Audit" -> Enter keeps focus on Audit tab button across >= 2 rAFs, then ArrowLeft moves to Q2
+    const q3Btn = tabBtns()[2];
+    flushSync(() => {
+      q3Btn.dispatchEvent(new MouseEvent("mousedown", { button: 0, detail: 1, bubbles: true }));
+      q3Btn.dispatchEvent(new MouseEvent("mouseup", { button: 0, detail: 1, bubbles: true }));
+      q3Btn.dispatchEvent(new MouseEvent("click", { button: 0, detail: 1, bubbles: true }));
+      q3Btn.dispatchEvent(new MouseEvent("mousedown", { button: 0, detail: 2, bubbles: true }));
+      q3Btn.dispatchEvent(new MouseEvent("mouseup", { button: 0, detail: 2, bubbles: true }));
+      q3Btn.dispatchEvent(new MouseEvent("click", { button: 0, detail: 2, bubbles: true }));
+      q3Btn.dispatchEvent(new MouseEvent("dblclick", { button: 0, detail: 2, bubbles: true }));
+    });
+    const dblInput = await waitFor(() => document.querySelector(".sql-tab-rename-input"), "Dblclick rename did not open");
+    flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(dblInput, "Audit");
+      dblInput.dispatchEvent(new Event("input", { bubbles: true }));
+      dblInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    await waitFor(() => !document.querySelector(".sql-tab-rename-input"), "Enter did not commit rename");
+    await waitFrames();
+    assert(document.activeElement === tabBtns()[2] && tabBtns()[2].textContent.includes("Audit"),
+      `Item 4 regression: dblclick->Enter lost Audit tab focus to ${document.activeElement?.className}`);
+    flushSync(() => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true })));
+    await waitFrames();
+    assert(document.activeElement === tabBtns()[1], "ArrowLeft after dblclick->Enter did not move to Q2");
+
+    // Cycle after Home focuses target editor, and closing active tab after Home focuses surviving editor (never body)
+    flushSync(() => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true })));
+    await waitFrames();
+    assert(document.activeElement === tabBtns()[0], "Second Home did not focus Q1 tab");
+    flushSync(() => window.dispatchEvent(new CustomEvent("dbdock:cycle-database-tab", { detail: { sessionId: "fs-1", direction: 1 } })));
+    await waitFrames();
+    assert(tabBtns()[1].getAttribute("aria-pressed") === "true" && document.activeElement === activeEditor().contentDOM,
+      "Item 2 regression: cycle-database-tab after Home failed to focus Q2 editor");
+
+    // Home -> close-database-tab (closes Q1 -> focuses Q2 editor, NOT body)
+    tabBtns()[1].focus();
+    flushSync(() => tabBtns()[1].dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true })));
+    await waitFrames();
+    flushSync(() => window.dispatchEvent(new CustomEvent("dbdock:database-action", { detail: { sessionId: "fs-1", action: "close-database-tab" } })));
+    await waitFrames();
+    assert(document.activeElement !== document.body && document.activeElement === activeEditor().contentDOM,
+      `Item 2 regression: close-database-tab after Home dropped focus to ${document.activeElement?.tagName}`);
+    }
+
+    window.webkit.messageHandlers.result.postMessage("ok");
+  } catch (error) {
+    window.webkit.messageHandlers.result.postMessage(String(error));
+  }
+</script>
+</body>
+</html>

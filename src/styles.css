@@ -2281,3 +2281,358 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
     padding: 6px 8px;
   }
 }
+
+/* === Lane B PR-B3 === */
+.sql-tab-bar { position: relative; }
+.sql-tab-strip-wrap {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  align-self: stretch;
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-block: -4px;
+}
+.sql-tab-strip-wrap > .sql-tab-strip {
+  margin-block: 0;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.sql-tab-strip-wrap.overflow-left::before,
+.sql-tab-strip-wrap.overflow-right::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 20px;
+  pointer-events: none;
+  z-index: 2;
+}
+.sql-tab-strip-wrap.overflow-left::before {
+  left: 0;
+  background: linear-gradient(to right, var(--bg2), transparent);
+}
+.sql-tab-strip-wrap.overflow-right::after {
+  right: 0;
+  background: linear-gradient(to left, var(--bg2), transparent);
+}
+.sql-tab-dirty {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-left: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.sql-tab-running {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  margin-left: 6px;
+  border-radius: 50%;
+  border: 1.5px solid color-mix(in srgb, var(--accent) 28%, transparent);
+  border-top-color: var(--accent);
+  animation: loading-spin 0.8s linear infinite;
+}
+.sql-tab-running.is-queued {
+  border-style: dashed;
+  border-color: var(--muted);
+  animation: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .sql-tab-running {
+    animation: none;
+    border-color: var(--accent);
+  }
+}
+.sql-tab-rename-input {
+  width: 120px;
+  max-width: 180px;
+  height: 24px;
+  padding: 2px 6px;
+  margin-block: auto;
+  font-size: 12px;
+  border: 1px solid var(--focus-ring);
+  border-radius: var(--radius-xs);
+  background: var(--surface-0);
+  color: var(--text-primary);
+}
+.menu.sql-tab-menu {
+  z-index: var(--z-menu);
+  min-width: 196px;
+  max-width: 280px;
+  max-height: min(60vh, 320px);
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-popover);
+  display: grid;
+  gap: 2px;
+}
+.menu.sql-tab-menu .sql-tab-menu-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 4px 8px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  text-align: left;
+  justify-content: flex-start;
+  box-shadow: none !important;
+}
+.menu.sql-tab-menu .sql-tab-menu-item:enabled:hover {
+  background: var(--surface-2);
+}
+.menu.sql-tab-menu .sql-tab-menu-item:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+.menu.sql-tab-menu .sql-tab-menu-item.on {
+  background: var(--sel);
+  color: var(--focus-ring);
+  font-weight: 600;
+}
+.sql-tab-menu-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sql-tab-menu-check {
+  flex: none;
+  color: var(--accent);
+}
+
+/* QueryView run dropdown: reuse .menu layer tokens while staying anchored inside .query-run */
+.menu.query-run-options {
+  position: absolute;
+  bottom: calc(100% + 4px);
+  top: auto;
+  left: 0;
+  z-index: var(--z-menu);
+  min-width: 168px;
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-popover);
+}
+.menu.query-run-options.open-below {
+  top: calc(100% + 4px);
+  bottom: auto;
+}
+.menu.query-run-options button {
+  width: 100%;
+  justify-content: space-between;
+  gap: 14px;
+}
+.menu.query-run-options button:enabled:hover {
+  background: var(--surface-2);
+}
+
+/* QueryView active execution status visible even at narrow widths */
+.sql-workspace .query-toolbar .query-hint.is-active {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+.query-running-overlay {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--border-default);
+}
+.query-progress-track {
+  position: relative;
+  height: 2px;
+  width: 100%;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.query-progress-bar {
+  position: absolute;
+  inset-block: 0;
+  left: -40%;
+  width: 40%;
+  background: var(--accent);
+  animation: pr-b3-progress 1.15s ease-in-out infinite;
+}
+.query-progress-bar.is-queued {
+  left: 0;
+  width: 100%;
+  opacity: 0.45;
+  animation: none;
+}
+@keyframes pr-b3-progress {
+  0% { left: -40%; width: 35%; }
+  50% { left: 30%; width: 45%; }
+  100% { left: 100%; width: 35%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .query-progress-bar {
+    left: 0;
+    width: 100%;
+    opacity: 0.6;
+    animation: none;
+  }
+}
+.query-running-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 5px 12px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.query-running-status {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.query-uncancellable-note {
+  color: var(--text-secondary);
+}
+
+/* Merged result/plan header, bounded multi-result horizontal scroll & stale SQL top banner */
+.result-heading-leading {
+  display: flex;
+  align-items: center;
+  flex: 0 1 auto;
+  flex-wrap: nowrap;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.query-view-switch {
+  flex: none;
+}
+.query-view-switch button {
+  padding: 0 8px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.result-heading-divider {
+  flex: none;
+  width: 1px;
+  height: 16px;
+  background: var(--border-default);
+  margin-inline: 2px;
+}
+.query-output-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.query-result-strip {
+  flex: 0 1 auto;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  scrollbar-width: none;
+}
+.query-result-strip::-webkit-scrollbar {
+  display: none;
+}
+.query-output-tabs .chip {
+  flex: none;
+  height: 24px;
+  padding: 0 8px;
+  font-size: 12px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.result-export-all {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+.query-stale-banner {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--border-default);
+  background: color-mix(in srgb, var(--danger) 8%, var(--surface-1));
+  color: var(--danger-text);
+  font-size: 12px;
+}
+.query-stale-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.query-stale-actions button {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+.query-output-body {
+  flex: 1 1 0;
+  min-height: 96px;
+  display: flex;
+  flex-direction: column;
+  transition: opacity var(--dur-base) ease;
+}
+.query-output-body.results-stale-running {
+  opacity: 0.56;
+}
+@media (prefers-reduced-motion: reduce) {
+  .query-output-body {
+    transition: none;
+  }
+}
+
+/* Unified InlineErrorCard */
+.inline-error-card {
+  gap: 10px;
+  padding: 12px 14px;
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--border-default));
+}
+.inline-error-heading {
+  min-width: 0;
+}
+.inline-error-detail {
+  margin: 0;
+  max-height: 14em;
+  overflow: auto;
+  padding: 8px 10px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xs);
+  background: var(--surface-0);
+  color: var(--text-primary);
+  font: 12px/1.5 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.inline-error-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.inline-error-actions button {
+  height: var(--tool-size);
+  padding: 0 10px;
+}
+.inline-error-actions button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+.inline-error-jump {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-default));
+}

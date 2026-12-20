@@ -1,5 +1,5 @@
 import { ChevronRight } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import type { ExecutionPlan, PlanMode } from "../api";
 import { t, tf } from "../i18n";
 import { readExecutionPlan, type PlanNode } from "../sqlPlan";
@@ -42,12 +42,13 @@ function Nodes({ nodes, level = 0 }: { nodes: PlanNode[]; level?: number }) {
   </ul>;
 }
 
-export function ExecutionPlanView({ plan, mode }: { plan: ExecutionPlan; mode: PlanMode }) {
+export function ExecutionPlanView({ plan, mode, leading }: { plan: ExecutionPlan; mode: PlanMode; leading?: ReactNode }) {
   const { nodes, raw, planningMs, executionMs } = useMemo(() => readExecutionPlan(plan), [plan]);
   const [showRaw, setShowRaw] = useState(false);
   const rawOnly = !nodes.length;
   return <div className="plan-view">
     <div className="toolbar plan-toolbar">
+      {leading}
       <strong>{mode === "analyze" ? "EXPLAIN ANALYZE" : "EXPLAIN"}</strong>
       {planningMs !== undefined && <span className="muted">{tf("Planning {value} ms", { value: numeric.format(planningMs) })}</span>}
       {executionMs !== undefined && <span className="muted">{tf("Execution {value} ms", { value: numeric.format(executionMs) })}</span>}

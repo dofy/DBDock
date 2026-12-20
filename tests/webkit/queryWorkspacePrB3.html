@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>PR-B3 SqlWorkspace & QueryView regression</title></head>
+<body>
+<div id="root"></div>
+<script type="module">
+  import { createElement, useRef } from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import { EditorView } from "@codemirror/view";
+  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { ToastProvider } from "../../src/components/Toast";
+  import { SqlWorkspace } from "../../src/components/SqlWorkspace";
+  import { SqlHistory } from "../../src/sqlHistory";
+  import { updateSettings } from "../../src/settings";
+  import "../../src/styles.css";
+
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+  const waitFor = async (check, message, tries = 80) => {
+    for (let i = 0; i < tries; i++) {
+      const value = check();
+      if (value) return value;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    throw new Error(message);
+  };
+  const click = el => {
+    assert(el, "Missing clickable element");
+    flushSync(() => el.click());
+  };
+
+  let nextExecMode = "normal";
+  let pendingExec = null;
+  let planShouldFail = false;
+
+  window.__TAURI_INTERNALS__ = {
+    invoke(cmd, args) {
+      if (cmd === "sql_schemas") return Promise.resolve(["public"]);
+      if (cmd === "sql_tables") return Promise.resolve([{ name: "users", kind: "table" }]);
+      if (cmd === "sql_structure") return Promise.resolve({
+        columns: ["name", "type", "key"],
+        rows: [["id", "integer", "PRI"], ["name", "text", ""]],
+        rowsAffected: null,
+        truncated: false,
+        elapsedMs: 1,
+      });
+      if (cmd === "sql_columns") return Promise.resolve({ users: [{ name: "id", dataType: "integer", nullable: false }, { name: "name", dataType: "text", nullable: false }] });
+      if (cmd === "sql_table_data") return Promise.resolve({
+        sql: 'SELECT * FROM "public"."users" LIMIT 100',
+        result: { columns: ["id", "name"], rows: [[1, "Alice"]], rowsAffected: null, truncated: false, elapsedMs: 3 },
+        hasMore: false,
+        rowVersions: ["v1"],
+      });
+      if (cmd === "sql_completion_session") return Promise.resolve({ schemas: ["public"], searchPath: ["public"] });
+      if (cmd === "sql_completion_columns") return Promise.resolve({ users: [{ name: "id", dataType: "integer", nullable: false }, { name: "name", dataType: "text", nullable: false }] });
+      if (cmd === "sql_completion_foreign_keys") return Promise.resolve([]);
+      if (cmd === "sql_execute") {
+        if (nextExecMode === "hold") {
+          return new Promise((resolve, reject) => { pendingExec = { resolve, reject }; });
+        }
+        if (nextExecMode === "native-error") {
+          return Promise.reject('ERROR: syntax error at or near "FORM"\nLINE 2: FORM users\n        ^');
+        }
+        if (nextExecMode === "truncated") {
+          return Promise.resolve({
+            canExportAll: true,
+            metadataChanged: false,
+            results: [{
+              columns: ["id", "name"],
+              rows: Array.from({ length: 120 }, (_, i) => [i + 1, `user_${i + 1}`]),
+              rowsAffected: null,
+              truncated: true,
+              elapsedMs: 14,
+            }],
+          });
+        }
+        return Promise.resolve({
+          canExportAll: true,
+          metadataChanged: false,
+          results: [{ columns: ["id"], rows: [[1]], rowsAffected: null, truncated: false, elapsedMs: 5 }],
+        });
+      }
+      if (cmd === "sql_execution_plan") {
+        if (planShouldFail) {
+          return Promise.reject('ERROR: relation "missing_table" does not exist\nLINE 1: SELECT * FROM missing_table');
+        }
+        return Promise.resolve({
+          format: "sqliteTree",
+          result: { columns: ["detail"], rows: [["SCAN users"]], rowsAffected: null, truncated: false, elapsedMs: 2 },
+        });
+      }
+      if (cmd === "sql_cancel") return Promise.resolve();
+      if (cmd === "get_ai_profile") return Promise.resolve({ provider: "openai", baseUrl: "", model: "", hasKey: false });
+      return Promise.resolve(null);
+    },
+    transformCallback() { return 1; },
+  };
+
+  try {
+    updateSettings({ language: "en", vim: false, theme: "light" });
+    const root = createRoot(document.querySelector("#root"));
+    const history = new SqlHistory();
+
+    function App({ canCancelQuery = false }) {
+      const dirtyTabs = useRef(new Map());
+      return createElement("div", { style: { width: "100vw", height: "100vh", display: "flex" } },
+        createElement(FeedbackDialogProvider, null,
+          createElement(ToastProvider, null,
+            createElement(SqlWorkspace, {
+              session: {
+                sessionId: "s1",
+                kind: "postgres",
+                serverVersion: "16.0",
+                defaultSchema: "public",
+                sqlProtection: "automatic",
+                canCancelQuery,
+              },
+              connectionId: "c1",
+              connectionName: "Demo Postgres",
+              database: "appdb",
+              env: "local",
+              history,
+              visible: true,
+              showQuick: false,
+              onCatalog() {},
+              onNavigate() {},
+              onVisit() {},
+              onDraftOpened() {},
+              showTabNumbers: false,
+              dark: false,
+              dirtyTabs,
+            }),
+          ),
+        ),
+      );
+    }
+
+    flushSync(() => root.render(createElement(App, { canCancelQuery: false })));
+
+    const activePane = () => [...document.querySelectorAll(".tab-pane")].find(el => !el.hidden);
+    const activeEditor = () => EditorView.findFromDOM(activePane().querySelector(".cm-editor"));
+
+    // 1. Query {number} localized across languages when opening new query tabs.
+    const tabNames = () => [...document.querySelectorAll(".sql-tab-name")].map(el => el.textContent);
+    assert(tabNames()[0] === "Query 1", "Expected Query 1 in en");
+    const addQuery = () => click(document.querySelector('.sql-tab-bar button[aria-label="New query"], .sql-tab-bar button[title*="⌘T"]'));
+    flushSync(() => updateSettings({ language: "zh-CN" }));
+    addQuery();
+    assert(tabNames().at(-1) === "查询 2", "Expected 查询 2 in zh-CN");
+    flushSync(() => updateSettings({ language: "zh-TW" }));
+    addQuery();
+    assert(tabNames().at(-1) === "查詢 3", "Expected 查詢 3 in zh-TW");
+    flushSync(() => updateSettings({ language: "ja" }));
+    addQuery();
+    assert(tabNames().at(-1) === "クエリ 4", "Expected クエリ 4 in ja");
+    flushSync(() => updateSettings({ language: "en" }));
+    // Close the extra localized tabs to focus on Query 1 for the rest of the checks.
+    for (const closeBtn of [...document.querySelectorAll(".sql-workspace-tab .x")].slice(1).reverse()) click(closeBtn);
+    assert(tabNames().length === 1 && tabNames()[0] === "Query 1", "Expected single Query 1 tab remaining");
+
+    // 2. Double-click rename & keyboard commit.
+    const tabBtn = document.querySelector(".sql-tab-select");
+    flushSync(() => tabBtn.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    const renameInput = await waitFor(() => document.querySelector(".sql-tab-rename-input"), "Rename input did not open");
+    flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(renameInput, "Orders audit");
+      renameInput.dispatchEvent(new Event("input", { bubbles: true }));
+      renameInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    assert(document.querySelector(".sql-tab-name")?.textContent === "Orders audit", "Custom tab rename did not commit");
+
+    // 3. Running query: live tab running indicator + non-blocking progress + live timer + narrow-screen visible + uncancellable reason.
+    const view = await waitFor(() => activeEditor(), "SQL editor did not mount");
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "SELECT id\nFORM users;" } });
+
+    // First run returns truncated result (120 rows) so we can verify truncated count + Export all rows in .result-heading
+    // AND verify previous results remain visible (dimmed) when re-running.
+    nextExecMode = "truncated";
+    click(activePane().querySelector('.query-run button[aria-label^="Run ·"]'));
+    await waitFor(() => activePane().querySelector(".result-heading")?.textContent.includes("truncated to 120 rows"), "Truncated row count should reflect actual count, not hardcoded 5000");
+    assert(activePane().querySelector(".result-heading .result-export-all"), "Export all rows button should be aggregated into .result-heading");
+
+    // Edit SQL -> stale banner at top with Run again button.
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "SELECT id\nFORM users\nLIMIT 5;" } });
+    const staleBanner = await waitFor(() => activePane().querySelector(".query-stale-banner.stale-sql"), "Stale SQL top banner missing");
+    assert(staleBanner.textContent.includes("Run again"), "Stale SQL banner missing Run again action");
+
+    // Now trigger a held query to test running indicator, live timer, narrow-screen status, dimmed previous results, and uncancellable explanation.
+    nextExecMode = "hold";
+    const workspace = document.querySelector(".sql-workspace");
+    workspace.style.maxWidth = "720px";
+    click(activePane().querySelector(".query-stale-actions button:last-child"));
+    await waitFor(() => pendingExec, "Held query did not start");
+    const runningDot = document.querySelector(".sql-workspace-tab.is-running .sql-tab-running");
+    assert(runningDot, "Running tab indicator missing");
+    assert(getComputedStyle(runningDot).animationName === "loading-spin", `Expected loading-spin animation on .sql-tab-running, got ${getComputedStyle(runningDot).animationName}`);
+    assert(activePane().querySelector(".query-running-overlay .query-progress-bar"), "Non-blocking progress bar missing");
+    assert(activePane().querySelector(".query-output-body.results-stale-running"), "Previous results should stay visible with dimmed styling while re-running");
+    const hint = activePane().querySelector(".query-toolbar .query-hint.is-active");
+    assert(hint && getComputedStyle(hint).display !== "none", "Running status must stay visible on narrow screens");
+    assert(activePane().querySelector(".query-uncancellable-note")?.textContent.includes("cannot cancel"), "Uncancellable database explanation missing");
+
+    // Wait >150ms so live elapsed timer ticks above 0.0s.
+    await new Promise(resolve => setTimeout(resolve, 220));
+    assert(/\d+\.\ds/.test(activePane().querySelector(".query-running-status")?.textContent ?? ""), "Live elapsed timer missing");
+
+    // Resolve held query cleanly.
+    pendingExec.resolve({ canExportAll: true, metadataChanged: false, results: [{ columns: ["id"], rows: [[1]], rowsAffected: null, truncated: false, elapsedMs: 12 }] });
+    await waitFor(() => !activePane().querySelector(".query-running-overlay"), "Running overlay did not clear");
+    workspace.style.maxWidth = "";
+
+    // 4. Native SQL driver error: expanded by default (NOT collapsed in <details>) + Jump to line 2 works!
+    nextExecMode = "native-error";
+    view.dispatch({ selection: { anchor: 0 } });
+    click(activePane().querySelector('.query-run button[aria-label^="Run ·"]'));
+    const errorCard = await waitFor(() => activePane().querySelector(".inline-error-card"), "InlineErrorCard did not render for query error");
+    assert(!errorCard.querySelector("details"), "Native SQL error must be expanded by default, not folded in <details>");
+    assert(errorCard.querySelector(".inline-error-detail")?.textContent.includes('near "FORM"'), "Native SQL error detail missing");
+    const jumpBtn = errorCard.querySelector(".inline-error-jump");
+    assert(jumpBtn?.textContent.includes("Jump to line 2"), "Missing Jump to line 2 button");
+    click(jumpBtn);
+    const cursorLine = view.state.doc.lineAt(view.state.selection.main.head).number;
+    assert(cursorLine === 2, `Expected cursor on line 2 after jump, got line ${cursorLine}`);
+
+    // 5. Execution plan error uses the same unified InlineErrorCard (expanded by default).
+    planShouldFail = true;
+    click([...activePane().querySelectorAll(".query-toolbar button")].find(b => b.textContent.includes("Explain")));
+    const planError = await waitFor(() => activePane().querySelector(".inline-error-card")?.textContent.includes("missing_table") && activePane().querySelector(".inline-error-card"), "Execution plan error did not render unified InlineErrorCard");
+    assert(!planError.querySelector("details"), "Execution plan native error should be expanded by default");
+
+    // 6. All open tabs dropdown, keyboard tab navigation, context menu, and middle-click close.
+    const addBtn = document.querySelector('.sql-tab-bar button[aria-label="New query"]');
+    click(addBtn);
+    click(addBtn);
+    const allTabsBtn = await waitFor(() => document.querySelector(".sql-tab-all"), "All open tabs dropdown trigger did not appear with 3 tabs");
+    click(allTabsBtn);
+    const menu = await waitFor(() => document.querySelector(".sql-tab-all-menu"), "All open tabs menu did not open");
+    assert(menu.classList.contains("menu"), "All open tabs menu must reuse PR-A1 .menu class");
+    assert(getComputedStyle(menu).zIndex === "20", `Expected --z-menu (20) on tab menu, got ${getComputedStyle(menu).zIndex}`);
+    assert(menu.querySelectorAll('[role="menuitem"]').length === 3, "All open tabs menu should list all 3 tabs");
+    menu.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await waitFor(() => !document.querySelector(".sql-tab-all-menu"), "Escape did not close All open tabs menu");
+
+    // Keyboard ArrowLeft / Home navigation on tab strip.
+    const activeTabBtn = document.querySelector('.sql-tab-select[aria-pressed="true"]');
+    const activeBeforeArrow = activeTabBtn?.getAttribute("aria-label");
+    flushSync(() => activeTabBtn.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true })));
+    assert(document.querySelector('.sql-tab-select[aria-pressed="true"]')?.getAttribute("aria-label") === "Orders audit", "Home key did not jump to first tab");
+    flushSync(() => document.querySelector('.sql-tab-select[aria-pressed="true"]').dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true })));
+    assert(document.querySelector('.sql-tab-select[aria-pressed="true"]')?.getAttribute("aria-label") !== "Orders audit", "ArrowRight did not move to next tab");
+    assert(activeBeforeArrow, "Expected an active tab label");
+
+    // Context menu opens on right-click and closes on Escape.
+    const firstTabEl = document.querySelector(".sql-workspace-tab");
+    flushSync(() => firstTabEl.dispatchEvent(new MouseEvent("contextmenu", { clientX: 120, clientY: 50, bubbles: true, cancelable: true })));
+    const ctxMenu = await waitFor(() => document.querySelector(".sql-tab-context-menu"), "Tab context menu did not open");
+    assert(ctxMenu.textContent.includes("Rename") && ctxMenu.textContent.includes("Close other tabs"), "Tab context menu missing expected actions");
+    ctxMenu.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await waitFor(() => !document.querySelector(".sql-tab-context-menu"), "Escape did not close tab context menu");
+
+    // Middle-click closes the last query tab cleanly.
+    const tabsBefore = document.querySelectorAll(".sql-workspace-tab").length;
+    const lastTab = document.querySelectorAll(".sql-workspace-tab")[tabsBefore - 1];
+    flushSync(() => lastTab.dispatchEvent(new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true })));
+    await waitFor(() => document.querySelectorAll(".sql-workspace-tab").length === tabsBefore - 1, "Middle-click did not close tab");
+
+    // 7. Dirty table tab indicator & safe closeTab guard order.
+    click(document.querySelector('.sidebar .sql-object button[title="users"]'));
+    const addRowBtn = await waitFor(() => activePane()?.querySelector('.table-tools button[aria-label="Add a row"]'), "Editable table Add a row button did not appear");
+    click(addRowBtn);
+    await waitFor(() => document.querySelector('.sql-workspace-tab[data-tab-state="dirty"] .sql-tab-dirty'), "Dirty table tab indicator missing");
+    click(document.querySelector('button[aria-label="Close tab public.users"]'));
+    const discardDialog = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Closing dirty table tab did not prompt for confirmation");
+    click([...discardDialog.querySelectorAll("button")].find(b => b.textContent.trim() === "Cancel"));
+    assert(document.querySelector('.sql-workspace-tab[data-tab-state="dirty"] .sql-tab-dirty'), "Cancelling close should preserve dirty table tab and indicator");
+
+    window.webkit.messageHandlers.result.postMessage("ok");
+  } catch (error) {
+    window.webkit.messageHandlers.result.postMessage(String(error));
+  }
+</script>
+</body>
+</html>
