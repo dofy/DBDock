@@ -246,3 +246,50 @@ test("isolates PG echoed SQL lines, handles SQL dialect quotes, and rejects MySQ
     undefined,
   );
 });
+
+test("prioritizes leading MySQL errno/SQLSTATE over embedded 1064/42000 tokens in body", () => {
+  const slice = "SELECT 1\nFROM users";
+
+  // Extreme counterexample: leading 1054 (42S22) whose column name contains unescaped apostrophe,
+  // `1064`, `42000`, syntax phrase, and `at line 1` -> MUST stay undefined (no false syntax jump).
+  for (const kind of ["mysql", undefined]) {
+    assert.equal(
+      parseSqlErrorLocation(
+        "error returned from database: 1054 (42S22): Unknown column 'O'Reilly 1064 (42000) at line 1' in 'field list'",
+        { kind, executedSql: slice },
+      ),
+      undefined,
+    );
+    assert.equal(
+      parseSqlErrorLocation(
+        "ERROR 1054 (42S22): Unknown column 'bad' 1064 error in your SQL syntax at line 1' in 'field list'",
+        { kind, executedSql: slice },
+      ),
+      undefined,
+    );
+    assert.equal(
+      parseSqlErrorLocation(
+        "Error Code: 1054. Unknown column 'O'Reilly 1064 at line 1' in 'field list'",
+        { kind, executedSql: slice },
+      ),
+      undefined,
+    );
+    assert.equal(
+      parseSqlErrorLocation(
+        "Unknown column 'O'Reilly 1064 at line 1' in 'field list'",
+        { kind, executedSql: slice },
+      ),
+      undefined,
+    );
+  }
+
+  // Opposite case: leading 1064 (42000) syntax error whose near snippet mentions `Unknown column 1054 (42S22)`
+  // MUST still resolve to trailing `at line 2`.
+  assert.deepEqual(
+    parseSqlErrorLocation(
+      "error returned from database: 1064 (42000): You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'Unknown column 1054 (42S22)' at line 2",
+      { kind: "mysql", executedSql: slice },
+    ),
+    { line: 2 },
+  );
+});

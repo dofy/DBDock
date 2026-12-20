@@ -2,7 +2,7 @@ import { t, tf } from "../i18n";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { Cell, QueryResult } from "../api";
 import { useSettings } from "../settings";
-import { Copy } from "lucide-react";
+import { ChevronDown, ChevronUp, Copy, X } from "lucide-react";
 import emptyResultsArt from "../assets/empty-results.webp";
 import {
   clampGridWindow,
@@ -214,7 +214,7 @@ const GridRow = memo(function GridRow({
           <td
             key={c}
             ref={isSelected ? selectedCellRef : undefined}
-            className={`${v == null ? "null" : typeof v === "number" ? "num" : ""} ${isSelected ? "sel" : ""} ${dirty ? "dirty" : ""} ${isEditing ? "editing" : ""}`}
+            className={`${v == null ? "null" : typeof v === "number" ? "num" : typeof v === "boolean" ? "bool" : ""} ${isSelected ? "sel" : ""} ${dirty ? "dirty" : ""} ${isEditing ? "editing" : ""}`}
             onClick={() => { if (!isEditing) onSelectCell(r, c); }}
             onDoubleClick={() => onStartEdit(r, c)}
             title={typeof v === "string" && v.length > 60 ? v.slice(0, 500) : undefined}
@@ -232,6 +232,8 @@ const GridRow = memo(function GridRow({
                 registerEditor={registerEditor}
                 onDone={(nv, focusGrid) => onFinishEdit(editorDatasetKey, editorDatasetGen, rk, r, c, nv, focusGrid)}
               />
+            ) : v == null ? (
+              <span className="cell-null-pill">{show(v)}</span>
             ) : (
               show(v).slice(0, 200)
             )}
@@ -543,7 +545,7 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
                   aria-sort={orderBy === c ? (orderDesc ? "descending" : "ascending") : undefined}>
                   {onSort ? <button type="button" className="link grid-sort" onClick={() => onSort(c)}>
                     <span>{c}</span>
-                    {orderBy === c && <span className="sort" aria-hidden="true">{orderDesc ? "▼" : "▲"}</span>}
+                    {orderBy === c && <span className="sort" aria-hidden="true">{orderDesc ? <ChevronDown size={12} /> : <ChevronUp size={12} />}</span>}
                   </button> : c}
                 </th>
               ))}
@@ -618,12 +620,12 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
           <div className="cell-detail-head">
             <b>{columns[sel.c]}</b>
             <button className="link" onClick={() => navigator.clipboard.writeText(show(selected))}>
-              <Copy size={14} />{t("Copy")} </button>
+              <Copy size={14} />{t("Copy")}</button>
             <button className="link" aria-label={t("Close cell details")} onClick={() => {
               gridBody.current?.focus({ preventScroll: true });
               setSel(null);
             }}>
-              ✕
+              <X size={14} aria-hidden="true" />
             </button>
           </div>
           <pre>{show(selected)}</pre>

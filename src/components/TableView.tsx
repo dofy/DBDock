@@ -191,7 +191,7 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
         setStructureVersion((v) => v + 1);
       }
     }).catch((e) => {
-      if (current) setStructureError(errText(e));
+      if (current) setStructureError(errText(e) || "");
     }).finally(() => {
       if (current) setStructureLoading(false);
     });
@@ -668,7 +668,14 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
             </button>
           </>}
           {mode === "structure" && allowTableWrites && <button disabled={busy || structureLoading || pendingCount > 0}
-            title={pendingTitle} onClick={() => setOperation("schema")}><Settings2 size={14} />{t("Edit structure")}</button>}
+            title={pendingTitle} onClick={() => {
+              if (structureError !== null || !structure) {
+                setStructureError(null);
+                setStructureLoading(true);
+                setStructureReload((n) => n + 1);
+              }
+              setOperation("schema");
+            }}><Settings2 size={14} />{t("Edit structure")}</button>}
           {mode === "data" && allowTableWrites && <button className="tool-icon" disabled={busy || !colNames.length || pendingCount > 0}
             title={pendingTitle ?? t("Import table data")} onClick={() => setOperation("import")} aria-label={t("Import table data")}><FileUp size={14} /></button>}
           {mode === "data" && <button className="tool-icon" disabled={busy} title={t("Export table data")} onClick={() => setOperation("export")} aria-label={t("Export table data")}><FileDown size={14} /></button>}
@@ -737,7 +744,7 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
       {conflict && mode === "data" && <div className="toolbar">
         <button onClick={refresh}><RefreshCw size={14} />{t("Discard and reload rows")}</button>
       </div>}
-      {structureError && !showingMetadata && <pre className="error">{t("Unable to load table structure; editing is unavailable.")} {structureError}</pre>}
+      {structureError !== null && !showingMetadata && <pre className="error">{t("Unable to load table structure; editing is unavailable.")}{structureError ? ` ${structureError}` : ""}</pre>}
 
       {((mode === "data" && loading && !display) || (mode === "structure" && structureLoading && !structure)) && <>
         <div className="loading-grid" aria-hidden="true">

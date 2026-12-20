@@ -185,6 +185,13 @@ function MetadataSection({ kind, read }: { kind: MetadataKind; read?: Read }) {
   </section>;
 }
 
+function formatObjectOptionLabel(name: string): string {
+  // Preserve raw option.value while making leading, trailing, or consecutive spaces/tabs visibly distinct in native <select> menus.
+  return name.replace(/^[ \t]+|[ \t]+$|[ \t]{2,}/g, (run) =>
+    run.replace(/ /g, "␣").replace(/\t/g, "⇥"),
+  );
+}
+
 interface Props {
   sessionId: string;
   schema: string;
@@ -195,7 +202,7 @@ interface Props {
   onChange: (obj: CatalogObject) => void;
   onRefresh: () => void;
   onClose: () => void;
-  onOpenTable?: (schema: string, name: string) => void;
+  onOpenTable?: (schema: string, name: string, kind?: TableInfo["kind"]) => void;
   triggerRef?: RefObject<HTMLElement | null>;
 }
 
@@ -392,7 +399,7 @@ export function ObjectInspector({ sessionId, schema, target, tables, columns, re
     />
     <div className="panel-heading"><PanelRight size={16} /><strong>{t("Object details")}</strong>
       {target && onOpenTable && (
-        <button type="button" className="link" onClick={() => onOpenTable(target.schema, target.name)}
+        <button type="button" className="link" onClick={() => onOpenTable(target.schema, target.name, target.kind)}
           title={t("Open table data")} aria-label={t("Open table data")}>
           <ExternalLink size={15} />
         </button>
@@ -401,14 +408,14 @@ export function ObjectInspector({ sessionId, schema, target, tables, columns, re
       <button type="button" className="link" aria-label={t("Close")} onClick={closeWithFocus}><X size={16} /></button>
     </div>
     <div className="object-picker">
-      <Icon size={18} />
+      <Icon size={18} className={target?.kind === "view" ? "object-view-icon" : undefined} aria-hidden="true" />
       <select aria-label={t("Table name")} value={scoped || !target ? "" : target.name}
         onChange={e => {
           const item = tables.find(x => x.name === e.target.value);
           if (item) onChange({ schema, ...item });
         }}>
-        {(!target || scoped) && <option value="" disabled>{target?.name ?? t("Choose an object")}</option>}
-        {tables.map(item => <option key={item.name}>{item.name}</option>)}
+        {(!target || scoped) && <option value="" disabled>{target ? formatObjectOptionLabel(target.name) : t("Choose an object")}</option>}
+        {tables.map(item => <option key={item.name} value={item.name}>{formatObjectOptionLabel(item.name)}</option>)}
       </select>
     </div>
     <div className="object-scroll" key={JSON.stringify([target?.schema, target?.name])}>

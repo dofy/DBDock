@@ -208,6 +208,7 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
   const [tabOverflow, setTabOverflow] = useState({ left: false, right: false });
   const allTabsButton = useRef<HTMLButtonElement>(null);
   const newQueryButton = useRef<HTMLButtonElement>(null);
+  const inspectorTriggerRef = useRef<HTMLButtonElement>(null);
   const activeMenuItemRef = useRef<HTMLButtonElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
   // Flush the latest draft on a quick disconnect as well as page exit. An
@@ -428,7 +429,7 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
     });
   };
   const [directory, setDirectory] = useState<{ base: Catalog; items: TableInfo[] }>();
-  const needAll = tableState.schema === schema && tableState.more && (showQuick || assistantVisible);
+  const needAll = tableState.schema === schema && tableState.more && (showQuick || assistantVisible || inspector);
   useEffect(() => {
     if (!needAll || directory?.base === tableState) return;
     let stopped = false;
@@ -472,14 +473,15 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
     setFilter("");
   }, []);
 
-  const openTable = (table: TableInfo, tableSchema = schema) => {
+  const openTable = (table: TableInfo, tableSchema = schema): string => {
     navigationEpoch.current++;
     const existing = tabs.find((tab) => tab.type === "table" && tab.schema === tableSchema && tab.table === table.name);
-    if (existing) { activeRef.current = existing.id; setActive(existing.id); return; }
+    if (existing) { activeRef.current = existing.id; setActive(existing.id); return existing.id; }
     const tab: Tab = { id: newId(), type: "table", schema: tableSchema, table: table.name, isView: table.kind === "view" };
     setTabs((items) => [...items, tab]);
     activeRef.current = tab.id;
     setActive(tab.id);
+    return tab.id;
   };
 
   const activeQueryId = activeTab?.type === "query" ? activeTab.id : undefined;
@@ -950,7 +952,7 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
               <li key={table.name} className={`sql-object ${on || open ? "on" : ""}`}>
                 <div className="object-row">
                   <button type="button" className="link" aria-current={on ? "true" : undefined} onClick={() => openTable(table)} title={table.name}>
-                    <Icon size={16} aria-hidden="true" />
+                    <Icon size={16} className={table.kind === "view" ? "object-view-icon" : undefined} aria-hidden="true" />
                     <span className="sql-object-name">{table.name}</span>
                   </button>
                   <button type="button" className="link object-expand" aria-label={tf("Fields of {name}", { name: table.name })}
@@ -1152,7 +1154,7 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
             onClick={() => { selectTab(newQuery(closed[0])); setClosed(prev => prev.slice(1)); }}><RotateCcw size={14} /></button>}
           <button type="button" className="tab-add" aria-pressed={remember} aria-label={t("Restore SQL drafts on reconnect")} title={t("Restore SQL drafts on reconnect")}
             onClick={() => void toggleRemember()}><Save size={14} /></button>
-          <button type="button" className="tab-add inspector-trigger" aria-expanded={inspector} aria-label={t("Object details")}
+          <button ref={inspectorTriggerRef} type="button" className="tab-add inspector-trigger" aria-expanded={inspector} aria-label={t("Object details")}
             title={t("Object details")} onClick={toggleInspector}><PanelRight size={16} /></button>
           <button type="button" className="sql-assist-trigger" aria-expanded={assistantVisible}
             onClick={() => assistantVisible ? closeAssist(activeTab.id) : openAssistant()} title={`${t("AI assist")} (⇧⌘A)`}>
@@ -1290,9 +1292,36 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
               </button>
             )}
           />}
-          {inspector && visible && <ObjectInspector sessionId={sid} schema={schema} target={object}
-            tables={shown} columns={columns} revision={objectRevision} onChange={setObject}
-            onRefresh={() => setObjectRevision(n => n + 1)} onClose={() => setInspector(false)} />}
+          {inspector && visible && <ObjectInspector
+            sessionId={sid}
+            schema={schema}
+            target={object}
+            tables={tables}
+            columns={columns}
+            revision={objectRevision}
+            triggerRef={inspectorTriggerRef}
+            onChange={setObject}
+            onRefresh={() => setObjectRevision(n => n + 1)}
+            onClose={() => setInspector(false)}
+            onOpenTable={(targetSchema, targetName, targetKind) => {
+              const match = targetSchema === schema
+                ? tables.find((item) => item.name === targetName)
+                : undefined;
+              const kind: TableInfo["kind"] = targetKind
+                ?? match?.kind
+                ?? (object?.schema === targetSchema && object.name === targetName ? object.kind : "table");
+              const beforeFocus = document.activeElement;
+              const tabId = openTable({ name: targetName, kind }, targetSchema);
+              setEditorFocusRequest(null);
+              requestAnimationFrame(() => {
+                if (activeRef.current !== tabId || topLayer()) return;
+                if (document.activeElement?.closest(".sql-tab-rename-input")) return;
+                const ae = document.activeElement;
+                if (ae !== beforeFocus && hasValidVisibleFocus()) return;
+                focusTabButton(tabId);
+              });
+            }}
+          />}
         </div>
         {creating && <SchemaEditor sessionId={sid} schema={schema} connectionName={connectionName} env={env} kind={session.kind} protection={session.sqlProtection}
           onClose={() => setCreating(false)}
