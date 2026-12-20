@@ -884,7 +884,7 @@
     await changed(() => doc.documentElement.dataset.theme === "light" && document.documentElement.dataset.theme === "light", "Light appearance did not sync");
     checkAccent("light");
     click(prefs.querySelector('input[aria-label="Vim mode"]'));
-    await changed(() => before.dom.querySelector(".cm-vim-panel") || find(".vim-badge.static"), "Editor preferences did not reach the workspace");
+    await changed(() => before.dom.querySelector(".cm-vim-panel") || find(".vim-badge"), "Editor preferences did not reach the workspace");
     assert(!prefs.querySelector("kbd") && !prefs.textContent.includes("⌘I"), "General still lists static shortcuts");
     await go("MCP");
     const agent = await changed(() => prefs.querySelector('select[aria-label="Agent"] option')?.parentElement, "Missing MCP agents");

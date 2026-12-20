@@ -23,9 +23,85 @@ function rootTokens(css) {
   return new Set([...block.matchAll(/--([\w-]+)\s*:/g)].map(([, name]) => `--${name}`));
 }
 
-test("editorTheme.ts has zero hardcoded hex colors and only references PR-A0 :root tokens", () => {
-  const hexMatches = [...editorThemeSrc.matchAll(/#[0-9a-f]{3,8}\b/gi)].map((m) => m[0]);
-  assert.deepEqual(hexMatches, [], `Unexpected hardcoded hex color(s) in src/editorTheme.ts: ${hexMatches.join(", ")}`);
+const NAMED_COLORS = new Set([
+  "aliceblue", "antiquewhite", "aqua", "aquamarine", "azure", "beige", "bisque", "black",
+  "blanchedalmond", "blue", "blueviolet", "brown", "burlywood", "cadetblue", "chartreuse",
+  "chocolate", "coral", "cornflowerblue", "cornsilk", "crimson", "cyan", "darkblue", "darkcyan",
+  "darkgoldenrod", "darkgray", "darkgreen", "darkgrey", "darkkhaki", "darkmagenta",
+  "darkolivegreen", "darkorange", "darkorchid", "darkred", "darksalmon", "darkseagreen",
+  "darkslateblue", "darkslategray", "darkslategrey", "darkturquoise", "darkviolet", "deeppink",
+  "deepskyblue", "dimgray", "dimgrey", "dodgerblue", "firebrick", "floralwhite", "forestgreen",
+  "fuchsia", "gainsboro", "ghostwhite", "gold", "goldenrod", "gray", "green", "greenyellow",
+  "grey", "honeydew", "hotpink", "indianred", "indigo", "ivory", "khaki", "lavender",
+  "lavenderblush", "lawngreen", "lemonchiffon", "lightblue", "lightcoral", "lightcyan",
+  "lightgoldenrodyellow", "lightgray", "lightgreen", "lightgrey", "lightpink", "lightsalmon",
+  "lightseagreen", "lightskyblue", "lightslategray", "lightslategrey", "lightsteelblue",
+  "lightyellow", "lime", "limegreen", "linen", "magenta", "maroon", "mediumaquamarine",
+  "mediumblue", "mediumorchid", "mediumpurple", "mediumseagreen", "mediumslateblue",
+  "mediumspringgreen", "mediumturquoise", "mediumvioletred", "midnightblue", "mintcream",
+  "mistyrose", "moccasin", "navajowhite", "navy", "oldlace", "olive", "olivedrab", "orange",
+  "orangered", "orchid", "palegoldenrod", "palegreen", "paleturquoise", "palevioletred",
+  "papayawhip", "peachpuff", "peru", "pink", "plum", "powderblue", "purple", "rebeccapurple",
+  "red", "rosybrown", "royalblue", "saddlebrown", "salmon", "sandybrown", "seagreen",
+  "seashell", "sienna", "silver", "skyblue", "slateblue", "slategray", "slategrey", "snow",
+  "springgreen", "steelblue", "tan", "teal", "thistle", "tomato", "turquoise", "violet",
+  "wheat", "white", "whitesmoke", "yellow", "yellowgreen",
+]);
+
+function stripComments(source) {
+  return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+}
+
+function findHardcodedColors(source) {
+  const cleaned = stripComments(source);
+  const findings = [];
+  for (const m of cleaned.matchAll(/#[0-9a-f]{3,8}\b/gi)) {
+    findings.push(m[0]);
+  }
+  for (const m of cleaned.matchAll(/\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\s*\(/gi)) {
+    // Allow `color-mix(` which only combines CSS variables.
+    const idx = m.index ?? 0;
+    if (cleaned.slice(idx, idx + 10).toLowerCase() === "color-mix(") continue;
+    findings.push(m[0]);
+  }
+  const colorPropRe = /\b(?:color|background|backgroundColor|background-color|border(?:Top|Right|Bottom|Left)?Color|border(?:-(?:top|right|bottom|left))?-color|outlineColor|outline-color|caretColor|caret-color|accentColor|accent-color|fill|stroke)\s*:\s*["']?([^;"',\n}]+)/gi;
+  for (const m of cleaned.matchAll(colorPropRe)) {
+    const rhs = m[1];
+    for (const token of rhs.matchAll(/\b([a-z]+)\b/gi)) {
+      const word = token[1].toLowerCase();
+      if (NAMED_COLORS.has(word)) findings.push(`${m[0].trim()} (${word})`);
+    }
+  }
+  return findings;
+}
+
+function extractPrB7CssSection(css) {
+  const startMarker = "/* === Lane B PR-B7 === */";
+  const endMarker = "/* === End Lane B PR-B7 === */";
+  const startIdx = css.indexOf(startMarker);
+  const endIdx = css.indexOf(endMarker);
+  assert.ok(startIdx >= 0, "Missing PR-B7 start marker in src/styles.css");
+  assert.ok(endIdx > startIdx, "Missing PR-B7 end marker after start marker in src/styles.css");
+  return css.slice(startIdx, endIdx + endMarker.length);
+}
+
+test("hardcoded color checker catches hex, rgb/hsl functions, and named colors (negative controls)", () => {
+  assert.ok(findHardcodedColors('color: "#fff"').length > 0, "Should catch 3-digit hex");
+  assert.ok(findHardcodedColors('backgroundColor: "#282c34"').length > 0, "Should catch 6-digit hex");
+  assert.ok(findHardcodedColors("background: rgb(20, 21, 24);").length > 0, "Should catch rgb()");
+  assert.ok(findHardcodedColors("color: rgba(0, 0, 0, 0.5);").length > 0, "Should catch rgba()");
+  assert.ok(findHardcodedColors("color: hsl(210, 50%, 40%);").length > 0, "Should catch hsl()");
+  assert.ok(findHardcodedColors('color: "white"').length > 0, "Should catch named color white");
+  assert.ok(findHardcodedColors("background-color: black;").length > 0, "Should catch named color black");
+  assert.deepEqual(
+    findHardcodedColors('backgroundColor: "color-mix(in srgb, var(--accent) 18%, var(--editor-bg))", color: "transparent"'),
+    [],
+    "Should allow token-backed color-mix and transparent",
+  );
+});
+
+test("editorTheme.ts has zero hardcoded colors and only references PR-A0 :root tokens", () => {
+  assert.deepEqual(findHardcodedColors(editorThemeSrc), [], "Unexpected hardcoded color(s) in src/editorTheme.ts");
 
   const defined = rootTokens(stylesCss);
   const referenced = [...new Set([...editorThemeSrc.matchAll(/var\((--[\w-]+)\)/g)].map(([, name]) => name))];
@@ -60,19 +136,17 @@ test("editorTheme.ts has zero hardcoded hex colors and only references PR-A0 :ro
   }
 });
 
-test("PR-B7 CSS section in src/styles.css has zero hardcoded hex colors and only uses :root tokens", () => {
-  const marker = "/* === Lane B PR-B7 === */";
-  const idx = stylesCss.indexOf(marker);
-  assert.ok(idx >= 0, "Missing PR-B7 CSS section in src/styles.css");
-  const section = stylesCss.slice(idx);
-
-  const hexMatches = [...section.matchAll(/#[0-9a-f]{3,8}\b/gi)].map((m) => m[0]);
-  assert.deepEqual(hexMatches, [], `Unexpected hardcoded hex color(s) in PR-B7 CSS block: ${hexMatches.join(", ")}`);
+test("PR-B7 CSS section in src/styles.css is bounded, has zero hardcoded colors, and scopes Vim styles to editorTheme.ts", () => {
+  const section = extractPrB7CssSection(stylesCss);
+  assert.deepEqual(findHardcodedColors(section), [], "Unexpected hardcoded color(s) in PR-B7 CSS block");
 
   const defined = rootTokens(stylesCss);
   const referenced = [...new Set([...section.matchAll(/var\((--[\w-]+)\)/g)].map(([, name]) => name))];
   const missing = referenced.filter((name) => !defined.has(name));
   assert.deepEqual(missing, [], `Undefined CSS custom properties in PR-B7 CSS block: ${missing.join(", ")}`);
+
+  assert.ok(!section.includes(".cm-fat-cursor"), "Global .cm-fat-cursor should live in src/editorTheme.ts, not styles.css");
+  assert.ok(!section.includes(".cm-vim-panel"), "Global .cm-vim-panel should live in src/editorTheme.ts, not styles.css");
 });
 
 test("CodeEditor, SqlInput, and QueryView consume shared createEditorTheme without oneDark or string themes", () => {
@@ -88,7 +162,9 @@ test("CodeEditor, SqlInput, and QueryView consume shared createEditorTheme witho
     assert.ok(!/theme=\{\s*\w+\s*\?\s*["']dark["']\s*:\s*["']light["']\s*\}/.test(src), `${name} should not pass string dark/light theme`);
   }
   assert.ok(!queryViewSrc.includes("HighlightStyle.define"), "QueryView.tsx should not duplicate HighlightStyle.define");
+  assert.ok(!queryViewSrc.includes("vim-badge static"), "QueryView.tsx should place .vim-badge inside the editor, not static in toolbar");
   assert.ok(sqlInputSrc.includes("tooltips({ parent: document.body })"), "SqlInput.tsx should mount tooltips on document.body");
+  assert.ok(sqlInputSrc.includes("closeCompletion"), "SqlInput.tsx should cancel pending/active completions on blur/hide");
 });
 
 test("createEditorTheme exports stable light/dark extensions and Compartment updates darkTheme facet", () => {

@@ -668,7 +668,7 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
   return (<>
     {editor && assistant && <SqlAssistant {...assistant} editor={editor} />}
     <div className="query" ref={queryPane} style={{ gridTemplateRows: `minmax(0, ${share}fr) auto auto minmax(0, ${100 - share}fr)` }}>
-      <div className="editor" id={editorId}>
+      <div className={`editor${vimOn ? " vim-on" : ""}`} id={editorId}>
         <CodeMirror ref={ref} onCreateEditor={setEditor} value={value} onChange={onChange} onUpdate={(update) => {
           if (update.selectionSet || update.docChanged) setHasSelection(!update.state.selection.main.empty);
           if (update.docChanged) {
@@ -676,6 +676,7 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
             if (activeExecutionRef.current) setDocRev(docRevRef.current);
           }
         }} extensions={extensions} theme={createEditorTheme(dark)} height="100%" indentWithTab={false} basicSetup={{ foldGutter: false }} />
+        {vimOn && <span className="vim-badge">VIM</span>}
       </div>
       <div className="query-tooltip-host" ref={setTooltipHost} />
       <div className="toolbar query-toolbar" ref={toolbar}>
@@ -750,7 +751,6 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
           <button onClick={() => void loadFile()} title={t("Load SQL from file")} aria-label={t("Load SQL from file")}><FileUp size={14} /></button>
           <button ref={historyButton} type="button" title={t("Query history")} aria-label={t("Query history")} onClick={() => setShowHistory(true)}><History size={14} /></button>
         </div>
-        {vimOn && <span className="vim-badge static">VIM</span>}
         {protection !== "browseOnly" && <span className={`muted query-hint${running || queued ? " is-active" : ""}`} title={uncancellableReason ?? (queued ? queuedDisplay : running ? runningPrefix : runScope)}>
           {queued ? queuedDisplay : running ? <>{runningPrefix} <LiveElapsedText active={running && !queued} /></> : runScope}
         </span>}

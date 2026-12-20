@@ -1,6 +1,6 @@
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
-import { Compartment, type Extension, type StateEffect } from "@codemirror/state";
-import { EditorView } from "@codemirror/view";
+import { Compartment, RangeSetBuilder, type Extension, type StateEffect } from "@codemirror/state";
+import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
 
 /**
@@ -157,6 +157,44 @@ export const editorHighlightStyle = HighlightStyle.define([
   },
 ]);
 
+const selectionTextMark = Decoration.mark({ class: "cm-selection-text" });
+
+function buildSelectionTextDecorations(view: EditorView): DecorationSet {
+  const ranges = view.state.selection.ranges;
+  if (!ranges.some((range) => !range.empty)) return Decoration.none;
+  const builder = new RangeSetBuilder<Decoration>();
+  const visible = view.visibleRanges;
+  for (const range of ranges) {
+    if (range.empty) continue;
+    for (const vis of visible) {
+      const from = Math.max(range.from, vis.from);
+      const to = Math.min(range.to, vis.to);
+      if (from < to) builder.add(from, to, selectionTextMark);
+    }
+  }
+  return builder.finish();
+}
+
+/**
+ * Decorates visible non-empty selection ranges so selected syntax glyphs use
+ * `--text-primary` and maintain >= 4.5:1 contrast even when `--editor-selection`
+ * composites with `--editor-active-line` and `--editor-statement-tint`.
+ */
+const selectionTextHighlight = ViewPlugin.fromClass(
+  class {
+    decorations: DecorationSet;
+    constructor(view: EditorView) {
+      this.decorations = buildSelectionTextDecorations(view);
+    }
+    update(update: ViewUpdate) {
+      if (update.selectionSet || update.docChanged || update.viewportChanged) {
+        this.decorations = buildSelectionTextDecorations(update.view);
+      }
+    }
+  },
+  { decorations: (plugin) => plugin.decorations },
+);
+
 const editorThemeSpec = {
   // Scope editor chrome rules to `&.cm-editor` so external tooltip containers
   // (e.g. `tooltips({ parent: document.body })`) inherit tooltip styles without
@@ -172,6 +210,9 @@ const editorThemeSpec = {
     outlineOffset: "-2px",
   },
   ".cm-scroller": {
+    flex: "1 1 auto",
+    height: "auto",
+    minHeight: "22px",
     fontFamily: "var(--font-mono)",
     lineHeight: "1.6",
   },
@@ -194,8 +235,12 @@ const editorThemeSpec = {
   "&.cm-editor.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground": {
     backgroundColor: "var(--editor-selection)",
   },
+  ".cm-selection-text, .cm-selection-text *": {
+    color: "var(--text-primary)",
+  },
   ".cm-content ::selection": {
     backgroundColor: "var(--editor-selection)",
+    color: "var(--text-primary)",
   },
   ".cm-activeLine, .cm-activeLineGutter": {
     backgroundColor: "transparent",
@@ -261,10 +306,16 @@ const editorThemeSpec = {
     backgroundColor: "color-mix(in srgb, var(--ok) 16%, var(--editor-bg))",
     borderRadius: "2px",
   },
+  ".cm-searchMatch, .cm-searchMatch *": {
+    color: "var(--text-primary)",
+  },
   ".cm-searchMatch": {
     backgroundColor: "color-mix(in srgb, var(--warn) 22%, var(--editor-bg))",
     outline: "1px solid color-mix(in srgb, var(--warn) 50%, var(--border-default))",
     borderRadius: "2px",
+  },
+  ".cm-searchMatch.cm-searchMatch-selected, .cm-searchMatch.cm-searchMatch-selected *": {
+    color: "var(--text-primary)",
   },
   ".cm-searchMatch.cm-searchMatch-selected": {
     backgroundColor: "color-mix(in srgb, var(--accent) 26%, var(--editor-bg))",
@@ -274,6 +325,10 @@ const editorThemeSpec = {
     color: "var(--danger-text)",
   },
   ".cm-panels": {
+    flex: "0 0 auto",
+    maxHeight: "calc(100% - 22px)",
+    overflowY: "auto",
+    overscrollBehavior: "contain",
     backgroundColor: "var(--surface-1)",
     color: "var(--text-primary)",
     fontFamily: "var(--font-ui)",
@@ -290,8 +345,8 @@ const editorThemeSpec = {
     display: "flex",
     flexWrap: "wrap",
     alignItems: "center",
-    gap: "var(--space-1) var(--space-2)",
-    padding: "6px 32px 6px 10px",
+    gap: "2px 4px",
+    padding: "2px 26px 2px 8px",
     backgroundColor: "var(--editor-popover-bg)",
     color: "var(--text-primary)",
     maxWidth: "100%",
@@ -304,14 +359,15 @@ const editorThemeSpec = {
     content: '""',
   },
   ".cm-panel.cm-search input.cm-textfield": {
-    height: "26px",
-    padding: "2px 8px",
+    height: "20px",
+    padding: "1px 6px",
     margin: "0",
-    minWidth: "112px",
+    minWidth: "90px",
     maxWidth: "100%",
-    flex: "1 1 150px",
+    flex: "1 1 108px",
     fontFamily: "var(--font-mono)",
     fontSize: "var(--text-sm)",
+    lineHeight: "1.2",
     backgroundColor: "var(--surface-0)",
     color: "var(--text-primary)",
     border: "1px solid var(--border-default)",
@@ -327,8 +383,8 @@ const editorThemeSpec = {
     borderColor: "var(--focus-ring)",
   },
   ".cm-panel.cm-search button.cm-button": {
-    height: "26px",
-    padding: "0 8px",
+    height: "20px",
+    padding: "0 6px",
     margin: "0",
     backgroundImage: "none",
     backgroundColor: "var(--surface-0)",
@@ -336,7 +392,7 @@ const editorThemeSpec = {
     border: "1px solid var(--border-default)",
     borderRadius: "var(--radius-sm)",
     fontFamily: "var(--font-ui)",
-    fontSize: "var(--text-sm)",
+    fontSize: "var(--text-xs)",
     lineHeight: "1",
     boxShadow: "var(--shadow-control)",
     cursor: "pointer",
@@ -351,14 +407,15 @@ const editorThemeSpec = {
   },
   ".cm-panel.cm-search button.cm-button:focus-visible": {
     outline: "2px solid var(--focus-ring)",
-    outlineOffset: "1px",
+    outlineOffset: "-1px",
   },
   ".cm-panel.cm-search label": {
     display: "inline-flex",
     alignItems: "center",
-    gap: "4px",
+    gap: "3px",
     margin: "0",
-    fontSize: "var(--text-sm)",
+    fontSize: "var(--text-xs)",
+    lineHeight: "16px",
     color: "var(--text-secondary)",
     whiteSpace: "nowrap",
     cursor: "pointer",
@@ -369,10 +426,10 @@ const editorThemeSpec = {
   },
   ".cm-panel.cm-search button[name=close]": {
     position: "absolute",
-    top: "6px",
-    right: "6px",
-    width: "24px",
-    height: "24px",
+    top: "2px",
+    right: "4px",
+    width: "20px",
+    height: "20px",
     padding: "0",
     margin: "0",
     display: "inline-flex",
@@ -384,7 +441,7 @@ const editorThemeSpec = {
     borderRadius: "var(--radius-xs)",
     boxShadow: "none",
     color: "var(--text-secondary)",
-    fontSize: "16px",
+    fontSize: "15px",
     lineHeight: "1",
     cursor: "pointer",
   },
@@ -394,7 +451,7 @@ const editorThemeSpec = {
   },
   ".cm-panel.cm-search button[name=close]:focus-visible": {
     outline: "2px solid var(--focus-ring)",
-    outlineOffset: "1px",
+    outlineOffset: "-1px",
   },
   ".cm-vim-panel": {
     backgroundColor: "var(--surface-1)",
@@ -415,7 +472,10 @@ const editorThemeSpec = {
     padding: "0",
     margin: "0",
   },
-  ".cm-fat-cursor": {
+  ".cm-vim-panel input:focus": {
+    outline: "none",
+  },
+  "&.cm-editor.cm-focused .cm-fat-cursor": {
     background: "var(--accent) !important",
     color: "var(--accent-fg) !important",
   },
@@ -527,6 +587,7 @@ function buildEditorTheme(dark: boolean): Extension {
   return [
     EditorView.theme(editorThemeSpec, { dark }),
     sharedSyntaxHighlighting,
+    selectionTextHighlight,
   ];
 }
 

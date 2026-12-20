@@ -3508,6 +3508,16 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 }
 
 /* === Lane B PR-B7 === */
+.editor {
+  position: relative;
+}
+:is(.editor, .code-editor) > .vim-badge {
+  line-height: 1.2;
+}
+:is(.editor, .code-editor):has(.cm-panels-bottom) > .vim-badge {
+  top: 3px;
+  bottom: auto;
+}
 .sql-workspace .editor .cm-editor {
   font-size: var(--text-base);
   background-color: var(--editor-bg);
@@ -3566,25 +3576,5 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 }
 .sql-input .cm-scroller {
   line-height: 1.45;
-}
-.cm-editor.cm-focused .cm-fat-cursor {
-  background: var(--accent) !important;
-  color: var(--accent-fg) !important;
-}
-.cm-editor:not(.cm-focused) .cm-fat-cursor {
-  background: none !important;
-  outline: 1px solid var(--accent) !important;
-  color: transparent !important;
-}
-.cm-vim-panel {
-  background: var(--surface-1);
-  color: var(--text-primary);
-  border-top: 1px solid var(--border-default);
-}
-.cm-vim-panel input {
-  color: var(--text-primary);
-}
-.cm-vim-panel input:focus {
-  outline: none;
 }
 /* === End Lane B PR-B7 === */
