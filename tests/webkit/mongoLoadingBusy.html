@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>MongoDB Collections Loading & Indexes Busy</title></head>
+<body>
+<div id="root"></div>
+<script type="module">
+  import { createElement } from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { ToastProvider } from "../../src/components/Toast";
+  import { MongoWorkspace } from "../../src/components/MongoWorkspace";
+  import { updateSettings } from "../../src/settings";
+  import "../../src/styles.css";
+
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+
+  function defer() {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function nextTick() {
+    return new Promise((resolve) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => resolve();
+      ch.port2.postMessage(null);
+    });
+  }
+
+  function nextFrame() {
+    return new Promise((resolve) => requestAnimationFrame(resolve));
+  }
+
+  async function waitFor(predicate, label, tries = 120) {
+    for (let i = 0; i < tries; i++) {
+      const value = predicate();
+      if (value) return value;
+      await nextTick();
+    }
+    for (let i = 0; i < 16; i++) {
+      const value = predicate();
+      if (value) return value;
+      await nextFrame();
+    }
+    throw new Error(`Timed out waiting for: ${label}`);
+  }
+
+  function assertVisible(el, label) {
+    assert(el, `Missing visible element: ${label}`);
+    const rect = el.getBoundingClientRect();
+    assert(rect.width > 0 && rect.height > 0, `Expected non-zero box for ${label}, got ${rect.width}x${rect.height}`);
+  }
+
+  function setNativeValue(el, value) {
+    const proto = el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, "value").set;
+    setter.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  updateSettings({ language: "en", vim: false });
+  document.documentElement.dataset.theme = "light";
+  document.body.style.margin = "0";
+  const rootEl = document.querySelector("#root");
+  rootEl.style.height = "100vh";
+  rootEl.style.display = "flex";
+  rootEl.style.flexDirection = "column";
+
+  const sampleDocs = [
+    { _id: { $oid: "507f1f77bcf86cd799430001" }, name: "Ada", active: true },
+    { _id: { $oid: "507f1f77bcf86cd799430002" }, name: "Grace", active: false },
+  ];
+
+  async function runScenario(motionMode) {
+    const label = `[${motionMode}]`;
+    let reducedStyle = null;
+    if (motionMode === "reduced-motion") {
+      reducedStyle = document.createElement("style");
+      reducedStyle.textContent = "*, *::before, *::after { scroll-behavior: auto !important; animation: none !important; transition: none !important; }";
+      document.head.appendChild(reducedStyle);
+    }
+
+    const collGate1 = defer();
+    const collGate2 = defer();
+    const staleAppGate = defer();
+    const altGate = defer();
+    const idxGate1 = defer();
+    const idxGate2 = defer();
+
+    let collCalls = 0;
+    let indexCalls = 0;
+
+    window.__TAURI_INTERNALS__ = {
+      transformCallback: () => 0,
+      unregisterCallback: () => {},
+      invoke(command, args) {
+        switch (command) {
+          case "mongo_databases":
+            return Promise.resolve(["appdb", "altdb"]);
+          case "mongo_collections": {
+            collCalls++;
+            if (collCalls === 1) return collGate1.promise;
+            if (collCalls === 2) return collGate2.promise;
+            if (args?.db === "appdb") return staleAppGate.promise;
+            if (args?.db === "altdb") return altGate.promise;
+            return Promise.resolve([]);
+          }
+          case "mongo_find":
+            return Promise.resolve({ docs: sampleDocs, hasMore: false, elapsedMs: 2 });
+          case "mongo_count":
+            return Promise.resolve(sampleDocs.length);
+          case "mongo_indexes": {
+            indexCalls++;
+            if (indexCalls === 1) return idxGate1.promise;
+            if (indexCalls === 2) return idxGate2.promise;
+            return Promise.resolve([{ v: 2, name: "_id_", key: { _id: 1 } }]);
+          }
+          default:
+            return Promise.resolve(null);
+        }
+      },
+    };
+
+    const root = createRoot(rootEl);
+    flushSync(() =>
+      root.render(
+        createElement(
+          FeedbackDialogProvider,
+          null,
+          createElement(
+            ToastProvider,
+            null,
+            createElement(MongoWorkspace, {
+              session: {
+                sessionId: `mongo-busy-${motionMode}`,
+                kind: "mongodb",
+                serverVersion: "MongoDB 7.0",
+                defaultSchema: "appdb",
+                sqlProtection: "automatic",
+                canCancelQuery: false,
+              },
+              dark: motionMode === "reduced-motion",
+              connectionName: "Busy Test",
+              env: "local",
+            }),
+          ),
+        ),
+      ),
+    );
+    document.documentElement.dataset.theme = motionMode === "reduced-motion" ? "dark" : "light";
+
+    try {
+      // 1. Initial mongo_collections pending: loading state visible, NEVER "No collections", Reload disabled
+      const list = await waitFor(() => document.querySelector("aside .nosql-list"), `${label} sidebar list`);
+      const loadingLi = await waitFor(
+        () => list.querySelector('.mongo-coll-loading[role="status"][aria-busy="true"]'),
+        `${label} initial collections loading status`,
+      );
+      assertVisible(loadingLi, `${label} collections loading item`);
+      assertVisible(loadingLi.querySelector(".nosql-progress-bar"), `${label} collections progress bar`);
+      assert(
+        list.textContent.includes("Loading collections…"),
+        `${label} expected 'Loading collections…', got: ${list.textContent}`,
+      );
+      assert(
+        !list.textContent.includes("No collections"),
+        `${label} must NOT show 'No collections' while initial load is pending: ${list.textContent}`,
+      );
+      const reloadBtn = document.querySelector("aside .row > button:last-child");
+      assert(reloadBtn && reloadBtn.disabled === true, `${label} Reload button must be disabled while loading`);
+      assert(reloadBtn.getAttribute("aria-busy") === "true", `${label} Reload button must expose aria-busy="true"`);
+      flushSync(() => reloadBtn.click());
+      assert(collCalls === 1, `${label} clicking disabled Reload must not re-fire mongo_collections (got ${collCalls})`);
+
+      // 2. mongo_collections fails: error + Retry visible, NEVER "No collections", Reload re-enabled
+      collGate1.reject(new Error("fixture collection read failed"));
+      const errLi = await waitFor(
+        () => list.querySelector('.mongo-coll-error[role="alert"]'),
+        `${label} collections error state`,
+      );
+      assertVisible(errLi, `${label} collections error item`);
+      assert(
+        errLi.textContent.includes("fixture collection read failed"),
+        `${label} missing error detail: ${errLi.textContent}`,
+      );
+      assert(
+        !list.textContent.includes("No collections"),
+        `${label} must NOT show 'No collections' on error: ${list.textContent}`,
+      );
+      assert(reloadBtn.disabled === false, `${label} Reload button should re-enable after failure`);
+
+      // 3. Click Retry -> enters loading -> returns [] -> ONLY THEN shows "No collections"
+      const retryBtn = [...errLi.querySelectorAll("button")].find((b) => b.textContent.trim() === "Retry");
+      assert(retryBtn, `${label} missing Retry button in collection error`);
+      flushSync(() => retryBtn.click());
+      await waitFor(
+        () => list.querySelector('.mongo-coll-loading[role="status"][aria-busy="true"]'),
+        `${label} loading state after Retry`,
+      );
+      assert(!list.querySelector(".mongo-coll-error"), `${label} error should clear while retrying`);
+      assert(!list.textContent.includes("No collections"), `${label} must NOT show 'No collections' during Retry`);
+      assert(collCalls === 2, `${label} expected 2nd mongo_collections call on Retry, got ${collCalls}`);
+
+      collGate2.resolve([]);
+      await waitFor(
+        () => list.querySelector(".nosql-empty-li")?.textContent.trim() === "No collections",
+        `${label} 'No collections' after empty array resolved`,
+      );
+      assert(!list.querySelector(".mongo-coll-loading"), `${label} loading should clear after empty response`);
+      assert(!list.querySelector(".mongo-coll-error"), `${label} error should stay cleared`);
+
+      // 4. Switch DB while old DB reload is pending: immediate loading, no "No collections" flash, late old response ignored
+      flushSync(() => reloadBtn.click());
+      await waitFor(() => collCalls === 3 && list.querySelector(".mongo-coll-loading"), `${label} appdb reload pending`);
+
+      const dbSelect = document.querySelector("aside select");
+      assert(dbSelect, `${label} missing db select`);
+      flushSync(() => setNativeValue(dbSelect, "altdb"));
+      assert(
+        list.querySelector('.mongo-coll-loading[role="status"][aria-busy="true"]'),
+        `${label} DB switch must immediately enter loading state`,
+      );
+      assert(
+        !list.textContent.includes("No collections"),
+        `${label} DB switch must NEVER flash 'No collections'`,
+      );
+      await waitFor(() => collCalls === 4, `${label} altdb mongo_collections issued`);
+
+      // Late stale response from appdb must NOT pollute altdb
+      staleAppGate.resolve(["stale_from_appdb"]);
+      await nextTick();
+      await nextFrame();
+      assert(
+        list.querySelector(".mongo-coll-loading"),
+        `${label} altdb must remain loading after stale appdb response resolves`,
+      );
+      assert(
+        !list.textContent.includes("stale_from_appdb"),
+        `${label} stale appdb collection leaked into altdb: ${list.textContent}`,
+      );
+      assert(
+        !list.textContent.includes("No collections"),
+        `${label} stale appdb resolution must not trigger 'No collections'`,
+      );
+
+      // Resolve altdb with real collections
+      altGate.resolve(["orders", "users"]);
+      await waitFor(
+        () => list.querySelectorAll("button.nosql-list-btn").length === 2,
+        `${label} altdb collections rendered`,
+      );
+      const renderedNames = [...list.querySelectorAll("button.nosql-list-btn")].map((b) => b.textContent.trim());
+      assert(
+        renderedNames.join(",") === "orders,users",
+        `${label} expected orders,users, got ${renderedNames.join(",")}`,
+      );
+
+      // Filter 0 hits shows "No matching collections" distinct from "No collections"
+      const filterInput = document.querySelector("aside input.search");
+      flushSync(() => setNativeValue(filterInput, "zzz_no_hit"));
+      await waitFor(
+        () => list.querySelector(".nosql-empty-li")?.textContent.trim() === "No matching collections",
+        `${label} filter empty text`,
+      );
+      flushSync(() => setNativeValue(filterInput, ""));
+      await waitFor(() => list.querySelectorAll("button.nosql-list-btn").length === 2, `${label} filter cleared`);
+
+      // 5. Indexes button busy, disabled, zero duplicate IPC, error + Retry, recovery with _id_
+      const ordersBtn = [...list.querySelectorAll("button.nosql-list-btn")].find(
+        (b) => b.textContent.trim() === "orders",
+      );
+      assert(ordersBtn, `${label} missing orders collection button`);
+      flushSync(() => ordersBtn.click());
+      await waitFor(() => document.querySelector('tr[data-doc-index="0"]'), `${label} orders docs rendered`);
+
+      const idxBtn = document.querySelector(".mongo-actions button:nth-child(4)");
+      assert(idxBtn && idxBtn.textContent.includes("Indexes"), `${label} 4th action button must be Indexes`);
+      assert(idxBtn.disabled === false, `${label} Indexes button should start enabled`);
+
+      flushSync(() => idxBtn.click());
+      await waitFor(() => idxBtn.disabled === true, `${label} Indexes button disabled while pending`);
+      assert(idxBtn.getAttribute("aria-busy") === "true", `${label} Indexes button aria-busy="true"`);
+      assertVisible(document.querySelector(".nosql-progress"), `${label} indexes progress bar`);
+      const idxStatus = await waitFor(
+        () => document.querySelector('.mongo-indexes-status[role="status"][aria-busy="true"]'),
+        `${label} indexes busy status banner`,
+      );
+      assertVisible(idxStatus, `${label} indexes busy status banner`);
+      assert(idxStatus.textContent.includes("Loading indexes…"), `${label} expected 'Loading indexes…'`);
+
+      // Click Indexes 2 more times while pending -> MUST still be 1 IPC
+      flushSync(() => idxBtn.click());
+      flushSync(() => idxBtn.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })));
+      await nextTick();
+      assert(indexCalls === 1, `${label} duplicate clicks during pending must produce 0 extra IPCs (got ${indexCalls})`);
+
+      // Fail mongo_indexes -> busy clears, button re-enabled, error + Retry shown
+      idxGate1.reject(new Error("fixture index read failed"));
+      const idxErr = await waitFor(
+        () => document.querySelector('.mongo-indexes-error[role="alert"]'),
+        `${label} indexes error banner`,
+      );
+      assertVisible(idxErr, `${label} indexes error banner`);
+      assert(idxErr.textContent.includes("fixture index read failed"), `${label} missing index error detail`);
+      assert(idxBtn.disabled === false, `${label} Indexes button must re-enable after error`);
+      assert(idxBtn.getAttribute("aria-busy") === null, `${label} aria-busy must clear after error`);
+      assert(!document.querySelector(".mongo-indexes-status"), `${label} busy status must clear after error`);
+
+      // Retry via inline Retry button -> busy again -> resolves with _id_
+      const idxRetryBtn = [...idxErr.querySelectorAll("button")].find((b) => b.textContent.trim() === "Retry");
+      assert(idxRetryBtn, `${label} missing Retry button in indexes error`);
+      flushSync(() => idxRetryBtn.click());
+      await waitFor(() => idxBtn.disabled === true && indexCalls === 2, `${label} 2nd mongo_indexes IPC in flight`);
+      assert(document.querySelector(".mongo-indexes-status"), `${label} busy status shown during retry`);
+      assert(!document.querySelector(".mongo-indexes-error"), `${label} error banner cleared on retry`);
+
+      idxGate2.resolve([{ v: 2, name: "_id_", key: { _id: 1 } }]);
+      const preview = await waitFor(() => document.querySelector(".modal .sql-preview"), `${label} indexes modal preview`);
+      assert(preview.textContent.includes("_id_"), `${label} expected _id_ in index modal: ${preview.textContent}`);
+      assert(idxBtn.disabled === false, `${label} Indexes button must re-enable after success`);
+      assert(!document.querySelector(".mongo-indexes-status"), `${label} busy status must clear after success`);
+
+      const closeBtn = [...document.querySelectorAll(".modal-footer button")].find(
+        (b) => b.textContent.trim() === "Close",
+      );
+      assert(closeBtn, `${label} missing Close button in indexes modal`);
+      flushSync(() => closeBtn.click());
+      await waitFor(() => !document.querySelector(".modal"), `${label} indexes modal closed`);
+    } finally {
+      flushSync(() => root.unmount());
+      reducedStyle?.remove();
+    }
+  }
+
+  async function run() {
+    await runScenario("normal-motion");
+    await runScenario("reduced-motion");
+    window.webkit.messageHandlers.result.postMessage("ok");
+  }
+
+  run().catch((err) => {
+    window.webkit.messageHandlers.result.postMessage(String(err?.stack || err));
+  });
+</script>
+</body>
+</html>

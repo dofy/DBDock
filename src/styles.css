@@ -4556,3 +4556,86 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
   line-height: 1;
 }
 /* === End Lane B 1.5.0 Regression Fixes === */
+
+/* === Lane B 1.5.0 Mongo Loading & Busy === */
+.nosql-list li.mongo-coll-loading {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  cursor: default;
+  white-space: normal;
+  overflow: visible;
+}
+.nosql-list li.mongo-coll-loading .nosql-progress {
+  border-radius: var(--radius-pill);
+}
+.nosql-list li.mongo-coll-loading .nosql-progress-bar,
+.mongo-indexes-progress .nosql-progress-bar {
+  animation-delay: -0.35s;
+}
+.nosql-list li.mongo-coll-loading .loading-status {
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+.nosql-list li.mongo-coll-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  margin-bottom: var(--space-1);
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--border-default));
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--danger) 8%, var(--surface-0));
+  color: var(--danger-text);
+  font-size: var(--text-sm);
+  white-space: normal;
+  overflow: visible;
+  cursor: default;
+}
+.mongo-coll-error-text {
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.mongo-inline-retry {
+  height: 24px;
+  padding: 0 var(--space-2);
+  font-size: var(--text-xs);
+}
+.mongo-indexes-status {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-3);
+  border-bottom: 1px solid var(--border-default);
+  background: var(--surface-1);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  flex: none;
+}
+.mongo-indexes-error {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-3);
+  border-bottom: 1px solid color-mix(in srgb, var(--danger) 35%, var(--border-default));
+  background: color-mix(in srgb, var(--danger) 8%, var(--surface-0));
+  color: var(--danger-text);
+  font-size: var(--text-sm);
+  flex: none;
+}
+.mongo-indexes-error-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.mongo-indexes-error-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: none;
+}
+/* === End Lane B 1.5.0 Mongo Loading & Busy === */

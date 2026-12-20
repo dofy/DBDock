@@ -1255,9 +1255,13 @@ function CollectionView({
   const [selected, setSelected] = useState<number | null>(null);
   const [editing, setEditing] = useState<{ id: number; doc: Doc; isNew: boolean } | null>(null);
   const [indexes, setIndexes] = useState<Doc[] | null>(null);
+  const [indexesLoading, setIndexesLoading] = useState(false);
+  const [indexesError, setIndexesError] = useState<string | null>(null);
   const viewRef = useRef<HTMLDivElement>(null);
   const loadSeqRef = useRef(0);
   const editorSeqRef = useRef(0);
+  const indexesSeqRef = useRef(0);
+  const indexesLoadingRef = useRef(false);
   const mutatingRef = useRef(false);
   const editorDirtyRef = useRef<DirtyTabState | null>(null);
   editorDirtyRef.current = editorDirtyState;
@@ -1347,6 +1351,49 @@ function CollectionView({
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    indexesSeqRef.current++;
+    indexesLoadingRef.current = false;
+    setIndexesLoading(false);
+    setIndexesError(null);
+    setIndexes(null);
+    return () => {
+      indexesSeqRef.current++;
+      indexesLoadingRef.current = false;
+    };
+  }, [sessionId, db, coll]);
+
+  const loadIndexes = useCallback(() => {
+    if (indexesLoadingRef.current) return;
+    const seqId = ++indexesSeqRef.current;
+    indexesLoadingRef.current = true;
+    setIndexesLoading(true);
+    setIndexesError(null);
+    api
+      .mongoIndexes(sessionId, db, coll)
+      .then((res) => {
+        if (indexesSeqRef.current !== seqId) return;
+        indexesLoadingRef.current = false;
+        setIndexesLoading(false);
+        setIndexes(res);
+      })
+      .catch((e) => {
+        if (indexesSeqRef.current !== seqId) return;
+        indexesLoadingRef.current = false;
+        setIndexesLoading(false);
+        const msg = errText(e);
+        setIndexesError(msg);
+        toast("error", msg);
+      });
+  }, [sessionId, db, coll, toast]);
+
+  const closeIndexes = useCallback(() => {
+    indexesSeqRef.current++;
+    indexesLoadingRef.current = false;
+    setIndexesLoading(false);
+    setIndexes(null);
+  }, []);
 
   const apply = () => {
     if (inputValidationError) return;
@@ -1538,14 +1585,15 @@ function CollectionView({
           </button>
           <button
             type="button"
-            onClick={() =>
-              api
-                .mongoIndexes(sessionId, db, coll)
-                .then(setIndexes)
-                .catch((e) => toast("error", errText(e)))
-            }
+            disabled={indexesLoading}
+            aria-busy={indexesLoading || undefined}
+            onClick={loadIndexes}
           >
-            <ListTree size={14} aria-hidden="true" />
+            {indexesLoading ? (
+              <span className="loading-spinner" aria-hidden="true" />
+            ) : (
+              <ListTree size={14} aria-hidden="true" />
+            )}
             {t("Indexes")}
           </button>
           <button type="button" onClick={() => void load()} disabled={loading} title={t("Refresh")} aria-label={t("Refresh")}>
@@ -1553,9 +1601,40 @@ function CollectionView({
           </button>
         </div>
       </div>
-      {loading && (
-        <div className="nosql-progress" role="status" aria-live="polite" aria-label={t("Loading documents…")}>
+      {(loading || indexesLoading) && (
+        <div
+          className={`nosql-progress${indexesLoading ? " mongo-indexes-progress" : ""}`}
+          role="status"
+          aria-live="polite"
+          aria-busy="true"
+          aria-label={indexesLoading ? t("Loading indexes…") : t("Loading documents…")}
+        >
           <div className="nosql-progress-bar" />
+        </div>
+      )}
+      {indexesLoading && (
+        <div className="mongo-indexes-status" role="status" aria-live="polite" aria-busy="true">
+          <span className="loading-spinner" aria-hidden="true" />
+          <span>{t("Loading indexes…")}</span>
+        </div>
+      )}
+      {!indexesLoading && indexesError && (
+        <div className="mongo-indexes-error" role="alert">
+          <span className="mongo-indexes-error-text">{indexesError}</span>
+          <span className="mongo-indexes-error-actions">
+            <button type="button" className="mongo-inline-retry" onClick={loadIndexes}>
+              {t("Retry")}
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label={t("Close")}
+              title={t("Close")}
+              onClick={() => setIndexesError(null)}
+            >
+              <X size={13} aria-hidden="true" />
+            </button>
+          </span>
         </div>
       )}
       {error && (
@@ -1636,6 +1715,8 @@ function CollectionView({
         </select>
         {loading ? (
           <span className="muted">{t("Loading documents…")}</span>
+        ) : indexesLoading ? (
+          <span className="muted">{t("Loading indexes…")}</span>
         ) : (
           <span className="muted mongo-edit-hint">{t("double-click a document to edit")}</span>
         )}
@@ -1663,7 +1744,7 @@ function CollectionView({
         <Modal
           title={`${t("Indexes ·")} ${coll}`}
           className="wide"
-          onClose={() => setIndexes(null)}
+          onClose={closeIndexes}
           actions={
             <button
               type="button"
@@ -1681,7 +1762,7 @@ function CollectionView({
           footer={
             <>
               <span className="spacer" />
-              <button type="button" onClick={() => setIndexes(null)}>
+              <button type="button" onClick={closeIndexes}>
                 {t("Close")}
               </button>
             </>
@@ -1888,6 +1969,9 @@ export function MongoWorkspace({ session, dark, connectionName, env, dirtyTabs, 
   const [dbs, setDbs] = useState<string[]>([]);
   const [db, setDb] = useState(session.defaultSchema || "admin");
   const [colls, setColls] = useState<string[]>([]);
+  const [collectionsLoading, setCollectionsLoading] = useState(true);
+  const [collectionsLoaded, setCollectionsLoaded] = useState(false);
+  const [collectionsError, setCollectionsError] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [tabs, setTabs] = useState<Tab[]>(() => [{ id: newId(), type: "shell" }]);
@@ -1898,6 +1982,7 @@ export function MongoWorkspace({ session, dark, connectionName, env, dirtyTabs, 
   const bodyRef = useRef<HTMLDivElement>(null);
   const sidebarRef = useRef<HTMLElement>(null);
   const collListRef = useRef<HTMLUListElement>(null);
+  const collSeqRef = useRef(0);
   const tabListRef = useRef<HTMLDivElement>(null);
   const allTabsButtonRef = useRef<HTMLButtonElement>(null);
   const activeMenuItemRef = useRef<HTMLButtonElement>(null);
@@ -1963,19 +2048,42 @@ export function MongoWorkspace({ session, dark, connectionName, env, dirtyTabs, 
       .catch((e) => toast("error", errText(e)));
   }, [sid, toast]);
 
-  const loadColls = useCallback(() => {
-    api
-      .mongoCollections(sid, db)
-      .then(setColls)
-      .catch((e) => {
+  const loadColls = useCallback(
+    (targetDb = dbRef.current, reset = false) => {
+      const seqId = ++collSeqRef.current;
+      if (reset) {
         setColls([]);
-        toast("error", errText(e));
-      });
-  }, [sid, db, toast]);
+        setCollectionsLoaded(false);
+      }
+      setCollectionsLoading(true);
+      setCollectionsError(null);
+      api
+        .mongoCollections(sid, targetDb)
+        .then((list) => {
+          if (collSeqRef.current !== seqId) return;
+          setColls(list);
+          setCollectionsLoaded(true);
+          setCollectionsLoading(false);
+        })
+        .catch((e) => {
+          if (collSeqRef.current !== seqId) return;
+          const msg = errText(e);
+          setColls([]);
+          setCollectionsLoaded(false);
+          setCollectionsError(msg);
+          setCollectionsLoading(false);
+          toast("error", msg);
+        });
+    },
+    [sid, toast],
+  );
 
   useEffect(() => {
-    loadColls();
-  }, [loadColls]);
+    loadColls(db, true);
+    return () => {
+      collSeqRef.current++;
+    };
+  }, [db, loadColls]);
 
   const readLiveStates = useCallback(
     (tabIds: string[]) => {
@@ -2012,6 +2120,11 @@ export function MongoWorkspace({ session, dark, connectionName, env, dirtyTabs, 
       }
       const closingIds = tabsRef.current.filter((tab) => tab.type === "coll").map((tab) => tab.id);
       for (const id of closingIds) setTabDirty(id, null);
+      collSeqRef.current++;
+      setColls([]);
+      setCollectionsLoading(true);
+      setCollectionsLoaded(false);
+      setCollectionsError(null);
       setDb(d);
       setTabs((ts) => {
         const kept = ts.filter((item) => item.type === "shell");
@@ -2199,30 +2312,75 @@ export function MongoWorkspace({ session, dark, connectionName, env, dirtyTabs, 
                 </button>
               )}
             </span>
-            <button type="button" onClick={loadColls} title={t("Reload")} aria-label={t("Reload")}>
-              <RefreshCw size={14} aria-hidden="true" />
+            <button
+              type="button"
+              onClick={() => loadColls(db)}
+              disabled={collectionsLoading}
+              aria-busy={collectionsLoading || undefined}
+              title={t("Reload")}
+              aria-label={t("Reload")}
+            >
+              {collectionsLoading ? (
+                <span className="loading-spinner" aria-hidden="true" />
+              ) : (
+                <RefreshCw size={14} aria-hidden="true" />
+              )}
             </button>
           </div>
-          <ul ref={collListRef} className="list nosql-list" aria-label={t("Collections")}>
-            {shown.map((c, idx) => {
-              const on = tabs.some((item) => item.id === active && item.type === "coll" && item.coll === c);
-              return (
-                <li key={c} className={on ? "on" : ""}>
-                  <button
-                    type="button"
-                    className="nosql-list-btn"
-                    aria-current={on ? "true" : undefined}
-                    title={c}
-                    onClick={() => openColl(c)}
-                    onKeyDown={(e) => onCollKeyDown(e, idx)}
-                  >
-                    <Table2 size={14} className="nosql-item-icon" aria-hidden="true" />
-                    <span className="nosql-item-label">{c}</span>
-                  </button>
-                </li>
-              );
-            })}
-            {!shown.length && <li className="muted nosql-empty-li">{t("No collections")}</li>}
+          <ul
+            ref={collListRef}
+            className="list nosql-list"
+            aria-label={t("Collections")}
+            aria-busy={collectionsLoading || undefined}
+          >
+            {collectionsLoading && (
+              <li className="mongo-coll-loading" role="status" aria-live="polite" aria-busy="true">
+                <div className="nosql-progress" aria-hidden="true">
+                  <div className="nosql-progress-bar" />
+                </div>
+                <span className="loading-status">
+                  <span className="loading-spinner" aria-hidden="true" />
+                  <span>{t("Loading collections…")}</span>
+                </span>
+              </li>
+            )}
+            {!collectionsLoading && collectionsError && (
+              <li className="mongo-coll-error" role="alert">
+                <span className="mongo-coll-error-text">{collectionsError}</span>
+                <button
+                  type="button"
+                  className="mongo-inline-retry"
+                  onClick={() => loadColls(db)}
+                >
+                  {t("Retry")}
+                </button>
+              </li>
+            )}
+            {!collectionsError &&
+              shown.map((c, idx) => {
+                const on = tabs.some((item) => item.id === active && item.type === "coll" && item.coll === c);
+                return (
+                  <li key={c} className={on ? "on" : ""}>
+                    <button
+                      type="button"
+                      className="nosql-list-btn"
+                      aria-current={on ? "true" : undefined}
+                      title={c}
+                      onClick={() => openColl(c)}
+                      onKeyDown={(e) => onCollKeyDown(e, idx)}
+                    >
+                      <Table2 size={14} className="nosql-item-icon" aria-hidden="true" />
+                      <span className="nosql-item-label">{c}</span>
+                    </button>
+                  </li>
+                );
+              })}
+            {!collectionsLoading && !collectionsError && collectionsLoaded && colls.length === 0 && (
+              <li className="muted nosql-empty-li">{t("No collections")}</li>
+            )}
+            {!collectionsLoading && !collectionsError && collectionsLoaded && colls.length > 0 && shown.length === 0 && (
+              <li className="muted nosql-empty-li">{t("No matching collections")}</li>
+            )}
           </ul>
         </aside>
         {sidebarOpen && (

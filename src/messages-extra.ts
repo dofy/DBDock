@@ -850,3 +850,10 @@ Object.assign(extraMessages, {
   'Set empty string': ['设为空字符串', '設為空字串', '空文字列に設定'],
   'Empty': ['空串', '空字串', '空文字'],
 });
+
+// 1.5.0 Fix: Mongo collections loading & indexes busy
+Object.assign(extraMessages, {
+  'Loading collections…': ['正在加载集合…', '載入集合中…', 'コレクションを読み込み中…'],
+  'No matching collections': ['没有匹配的集合', '沒有符合的集合', '一致するコレクションがありません'],
+  'Loading indexes…': ['正在加载索引…', '載入索引中…', 'インデックスを読み込み中…'],
+});
