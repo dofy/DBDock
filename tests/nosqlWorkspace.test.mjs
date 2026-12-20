@@ -1,6 +1,8 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
 
 const store = new Map();
@@ -525,4 +527,31 @@ test('PR-B9 i18n keys exist in all 4 locales with strict placeholder multisets, 
     }
   }
   updateSettings({ language: 'en' });
+});
+
+test('PR-B9 + PR-B7 integration: zero legacy string CodeMirror themes remain anywhere under src/', () => {
+  const srcRoot = fileURLToPath(new URL('../src', import.meta.url));
+  const files = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir)) {
+      const full = join(dir, entry);
+      const st = statSync(full);
+      if (st.isDirectory()) walk(full);
+      else if (/\.(ts|tsx)$/.test(entry)) files.push(full);
+    }
+  };
+  walk(srcRoot);
+  assert.ok(files.length > 20, 'Expected to scan all src/ TS/TSX files');
+
+  const legacyThemePattern = /<CodeMirror\b[^>]*\btheme=\{(?:[^}]*["'](?:dark|light)["'][^}]*)\}|<CodeMirror\b[^>]*\btheme=["'](?:dark|light)["']/gs;
+  const offenders = [];
+  for (const file of files) {
+    const content = readFileSync(file, 'utf8');
+    if (legacyThemePattern.test(content)) offenders.push(file);
+  }
+  assert.deepEqual(offenders, [], `Found legacy string CodeMirror theme prop in: ${offenders.join(', ')}`);
+
+  // Confirm MongoWorkspace ShellView uses createEditorTheme(dark)
+  const mongoSrc = readFileSync(join(srcRoot, 'components/MongoWorkspace.tsx'), 'utf8');
+  assert.ok(mongoSrc.includes('createEditorTheme'), 'MongoWorkspace must import and use createEditorTheme');
 });

@@ -18,6 +18,7 @@ import { useFeedbackDialog } from "./FeedbackDialog";
 import { api, errText, type Doc, type SessionInfo } from "../api";
 import { useToast } from "./Toast";
 import { CodeEditor, vimExtension } from "./CodeEditor";
+import { createEditorTheme } from "../editorTheme";
 import { Modal } from "./Modal";
 import { Menu } from "./Menu";
 import { ResultEmpty } from "./DataGrid";
@@ -1715,6 +1716,7 @@ function ShellView({
   runRef.current = run;
 
   const { vim: vimOn } = useSettings();
+  const editorTheme = useMemo(() => createEditorTheme(dark), [dark]);
   const extensions = useMemo(
     () => [
       ...(vimOn ? [vimExtension(() => void runRef.current())] : []),
@@ -1738,7 +1740,7 @@ function ShellView({
     <div ref={queryRef} className={`query mongo-shell-query${editorSplit.resizing ? " is-resizing" : ""}`}>
       <div
         ref={editorWrapRef}
-        className="editor mongo-editor"
+        className={`editor mongo-editor${vimOn ? " vim-on" : ""}`}
         style={
           editorSplit.effectiveSize !== null
             ? { height: `${editorSplit.effectiveSize}px`, maxHeight: `${editorSplit.max}px` }
@@ -1750,13 +1752,14 @@ function ShellView({
           value={text}
           onChange={setText}
           extensions={extensions}
-          theme={dark ? "dark" : "light"}
+          theme={editorTheme}
           height="100%"
           placeholder={
             'db.users.find({ age: { $gt: 18 } }).sort({ _id: -1 }).limit(20)\ndb.users.aggregate([{ $group: { _id: "$city", n: { $sum: 1 } } }])\nshow collections · use otherdb · db.runCommand({ dbStats: 1 })'
           }
           basicSetup={{ foldGutter: false }}
         />
+        {vimOn && <span className="vim-badge">VIM</span>}
       </div>
       <div
         className={`nosql-splitter nosql-splitter--horizontal${editorSplit.resizing ? " is-resizing" : ""}`}
