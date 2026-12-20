@@ -1,6 +1,7 @@
+import { Modal } from "./Modal";
 import { t, tf } from "../i18n";
-import { useEffect, useId, useState, type FormEvent } from "react";
-import { inEditor } from "../settings";
+import { Menu } from "./Menu";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "../invoke";
 import { useToast } from "./Toast";
@@ -34,6 +35,7 @@ const NEW_GROUP = "/";
 export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups, onClose, onSaved }: Props) {
   const editing = !!initial?.id;
   const [c, setC] = useState<ConnectionConfig>(initial ?? { ...blankConnection(), group: initialGroup ?? "" });
+  const original = useRef(c);
   // Secrets are never read back from the keychain into the form.
   const [secrets, setSecrets] = useState<SecretsInput>({});
   const toast = useToast();
@@ -67,12 +69,6 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
     }
   };
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !e.isComposing && e.keyCode !== 229 && !inEditor(e) && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
   const set = <K extends keyof ConnectionConfig>(k: K, v: ConnectionConfig[K]) => setC((p) => ({ ...p, [k]: v }));
   const setSsh = <K extends keyof ConnectionConfig["ssh"]>(k: K, v: ConnectionConfig["ssh"][K]) =>
     setC((p) => ({ ...p, ssh: { ...p.ssh, [k]: v } }));
@@ -91,7 +87,7 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
   };
 
   const [hosts, setHosts] = useState<SshHost[]>([]);
-  const [hostMenu, setHostMenu] = useState(false);
+  const [hostMenu, setHostMenu] = useState<HTMLButtonElement | null>(null);
   useEffect(() => {
     invoke<SshHost[]>("ssh_config_hosts").then(setHosts).catch(() => {});
   }, []);
@@ -102,7 +98,7 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
     ? hosts.find((h) => h.hostName === c.ssh.host.trim() && (!c.ssh.user || !h.user || h.user === c.ssh.user) && (h.port ?? 22) === (c.ssh.port || 22))
     : undefined;
   const pickAlias = (h: SshHost) => {
-    setHostMenu(false);
+    setHostMenu(null);
     // Keep only what the form overrides; the rest comes from ~/.ssh/config at connect time.
     setC((p) => ({ ...p, ssh: { ...p.ssh, host: h.alias, user: p.ssh.user && p.ssh.user !== h.user ? p.ssh.user : "", port: 22, auth: "key", keyPath: "" } }));
     setWantFile(false);
@@ -155,11 +151,17 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
   const mongoUri = c.kind === "mongodb" && c.host.trim().startsWith("mongodb");
 
   return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
-      <div className="modal connection-form" onMouseDown={(e) => e.stopPropagation()}>
-        <h2>{editing ? t("Edit connection") : t("New connection")}</h2>
-
-        <div className="connection-form-body">
+    <Modal className="connection-form" bodyClassName="connection-form-body" footerClassName="connection-form-actions"
+      title={editing ? t("Edit connection") : t("New connection")} onClose={onClose} busy={busy}
+      dirty={!!url || Object.values(secrets).some(value => value !== undefined) || JSON.stringify(c) !== JSON.stringify(original.current)}
+      footer={<>
+          <button onClick={test} disabled={busy || !!url.trim()}>
+            <Zap size={14} />{t("Test")} </button>
+          <span className="spacer" />
+          <button onClick={onClose} disabled={busy}>{t("Cancel")}</button>
+          <button className="primary" onClick={save} disabled={busy || missingGroupName || !!url.trim() || (c.kind === "sqlite" && !c.file) || (c.kind === "d1" && (!c.cfAccountId || !c.database))}>
+            <Save size={14} />{t("Save")} </button>
+      </>}>
         {!editing && <div className="connection-url">
           <button type="button" aria-expanded={showUrl} aria-controls={urlId} disabled={busy}
             onClick={() => { setShowUrl(!showUrl); if (showUrl) setUrl(""); }}>
@@ -168,7 +170,7 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
           {showUrl && <form id={urlId} className="connection-url-input" onSubmit={applyUrl}>
             <input aria-label={t("Connection URL")} type="text" inputMode="url" value={url} onChange={(e) => setUrl(e.target.value)}
               placeholder="postgres://user@localhost:5432/app" autoComplete="off" autoCorrect="off" autoCapitalize="none"
-              spellCheck={false} autoFocus disabled={busy} />
+              spellCheck={false} data-initial-focus autoFocus={!fromUrl} disabled={busy} />
             <button type="submit" disabled={busy || !url.trim()}>{t("Apply URL")}</button>
           </form>}
         </div>}
@@ -183,7 +185,7 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
 
         <div className="form">
           <label>{t("Name")}</label>
-          <input value={c.name} onChange={(e) => set("name", e.target.value)} placeholder={t("optional")} />
+          <input data-initial-focus aria-label={t("Name")} value={c.name} onChange={(e) => set("name", e.target.value)} placeholder={t("optional")} />
 
           <label>{t("Environment")}</label>
           <div className="env-picker">
@@ -323,12 +325,12 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
                 <div className="row host-row">
                   <input value={c.ssh.host} onChange={(e) => setSsh("host", e.target.value)} placeholder={t("host, IP, or ~/.ssh/config alias")} spellCheck={false} />
                   <input className="port" type="number" value={c.ssh.port || ""} onChange={(e) => setSsh("port", Number(e.target.value))} placeholder="22" />
-                  <button onClick={() => setHostMenu((v) => !v)} disabled={!hosts.length} title={hosts.length ? t("Pick a Host from ~/.ssh/config") : t("No hosts in ~/.ssh/config")}>
+                  <button aria-haspopup="menu" aria-expanded={!!hostMenu} onClick={e => setHostMenu(hostMenu ? null : e.currentTarget)} disabled={!hosts.length} title={hosts.length ? t("Pick a Host from ~/.ssh/config") : t("No hosts in ~/.ssh/config")}>
                     <BookUser size={14} />  {t("Hosts")} </button>
                   {hostMenu && (
-                    <div className="host-menu" onMouseLeave={() => setHostMenu(false)}>
+                    <Menu className="host-menu" anchor={hostMenu} label={t("Hosts")} onClose={() => setHostMenu(null)}>
                       {hosts.map((h) => (
-                        <button key={h.alias} className={h.alias === c.ssh.host ? "on" : ""} onClick={() => pickAlias(h)}>
+                        <button role="menuitem" tabIndex={-1} key={h.alias} className={h.alias === c.ssh.host ? "on" : ""} onClick={() => pickAlias(h)}>
                           <Server size={14} />
                           <b>{h.alias}</b>
                           <span className="muted">
@@ -338,7 +340,7 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
                           </span>
                         </button>
                       ))}
-                    </div>
+                    </Menu>
                   )}
                 </div>
                 {alias && (
@@ -404,17 +406,6 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
             )}
           </section>
         )}
-        </div>
-
-        <div className="actions connection-form-actions">
-          <button onClick={test} disabled={busy || !!url.trim()}>
-            <Zap size={14} />{t("Test")} </button>
-          <span className="spacer" />
-          <button onClick={onClose}>{t("Cancel")}</button>
-          <button className="primary" onClick={save} disabled={busy || missingGroupName || !!url.trim() || (c.kind === "sqlite" && !c.file) || (c.kind === "d1" && (!c.cfAccountId || !c.database))}>
-            <Save size={14} />{t("Save")} </button>
-        </div>
-      </div>
-    </div>
+    </Modal>
   );
 }

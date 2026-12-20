@@ -1,12 +1,13 @@
+import { Modal } from "./Modal";
 import { t, tf } from "../i18n";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "../invoke";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useFeedbackDialog } from "./FeedbackDialog";
-import { FileCode, FolderOpen, Plus, RefreshCw, Save, Server, SquareTerminal, Trash2, X, Zap } from "lucide-react";
+import { FileCode, FolderOpen, Plus, RefreshCw, Save, Server, SquareTerminal, Trash2, Zap } from "lucide-react";
 import { errText, type ConnectionConfig } from "../api";
 import { useToast } from "./Toast";
-import { inEditor, updateSettings, useSettings } from "../settings";
+import { updateSettings, useSettings } from "../settings";
 import { CodeEditor } from "./CodeEditor";
 
 interface HostForm {
@@ -41,6 +42,7 @@ export function SshHostsDialog({ conns, onClose, onChanged }: Props) {
   const [hosts, setHosts] = useState<HostBlock[]>([]);
   const [sel, setSel] = useState<string | null>(null); // alias, "" = new
   const [form, setForm] = useState<HostForm>(EMPTY);
+  const [savedRaw, setSavedRaw] = useState("");
   const [raw, setRaw] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [query, setQuery] = useState("");
@@ -63,12 +65,6 @@ export function SshHostsDialog({ conns, onClose, onChanged }: Props) {
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !inEditor(e) && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
 
   const usedBy = useMemo(() => {
     const m = new Map<string, ConnectionConfig[]>();
@@ -148,7 +144,9 @@ export function SshHostsDialog({ conns, onClose, onChanged }: Props) {
 
   const editRaw = async () => {
     try {
-      setRaw(await invoke<string>("ssh_config_raw"));
+      const source = await invoke<string>("ssh_config_raw");
+      setSavedRaw(source);
+      setRaw(source);
       setSel(null);
     } catch (e) {
       toast("error", errText(e));
@@ -160,6 +158,7 @@ export function SshHostsDialog({ conns, onClose, onChanged }: Props) {
     setBusy(true);
     try {
       await invoke("ssh_config_write", { text: raw });
+      setSavedRaw(raw);
       toast("ok", t("Saved ~/.ssh/config (backup kept next to it)"));
       await load();
       onChanged?.();
@@ -179,25 +178,12 @@ export function SshHostsDialog({ conns, onClose, onChanged }: Props) {
   const shown = hosts.filter((h) => `${h.alias} ${h.hostName} ${h.user}`.toLowerCase().includes(q));
 
   return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
-      <div className="modal ssh-hosts" onMouseDown={(e) => e.stopPropagation()}>
-        <div className="modal-head">
-          <h2>
-            <Server size={16} />  {t("SSH Hosts")} <span className="muted small">~/.ssh/config</span>
-          </h2>
-          <div className="row">
-            <button className="icon-btn" onClick={() => void load()} title={t("Reload")}>
-              <RefreshCw size={14} />
-            </button>
-            <button className="icon-btn" onClick={onClose} aria-label={t("Close")}>
-              <X size={14} />
-            </button>
-          </div>
-        </div>
-
-        <div className="ssh-hosts-body">
+    <Modal className="ssh-hosts" bodyClassName="ssh-hosts-body" onClose={onClose}
+      busy={busy} dirty={raw !== null ? savedRaw !== raw : sel === "" ? Object.values(form).some(Boolean) : dirty}
+      title={<><Server size={16} />{t("SSH Hosts")} <span className="muted small">~/.ssh/config</span></>}
+      actions={<button className="icon-btn" onClick={() => void load()} title={t("Reload")}><RefreshCw size={14} /></button>}>
           <aside className="ssh-hosts-list">
-            <input className="search" placeholder={t("Filter hosts")} value={query} onChange={(e) => setQuery(e.target.value)} />
+            <input data-initial-focus className="search" placeholder={t("Filter hosts")} value={query} onChange={(e) => setQuery(e.target.value)} />
             <ul className="list">
               {shown.map((h) => (
                 <li key={h.alias} className={sel === h.alias ? "on" : ""} onClick={() => (h.pattern ? void editRaw() : pick(h))} title={h.pattern ? t("Pattern block — edit in the raw file") : undefined}>
@@ -298,8 +284,6 @@ export function SshHostsDialog({ conns, onClose, onChanged }: Props) {
               <div className="grid-empty muted">{t("Pick a host, or add one.")}</div>
             )}
           </section>
-        </div>
-      </div>
-    </div>
+    </Modal>
   );
 }

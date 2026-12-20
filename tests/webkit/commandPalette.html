@@ -55,6 +55,11 @@
     keydown("Enter", { keyCode: 13, repeat: true });
     assert(executed.length === 1, "Ignore a repeated Enter");
     assert(keydown("Escape", { keyCode: 27 }) && closed, "Ordinary Escape still closes the palette");
+    flushSync(() => root.render(createElement(CommandPalette, {
+      commands: [], loading: true, status: "Loading databases…", onClose() {}, onRun() {},
+    })));
+    assert(document.querySelector('[role="status"]') && !document.querySelector(".palette-empty"),
+      "Loading and no matches must not appear together");
     window.webkit.messageHandlers.result.postMessage("ok");
   } catch (error) {
     window.webkit.messageHandlers.result.postMessage(String(error));

@@ -299,7 +299,16 @@ kbd {
 .app { display: flex; flex-direction: column; height: 100%; }
 
 /* top session tabs */
-.topbar { display: flex; gap: 2px; padding: 6px 10px 0; background: var(--bg2); border-bottom: 1px solid var(--line); overflow-x: auto; overflow-y: hidden; flex-shrink: 0; }
+.topbar { display: flex; gap: 2px; height: 38px; padding: 5px 10px 0; background: var(--bg2); border-bottom: 1px solid var(--line); flex-shrink: 0; }
+.session-tabs { display: flex; gap: 2px; overflow-x: auto; overflow-y: hidden; }
+.session-tab { position: relative; display: flex; flex: none; max-width: min(320px, 60vw); }
+.session-tab .top-tab { min-width: 0; }
+.session-tab .top-tab:not(.home) { padding-right: 32px; }
+.session-tab .session-label { overflow: hidden; text-overflow: ellipsis; }
+.session-tab :is(.env-badge, .db-icon, .loading-spinner) { flex: none; }
+.session-tab .x { position: absolute; right: 6px; top: 6px; width: 20px; height: 20px; }
+.session-tab .x:hover { background: var(--surface-2); color: var(--fg); }
+.topbar button:focus-visible { outline-offset: -2px; }
 .top-tab { display: flex; align-items: center; gap: 6px; padding: 6px 12px; border: 1px solid transparent; border-bottom: none; border-radius: 7px 7px 0 0; cursor: pointer; background: none; white-space: nowrap; font-weight: 500; color: var(--muted); }
 .top-tab.on { background: var(--bg); border-color: var(--line); margin-bottom: -1px; color: var(--fg); font-weight: 600; }
 .dot { width: 8px; height: 8px; border-radius: 50%; }
@@ -333,8 +342,10 @@ kbd {
 .modal-body { min-height: 0; overflow: auto; }
 .modal-footer, .actions { flex: none; display: flex; gap: var(--space-2); margin-top: var(--space-4); }
 .modal-footer > button, .modal .actions > button { min-height: 30px; }
-.modal.connection-form { display: flex; flex-direction: column; overflow: hidden; }
-.connection-form > h2, .connection-form-actions { flex: none; }
+.modal.shell-modal { display: flex; flex-direction: column; overflow: hidden; }
+.shell-modal .modal-head { flex: none; }
+.shell-modal .modal-body { padding: 4px; margin: -4px; }
+.shell-modal .modal-head h2 { overflow-wrap: anywhere; }
 .connection-form-body { min-height: 0; overflow-y: auto; overflow-x: hidden; scrollbar-gutter: stable; }
 .connection-url { display: grid; justify-items: start; gap: 8px; margin-bottom: 12px; }
 .connection-url-input { display: flex; gap: 8px; width: 100%; }
@@ -611,8 +622,8 @@ pre.value { margin: 0; padding: 10px 12px; flex: 1; overflow: auto; font-family:
 .tree-row.on .tree-name { color: var(--fg); }
 .tree-row .tree-name { flex: 1; overflow: hidden; text-overflow: ellipsis; }
 .tree-row .count { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
-.tree-row .more { visibility: hidden; }
-.tree-row:hover .more, .tree-row.on .more { visibility: visible; }
+.tree-row .more { opacity: 0; }
+.tree-row:is(:hover, :focus-within, .on) .more, .tree-row .more[aria-expanded="true"] { opacity: 1; }
 .tree-row:hover .count { display: none; }
 .tree-icon { display: inline-flex; align-items: center; justify-content: center; color: var(--accent); width: 14px; text-align: center; flex-shrink: 0; }
 .tree-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 8px 4px; font-size: 11px; font-weight: 600; color: var(--muted); }
@@ -707,9 +718,11 @@ pre.value { margin: 0; padding: 10px 12px; flex: 1; overflow: auto; font-family:
 .top-tab .db-icon { border-radius: 4px; }
 .top-tab.prod-tab { box-shadow: inset 0 2px 0 var(--env-prod-rail); }
 
-.menu { position: fixed; z-index: var(--z-menu); min-width: 190px; padding: 4px; background: var(--surface-elevated); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow-popover); display: flex; flex-direction: column; }
+.menu { position: fixed; z-index: var(--z-menu); min-width: 190px; max-height: calc(100vh - 16px); max-width: calc(100vw - 16px); overflow: auto; padding: 4px; background: var(--surface-elevated); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow-popover); display: flex; flex-direction: column; }
 .menu button { text-align: left; background: none; border: none; border-radius: 5px; padding: 5px 10px; }
-.menu button:hover { background: var(--sel); }
+.menu button:hover { background: var(--surface-2); }
+:is(.menu, .host-menu) button { flex: none; }
+:is(.menu, .host-menu) button:focus { outline: 2px solid var(--focus-ring); outline-offset: -2px; background: var(--sel); }
 .menu hr { border: none; border-top: 1px solid var(--line); margin: 4px 0; width: 100%; }
 .field-label { display: block; color: var(--muted); margin-bottom: 6px; }
 .suggest { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; max-height: 120px; overflow: auto; }
@@ -868,9 +881,10 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 
 /* ~/.ssh/config picker */
 .host-row { position: relative; }
-.host-menu { position: absolute; top: calc(100% + 4px); right: 0; z-index: var(--z-menu); min-width: 360px; max-height: 260px; overflow: auto; padding: 4px; background: var(--surface-elevated); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow-popover); display: flex; flex-direction: column; }
+.host-menu { position: fixed; z-index: var(--z-menu); width: min(400px, calc(100vw - 16px)); max-height: min(260px, 100vh - 16px); overflow: auto; padding: 4px; background: var(--surface-elevated); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow-popover); display: flex; flex-direction: column; }
 .host-menu button { justify-content: flex-start; gap: 8px; background: none; border: none; padding: 5px 8px; border-radius: 5px; }
 .host-menu button:hover, .host-menu button.on { background: var(--sel); }
+.host-menu button :is(b, .muted) { overflow: hidden; text-overflow: ellipsis; }
 .host-menu button .muted { margin-left: auto; font-size: 11px; }
 .hint.resolved { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .import-sources { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; }
@@ -988,7 +1002,8 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 
 /* Saved connection health checks */
 .modal.health-dialog { width: min(900px, calc(100vw - 32px)); height: min(720px, calc(100vh - 40px)); display: flex; flex-direction: column; }
-.health-dialog > p { margin: 0 0 8px; }
+.health-body { flex: 1; display: flex; flex-direction: column; }
+.health-body > p { margin: 0 0 8px; }
 .health-intro { line-height: 1.5; }
 .health-summary { display: flex; flex-wrap: wrap; gap: 8px 16px; padding: 10px 12px; margin: 6px 0 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg2); color: var(--muted); font-size: 12px; }
 .health-list { overflow-y: auto; min-height: 0; flex: 1; border: 1px solid var(--line); border-radius: 8px; }
@@ -1086,8 +1101,8 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
    trackpad or shift+wheel still scrolls them. Everything else gets a slim thumb
    on a transparent track, shown only while the pointer is over that area, so
    "always show scrollbars" in macOS settings does not draw tracks everywhere. */
-.topbar, .tabs, .sql-tab-strip, .bulk-bar { scrollbar-width: none; }
-.topbar::-webkit-scrollbar, .tabs::-webkit-scrollbar, .sql-tab-strip::-webkit-scrollbar, .bulk-bar::-webkit-scrollbar { display: none; }
+.session-tabs, .tabs, .sql-tab-strip, .bulk-bar { scrollbar-width: none; }
+.session-tabs::-webkit-scrollbar, .tabs::-webkit-scrollbar, .sql-tab-strip::-webkit-scrollbar, .bulk-bar::-webkit-scrollbar { display: none; }
 ::-webkit-scrollbar { width: 10px; height: 10px; background: transparent; }
 ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
 ::-webkit-scrollbar-thumb { background: transparent; border-radius: 6px; border: 3px solid transparent; background-clip: content-box; }
@@ -1106,7 +1121,8 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 .palette-results { min-height: 0; overflow-y: auto; overflow-x: hidden; scrollbar-width: none; padding: 8px; }
 .palette-results::-webkit-scrollbar { display: none; }
 .palette-item { display: flex; align-items: center; gap: 12px; width: 100%; padding: 8px 10px; border: 0; border-radius: 6px; box-shadow: none; text-align: left; background: transparent; }
-.palette-item[aria-selected="true"], .palette-item:hover:not(:disabled) { background: var(--sel); }
+.palette-item:hover:not(:disabled) { background: var(--surface-2); }
+.palette-item[aria-selected="true"] { background: var(--sel); box-shadow: inset 3px 0 var(--sel-indicator); }
 .palette-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .palette-category { color: var(--muted); font-size: 11px; }
 .palette-empty { padding: 22px 12px; text-align: center; color: var(--muted); }
@@ -1494,13 +1510,13 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 .top-tab.quick-switch:hover { color: var(--accent); background: var(--bg3); }
 .palette-search input { min-width: 0; }
 .palette-controls, .palette-status { padding: 8px 16px; border-bottom: 1px solid var(--line); }
-.palette-status { color: var(--muted); font-size: 12px; }
+.palette-status { color: var(--muted); font-size: 12px; max-height: 25%; overflow: auto; overflow-wrap: anywhere; }
 .palette-star { flex: none; color: var(--accent); }
 .palette-item .env-badge { flex: none; }
 .palette-footer { align-items: center; }
 .palette-category { max-width: 46%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .palette-object { flex: 1; min-width: 0; display: grid; gap: 2px; }
-.palette-path { color: var(--muted); font-size: 11px; white-space: normal; overflow-wrap: anywhere; }
+.palette-path { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .palette-search:focus-within { box-shadow: inset 0 -2px var(--focus-ring); }
 .palette-favorite { display: inline-flex; align-items: center; gap: 6px; min-height: 26px; padding: 3px 8px; margin: -2px 0; white-space: nowrap; }
 .palette-favorite[aria-pressed="true"] { color: var(--accent); }

@@ -57,6 +57,7 @@
   let savedConnection;
   let finishGroupReload;
   let finishCommit;
+  let finishConnectionTest;
   let finishStatement;
   let finishAiDraft;
   let savedKeyEndpoint = "http://localhost:11434";
@@ -118,7 +119,10 @@
             resolve: () => { tableReadError = undefined; refreshed = true; resolve(); },
           };
         });
-        case "list_connections": return Promise.resolve(scenario === "drag-multiple"
+        case "list_connections":
+          if (scenario === "session-tabs") return Promise.resolve(Array.from({ length: 8 }, (_, i) =>
+            ({ ...connection, id: String(i), name: "Replica " + i + "x".repeat(100), env: "production" })));
+          return Promise.resolve(scenario === "drag-multiple"
           ? [
             connection,
             { ...connection, id: "second", name: "Reports" },
@@ -142,7 +146,10 @@
           savedConnection = { ...connection, group: args.group };
           return Promise.resolve(1);
         case "tableplus_file": return Promise.resolve(null);
-        case "ssh_config_hosts": return Promise.resolve([]);
+        case "ssh_config_hosts": return Promise.resolve(scenario === "shell-layers" ? [{ alias: "alpha" }, { alias: "beta" }] : []);
+        case "ssh_hosts_list": return Promise.resolve([]);
+        case "ssh_config_raw": return Promise.resolve("# mock");
+        case "test_connection": return new Promise(resolve => { finishConnectionTest = resolve; });
         case "parse_connection_url":
           if (args.url !== url) return Promise.reject("Enter one supported connection URL.");
           return Promise.resolve({ config: draft, password: "p@ss" });
@@ -963,6 +970,135 @@
     finishQuit();
   }
 
+  function press(key, options = {}, target = document.activeElement) {
+    const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options });
+    if (options.keyCode) Object.defineProperty(event, "keyCode", { value: options.keyCode });
+    flushSync(() => target.dispatchEvent(event));
+    return event.defaultPrevented;
+  }
+
+  async function shellLayers() {
+    const trigger = await waitFor(() => find(".card [aria-haspopup=menu]"), "No menu trigger");
+    click(trigger);
+    const first = find('[role="menu"] [role="menuitem"]');
+    assert(first && first === document.activeElement, "Missing initial menu focus");
+    press("ArrowDown");
+    assert(first.nextElementSibling === document.activeElement, "Menu did not advance");
+    press("Escape", { keyCode: 229 });
+    press("f", { metaKey: true });
+    assert(first.nextElementSibling === document.activeElement, "Home stole focus from the menu");
+    press("Escape");
+    assert(!find(".menu") && document.activeElement === trigger, "Menu did not return focus");
+    click(trigger);
+    menuAction("new-connection");
+    const form = find('.connection-form[role="dialog"]');
+    const name = form?.querySelector("[data-initial-focus]");
+    assert(!find(".menu") && name && document.activeElement === name, "New connection left a menu or lost focus");
+    menuAction("find");
+    menuAction("command-palette");
+    press("f", { metaKey: true });
+    press("Escape", { isComposing: true });
+    press("Escape", { keyCode: 229 });
+    assert(document.activeElement === name && !find(".palette-backdrop"), "Shortcut leaked out of the form");
+    const exit = form.querySelector(".modal-head button");
+    exit.focus();
+    press("Tab", { shiftKey: true });
+    assert(document.activeElement === form.querySelector(".modal-footer button.primary"), "Reverse Tab did not wrap");
+    press("Tab");
+    assert(document.activeElement === exit, "Tab did not wrap");
+    click(buttonWithText(form, "Test"));
+    press("Escape");
+    assert(form.isConnected && exit.disabled && form.querySelector(".modal-footer button.primary").disabled, "Busy form was dismissible");
+    finishConnectionTest("fixture");
+    await waitFor(() => !exit.disabled, "Connection test stayed busy");
+    click(form.querySelector(".ssh-head input"));
+    const hosts = await waitFor(() => form.querySelector("[aria-haspopup=menu]:enabled"), "Missing host picker");
+    click(hosts);
+    const menu = find(".host-menu");
+    const rect = menu.getBoundingClientRect();
+    assert(rect.top >= 8 && rect.bottom <= innerHeight - 8 && rect.right <= innerWidth - 8, "Host menu outside viewport");
+    press("ArrowUp");
+    assert(document.activeElement === menu.lastElementChild, "Host menu did not wrap");
+    press("Escape");
+    assert(!menu.isConnected && document.activeElement === hosts && form.isConnected, "Escape closed more than the host menu");
+    press("Escape");
+    assert(dialog() && form.isConnected && document.activeElement.textContent === "Cancel", "Dirty form closed silently");
+    click(document.activeElement);
+    click(form.querySelector(".ssh-head input"));
+    press("Escape");
+    assert(!form.isConnected && !find(".menu") && document.activeElement === trigger, "Stale Home menu or missing trigger focus");
+
+    click(find(".pick"));
+    press("f", { metaKey: true });
+    const search = find(".home-side input.search");
+    assert(document.activeElement === search, "Home find did not focus search");
+    flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(search, "fix");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    press("Escape");
+    assert(!search.value && find(".bulk-bar"), "Clearing search cleared selection");
+    press("Escape");
+    assert(!find(".bulk-bar"), "Escape did not clear selection");
+    click(find(".home-head button"));
+    const edit = buttonWithText(find(".health-dialog"), "Edit");
+    edit.focus();
+    click(edit);
+    press("Escape");
+    assert(!find(".connection-form") && document.activeElement === edit, "Nested form failed to return to health");
+    press("Escape");
+    assert(!find(".modal-backdrop"), "Health dialog did not dismiss");
+
+    flushSync(() => updateSettings({ vim: true }));
+    menuAction("ssh-hosts");
+    const ssh = await waitFor(() => find(".ssh-hosts"), "SSH dialog missing");
+    click(buttonWithText(ssh, "Raw file"));
+    const editor = await waitFor(() => find(".vim-on .cm-content"), "Vim editor missing");
+    editor.focus();
+    press("Escape");
+    press("k", { ctrlKey: true });
+    assert(ssh.isConnected && !find(".palette-backdrop"), "The shell took an editor shortcut");
+    flushSync(() => EditorView.findFromDOM(editor).dispatch({ changes: { from: 0, insert: "# draft" } }));
+    ssh.querySelector("input.search").focus();
+    press("Escape");
+    assert(dialog() && ssh.isConnected, "Escape outside the editor skipped the draft guard");
+    click(buttonWithText(dialog(), "Discard"));
+    await waitFor(() => !ssh.isConnected, "Discard did not close SSH");
+  }
+
+  async function sessionTabs() {
+    const home = find('.session-tabs[role="tablist"] button[role="tab"]');
+    for (let i = 0; i < 8; i++) {
+      click(await waitFor(() => document.querySelectorAll(".card-connect")[i], "Missing replica"));
+      click(home);
+    }
+    const tabs = [...document.querySelectorAll(".session-tabs [role=tab]")];
+    assert(tabs.length === 9 && tabs.filter(tab => tab.tabIndex === 0).length === 1, "Wrong roving tab count");
+    home.focus();
+    press("ArrowLeft");
+    assert(document.activeElement === tabs[8] && tabs[8].tabIndex === 0 && home.tabIndex === -1, "Left did not wrap");
+    press("Enter");
+    const panel = document.getElementById(tabs[8].getAttribute("aria-controls"));
+    assert(!panel.hidden && panel.getAttribute("aria-labelledby") === tabs[8].id, "Tab does not control the active panel");
+    press("1", { code: "Digit1", ctrlKey: true, keyCode: 229 });
+    menuAction("new-connection");
+    menuAction("next-tab");
+    press("1", { code: "Digit1", ctrlKey: true });
+    assert(!panel.hidden, "Tab shortcut leaked through composition or modal");
+    press("Escape");
+    press("1", { code: "Digit1", ctrlKey: true });
+    assert(!find(".session-tabs").scrollLeft && panel.hidden, "Home failed to scroll back");
+    press("9", { code: "Digit9", ctrlKey: true });
+    const cancel = tabs[8].nextElementSibling;
+    assert(!panel.hidden && cancel.tabIndex === 0 && cancel.title.includes("Replica 7") && cancel.title === cancel.ariaLabel,
+      "Missing independent, named pending close action");
+    assert(cancel.getBoundingClientRect().right <= find(".session-tabs").getBoundingClientRect().right, "Ctrl+9 did not reveal the entire tab");
+    cancel.focus();
+    click(cancel);
+    assert(find(".top-tab.home.on") && document.activeElement === home && !tabs[8].isConnected && !ipc("disconnect").length,
+      "Cancel lost focus or activated a different session");
+  }
+
   async function palettesAndFocus() {
     const search = await waitFor(() => find("input.search"), "Connection search was not available");
     const choose = (name) => click([...document.querySelectorAll(".palette-item")]
@@ -973,6 +1109,14 @@
       menuAction(action);
       const input = await waitFor(() => find(".palette-backdrop input"), `The ${action} input did not open`);
       assert(document.activeElement === input, `The ${action} input should take focus`);
+      const entry = await waitFor(() => find(".palette-item:has(.db-icon)"), "Missing connection option");
+      assert(entry?.querySelector(".env-badge") && entry.querySelector(".palette-path").textContent.includes("Imported / fixture"), "Missing context");
+      if (action === "quick-switch") {
+        for (const control of [".palette-favorite", ".palette-controls button"]) {
+          find(control).focus();
+          assert(press("ArrowDown") && document.activeElement === input, "List navigation lost on " + control);
+        }
+      }
       flushSync(() => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
       assert(!find(".palette-backdrop") && document.activeElement === search, `Dismissing ${action} should restore focus`);
     }
@@ -989,6 +1133,9 @@
     assert(!find(".palette-backdrop") && ipc("connect").length === 1, "Quick Switch should close and start one connection");
     attempts.get(attempt).resolve(session("quick-session"));
     await waitFor(() => find('.top-tab.on[title="quick-session"]'), "The selected connection did not become active");
+    const close = find('.top-tab.on + .x');
+    assert(close?.tabIndex === 0 && close.title === "Close connection Fixture" && close.ariaLabel === close.title,
+      "Connected close button is not separately accessible");
   }
 
   async function statementHighlight() {
@@ -2085,6 +2232,7 @@
     flushSync(() => root.render(createElement(App)));
     const cases = { "assist-chat": assistantChat, "assist-pin": assistantTabs, "assist-background": assistantTabs, "assist-review": assistantTabs, workbench, "toolbar-geometry": toolbarGeometry, "catalog-pages": catalogPages, "sql-preferences": sqlPreferences, "query-ownership": queryOwnership, "settings-layout": settingsLayout, "draft-shortcuts": draftShortcuts, "request-log": requestLog, "statement-highlight": statementHighlight, "external-drafts": externalDrafts, "card-badge": cardBadge, reconnect, "reconnect-table": reconnectAfterTableReadFailure, "table-pagination": tablePagination, "row-details": rowDetails, "close-table": closeTable, "switch-tabs": switchTabs, "menu-shortcuts": menuAndShortcuts,
       "edit-group": editGroup, "drag-group": dragGroup, "drag-multiple": dragMultiple, "group-tip": groupTip, "group-ime": groupIme, "vim-insert-cursor": vimInsertCursor,
+      "shell-layers": shellLayers, "session-tabs": sessionTabs,
       "transaction-pooler": transactionPooler, "palettes-focus": palettesAndFocus, "save-reload": saveConnectionAndReload, "quit-guard": quitGuard, "app-update": appUpdate,
       "no-import-replay": failureDoesNotReopenImport, "new-url": newConnectionFromUrl, "assist-document-snapshot": assistantDocumentSnapshot };
     await cases[scenario](root);

@@ -1,3 +1,5 @@
+import type { Kind } from "./api";
+
 export interface PaletteCommand {
   id: string;
   label: string;
@@ -7,7 +9,8 @@ export interface PaletteCommand {
   keywords?: string;
   detail?: string;
   favorite?: boolean;
-  badge?: { label: string; className: string };
+  kind?: Kind;
+  env?: string;
   run: () => void;
 }
 
@@ -16,7 +19,7 @@ export function filterCommands(commands: readonly PaletteCommand[], query: strin
   const terms = query.trim().toLocaleLowerCase().split(/\s+/u).filter(Boolean);
   if (!terms.length) return [...commands];
   return commands.filter((command) => {
-    const text = [command.label, command.category, command.path, command.shortcut, command.keywords, command.badge?.label].filter(Boolean).join(" ").toLocaleLowerCase();
+    const text = [command.label, command.category, command.path, command.shortcut, command.keywords, command.kind, command.env].filter(Boolean).join(" ").toLocaleLowerCase();
     return terms.every((term) => text.includes(term));
   });
 }

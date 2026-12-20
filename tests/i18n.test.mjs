@@ -100,6 +100,17 @@ test('database wait and browsing timeouts have distinct localized explanations',
   }
 });
 
+test('session actions name their target and the discard guard is localized', () => {
+  for (const language of ['en', 'zh-CN', 'zh-TW', 'ja']) {
+    updateSettings({ language });
+    for (const key of ['Cancel connection to {name}', 'Close connection {name}', 'Discard unsaved changes?']) {
+      const result = tf(key, { name: 'Ops / QA' });
+      if (key.includes('{name}')) assert.ok(result.includes('Ops / QA'));
+      if (language !== 'en') assert.notEqual(result, key.replace('{name}', 'Ops / QA'));
+    }
+  }
+});
+
 test('session-close confirmation names the connection in each language', () => {
   for (const language of ['en', 'zh-CN', 'zh-TW', 'ja']) {
     updateSettings({ language });

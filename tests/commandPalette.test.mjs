@@ -22,3 +22,10 @@ test("command search distinguishes same-named objects by their displayed path", 
   assert.deepEqual(filterCommands(tables, "customers").map((table) => table.id), ["public", "archive"]);
   assert.deepEqual(filterCommands(tables, "archive customers").map((table) => table.id), ["archive"]);
 });
+
+test("connection commands match the engine, environment and group together", () => {
+  const items = ["local", "production"].map(env => ({
+    id: env, label: "Orders", category: "Connection", kind: "postgres", env, path: "Retail / store", run() {},
+  }));
+  assert.deepEqual(filterCommands(items, "retail postgres prod").map(item => item.id), ["production"]);
+});

@@ -1,9 +1,10 @@
+import { Modal } from "./Modal";
+import { isImeKey } from "../layers";
 import { t } from "../i18n";
 import { useEffect, useState } from "react";
-import { inEditor } from "../settings";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "../invoke";
-import { ClipboardPaste, Database, FileDown, FolderOpen, KeyRound, X } from "lucide-react";
+import { ClipboardPaste, Database, FileDown, FolderOpen, KeyRound } from "lucide-react";
 import { errText } from "../api";
 
 interface Detected {
@@ -48,11 +49,6 @@ export function ImportDialog({ onClose, onDone }: Props) {
   useEffect(() => {
     invoke<string | null>("tableplus_file").then(setTableplus).catch(() => {});
   }, []);
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !inEditor(e) && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
 
   const run = async (fn: () => Promise<ImportReport>) => {
     setBusy(true);
@@ -80,15 +76,13 @@ export function ImportDialog({ onClose, onDone }: Props) {
   };
 
   return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
-      <div className="modal" onMouseDown={(e) => e.stopPropagation()}>
-        <div className="modal-head">
-          <h2>
-            <FileDown size={16} />  {t("Import connections")} </h2>
-          <button className="icon-btn" onClick={onClose} aria-label={t("Close")}>
-            <X size={14} />
-          </button>
-        </div>
+    <Modal title={<><FileDown size={16} />{t("Import connections")}</>} onClose={onClose} busy={busy} dirty={!!text || !!pass}
+      footer={tab === "paste" && <>
+        <span className="spacer" />
+        <button className="primary" disabled={busy || !text.trim()} onClick={() => void run(() => invoke<ImportReport>("import_text", { text }))}>
+          <FileDown size={14} />{t("Import")}
+        </button>
+      </>}>
         <div className="seg" style={{ marginBottom: 12 }}>
           <button className={tab === "file" ? "on" : ""} onClick={() => setTab("file")}>
             <FolderOpen size={14} />  {t("From a file")} </button>
@@ -102,7 +96,7 @@ export function ImportDialog({ onClose, onDone }: Props) {
               <label>{t("File")}</label>
               <code className="muted small">{file.path}</code>
               <label>{t("Passphrase")}</label>
-              <input type="password" autoFocus value={pass} onChange={(e) => setPass(e.target.value)} onKeyDown={(e) => e.key === "Enter" && void run(() => invoke<ImportReport>("import_file", { path: file.path, passphrase: pass }))} />
+              <input type="password" autoFocus value={pass} onChange={(e) => setPass(e.target.value)} onKeyDown={(e) => e.key === "Enter" && !isImeKey(e.nativeEvent) && !e.repeat && !busy && !!pass && void run(() => invoke<ImportReport>("import_file", { path: file.path, passphrase: pass }))} />
               <span />
               <button className="primary" disabled={busy || !pass} onClick={() => void run(() => invoke<ImportReport>("import_file", { path: file.path, passphrase: pass }))}>
                 <KeyRound size={14} />  {t("Decrypt and import")} </button>
@@ -145,15 +139,9 @@ export function ImportDialog({ onClose, onDone }: Props) {
               placeholder={"One per line, or a whole .env file:\n\nDATABASE_URL=postgres://user:pass@db.example.com:5432/app\nREDIS_URL=redis://:secret@127.0.0.1:6379/0\nmongodb+srv://me:pw@cluster0.example.mongodb.net/shop\nsqlite:///Users/me/data/app.db"}
             />
             <p className="hint">{t("Passwords in the URLs go to the Keychain. Importing the same URL again updates it instead of adding a copy.")}</p>
-            <div className="actions">
-              <span className="spacer" />
-              <button className="primary" disabled={busy || !text.trim()} onClick={() => void run(() => invoke<ImportReport>("import_text", { text }))}>
-                <FileDown size={14} />  {t("Import")} </button>
-            </div>
           </>
         )}
         {error && <div className="status bad">{error}</div>}
-      </div>
-    </div>
+    </Modal>
   );
 }

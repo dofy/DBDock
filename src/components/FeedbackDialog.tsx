@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { isImeKey } from "../layers";
 import { t } from "../i18n";
 import { FeedbackIcon, type FeedbackKind } from "./FeedbackIcon";
 
@@ -66,7 +67,10 @@ function FeedbackDialog({ request, onAnswer }: { request: Request; onAnswer: (ac
       aria-modal="true"
       aria-labelledby={`${id}-title`}
       aria-describedby={`${id}-details`}
-      onKeyDown={(event) => event.stopPropagation()}
+      onKeyDown={event => {
+        event.stopPropagation();
+        if (event.key === "Escape" && (event.repeat || isImeKey(event.nativeEvent))) event.preventDefault();
+      }}
       onCancel={(event) => { event.preventDefault(); answer(false); }}
     >
       <div className="feedback-dialog-body">

@@ -1,5 +1,6 @@
+import { Modal } from "./Modal";
 import { useEffect, useRef, useState } from "react";
-import { Activity, CheckCircle2, Circle, AlertCircle, LoaderCircle, X } from "lucide-react";
+import { Activity, CheckCircle2, Circle, AlertCircle, LoaderCircle } from "lucide-react";
 import { useFeedbackDialog } from "./FeedbackDialog";
 import { api, ENV_LABEL, errText, type ConnectionConfig } from "../api";
 import { configurationIssues, summarizeHealth, type ConnectionCheckResult } from "../connectionHealth";
@@ -24,11 +25,6 @@ export function HealthDialog({ connections, groups, onClose, onSaved, onDelete }
   const runningRef = useRef(false);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { controller.current?.abort(); mounted.current = false; }; }, []);
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape" && !editing) onClose(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, editing]);
   const issues = items.map(configurationIssues);
   const testable = items.filter((_, i) => issues[i].length === 0);
   const summary = summarizeHealth(items.map((item) => item.id), results);
@@ -79,9 +75,13 @@ export function HealthDialog({ connections, groups, onClose, onSaved, onDelete }
     }
   }
   return <>
-  <div className="modal-backdrop" onMouseDown={onClose} hidden={!!editing}>
-    <div className="modal health-dialog" role="dialog" aria-modal="true" aria-labelledby="health-title" onMouseDown={(e) => e.stopPropagation()}>
-      <div className="modal-head"><h2 id="health-title"><Activity size={17} />{t("Connection health")}</h2><button className="icon-btn" onClick={onClose} aria-label={t("Close")}><X size={14} /></button></div>
+  <Modal className="health-dialog" bodyClassName="health-body" title={<><Activity size={16} />{t("Connection health")}</>}
+    onClose={onClose} busy={running || deleting} footer={<>
+      <span className="spacer" />
+      <button disabled={running || deleting} onClick={onClose}>{t("Close")}</button>
+      {running ? <button onClick={stop} disabled={stopping}>{t(stopping ? "Stopping…" : "Stop")}</button>
+        : <button className="primary" disabled={!testable.length || deleting} onClick={() => void run()}>{tf("Batch test {count} connection(s)", { count: testable.length })}</button>}
+    </>}>
       <p className="muted">{tf("Checking {count} connection(s)", { count: items.length })}</p>
       <p className="hint health-intro">{tf("Required fields are checked locally; credentials are checked only during a connection test. Up to {count} tests run at once and may request Keychain access. Stopping waits for running checks to finish.", { count: HEALTH_CHECK_CONCURRENCY })}</p>
       <div className="health-summary" aria-live="polite"><span>{tf("{count} configuration issue(s)", { count: issues.filter((x) => x.length > 0).length })}</span><span>{tf("{count} tested", { count: summary.tested })}</span><span>{tf("{count} connected", { count: summary.connected })}</span><span>{tf("{count} failed", { count: summary.failed })}</span></div>
@@ -99,14 +99,12 @@ export function HealthDialog({ connections, groups, onClose, onSaved, onDelete }
             <div className={`health-result ${r?.status ?? ""}`}>
               {r?.status === "running" ? <><LoaderCircle size={14} className="health-spinner" />{t("Testing")}</> : r?.status === "ok" ? <><CheckCircle2 size={14} />{t("Connected")}</> : r?.status === "error" ? <><AlertCircle size={14} />{t("Failed")}</> : <><Circle size={14} />{t(r?.status === "waiting" && running ? "Waiting" : "Not tested")}</>}
             </div>
-            <button disabled={running || deleting} onClick={() => setEditing(c)}>{t("Edit")}</button>
+            <button disabled={running || deleting} onClick={e => { e.currentTarget.focus(); setEditing(c); }}>{t("Edit")}</button>
             <button className="danger" disabled={running || deleting} onClick={() => void remove(c)}>{t("Delete")}</button>
           </div>;
         })}
       </div>
-      <div className="actions"><span className="spacer" /><button onClick={onClose}>{t("Close")}</button>{running ? <button onClick={stop} disabled={stopping}>{t(stopping ? "Stopping…" : "Stop")}</button> : <button className="primary" disabled={!testable.length || deleting} onClick={() => void run()}>{tf("Batch test {count} connection(s)", { count: testable.length })}</button>}</div>
-    </div>
-  </div>
+  </Modal>
   {editing && <ConnectionForm initial={editing} groups={groups} onClose={() => setEditing(null)} onSaved={(saved) => {
     clearHealth([saved.id]);
     setItems((current) => current.map((item) => item.id === saved.id ? saved : item));

@@ -1,5 +1,5 @@
 import { invoke } from "./invoke";
-import { errText, type ConnectionConfig } from "./api";
+import { ENV_LABEL, KIND_LABEL, errText, type ConnectionConfig } from "./api";
 import type { PaletteCommand } from "./commandPalette";
 import type { useToast } from "./components/Toast";
 import { t, tf } from "./i18n";
@@ -54,8 +54,11 @@ export function appPaletteCommands({ conns, active, activeSession, settings, dis
     action("close-database-tab", "Close tab or connection", databaseCategory, "close table query tab session", "⌘W"),
     action("close-tab", "Close connection", databaseCategory, "close session", "⌥⌘W"),
   );
-  for (const connection of conns) commands.push({id:`connection-${connection.id}`,label:tf("Connect to {name}",{name:connection.name}),category:noteCategory,keywords:`connect ${connection.kind}`,run:()=>{
-    void connect(connection);
-  }});
+  for (const connection of conns) commands.push({
+    id: `connection-${connection.id}`, label: tf("Connect to {name}", { name: connection.name }), category: noteCategory,
+    kind: connection.kind, env: connection.env, keywords: `connect ${t(ENV_LABEL[connection.env] ?? "")}`,
+    path: [KIND_LABEL[connection.kind], connection.group, connection.database].filter(Boolean).join(" / "),
+    run: () => void connect(connection),
+  });
   return commands;
 }
