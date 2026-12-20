@@ -36,6 +36,7 @@ const messages: Record<string, readonly [string, string, string]> = {
   "Create a database connection or import your saved connections.": ["新建数据库连接，或导入已保存的连接。", "新增資料庫連線，或匯入已儲存的連線。", "データベース接続を作成するか、保存済みの接続をインポートしてください。"],
   "Edit connection": ["编辑连接", "編輯連線", "接続を編集"],
   "unchanged (saved in Keychain)": ["保持不变（已保存在钥匙串）", "保持不變（已儲存在鑰匙圈）", "変更なし（キーチェーンに保存済み）"],
+  "Enter SSH password": ["请输入 SSH 密码", "請輸入 SSH 密碼", "SSH パスワードを入力してください"],
   "token with D1 Edit permission": ["具有 D1 Edit 权限的令牌", "具有 D1 Edit 權限的權杖", "D1 Edit 権限を持つトークン"],
   "default (ACL user, optional)": ["默认（ACL 用户，可选）", "預設（ACL 使用者，選填）", "デフォルト（ACL ユーザー、任意）"],
   "tunnel through a bastion / jump host": ["通过跳板机建立隧道", "透過跳板主機建立通道", "踏み台ホスト経由でトンネル接続"], "connect directly": ["直接连接", "直接連線", "直接接続"],

@@ -6,6 +6,7 @@
   import { flushSync } from "react-dom";
   import { createRoot } from "react-dom/client";
   import { updateSettings } from "../../src/settings";
+  import { t } from "../../src/i18n";
   import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
   import { TransferDialog } from "../../src/components/TransferDialog";
   import { ImportDialog } from "../../src/components/ImportDialog";
@@ -54,7 +55,10 @@
   const exports = [];
   const unexpected = [];
   let finishImport, stopExport, importedWithPass = false;
-  const scenario = new URLSearchParams(location.search).get("case");
+  const params = new URLSearchParams(location.search);
+  const scenario = params.get("case");
+  const sshCase = scenario === "ssh-auth" || scenario === "ssh-prompts";
+  const drafts = { password: crypto.randomUUID(), key: crypto.randomUUID() };
   const submissions = [];
   let choosePath, finishTransfer, failTransfer;
   const sample = crypto.randomUUID();
@@ -85,11 +89,11 @@
           skipped: ["unsupported fixture"], added: 1, updated: 0, withSecrets: 0,
         }); });
         case "ssh_config_hosts":
-          if (scenario !== "ssh-auth" && count(name) === 1) throw Error("fixture alias error");
-          return [{ alias: "demo" }];
+          if (!sshCase && count(name) === 1) throw Error("fixture alias error");
+          return [{ alias: "demo", hostName: "jump.invalid" }];
         case "save_connection":
         case "test_connection": {
-          if (scenario !== "ssh-auth") {
+          if (!sshCase) {
             if (name === "test_connection") return "fixture";
             unexpected.push(name);
             throw Error("Unexpected save");
@@ -99,6 +103,7 @@
             name, auth: config.ssh.enabled ? config.ssh.auth : "off",
             keys: Object.keys(secrets).sort().join(","),
             db: secrets.password === sample,
+            matchesDraft: secrets.sshPassword === drafts.password || secrets.sshPassphrase === drafts.key,
             empty: secrets.sshPassword === "" || secrets.sshPassphrase === "",
           });
           return name === "save_connection" ? config : "fixture";
@@ -256,12 +261,107 @@
     assert(count("import_text") === 1, "Paste import count");
   }
 
+  async function sshPromptCases(field, check) {
+    const original = params.get("auth");
+    const next = original === "password" ? "key" : "password";
+    const input = { password: "sshPassword", key: "sshPassphrase" };
+    const keep = { password: "unchanged (saved in Keychain)", key: "unchanged" };
+    const enter = { password: "Enter SSH password", key: "only if the key file is encrypted" };
+    const choose = auth => click(auth === "password" ? t("Password") : "Agent / ~/.ssh");
+    const show = ({ enabled = true, kind = "postgres", keyPath = "" } = {}) => {
+      const initial = blankConnection(kind);
+      initial.id = "existing";
+      Object.assign(initial.ssh, { enabled, host: "jump.invalid", auth: original, keyPath });
+      render(ConnectionForm, { initial, groups: [], onSaved() {} });
+    };
+    const expectPrompt = (auth, prompt) => {
+      const el = field(input[auth]);
+      assert(el && el.value === "" && !el.required, "Missing, required or restored SSH draft for " + auth);
+      assert(el.placeholder === t(prompt), "Expected " + t(prompt) + ", got " + el.placeholder);
+    };
+
+    for (const language of ["en", "zh-CN", "zh-TW", "ja"]) {
+      updateSettings({ language });
+      show();
+      expectPrompt(original, keep[original]);
+      await check(original, "");
+      fill(field(input[original]), drafts[original]);
+      choose(next);
+      expectPrompt(next, enter[next]);
+      assert(language === "en" || t(enter[next]) !== enter[next], "Untranslated SSH prompt");
+      assert(field("password").placeholder === t("unchanged (saved in Keychain)"), "Database hint changed");
+      await check(next, "");
+      fill(field("password"), sample);
+      fill(field(input[next]), drafts[next]);
+      await check(next, "password," + input[next]);
+      choose(original);
+      expectPrompt(original, keep[original]);
+      await check(original, "password");
+      fill(field(input[original]), drafts[original]);
+      fill(field(input[original]), "");
+      expectPrompt(original, enter[original]);
+      await check(original, "password," + input[original], true);
+    }
+
+    updateSettings({ language: "en" });
+    show({ enabled: false });
+    click(field("ssh"));
+    expectPrompt(original, enter[original]);
+    await check(original, "");
+    show({ kind: "sqlite" });
+    click("PostgreSQL");
+    expectPrompt(original, enter[original]);
+    await check(original, "");
+    render(ConnectionForm, { groups: [], onSaved() {} });
+    click(field("ssh"));
+    fill(field("sshHost"), "jump.invalid");
+    choose(original);
+    expectPrompt(original, enter[original]);
+    assert(field("password").placeholder === "", "New database implies a saved password");
+    await check(original, "");
+
+    if (original === "password") {
+      show();
+      await wait(() => button("Use the alias"), "Missing alias suggestion");
+      fill(field("sshPassword"), drafts.password);
+      click("Use the alias");
+      expectPrompt("key", enter.key);
+      await check("key", "");
+      choose("password");
+      expectPrompt("password", keep.password);
+      fill(field("sshPassword"), drafts.password);
+      click("Hosts");
+      click(find(".host-menu [role=menuitem]"));
+      expectPrompt("key", enter.key);
+      await check("key", "");
+      show();
+      fill(field("sshHost"), "demo");
+      expectPrompt("password", keep.password);
+    } else {
+      show({ keyPath: "fixture" });
+      expectPrompt("key", keep.key);
+      choose("password");
+      expectPrompt("password", enter.password);
+      await check("password", "");
+      choose("key");
+      expectPrompt("key", keep.key);
+    }
+    click("Key file");
+    expectPrompt("key", original === "key" ? keep.key : enter.key);
+    fill(field("keyPath"), "fixture");
+    await check("key", "");
+    fill(field("sshPassphrase"), drafts.key);
+    choose("key");
+    assert(field("sshPassphrase").value === drafts.key, "File to automatic lost the shared passphrase");
+    await check("key", "sshPassphrase");
+  }
+
   async function sshAuthCases() {
     const field = name => find('input[id$="' + name + '"]');
     async function check(auth, keys, empty = false) {
       for (const name of ["test_connection", "save_connection"]) {
         const before = submissions.length;
-        const action = name === "test_connection" ? button("Test") : find(".modal-footer .primary");
+        const action = find(name === "test_connection" ? ".modal-footer button:first-child" : ".modal-footer .primary");
         click(action);
         // A hidden WKWebView throttles timers. Observe React unlocking the
         // form instead of polling once for each test/save pair.
@@ -273,13 +373,17 @@
           });
           observer.observe(action, { attributes: true, attributeFilter: ["disabled"] });
         });
-        assert(submissions.length === before + 1, "Expected exactly one submission");
+        assert(submissions.length === before + 1, "Expected exactly one " + name + " for " + auth);
         const call = submissions[before];
         assert(call.name === name && call.auth === auth && call.keys === keys && call.empty === empty,
           "Unexpected " + name + " fields for " + auth + ": " + call.keys);
         assert(call.db === keys.includes("password"), "Database secret changed");
+        if (scenario === "ssh-prompts" && keys.includes("ssh") && !empty) {
+          assert(call.matchesDraft, "Wrong SSH draft for " + name);
+        }
       }
     }
+    if (scenario === "ssh-prompts") return sshPromptCases(field, check);
     render(ConnectionForm, { groups: [], onSaved() {} });
     fill(field("password"), sample);
     click(field("ssh"));
@@ -400,7 +504,7 @@
   try {
     updateSettings({ language: "en", vim: false });
     if (scenario === "export-progress") await exportProgress();
-    else if (scenario === "ssh-auth") await sshAuthCases();
+    else if (sshCase) await sshAuthCases();
     else if (scenario === "forms") await formCases();
     else if (scenario === "table") await tableCases();
     else {
