@@ -53,15 +53,23 @@
   const exports = [];
   const unexpected = [];
   let finishImport, stopExport, importedWithPass = false;
+  const scenario = new URLSearchParams(location.search).get("case");
+  let choosePath, finishTransfer, failTransfer;
   const sample = crypto.randomUUID();
   window.__TAURI_INTERNALS__ = {
     async invoke(name, args) {
       calls.push(name);
       switch (name) {
         case "plugin:dialog|open": return "fixture.csv";
-        case "plugin:dialog|save": return "fixture.json";
+        case "plugin:dialog|save":
+          if (scenario === "export-progress") return new Promise(resolve => { choosePath = resolve; });
+          return "fixture.json";
         case "export_connections":
           exports.push({ include: args.includeSecrets, encrypted: args.passphrase === sample, plain: args.passphrase === undefined });
+          if (scenario === "export-progress") return new Promise((resolve, reject) => {
+            finishTransfer = resolve;
+            failTransfer = reject;
+          });
           return 1;
         case "tableplus_file": return null;
         case "detect_import_file": {
@@ -134,6 +142,57 @@
     submit();
     await wait(() => exports.length === 4, "Metadata encryption failed");
     assert(!exports[3].include && exports[3].encrypted, "Metadata encryption enabled credential export");
+  }
+
+  async function exportProgress() {
+    const show = () => render(TransferDialog, { ids: ["fixture"], scope: "1 PROD" });
+    show();
+    click(find("input[id$=include]"));
+    click(find("input[id$=encrypt]"));
+    const primary = find(".connection-export .primary");
+    const checkPhase = (locked, label, picks, writes) => {
+      assert(primary.disabled === locked && find("input[id$=include]").disabled === locked, "Wrong export lock state");
+      assert(find(".connection-export").getAttribute("aria-busy") === String(locked), "Wrong modal busy state");
+      assert(primary.textContent === label, "Expected " + label + " but saw " + primary.textContent);
+      if (locked) primary.click();
+      assert(count("plugin:dialog|save") === picks && exports.length === writes, "Unexpected picker or export count");
+    };
+    const openPicker = async (picks, writes) => {
+      submit();
+      checkPhase(true, "Export…", picks - 1, writes);
+      assert(document.activeElement.textContent === "Cancel", "Unsafe default focus");
+      click(find("dialog .feedback-danger-action"));
+      await wait(() => count("plugin:dialog|save") === picks, "Save picker missing");
+      checkPhase(true, "Export…", picks, writes);
+    };
+
+    submit();
+    checkPhase(true, "Export…", 0, 0);
+    await answer(false);
+    checkPhase(false, "Export…", 0, 0);
+
+    await openPicker(1, 0);
+    choosePath(null);
+    await wait(() => !primary.disabled, "Picker cancellation stayed busy");
+    checkPhase(false, "Export…", 1, 0);
+
+    await openPicker(2, 0);
+    choosePath("fixture.json");
+    await wait(() => primary.textContent === "Exporting…", "Missing export progress");
+    checkPhase(true, "Exporting…", 2, 1);
+    failTransfer("fixture export failed");
+    await wait(() => !primary.disabled, "Failed export stayed busy");
+    checkPhase(false, "Export…", 2, 1);
+    assert(document.activeElement.textContent === "fixture export failed", "Export error not focused");
+
+    await openPicker(3, 1);
+    choosePath("fixture.json");
+    await wait(() => primary.textContent === "Exporting…", "Retry missing progress");
+    checkPhase(true, "Exporting…", 3, 2);
+    finishTransfer(1);
+    await wait(() => !find(".connection-export"), "Successful export did not close");
+    show();
+    assert(!button("Export…").disabled && !find("input[id$=include]").checked, "Export did not reopen idle");
   }
 
   async function importCases() {
@@ -250,8 +309,8 @@
 
   try {
     updateSettings({ language: "en", vim: false });
-    const scenario = new URLSearchParams(location.search).get("case");
-    if (scenario === "forms") await formCases();
+    if (scenario === "export-progress") await exportProgress();
+    else if (scenario === "forms") await formCases();
     else if (scenario === "table") await tableCases();
     else {
       await exportCases();

@@ -19,6 +19,7 @@ export function TransferDialog({ ids, scope, onClose, onDone }: Props) {
   const [encrypted, setEncrypted] = useState(false);
   const [pass, setPass] = useState("");
   const [repeat, setRepeat] = useState("");
+  const [exporting, setExporting] = useState(false);
   const { busy, run, error, setError, errorRef } = useConnectionAction();
   const { id, field, error: issue, invalid, clear } = useFieldError();
 
@@ -41,7 +42,9 @@ export function TransferDialog({ ids, scope, onClose, onDone }: Props) {
       const day = new Date().toISOString().slice(0, 10);
       const path = await save({ defaultPath: `dbdock-connections-${day}.json`, filters: [{ name: "JSON", extensions: ["json"] }] });
       if (!path) return;
-      const n = await api.exportConnections(path, ids, withSecrets, encrypted ? pass : undefined);
+      const transfer = api.exportConnections(path, ids, withSecrets, encrypted ? pass : undefined);
+      setExporting(true);
+      const n = await transfer.finally(() => setExporting(false));
       const protection = encrypted ? t("File encrypted.") : withSecrets ? t("Contains plain-text passwords; keep it safe.") : "";
       onDone([tf("Exported {count} connection(s) to {path}.", { count: n, path }), protection].join(" ").trim());
     });
@@ -52,7 +55,7 @@ export function TransferDialog({ ids, scope, onClose, onDone }: Props) {
       footer={dismiss => <>
         <span className="spacer" />
         <button disabled={busy} onClick={dismiss}>{t("Cancel")}</button>
-        <button className="primary" disabled={busy || !ids.length} onClick={doExport}>{t(busy ? "Exporting…" : "Export…")}</button>
+        <button className="primary" disabled={busy || !ids.length} onClick={doExport}>{t(exporting ? "Exporting…" : "Export…")}</button>
       </>}>
       <p className="transfer-scope">{scope}</p>
       <label htmlFor={id + "include"} className="check">

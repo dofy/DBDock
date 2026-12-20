@@ -40,6 +40,7 @@ if (macOS) {
 for (const [fixture, name] of [
   ["connection-scope", "guards hidden connections, group focus and failed retries"],
   ["connections.html?case=transfer", "guards import previews and credential export decisions"],
+  ["connections.html?case=export-progress", "shows connection export progress only after the save picker returns a path"],
   ["connections.html?case=forms", "guards connection and SSH drafts and invalid fields"],
   ["connections.html?case=table", "guards table mappings, production writes and export cancellation"],
   ["card-badge", "keeps the environment badge on one line in narrow connection cards"],
