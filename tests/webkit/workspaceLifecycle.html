@@ -1318,7 +1318,7 @@
       callbacks.get(nativeListeners.get("debug-mode-changed"))({ event: "debug-mode-changed", payload: enabled });
     };
     const frame = document.createElement("iframe");
-    frame.srcdoc = '<!doctype html><div id="root"></div><script>window.isTauri=true;window.__TAURI_INTERNALS__={...parent.__TAURI_INTERNALS__,metadata:{currentWindow:{label:"debug-console"},currentWebview:{label:"debug-console"}}};<\/script><script type="module" src="/src/main.tsx"><\/script>';
+    frame.srcdoc = '<!doctype html><div id="root"></div><script>window.isTauri=true;const _st=window.setTimeout.bind(window);window.setTimeout=(cb,d,...a)=>_st(cb,d===500?40:d,...a);window.__TAURI_INTERNALS__={...parent.__TAURI_INTERNALS__,metadata:{currentWindow:{label:"debug-console"},currentWebview:{label:"debug-console"}}};<\/script><script type="module" src="/src/main.tsx"><\/script>';
     document.body.append(frame);
     const log = await waitFor(
       () => frame.contentDocument.querySelector('.debug-console .console-empty[data-state="idle"]')?.closest("main"),

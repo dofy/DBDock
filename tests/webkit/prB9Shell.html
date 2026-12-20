@@ -223,8 +223,9 @@
   let redisCurrentDb = 0;
   let redisSelectMode = "immediate"; // "immediate" | "defer" | "fail" | "fail-once"
   let pendingRedisSelect = null;
-  let redisScanMode = "immediate"; // "immediate" | "defer"
+  let redisScanMode = "immediate"; // "immediate" | "defer" | "empty"
   let pendingRedisScan = null;
+  let redisGetMode = "ok"; // "ok" | "hash" | "gone" | "error"
   let redisCommandMode = "ok"; // "ok" | "reject" | "timeout"
 
   const mongoDocs = Array.from({ length: 8 }, (_, i) => ({
@@ -282,15 +283,35 @@
           return Promise.resolve({ db: redisCurrentDb, dbsize: 2 });
         }
         case "redis_scan": {
-          const keys = makeRedisKeys(redisCurrentDb);
+          const keys = redisScanMode === "empty" ? [] : makeRedisKeys(redisCurrentDb);
           if (redisScanMode === "defer") {
             return new Promise((resolve) => {
-              pendingRedisScan = { resolve: () => resolve({ cursor: 0, keys }) };
+              pendingRedisScan = { resolve: (overrideKeys) => resolve({ cursor: 0, keys: overrideKeys ?? keys }) };
             });
           }
           return Promise.resolve({ cursor: 0, keys });
         }
         case "redis_get":
+          if (redisGetMode === "gone") {
+            return Promise.reject(`key ${args.key} does not exist`);
+          }
+          if (redisGetMode === "error") {
+            return Promise.reject("connection reset by peer");
+          }
+          if (redisGetMode === "hash") {
+            return Promise.resolve({
+              id: args.key,
+              key: args.key,
+              type: "hash",
+              ttl: 120_000,
+              size: 2,
+              truncated: false,
+              value: [
+                ["key", "needle"],
+                ["b", "other"],
+              ],
+            });
+          }
           return Promise.resolve({
             id: args.key,
             key: args.key,
@@ -1149,14 +1170,51 @@
       for (let f = 0; f < 3; f++) {
         await flushFrames(1);
         assert(
-          document.activeElement !== cli,
-          `W9(i) reverse-order recovery MUST NOT focus CLI with unsent text (frame ${f}), got ${document.activeElement?.tagName}.${document.activeElement?.className}`,
+          document.activeElement === redisWs && document.activeElement !== cli,
+          `W9(i) reverse-order recovery MUST land on neutral workspace (not CLI/toggle, frame ${f}), got ${document.activeElement?.tagName}.${document.activeElement?.className}`,
         );
-        assertVisible(document.activeElement, `W9(i) recovered focus target (frame ${f})`);
       }
       flushSync(() => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
       await flushFrames(2);
       assert(countRedisCommands() === cmdsBeforeRev, "W9(i) Enter after reverse-order recovery must send 0 redis_command");
+      assert(document.querySelector("aside.nosql-sidebar").hidden, "W9(i) Enter on neutral workspace must not expand sidebar");
+
+      // (i-b) Reverse order + NoKey (empty SCAN []) matching rxOrdFoldEarlyLateNoKey in redis-focus.tsv
+      redisSelectMode = "fail";
+      redisScanMode = "immediate";
+      flushSync(() => setNativeInputValue(cli, '"SELECT" 3'));
+      flushSync(() => cli.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+      const retryRevEmpty = await waitFor(() => document.querySelector(".key-pane .result-empty button"), "W9(i-b) Retry btn");
+      flushSync(() => setNativeInputValue(cli, "INERT_SAMPLE_ONLY"));
+      redisSelectMode = "defer";
+      redisScanMode = "defer";
+      pendingRedisSelect = null;
+      pendingRedisScan = null;
+      retryRevEmpty.focus();
+      flushSync(() => retryRevEmpty.click());
+      await waitFor(() => pendingRedisSelect && retryRevEmpty.disabled, "W9(i-b) Retry pending");
+      const quitRevEmpty = exposedAsk("Quit DBDock?", { title: "Quit", kind: "warning", okLabel: "Quit" });
+      const dlgRevEmpty = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "W9(i-b) quit dialog");
+      flushSync(() => dlgRevEmpty.querySelector(".feedback-dialog-actions button:first-child").click());
+      await quitRevEmpty;
+      await flushFrames(1);
+
+      const cmdsBeforeRevEmpty = countRedisCommands();
+      pendingRedisSelect.resolve();
+      pendingRedisSelect = null;
+      await waitFor(() => document.querySelector(".nosql-context-db")?.textContent === "db3", "W9(i-b) db3 synced");
+      pendingRedisScan?.resolve([]);
+      pendingRedisScan = null;
+      for (let f = 0; f < 3; f++) {
+        await flushFrames(1);
+        assert(
+          document.activeElement === redisWs && document.activeElement !== cli,
+          `W9(i-b) NoKey reverse-order recovery MUST land on neutral workspace (frame ${f}), got ${document.activeElement?.tagName}.${document.activeElement?.className}`,
+        );
+      }
+      flushSync(() => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+      await flushFrames(2);
+      assert(countRedisCommands() === cmdsBeforeRevEmpty, "W9(i-b) Enter on NoKey recovery must send 0 redis_command");
 
       // (ii) No modal: collapsed sidebar Retry + unsent CLI text -> metadata & SCAN resolve -> focus MUST NOT enter CLI
       if (!document.querySelector("aside.nosql-sidebar").hidden) {
@@ -1187,10 +1245,9 @@
       for (let f = 0; f < 3; f++) {
         await flushFrames(1);
         assert(
-          document.activeElement !== cli,
-          `W9(ii) no-modal recovery MUST NOT focus CLI with unsent text (frame ${f}), got ${document.activeElement?.tagName}.${document.activeElement?.className}`,
+          document.activeElement === redisWs && document.activeElement !== cli,
+          `W9(ii) no-modal recovery MUST land on neutral workspace (frame ${f}), got ${document.activeElement?.tagName}.${document.activeElement?.className}`,
         );
-        assertVisible(document.activeElement, `W9(ii) recovered focus target (frame ${f})`);
       }
       flushSync(() => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
       await flushFrames(2);
@@ -1262,10 +1319,117 @@
     updateSettings({ language: "en", vim: false });
   }
 
+  async function runRedisGoneKeyCase() {
+    for (const k of Object.values(NOSQL_SPLIT_KEYS)) localStorage.removeItem(k);
+    updateSettings({ language: "en", vim: false });
+    document.documentElement.dataset.theme = "light";
+    redisCurrentDb = 0;
+    redisSelectMode = "immediate";
+    redisScanMode = "immediate";
+    redisGetMode = "hash";
+    redisCommandMode = "ok";
+
+    const copied = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText(text) {
+          copied.push(String(text));
+          return Promise.resolve();
+        },
+      },
+    });
+
+    flushSync(() =>
+      root.render(
+        createElement(
+          FeedbackDialogProvider,
+          null,
+          createElement(
+            ToastProvider,
+            null,
+            createElement(RedisWorkspace, {
+              key: "redis-gone",
+              session: {
+                sessionId: "r-gone",
+                kind: "redis",
+                serverVersion: "Redis 7.2",
+                defaultSchema: "0",
+                sqlProtection: "confirm",
+                canCancelQuery: false,
+              },
+              connectionName: "Gone Redis",
+              env: "development",
+            }),
+          ),
+        ),
+      ),
+    );
+
+    const firstKeyBtn = await waitFor(() => document.querySelector('button[data-key-id="db0:alpha"]'), "initial key btn");
+    flushSync(() => firstKeyBtn.click());
+    await waitFor(() => document.querySelector(".key-pane")?.textContent.includes("needle"), "initial hash value needle");
+
+    // (a) Reload returns "key ... does not exist" -> stale value cleared, localized gone notice shown,
+    //     Copy key & Copy value disabled with 0 clipboard writes, Reload stays enabled!
+    redisGetMode = "gone";
+    const reloadBtn = document.querySelector('.redis-key-actions button[aria-label="Reload"]');
+    assert(reloadBtn && !reloadBtn.disabled, "Reload button missing");
+    flushSync(() => reloadBtn.click());
+
+    const goneBanner = await waitFor(() => document.querySelector('.redis-key-error[data-state="gone"]'), "gone banner missing");
+    const keyPaneText = document.querySelector(".key-pane").textContent;
+    assert(!keyPaneText.includes("needle") && !keyPaneText.includes("other"), `Stale hash values leaked into gone pane: ${keyPaneText}`);
+    assert(goneBanner.textContent.includes("Key no longer exists"), `Expected English gone text, got: ${goneBanner.textContent}`);
+
+    const actions = [...document.querySelectorAll(".redis-key-actions button")];
+    assert(actions.length === 4, `Expected 4 action buttons, got ${actions.length}`);
+    assert(actions[0].disabled, "Copy key must be disabled for gone key");
+    assert(actions[1].disabled, "Copy value must be disabled for gone key");
+    assert(!actions[2].disabled, "Reload must remain enabled for gone key");
+    assert(actions[3].disabled, "Delete must be disabled for gone key");
+
+    const beforeCopy = copied.length;
+    flushSync(() => {
+      actions[0].click();
+      actions[1].click();
+    });
+    assert(copied.length === beforeCopy, `Disabled copy buttons wrote to clipboard: ${JSON.stringify(copied)}`);
+
+    // Verify 4-locale live localization of gone state (zh-CN, zh-TW, ja, back to en)
+    flushSync(() => updateSettings({ language: "zh-CN", vim: false }));
+    assert(document.querySelector('.redis-key-error[data-state="gone"]').textContent.includes("键已不存在"), "Missing zh-CN gone translation");
+    flushSync(() => updateSettings({ language: "zh-TW", vim: false }));
+    assert(document.querySelector('.redis-key-error[data-state="gone"]').textContent.includes("鍵已不存在"), "Missing zh-TW gone translation");
+    flushSync(() => updateSettings({ language: "ja", vim: false }));
+    assert(document.querySelector('.redis-key-error[data-state="gone"]').textContent.includes("キーは存在しません"), "Missing ja gone translation");
+    flushSync(() => updateSettings({ language: "en", vim: false }));
+
+    // Switching to another key or reloading once key returns restores normal detail
+    redisGetMode = "hash";
+    flushSync(() => document.querySelector('.redis-key-actions button[aria-label="Reload"]').click());
+    await waitFor(() => document.querySelector(".key-pane")?.textContent.includes("needle"), "Reload restored hash value");
+
+    // (b) Control: Reload returns a normal transient error -> MUST preserve old value "needle" + Retry button + Copy enabled!
+    redisGetMode = "error";
+    flushSync(() => document.querySelector('.redis-key-actions button[aria-label="Reload"]').click());
+    const transientErr = await waitFor(
+      () => document.querySelector('.redis-key-error:not([data-state="gone"])'),
+      "transient reload error banner missing",
+    );
+    assert(transientErr.textContent.includes("connection reset"), `Unexpected transient error: ${transientErr.textContent}`);
+    assert(transientErr.querySelector("button")?.textContent.includes("Retry"), "Transient error missing Retry button");
+    assert(document.querySelector(".key-pane").textContent.includes("needle"), "Transient error must preserve existing value");
+    const liveActions = [...document.querySelectorAll(".redis-key-actions button")];
+    assert(!liveActions[0].disabled && !liveActions[1].disabled, "Copy buttons must stay enabled on transient error");
+    redisGetMode = "ok";
+  }
+
   try {
     if (scenario === "shell-and-splitters") await runShellAndSplittersCase();
     else if (scenario === "redis-guards-and-focus") await runRedisGuardsAndOutcomeCase();
     else if (scenario === "redis-focus-recovery") await runRedisFocusRecoveryCase();
+    else if (scenario === "redis-gone-key") await runRedisGoneKeyCase();
     else throw new Error(`Unknown scenario: ${scenario}`);
     window.webkit.messageHandlers.result.postMessage("ok");
   } catch (error) {

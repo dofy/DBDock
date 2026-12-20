@@ -845,4 +845,6 @@ Object.assign(extraMessages, {
   '{tables} table, {views} views': ['{tables} 张表，{views} 个视图', '{tables} 張資料表，{views} 個檢視表', 'テーブル {tables} 件、ビュー {views} 件'],
   '{tables} tables, {views} view': ['{tables} 张表，{views} 个视图', '{tables} 張資料表，{views} 個檢視表', 'テーブル {tables} 件、ビュー {views} 件'],
   ' · truncated to {count} row': [' · 已截断至 {count} 行', ' · 已截斷至 {count} 列', ' · {count} 行に制限'],
+  'Key no longer exists': ['键已不存在', '鍵已不存在', 'キーは存在しません'],
+  'This key may have expired or been deleted.': ['该键可能已过期或被删除。', '該鍵可能已過期或被刪除。', 'このキーは有効期限切れか削除された可能性があります。'],
 });

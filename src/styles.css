@@ -4495,3 +4495,58 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
   white-space: nowrap;
 }
 /* === End Lane B PR-B9 === */
+
+/* === Lane B 1.5.0 Regression Fixes === */
+.tableview > .table-status,
+.tableview > .pending-bar {
+  flex-shrink: 0;
+}
+.tableview > .table-content {
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+.grid-wrap {
+  min-width: 0;
+  overflow: hidden;
+}
+.cell-detail {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 100%;
+  max-height: 35%;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+.cell-detail-head {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+.cell-detail-head b {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cell-detail-head .link {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.cell-detail pre {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  max-height: 120px;
+  box-sizing: border-box;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+@media (max-height: 540px) {
+  .cell-detail pre {
+    max-height: 56px;
+    padding: var(--space-1) var(--space-2);
+  }
+}
+/* === End Lane B 1.5.0 Regression Fixes === */

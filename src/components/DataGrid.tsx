@@ -713,11 +713,8 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
                 moveTo(e.ctrlKey || e.metaKey ? result.rows.length - 1 : curR, columns.length - 1);
               } else if (e.key === "PageUp" || e.key === "PageDown") {
                 const vp = viewport.current;
-                const headerHeight = vp?.querySelector("thead")?.getBoundingClientRect().height || GRID_ROW_HEIGHT;
-                const measuredRow = selectedCell.current?.getBoundingClientRect().height || GRID_ROW_HEIGHT;
-                const rowHeight = measuredRow > 0 ? measuredRow : GRID_ROW_HEIGHT;
-                const visibleBodyHeight = vp ? Math.max(rowHeight, vp.clientHeight - headerHeight) : rowHeight;
-                const pageStep = Math.max(1, Math.floor(visibleBodyHeight / rowHeight));
+                const visibleBodyHeight = vp ? Math.max(GRID_ROW_HEIGHT, vp.clientHeight - GRID_ROW_HEIGHT) : GRID_ROW_HEIGHT;
+                const pageStep = Math.max(1, Math.floor(visibleBodyHeight / GRID_ROW_HEIGHT));
                 moveTo(e.key === "PageDown" ? curR + pageStep : curR - pageStep, curC);
               } else if (e.key === "Enter" && hasSel && sel && editing?.canEdit(sel.c) && editing.rowState(sel.r) !== "deleted") {
                 e.preventDefault();
@@ -765,7 +762,7 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
       {!hideCellDetails && hasSel && sel && (
         <div className="cell-detail">
           <div className="cell-detail-head">
-            <b>{columns[sel.c]}</b>
+            <b title={columns[sel.c]}>{columns[sel.c]}</b>
             <button className="link" onClick={() => navigator.clipboard.writeText(show(selected))}>
               <Copy size={14} />{t("Copy")}</button>
             <button className="link" aria-label={t("Close cell details")} onClick={() => {

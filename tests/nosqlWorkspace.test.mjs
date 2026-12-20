@@ -33,6 +33,7 @@ const {
   collectRedisFolderPaths,
   flattenRedisFlat,
   formatRedisTtl,
+  isRedisKeyMissingError,
   extractCompoundRows,
   filterCompoundRows,
 } = await vite.ssrLoadModule('/src/redisData.ts');
@@ -232,6 +233,15 @@ test('Redis TTL localization preserves api.ts fmtTtl(-2) while localizing Expire
   assert.equal(formatRedisTtl(-2, '已过期'), '已过期');
   assert.equal(formatRedisTtl(-1, '已过期'), '∞');
   assert.equal(formatRedisTtl(65_000, '已过期'), '1m 5s');
+});
+
+test('isRedisKeyMissingError detects gone/missing key errors without matching transient network failures', () => {
+  assert.equal(isRedisKeyMissingError('key fixture:hash does not exist'), true);
+  assert.equal(isRedisKeyMissingError(new Error('ERR no such key')), true);
+  assert.equal(isRedisKeyMissingError('Key not found'), true);
+  assert.equal(isRedisKeyMissingError('connection reset by peer'), false);
+  assert.equal(isRedisKeyMissingError('WRONGTYPE Operation against a key holding the wrong kind of value'), false);
+  assert.equal(isRedisKeyMissingError('Command timed out'), false);
 });
 
 test('Redis compound type extraction and member filtering work across hash/list/set/zset/stream', () => {

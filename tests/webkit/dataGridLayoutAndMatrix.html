@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>DataGrid 1000x40 keyboard matrix and long-column cell-detail layout guard</title></head>
+<body style="margin:0;">
+<div id="root"></div>
+<script type="module">
+  import { createElement } from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { TableView } from "../../src/components/TableView";
+  import { ToastProvider } from "../../src/components/Toast";
+  import { updateSettings, useSettings } from "../../src/settings";
+  import "../../src/styles.css";
+
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+
+  function nextTick() {
+    return new Promise((resolve) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => resolve();
+      ch.port2.postMessage(null);
+    });
+  }
+
+  function nextFrame() {
+    return new Promise((resolve) => requestAnimationFrame(resolve));
+  }
+
+  async function waitFor(check, message, tries = 120) {
+    for (let i = 0; i < tries; i++) {
+      const value = check();
+      if (value) return value;
+      await nextTick();
+    }
+    for (let i = 0; i < 16; i++) {
+      const value = check();
+      if (value) return value;
+      await nextFrame();
+    }
+    throw new Error(message);
+  }
+
+  function fillTextarea(node, value) {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(node, value);
+    flushSync(() => node.dispatchEvent(new Event("input", { bubbles: true })));
+  }
+
+  function fillInput(node, value) {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(node, value);
+    flushSync(() => node.dispatchEvent(new Event("input", { bubbles: true })));
+  }
+
+  function press(target, key, opts = {}) {
+    const ev = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...opts });
+    flushSync(() => target.dispatchEvent(ev));
+    return ev;
+  }
+
+  function selectedCoords() {
+    const cell = document.querySelector("tbody td.sel");
+    if (!cell) return null;
+    const tr = cell.closest("tr");
+    const r = Number(tr.getAttribute("aria-rowindex")) - 2;
+    const c = [...tr.querySelectorAll("td")].indexOf(cell) - 1;
+    return { r, c, cell, tr };
+  }
+
+  function assertSelectedVisible(label) {
+    const scroll = document.querySelector(".grid-scroll");
+    const thead = document.querySelector("table.grid thead");
+    const cell = document.querySelector("tbody td.sel");
+    assert(scroll && thead && cell, `${label}: missing elements`);
+    const vpRect = scroll.getBoundingClientRect();
+    const headRect = thead.getBoundingClientRect();
+    const cellRect = cell.getBoundingClientRect();
+    const visibleTop = Math.max(vpRect.top, headRect.bottom);
+    const visibleBottom = vpRect.top + scroll.clientHeight;
+    assert(
+      cellRect.top >= visibleTop - 1 && cellRect.bottom <= visibleBottom + 1,
+      `${label}: vertical [${cellRect.top.toFixed(1)}, ${cellRect.bottom.toFixed(1)}] outside [${visibleTop.toFixed(1)}, ${visibleBottom.toFixed(1)}]`,
+    );
+    const rownumRect = cell.parentElement?.querySelector("td.rownum")?.getBoundingClientRect();
+    const visibleLeft = rownumRect ? Math.max(vpRect.left, rownumRect.right) : vpRect.left;
+    const visibleRight = vpRect.left + scroll.clientWidth;
+    assert(
+      cellRect.left >= visibleLeft - 1 && cellRect.right <= visibleRight + 1,
+      `${label}: horizontal [${cellRect.left.toFixed(1)}, ${cellRect.right.toFixed(1)}] outside [${visibleLeft.toFixed(1)}, ${visibleRight.toFixed(1)}]`,
+    );
+  }
+
+  try {
+    const TOTAL_ROWS = 1000;
+    const COL_SHORT = "short";
+    const COL_ASCII = "abc".repeat(52) + "_002";
+    const COL_MIXED = "表名ab試験".repeat(26) + "_003";
+    const COL_CJK = "列" + "乙".repeat(155) + "_004";
+    assert(COL_ASCII.length === 160 && COL_MIXED.length === 160 && COL_CJK.length === 160, "Fixture column lengths");
+
+    const columns = Array.from({ length: 40 }, (_, i) => {
+      if (i === 0) return "id";
+      if (i === 36) return COL_SHORT;
+      if (i === 37) return COL_ASCII;
+      if (i === 38) return COL_MIXED;
+      if (i === 39) return COL_CJK;
+      return `col_${String(i).padStart(2, "0")}`;
+    });
+
+    const allRows = Array.from({ length: TOTAL_ROWS }, (_, r) =>
+      columns.map((_, c) => (c === 0 ? r + 1 : `R${r + 1}C${c}`)),
+    );
+
+    window.__TAURI_INTERNALS__ = {
+      invoke(cmd, args) {
+        if (cmd === "sql_structure") {
+          return Promise.resolve({
+            columns: ["name", "type", "key"],
+            rows: columns.map((name, idx) => [name, idx === 0 ? "integer" : "text", idx === 0 ? "PRI" : ""]),
+            elapsedMs: 1,
+          });
+        }
+        if (cmd === "sql_table_data") {
+          const limit = args?.limit ?? 100;
+          const offset = args?.offset ?? 0;
+          const slice = allRows.slice(offset, offset + limit);
+          return Promise.resolve({
+            result: { columns, rows: slice, elapsedMs: 2 },
+            sql: `SELECT * FROM "public"."wide" LIMIT ${limit} OFFSET ${offset}`,
+            hasMore: offset + slice.length < TOTAL_ROWS,
+            rowVersions: slice.map(([id]) => `v-${id}`),
+          });
+        }
+        if (cmd === "sql_table_count") return Promise.resolve(String(TOTAL_ROWS));
+        return Promise.resolve(null);
+      },
+      transformCallback() { return 0; },
+    };
+
+    function Host({ hostKey, width, height, dark }) {
+      useSettings();
+      // Reserve realistic top app/tab chrome (~74px) inside full viewport dimensions so .grid-scroll
+      // matches the 1280x800 (19 rows) and 760x480 (7 rows) workspace geometry from grid.tsv & layout.tsv.
+      return createElement(
+        "div",
+        {
+          style: { width: `${width}px`, height: `${height}px`, display: "flex", flexDirection: "column", overflow: "hidden" },
+        },
+        createElement("div", { style: { height: "74px", flexShrink: 0 } }),
+        createElement(
+          "div",
+          {
+            className: "sql-workspace",
+            style: { flex: 1, minHeight: 0, minWidth: 0, display: "flex", flexDirection: "column", overflow: "hidden" },
+          },
+          createElement(
+            FeedbackDialogProvider,
+            null,
+            createElement(
+              ToastProvider,
+              null,
+              createElement(TableView, {
+                key: hostKey,
+                sessionId: `m-${hostKey}`,
+                kind: "postgres",
+                schema: "public",
+                table: "wide",
+                isView: false,
+                sidePanelOpen: false,
+                onRowToggle() {},
+                protection: "automatic",
+                connectionName: "fixture",
+                env: "local",
+                dark,
+                onSchemaChanged() {},
+                onReconnected() {},
+                onDirtyChange() {},
+              }),
+            ),
+          ),
+        ),
+      );
+    }
+
+    const root = createRoot(document.querySelector("#root"));
+
+    function assertCellDetailGeometry(width, expectedColName, label) {
+      const detail = document.querySelector(".cell-detail");
+      const titleEl = document.querySelector(".cell-detail-head b");
+      const preEl = document.querySelector(".cell-detail pre");
+      const status = document.querySelector(".table-status");
+      const buttons = [...document.querySelectorAll(".cell-detail-head button")];
+      assert(detail && titleEl && preEl && status && buttons.length === 2, `${label}: missing detail/status elements`);
+      assert(titleEl.getAttribute("title") === expectedColName, `${label}: missing full title tooltip`);
+
+      const statusTop = status.getBoundingClientRect().top;
+      const detailBottom = detail.getBoundingClientRect().bottom;
+      const titleBottom = titleEl.getBoundingClientRect().bottom;
+      const preBottom = preEl.getBoundingClientRect().bottom;
+      assert(
+        detailBottom <= statusTop + 0.5 && titleBottom <= statusTop + 0.5 && preBottom <= statusTop + 0.5,
+        `${label}: cell-detail intruded into table-status (statusTop=${statusTop.toFixed(1)}, detail=${detailBottom.toFixed(1)}, title=${titleBottom.toFixed(1)}, pre=${preBottom.toFixed(1)})`,
+      );
+      for (const [idx, btn] of buttons.entries()) {
+        const rect = btn.getBoundingClientRect();
+        assert(
+          rect.width > 0 && rect.height > 0 && rect.right <= width + 0.5,
+          `${label}: detail button[${idx}] overflowed viewport width=${width}: [${rect.left.toFixed(1)}, ${rect.right.toFixed(1)}] (${rect.width.toFixed(1)}x${rect.height.toFixed(1)})`,
+        );
+      }
+    }
+
+    // =========================================================================
+    // PART A + B across both 1280x800 (en/light) and 760x480 (ja/dark)
+    // =========================================================================
+    const configs = [
+      { key: "1280-light-en", width: 1280, height: 800, lang: "en", theme: "light" },
+      { key: "760-dark-ja", width: 760, height: 480, lang: "ja", theme: "dark" },
+    ];
+
+    for (const cfg of configs) {
+      updateSettings({ language: cfg.lang, theme: cfg.theme });
+      document.documentElement.dataset.theme = cfg.theme;
+      flushSync(() => root.render(createElement(Host, {
+        hostKey: cfg.key,
+        width: cfg.width,
+        height: cfg.height,
+        dark: cfg.theme === "dark",
+      })));
+
+      const pageSize = await waitFor(() => document.querySelector(".table-page-size"), `${cfg.key}: page size input`);
+      await waitFor(() => document.querySelector("tbody td"), `${cfg.key}: initial rows`);
+      fillInput(pageSize, "1000");
+      press(pageSize, "Enter");
+      await waitFor(() => document.querySelector("table.grid-windowed"), `${cfg.key}: 1000-row windowing`);
+
+      const tbody = document.querySelector("tbody");
+      const scroll = document.querySelector(".grid-scroll");
+
+      // --- Part A: Item 11 layout guard (clean + dirty across cols 36..39) ---
+      const selectCol = async (colIdx, label) => {
+        // Select row 0 col 0, jump End to col 39, then ArrowLeft to colIdx
+        flushSync(() => document.querySelector('tr[aria-rowindex="2"] td:nth-child(2)').click());
+        press(tbody, "End");
+        await waitFor(() => selectedCoords()?.r === 0 && selectedCoords()?.c === 39, `${label}: End to col 39`);
+        for (let c = 39; c > colIdx; c--) {
+          press(tbody, "ArrowLeft");
+        }
+        await waitFor(() => selectedCoords()?.r === 0 && selectedCoords()?.c === colIdx, `${label}: move to col ${colIdx}`);
+        await nextFrame();
+      };
+
+      const colsToCheck = [
+        [36, COL_SHORT, "short"],
+        [37, COL_ASCII, "ascii"],
+        [38, COL_MIXED, "mixed"],
+        [39, COL_CJK, "cjk"],
+      ];
+      for (const [colIdx, colName, tag] of colsToCheck) {
+        await selectCol(colIdx, `${cfg.key}-clean-${tag}`);
+        assertCellDetailGeometry(cfg.width, colName, `${cfg.key}-clean-${tag}`);
+      }
+
+      // Trigger dirty state (.pending-bar) by editing col 39 ("Edit-wrap") and pressing Tab -> wraps to row 1 col 0!
+      await selectCol(39, `${cfg.key}-dirty-setup`);
+      press(tbody, "Enter");
+      const edit39 = await waitFor(() => document.querySelector(".cell-input"), `${cfg.key}: col 39 editor`);
+      fillTextarea(edit39, "Edit-wrap");
+      press(edit39, "Tab");
+      await waitFor(() => document.querySelector(".pending-bar"), `${cfg.key}: pending bar appeared`);
+      press(document.querySelector(".cell-input"), "Escape");
+      await waitFor(() => !document.querySelector(".cell-input"), `${cfg.key}: exit editor`);
+
+      for (const [colIdx, colName, tag] of [...colsToCheck].reverse()) {
+        await selectCol(colIdx, `${cfg.key}-dirty-${tag}`);
+        assertCellDetailGeometry(cfg.width, colName, `${cfg.key}-dirty-${tag}`);
+      }
+
+      // Discard dirty edit before Part B keyboard matrix
+      const discardBtn = [...document.querySelectorAll(".pending-bar button")].at(1);
+      flushSync(() => discardBtn.click());
+      const dlg = await waitFor(() => document.querySelector(".feedback-dialog[open]"), `${cfg.key}: discard dialog`);
+      flushSync(() => dlg.querySelector(".feedback-dialog-actions button:last-child").click());
+      await waitFor(() => !document.querySelector(".pending-bar"), `${cfg.key}: pending cleared`);
+
+      // --- Part B: Item 7 exact 8-path 1000x40 keyboard matrix (grid.tsv) ---
+      // 1. forward: [1, 1] -> Tab -> [1, 2]
+      scroll.scrollTop = 0;
+      scroll.scrollLeft = 0;
+      scroll.dispatchEvent(new Event("scroll"));
+      await nextFrame();
+      flushSync(() => document.querySelector('tr[aria-rowindex="3"] td:nth-child(3)').dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+      let ed = await waitFor(() => document.querySelector(".cell-input"), `${cfg.key}: [1,1] editor`);
+      press(ed, "Tab");
+      ed = await waitFor(
+        () => {
+          const el = document.querySelector(".cell-input");
+          return el && document.activeElement === el && selectedCoords()?.r === 1 && selectedCoords()?.c === 2 ? el : null;
+        },
+        `${cfg.key}: forward Tab [1,1]->[1,2]`,
+      );
+      await nextFrame();
+      assertSelectedVisible(`${cfg.key} forward`);
+
+      // 2. reverse: [1, 2] -> Shift+Tab -> [1, 1]
+      press(ed, "Tab", { shiftKey: true });
+      ed = await waitFor(
+        () => {
+          const el = document.querySelector(".cell-input");
+          return el && document.activeElement === el && selectedCoords()?.r === 1 && selectedCoords()?.c === 1 ? el : null;
+        },
+        `${cfg.key}: reverse Shift+Tab [1,2]->[1,1]`,
+      );
+      await nextFrame();
+      assertSelectedVisible(`${cfg.key} reverse`);
+      press(ed, "Escape");
+      await waitFor(() => !document.querySelector(".cell-input"), `${cfg.key}: close after reverse`);
+
+      // 3. end: [1, 1] -> End -> [1, 39] visible
+      press(tbody, "End");
+      await waitFor(() => selectedCoords()?.r === 1 && selectedCoords()?.c === 39, `${cfg.key}: End [1,1]->[1,39]`);
+      await nextFrame();
+      assertSelectedVisible(`${cfg.key} end`);
+
+      // 4. wrap: edit [1, 39] -> Tab -> [2, 0]
+      press(tbody, "Enter");
+      ed = await waitFor(() => document.querySelector(".cell-input"), `${cfg.key}: [1,39] editor`);
+      press(ed, "Tab");
+      ed = await waitFor(
+        () => {
+          const el = document.querySelector(".cell-input");
+          return el && document.activeElement === el && selectedCoords()?.r === 2 && selectedCoords()?.c === 0 ? el : null;
+        },
+        `${cfg.key}: wrap Tab [1,39]->[2,0]`,
+      );
+      await nextFrame();
+      assertSelectedVisible(`${cfg.key} wrap`);
+
+      // 5. back-wrap: edit [2, 0] -> Shift+Tab -> [1, 39]
+      press(ed, "Tab", { shiftKey: true });
+      ed = await waitFor(
+        () => {
+          const el = document.querySelector(".cell-input");
+          return el && document.activeElement === el && selectedCoords()?.r === 1 && selectedCoords()?.c === 39 ? el : null;
+        },
+        `${cfg.key}: back-wrap Shift+Tab [2,0]->[1,39]`,
+      );
+      await nextFrame();
+      assertSelectedVisible(`${cfg.key} back-wrap`);
+      press(ed, "Escape");
+      await waitFor(() => !document.querySelector(".cell-input"), `${cfg.key}: close after back-wrap`);
+
+      // 6. home: [1, 2] -> Home -> [1, 0]
+      press(tbody, "Home");
+      await waitFor(() => selectedCoords()?.r === 1 && selectedCoords()?.c === 0, `${cfg.key}: reset to [1,0]`);
+      press(tbody, "ArrowRight");
+      press(tbody, "ArrowRight");
+      await waitFor(() => selectedCoords()?.r === 1 && selectedCoords()?.c === 2, `${cfg.key}: at [1,2]`);
+      press(tbody, "Home");
+      await waitFor(() => selectedCoords()?.r === 1 && selectedCoords()?.c === 0, `${cfg.key}: Home [1,2]->[1,0]`);
+      await nextFrame();
+      assertSelectedVisible(`${cfg.key} home`);
+
+      // 7. next (PageDown): [5, 1] -> [5 + expectedStep, 1] where expectedStep === floor((clientHeight - 28) / 28)
+      press(tbody, "ArrowRight");
+      for (let r = 1; r < 5; r++) press(tbody, "ArrowDown");
+      await waitFor(() => selectedCoords()?.r === 5 && selectedCoords()?.c === 1, `${cfg.key}: at [5,1]`);
+      await nextFrame();
+      const expectedStep = Math.max(1, Math.floor((scroll.clientHeight - 28) / 28));
+      press(tbody, "PageDown");
+      await waitFor(
+        () => selectedCoords()?.r === 5 + expectedStep && selectedCoords()?.c === 1,
+        `${cfg.key}: PageDown expected [5+${expectedStep}=${5 + expectedStep}, 1]`,
+      );
+      await nextFrame();
+      assertSelectedVisible(`${cfg.key} PageDown`);
+
+      // 8. prev (PageUp): [80, 1] -> [80 - expectedStep, 1]
+      scroll.scrollTop = 78 * 28;
+      scroll.dispatchEvent(new Event("scroll"));
+      const row80Cell = await waitFor(() => document.querySelector('tr[aria-rowindex="82"] td:nth-child(3)'), `${cfg.key}: row 80 mounted`);
+      flushSync(() => row80Cell.click());
+      await waitFor(() => selectedCoords()?.r === 80 && selectedCoords()?.c === 1, `${cfg.key}: at [80,1]`);
+      await nextFrame();
+      const expectedUpStep = Math.max(1, Math.floor((scroll.clientHeight - 28) / 28));
+      press(tbody, "PageUp");
+      await waitFor(
+        () => selectedCoords()?.r === 80 - expectedUpStep && selectedCoords()?.c === 1,
+        `${cfg.key}: PageUp expected [80-${expectedUpStep}=${80 - expectedUpStep}, 1]`,
+      );
+      await nextFrame();
+      assertSelectedVisible(`${cfg.key} PageUp`);
+    }
+
+    flushSync(() => root.unmount());
+    window.webkit.messageHandlers.result.postMessage("ok");
+  } catch (error) {
+    window.webkit.messageHandlers.result.postMessage(`${error?.message || error}\n${error?.stack || ""}`);
+  }
+</script>
+</body>
+</html>

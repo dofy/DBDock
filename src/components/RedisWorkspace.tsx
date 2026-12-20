@@ -41,6 +41,7 @@ import {
   flattenRedisTree,
   formatKeyValueForCopy,
   formatRedisTtl,
+  isRedisKeyMissingError,
   mergeRedisKeys,
   parseRedisCommandMeta,
   REDIS_KEY_ROW_HEIGHT,
@@ -387,6 +388,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
   const [selected, setSelected] = useState<KeyValue | null>(null);
   const [keyLoading, setKeyLoading] = useState(false);
   const [keyError, setKeyError] = useState<string | null>(null);
+  const [keyGone, setKeyGone] = useState(false);
   const [memberFilter, setMemberFilter] = useState("");
   const [copiedField, setCopiedField] = useState<"key" | "value" | null>(null);
 
@@ -490,15 +492,19 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
     const visibleEmptyRetry = dbUnknown ? emptyRetryBtnRef.current : null;
     // Recovery must never move focus into a CLI input that holds unsent text.
     const cliDraft = cliInputRef.current?.value ?? cmdRef.current;
-    const visibleCli = cliDraft.length > 0 ? null : cliInputRef.current;
+    const hasUnsentCliText = cliDraft.length > 0;
+    const visibleCli = hasUnsentCliText ? null : cliInputRef.current;
     const visibleToggle = sidebarToggleRef.current;
+    const fallbackTargets: Array<HTMLElement | null> = hasUnsentCliText
+      ? [ws, visibleToggle]
+      : [visibleCli, visibleToggle, ws];
 
     const candidates: Array<HTMLElement | null> =
       source === "db-select"
-        ? [visibleSelect, visibleFirstKey, visibleCli, visibleToggle, ws]
+        ? [visibleSelect, visibleFirstKey, ...fallbackTargets]
         : source === "scan-retry"
-          ? [visibleScanRetry, visibleSelect, visibleFirstKey, visibleCli, visibleToggle, ws]
-          : [visibleEmptyRetry, visibleFirstKey, visibleSelect, visibleCli, visibleToggle, ws];
+          ? [visibleScanRetry, visibleSelect, visibleFirstKey, ...fallbackTargets]
+          : [visibleEmptyRetry, visibleFirstKey, visibleSelect, ...fallbackTargets];
 
     if (tryFocusFirst(candidates)) {
       focusRecoveryRef.current = null;
@@ -533,6 +539,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
     setSelected(null);
     setKeyLoading(false);
     setKeyError(null);
+    setKeyGone(false);
     setMemberFilter("");
     setExpandedFolders(new Set());
     setFocusedRowId(null);
@@ -683,16 +690,26 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
       setKeyError(null);
       if (!isSameKey) {
         setSelected(null);
+        setKeyGone(false);
         setMemberFilter("");
       }
       try {
         const kv = await api.redisGet(sid, id);
         if (openSeqRef.current !== seqId || dbGenRef.current !== myGen || switchingDbRef.current || !dbKnownRef.current) return;
+        setKeyGone(false);
         setSelected(kv);
         setActiveKey({ id: kv.id, key: kv.key });
       } catch (e) {
         if (openSeqRef.current !== seqId || dbGenRef.current !== myGen || switchingDbRef.current || !dbKnownRef.current) return;
-        setKeyError(errText(e));
+        if (isRedisKeyMissingError(e)) {
+          setSelected(null);
+          setMemberFilter("");
+          setKeyError(null);
+          setKeyGone(true);
+        } else {
+          setKeyGone(false);
+          setKeyError(errText(e));
+        }
       } finally {
         if (openSeqRef.current === seqId && dbGenRef.current === myGen) setKeyLoading(false);
       }
@@ -1488,6 +1505,61 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
                   <div className="redis-value-body" data-loading={keyLoading ? "true" : undefined}>
                     <ValueView kv={selected} memberFilter={memberFilter} onMemberFilterChange={setMemberFilter} />
                   </div>
+                </>
+              ) : keyGone && activeKey ? (
+                <>
+                  <div className="toolbar redis-key-toolbar">
+                    <div className="redis-key-identity">
+                      <b className="kname redis-key-title" title={activeKey.key}>
+                        {activeKey.key}
+                      </b>
+                      <span className="muted redis-key-meta">{t("gone")}</span>
+                    </div>
+                    <div className="redis-key-actions">
+                      <button
+                        type="button"
+                        disabled
+                        title={t("Copy key")}
+                        aria-label={t("Copy key")}
+                      >
+                        <Copy size={14} aria-hidden="true" />
+                        <span>{t("Copy key")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled
+                        title={t("Copy value")}
+                        aria-label={t("Copy value")}
+                      >
+                        <Copy size={14} aria-hidden="true" />
+                        <span>{t("Copy value")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void open(activeKey.id, activeKey.key)}
+                        disabled={keyLoading || switchingDb || cmdExecuting}
+                        title={t("Reload")}
+                        aria-label={t("Reload")}
+                      >
+                        <RefreshCw size={14} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="danger"
+                        disabled
+                      >
+                        <Trash2 size={14} aria-hidden="true" />
+                        <span>{t("Delete")}</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div className="redis-key-error" data-state="gone" role="alert">
+                    <span>{t("Key no longer exists")}</span>
+                  </div>
+                  <ResultEmpty
+                    title={t("Key no longer exists")}
+                    detail={t("This key may have expired or been deleted.")}
+                  />
                 </>
               ) : keyLoading ? (
                 <div className="redis-key-loading" role="status" aria-live="polite">
