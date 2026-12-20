@@ -12,7 +12,7 @@ pub(crate) async fn test_connection(
 ) -> CmdResult<String> {
     let resolved = state
         .store
-        .resolve_secrets(&config.id, &secrets)
+        .preview_secrets(&config, &secrets)
         .map_err(err)?;
     let (_session, version, _) = open_session(&config, resolved).await.map_err(err)?;
     Ok(version)
@@ -36,7 +36,7 @@ pub(crate) async fn check_saved_connection(
     }
     let secrets = state
         .store
-        .resolve_secrets(&id, &SecretsInput::default())
+        .preview_secrets(&cfg, &SecretsInput::default())
         .map_err(err)?;
     tokio::time::timeout(
         std::time::Duration::from_secs(30),

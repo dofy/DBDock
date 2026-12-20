@@ -11,6 +11,7 @@
   import { ImportDialog } from "../../src/components/ImportDialog";
   import { SshHostsDialog } from "../../src/components/SshHostsDialog";
   import { ConnectionForm } from "../../src/components/ConnectionForm";
+  import { blankConnection } from "../../src/api";
   import { TableTransfer } from "../../src/components/TableTransfer";
   import "../../src/styles.css";
 
@@ -54,6 +55,7 @@
   const unexpected = [];
   let finishImport, stopExport, importedWithPass = false;
   const scenario = new URLSearchParams(location.search).get("case");
+  const submissions = [];
   let choosePath, finishTransfer, failTransfer;
   const sample = crypto.randomUUID();
   window.__TAURI_INTERNALS__ = {
@@ -83,9 +85,24 @@
           skipped: ["unsupported fixture"], added: 1, updated: 0, withSecrets: 0,
         }); });
         case "ssh_config_hosts":
-          if (count(name) === 1) throw Error("fixture alias error");
+          if (scenario !== "ssh-auth" && count(name) === 1) throw Error("fixture alias error");
           return [{ alias: "demo" }];
-        case "test_connection": return "fixture";
+        case "save_connection":
+        case "test_connection": {
+          if (scenario !== "ssh-auth") {
+            if (name === "test_connection") return "fixture";
+            unexpected.push(name);
+            throw Error("Unexpected save");
+          }
+          const { config, secrets } = args;
+          submissions.push({
+            name, auth: config.ssh.enabled ? config.ssh.auth : "off",
+            keys: Object.keys(secrets).sort().join(","),
+            db: secrets.password === sample,
+            empty: secrets.sshPassword === "" || secrets.sshPassphrase === "",
+          });
+          return name === "save_connection" ? config : "fixture";
+        }
         case "ssh_hosts_list":
           if (count(name) === 1) throw Error("fixture list error");
           return ["main", "second"].map(alias => ({ alias, hostName: "", user: "", port: "", identityFile: "", proxyJump: "", other: [], comments: [] }));
@@ -239,6 +256,79 @@
     assert(count("import_text") === 1, "Paste import count");
   }
 
+  async function sshAuthCases() {
+    const field = name => find('input[id$="' + name + '"]');
+    async function check(auth, keys, empty = false) {
+      for (const name of ["test_connection", "save_connection"]) {
+        const before = submissions.length;
+        const action = name === "test_connection" ? button("Test") : find(".modal-footer .primary");
+        click(action);
+        // A hidden WKWebView throttles timers. Observe React unlocking the
+        // form instead of polling once for each test/save pair.
+        if (action.disabled) await new Promise(resolve => {
+          const observer = new MutationObserver(() => {
+            if (action.disabled) return;
+            observer.disconnect();
+            resolve();
+          });
+          observer.observe(action, { attributes: true, attributeFilter: ["disabled"] });
+        });
+        assert(submissions.length === before + 1, "Expected exactly one submission");
+        const call = submissions[before];
+        assert(call.name === name && call.auth === auth && call.keys === keys && call.empty === empty,
+          "Unexpected " + name + " fields for " + auth + ": " + call.keys);
+        assert(call.db === keys.includes("password"), "Database secret changed");
+      }
+    }
+    render(ConnectionForm, { groups: [], onSaved() {} });
+    fill(field("password"), sample);
+    click(field("ssh"));
+    fill(field("sshHost"), "fixture.invalid");
+    fill(field("sshPassphrase"), sample);
+    click("Password");
+    fill(field("sshPassword"), sample);
+    await check("password", "password,sshPassword");
+    click("Key file");
+    assert(field("sshPassphrase").value === "", "Key draft restored");
+    fill(field("keyPath"), "fixture");
+    fill(field("sshPassphrase"), sample);
+    await check("key", "password,sshPassphrase");
+    click("Agent / ~/.ssh");
+    assert(field("sshPassphrase").value === sample, "Auto lost a valid key passphrase");
+    await check("key", "password,sshPassphrase");
+    click("Password");
+    assert(field("sshPassword").value === "", "Password draft restored");
+    fill(field("sshPassword"), sample);
+    fill(field("sshPassword"), "");
+    await check("password", "password,sshPassword", true);
+    click("Agent / ~/.ssh");
+    await check("key", "password");
+    click("Password");
+    fill(field("sshPassword"), sample);
+    click("Hosts");
+    await wait(() => find(".host-menu [role=menuitem]"), "Alias missing");
+    click(find(".host-menu [role=menuitem]"));
+    await check("key", "password");
+    fill(field("sshPassphrase"), sample);
+    click(field("ssh"));
+    await check("off", "password");
+    click(field("ssh"));
+    assert(field("sshPassphrase").value === "", "Disabled SSH draft restored");
+    const initial = blankConnection("postgres");
+    initial.id = "existing";
+    Object.assign(initial.ssh, { enabled: true, host: "fixture.invalid", auth: "password" });
+    render(ConnectionForm, { initial, groups: [], onSaved() {} });
+    await check("password", "");
+    fill(field("sshPassword"), sample);
+    click("Agent / ~/.ssh");
+    await check("key", "");
+    fill(field("sshPassphrase"), sample);
+    fill(field("sshPassphrase"), "");
+    await check("key", "sshPassphrase", true);
+    click("Password");
+    await check("password", "");
+  }
+
   async function formCases() {
     render(ConnectionForm, { groups: [] });
     const port = find(".port");
@@ -310,6 +400,7 @@
   try {
     updateSettings({ language: "en", vim: false });
     if (scenario === "export-progress") await exportProgress();
+    else if (scenario === "ssh-auth") await sshAuthCases();
     else if (scenario === "forms") await formCases();
     else if (scenario === "table") await tableCases();
     else {

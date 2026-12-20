@@ -35,6 +35,16 @@ const KINDS: Kind[] = ["mysql", "postgres", "sqlite", "redis", "mongodb", "d1"];
 // The store normalizes "/" to the empty path, so it cannot be a saved group.
 const NEW_GROUP = "/";
 
+// Auto and explicit files both use key authentication. Preserve an explicit
+// clear ("") only for the active field. Omission lets edits reuse saved values.
+function activeSecrets(input: SecretsInput, auth?: ConnectionConfig["ssh"]["auth"]): SecretsInput {
+  const result: SecretsInput = {};
+  if (input.password !== undefined) result.password = input.password;
+  if (auth === "password" && input.sshPassword !== undefined) result.sshPassword = input.sshPassword;
+  if (auth === "key" && input.sshPassphrase !== undefined) result.sshPassphrase = input.sshPassphrase;
+  return result;
+}
+
 export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups, onClose, onSaved }: Props) {
   const editing = !!initial?.id;
   const [c, setC] = useState<ConnectionConfig>(initial ?? { ...blankConnection(), group: initialGroup ?? "" });
@@ -69,7 +79,7 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
         group: current.group, env: current.env, color: current.color,
         sqlProtection: current.sqlProtection, ssh: current.ssh,
       }));
-      setSecrets((current) => ({ ...current, password: password ?? undefined }));
+      setSecrets((current) => ({ ...(isTunnelable(config.kind) ? current : {}), password: password ?? undefined }));
       setUrl("");
       setShowUrl(false);
     });
@@ -81,6 +91,7 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
 
   const changeKind = (kind: Kind) => {
     const b = blankConnection(kind);
+    if (!isTunnelable(kind)) setSecrets((s) => activeSecrets(s));
     setC((p) => ({ ...p, kind, mcpAccess: "off", port: DEFAULT_PORT[kind], user: p.user || b.user, host: kind === "sqlite" || kind === "d1" ? "" : p.host || b.host }));
   };
 
@@ -111,6 +122,7 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
     : undefined;
   const pickAlias = (h: SshHost) => {
     setHostMenu(null);
+    setSecrets((s) => activeSecrets(s, "key"));
     // Keep only what the form overrides; the rest comes from ~/.ssh/config at connect time.
     setC((p) => ({ ...p, ssh: { ...p.ssh, host: h.alias, user: p.ssh.user && p.ssh.user !== h.user ? p.ssh.user : "", port: 22, auth: "key", keyPath: "" } }));
     setWantFile(false);
@@ -120,8 +132,10 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
   const [wantFile, setWantFile] = useState(!!c.ssh.keyPath);
   const keyMode = c.ssh.auth === "password" ? "password" : wantFile || c.ssh.keyPath ? "file" : "auto";
   const chooseKeyMode = (m: "auto" | "file" | "password") => {
+    const auth = m === "password" ? "password" : "key";
+    setSecrets((s) => activeSecrets(s, auth));
     setWantFile(m === "file");
-    setC((p) => ({ ...p, ssh: { ...p.ssh, auth: m === "password" ? "password" : "key", keyPath: m === "file" ? p.ssh.keyPath : "" } }));
+    setC((p) => ({ ...p, ssh: { ...p.ssh, auth, keyPath: m === "file" ? p.ssh.keyPath : "" } }));
   };
 
   const pickKey = async () => {
@@ -151,10 +165,11 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
       return invalid("keyPath", t("Choose a key file."));
     }
     setResult("");
+    const input = activeSecrets(secrets, network && c.ssh.enabled ? c.ssh.auth : undefined);
     void run(action, async () => {
-      if (action === "save") onSaved(await api.saveConnection(named(), secrets));
+      if (action === "save") onSaved(await api.saveConnection(named(), input));
       else {
-        const version = await api.testConnection(named(), secrets);
+        const version = await api.testConnection(named(), input);
         setResult(tf("Connected · {version}", { version }));
       }
     });
@@ -339,7 +354,10 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
           <section className={`ssh-card ${c.ssh.enabled ? "on" : ""}`}>
             <label htmlFor={id + "ssh"} className="ssh-head">
               <span className="switch">
-                <input {...field("ssh")} type="checkbox" checked={c.ssh.enabled} onChange={(e) => setSsh("enabled", e.target.checked)} />
+                <input {...field("ssh")} type="checkbox" checked={c.ssh.enabled} onChange={(e) => {
+                  setSsh("enabled", e.target.checked);
+                  if (!e.target.checked) setSecrets((s) => activeSecrets(s));
+                }} />
                 <span />
               </span>
               <b>{t("Over SSH")}</b>
