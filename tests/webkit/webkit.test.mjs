@@ -110,6 +110,13 @@ for (const [fixture, name] of [
   ["tableViewInteractions.html?case=editing-and-json", "guards TableView Cmd+S/page-jump, lossless JSON formatting, duplicate keys and guarded expanded Close"],
   ["tableViewInteractions.html?case=schema-editor", "protects prototype-named columns, retains multi-draft Alter edits and syncs baselines across slow or failed structure refreshes"],
   ["tableViewInteractions.html?case=drawers-and-focus", "syncs drawer reset ARIA/keyboard resize and restores ObjectInspector Esc focus from BODY without hitting hidden workspaces"],
+  ["nosqlWorkspace.html?case=mongo", "virtualizes MongoDB docs, lazily expands JSON tree and protects dirty DocEditor"],
+  ["nosqlWorkspace.html?case=mongo-race", "protects MongoDB drafts across concurrent delete, save, late shell switchDb and tall JSON cards"],
+  ["nosqlWorkspace.html?case=redis", "virtualizes Redis keys with prefix tree, isolates key errors, guards IME and CLI commands"],
+  ["nosqlWorkspace.html?case=redis-race", "prevents stale Redis confirmations, lockups and dbUnknown leaks across database switches"],
+  ["nosqlWorkspace.html?case=virtual-table", "keeps Mongo table End, sticky header visibility and table/tree tabIndex=0 accurate"],
+  ["nosqlWorkspace.html?case=virtual-json-redis", "keeps tall JSON first bottom scroll and JSON/Redis visible tabIndex=0 accurate without focus steal"],
+  ["nosqlWorkspace.html?case=narrow-layout", "keeps MongoDB toolbar actions and Redis key names within 760x480 across EN, JA, ZH-CN and ZH-TW"],
 ]) {
   test("WebKit " + name, { skip: !macOS }, async () => {
     const path = fixture.includes(".html") ? fixture : "workspaceLifecycle.html?case=" + fixture;
