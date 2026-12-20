@@ -771,6 +771,13 @@ fn id_filter(id: Value) -> Result<Document> {
     Ok(doc! { "_id": id })
 }
 
+fn ensure_replace_matched_one(matched_count: u64) -> Result<()> {
+    if matched_count != 1 {
+        bail!("document not found (deleted elsewhere?)");
+    }
+    Ok(())
+}
+
 /// mongo-shell helpers → Extended JSON, so json5 can parse the rest.
 fn rewrite_helpers(s: &str) -> String {
     let re_oid = regex_lite::Regex::new(r#"ObjectId\(\s*["']([0-9a-fA-F]{24})["']\s*\)"#).unwrap();
@@ -919,9 +926,7 @@ impl MongoConn {
             }
         }
         let r = self.client.database(db).collection::<Document>(coll).replace_one(filter, d).await?;
-        if r.matched_count != 1 {
-            bail!("document not found (deleted elsewhere?)");
-        }
+        ensure_replace_matched_one(r.matched_count)?;
         Ok(())
     }
 
@@ -1553,5 +1558,45 @@ mod tests {
             let err = parse_lossless_mongo_doc(invalid).unwrap_err().to_string();
             assert!(err.contains("invalid $date"), "expected invalid $date error for {invalid}, got {err}");
         }
+    }
+
+    #[test]
+    fn compound_id_reordered_integer_keys_diverge_in_bson_bytes_and_replace_rejects_unmatched() {
+        // Original BSON document has compound _id with non-ascending integer-like keys after a string key.
+        let original_doc =
+            parse_lossless_mongo_doc(r#"{"_id":{"b":1,"2":2,"1":3},"note":"A"}"#).unwrap();
+        let original_id = original_doc.get_document("_id").unwrap().clone();
+        let original_keys: Vec<&str> = original_id.keys().map(String::as_str).collect();
+        assert_eq!(original_keys, vec!["b", "2", "1"]);
+
+        // After round-tripping through JS object property order, integer-like keys ("1", "2")
+        // are enumerated before non-integer keys ("b"), producing {"1": 3, "2": 2, "b": 1}.
+        let js_reordered_id: Value = serde_json::from_str(r#"{"1":3,"2":2,"b":1}"#).unwrap();
+        let reordered_filter = id_filter(js_reordered_id).unwrap();
+        let reordered_id = reordered_filter.get_document("_id").unwrap();
+        let reordered_keys: Vec<&str> = reordered_id.keys().map(String::as_str).collect();
+        assert_eq!(reordered_keys, vec!["1", "2", "b"]);
+
+        let original_filter = doc! { "_id": original_id };
+        let original_bytes = mongodb::bson::to_vec(&original_filter).unwrap();
+        let reordered_bytes = mongodb::bson::to_vec(&reordered_filter).unwrap();
+        assert_ne!(
+            original_bytes, reordered_bytes,
+            "reordered compound _id filter must produce distinct BSON bytes so it cannot falsely match the original document"
+        );
+
+        // When replace_one matches 0 documents (e.g. due to compound _id BSON byte mismatch),
+        // ensure_replace_matched_one explicitly errors instead of succeeding silently.
+        let zero_err = ensure_replace_matched_one(0).unwrap_err().to_string();
+        assert!(
+            zero_err.contains("document not found"),
+            "expected 'document not found' error for matched_count=0, got {zero_err}"
+        );
+        let multi_err = ensure_replace_matched_one(2).unwrap_err().to_string();
+        assert!(
+            multi_err.contains("document not found"),
+            "expected 'document not found' error for matched_count=2, got {multi_err}"
+        );
+        assert!(ensure_replace_matched_one(1).is_ok());
     }
 }
