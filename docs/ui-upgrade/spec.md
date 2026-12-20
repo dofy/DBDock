@@ -176,7 +176,7 @@ DBDock 面向多引擎数据库（MySQL / PostgreSQL / SQLite / Redis / MongoDB 
 | **Workspace Shell & Context Bar** | 抽离公共工作区顶层骨架：顶部 `38px` 上下文栏（侧栏折叠键 + DB 图标 + 连接名 + 库/Schema 面包屑 + `<EnvBadge>` + 保护徽标；`production` 环境带 `--env-prod-surface` 底与 `3px` `--env-prod-rail` 左条）+ 统一 `38px` Tab 栏（溢出左右渐隐 + 全部标签下拉 + 脏圆点 + 运行中指示 + 数字角标）。SQL / MongoDB / Redis 全部复用。 | P1 | Lane A（`App.tsx` 透传）/ Lane B（外壳实现） |
 | **Modal / Dialog** | 收口为 2 套骨架：1）**确认与危险操作** 沿用 `<dialog>` `FeedbackDialog`（`showModal()`、`role="alertdialog"`、默认取消）；2）**表单与工具弹窗** 统一 `<Modal>` 组件（`role="dialog" aria-modal="true" aria-labelledby`、统一 `.modal-head` 含标题与 `14px` 关闭 `X`、可滚 `.modal-body`、固定 `.modal-footer`、初始焦点 + Tab 环绕 + IME 229 安全 Esc + 关闭回焦 + 忙态/脏表单防误关）。 | P1 | Lane A（组件与外壳弹窗）/ Lane B（工作区弹窗迁移） |
 | **Side Drawer & Splitter** | 统一 `ObjectInspector`、`AiSupport`/`DatabaseChat`、`RowDetails` 抽屉头部高度为 `40px`（图标 + 标题 + 次操作 + 关闭 `X`）、左边框可拖拽调宽并持久化、支持抽屉级 `Esc` 关闭与焦点回退。抽象通用横/纵可拖拽且键盘可达 `<Splitter>`（覆盖 `QueryView`、Mongo Shell、Redis Console、侧栏与抽屉，支持双击复位）。 | P1 | Lane B |
-| **Menu / Dropdown** | 统一 `.menu`、`.host-menu` 与新增网格/Tab 右键菜单：`role="menu"` / `role="menuitem"`、方向键导航、Esc 仅关菜单并回焦触发源、视口 `clamp(8px, ...)` 防越界；移除 `onMouseLeave` 误关闭。 | P1 | Lane A（基座与首页/SSH）/ Lane B（表格/Tab 菜单） |
+| **Menu / Dropdown** | 统一 `.menu` 与 `.host-menu`：`role="menu"` / `role="menuitem"`、方向键导航、Esc 仅关菜单并回焦触发源、视口 `clamp(8px, ...)` 防越界；移除 `onMouseLeave` 误关闭。（表格/Tab 右键菜单属 P2 可选增强，实现时复用同一菜单规范。） | P1（现有菜单）/ P2（新增右键菜单） | Lane A（基座与首页/SSH）/ Lane B（P2 复用） |
 | **Empty / Loading / Error** | **空态**：整页空用 `<ResultEmpty illustrated>`（带主 CTA，`role="status"`），局部/无匹配用紧凑 `<EmptyState>`；**加载态**：统一 `.loading-spinner`（替代 `health-spinner`）、首次表加载用 `.loading-grid` 骨架（含轻量 shimmer 且尊重减动效）、重跑/翻页在内容顶部叠非阻塞细进度条 + 轻降不透明度；**错误态**：全站带 `role="alert"`，简短用 `.status.bad`，复杂/DB 错误用统一 `<InlineErrorCard>`（默认展露核心报错 + 一键复制 + 主恢复动作）。 | P1 | Lane A（基座）/ Lane B（工作区接入） |
 | **Toast** | 保留分级 `aria-live` 与悬停/焦点暂停；新增**堆叠上限 3 条**（防矮窗溢出）；复制按钮显示 2s「已复制」状态且复制失败给出错误反馈。 | P2 | Lane A |
 | **Environment & Data Badges** | 未选中环境筛选胶囊降噪（中性边框 + 左侧 `7px` 环境圆点），仅选中态实心填充 `--env-*-bg`/`--env-*-fg`；长连接名场景环境徽标 `flex: none` 永不被裁；数据值 `NULL` / `DEFAULT` 使用 `--cell-null-bg` 微胶囊区分，主键与 Redis 类型使用各自独立语义 Token。 | P1 | Lane A（环境）/ Lane B（数据） |
@@ -191,7 +191,7 @@ DBDock 面向多引擎数据库（MySQL / PostgreSQL / SQLite / Redis / MongoDB 
 | --- | --- | --- | --- | --- |
 | A-01 | 顶栏连接中/已连接会话为可点击 `<div>`（`App.tsx:127-154`），不可键盘聚焦；已连接关闭键无 `aria-label` 与 `title`。 | 改为 `role="tablist"` + 真实 `<button role="tab">`，单 Tab 停靠点 + 左右方向键切换 + Enter 激活 + 自动滚入视口；关闭键独立可聚焦并带目标连接名 `aria-label`；保留 `Ctrl+1..9` 快捷键。 | P1 | Lane A |
 | A-02 | 全局快捷键穿透模态框（`useAppMenu.ts:33-49,76-92` 仅拦 `.palette-backdrop` 不拦 `.modal-backdrop`、`dialog[open]`）；Home `⌘F` 仍可抢焦、搜索 Esc 连带清选区、菜单 Esc 不收起。 | 建立统一「最上层优先」按键分发：存在 `dialog[open]` / `.palette-backdrop` / `.modal-backdrop` / `.menu` 时拦截底层切页与 `⌘F`；Esc 严格按层收起（菜单 → 浮层 → 搜索/选区），全站保护 IME `isComposing \|\| keyCode === 229` 与 `.cm-editor` Vim 模式。 | P1 | Lane A |
-| A-03 | 普通 `.modal-backdrop` 缺初始焦点、Tab 限域与关闭回焦（`Dialogs.tsx:29-56`、`ConnectionForm.tsx:70-74,158`）；`HealthDialog` / `TransferDialog` 忙态点击遮罩直接中断任务。 | 全面迁入统一 `<Modal>` 外壳（初始聚焦、Tab 限域、回焦触发源）；忙态时禁用静默关闭并明确提示是否取消。 | P1 | Lane A |
+| A-03 | 普通 `.modal-backdrop` 缺初始焦点、Tab 限域与关闭回焦（`Dialogs.tsx:29-56`、`ConnectionForm.tsx:70-74,158`）；忙态关闭边界不清晰：`HealthDialog` 关闭仅停止排队中的检查、运行中检查仍会完成，`TransferDialog` 关闭不会取消后端写入。 | 全面迁入统一 `<Modal>` 外壳（初始聚焦、Tab 限域、回焦触发源）；忙态时禁用静默关闭或明确提示关闭是否取消后台任务。 | P1 | Lane A |
 
 ### 4.2 连接管理：Home、批量范围、加载重试与分组树（Lane A）
 | ID | 痛点摘要（含源码线索） | 改进方案 | 优先级 | 归属 |
@@ -204,16 +204,16 @@ DBDock 面向多引擎数据库（MySQL / PostgreSQL / SQLite / Redis / MongoDB 
 ### 4.3 连接编辑、SSH 宿主机、导入/导出与健康检查（Lane A）
 | ID | 痛点摘要（含源码线索） | 改进方案 | 优先级 | 归属 |
 | --- | --- | --- | --- | --- |
-| A-08 | `TransferDialog.tsx:16-36,63-72` 默认含凭据且两口令留空可静默明文导出；先填口令再取消勾选时，隐藏字段仍拦截校验或暗中加密。 | 解耦「包含凭据」与「文件加密」，隐藏字段值彻底清零/不参与校验与加密；明确提示导出范围与 PROD 数量；明文含凭据导出须独立二次确认（默认是否勾选交 PM 裁定，见第五节）。 | P1 | Lane A |
+| A-08 | `TransferDialog.tsx:16-36,63-72` 默认含凭据且两口令留空可静默明文导出；先填口令再取消勾选时，隐藏字段仍拦截校验或暗中加密。 | 解耦「包含凭据」与「文件加密」，隐藏字段值彻底清零/不参与校验与加密；明确提示导出范围与 PROD 数量；默认不勾选含凭据、勾选后默认开启加密、明文含凭据导出须独立二次确认（方案 A，已由 Owner 确认定稿，见第五节）。 | P1 | Lane A |
 | A-09 | `ConnectionForm.tsx:95-97,131-149,253-271,322-365,409-415` 字段缺 `<label htmlFor>`、类型/认证缺 `aria-pressed`、测试与保存共用 `busy` 且改值后旧测试结论残留、URL 框留字静默禁保存、SSH 别名失败当空列表。 | 补全全部标签关联与 `aria-pressed`；拆分测试/保存进度；配置改动即时作废旧测试结果；URL 框未解析时给行内说明；SSH 别名读取失败显示行内失败与重试；SSH 菜单改点击外部/Esc 关闭（移除 `onMouseLeave`）。 | P1 | Lane A |
 | A-10 | `SshHostsDialog.tsx:48-86,149-165,182-225` 列表 `<li>` 不可键盘导航；切换主机/切原文/关闭静默丢弃未保存草稿；失败/无主机/无匹配未区分。 | 列表改为键盘可达并补全字段 `htmlFor` 与密钥选择 `aria-label`；增加未保存离开确认；明确拆分读取失败（重试）、无主机（新建引导）与筛选无结果。 | P1 | Lane A |
-| A-11 | `ImportDialog.tsx:51-77,99-109` 未加密文件选中即写、加密文件缺换文件、Enter 绕过校验、格式说明与占位符硬编码英文；`TableTransfer.tsx:99-144` 缺 Esc/取消、零映射无解释、混用两套错误态、未用 `<EnvBadge>`。 | `ImportDialog` 增设导入前预览（来源/预计范围/冲突影响）与防重复提交，支持换文件与部分成功/跳过详情复查，补全四语；`TableTransfer` 迁入 `<Modal>`、保留 PROD 与写入确认、零映射行内解释禁用、统一可聚焦 `.status.bad` 与 `<EnvBadge>`。 | P1 | Lane A |
+| A-11 | `ImportDialog.tsx:51-77,99-109` 未加密文件选中即写、加密文件缺换文件、Enter 绕过校验、格式说明与占位符硬编码英文；`TableTransfer.tsx:99-144` 已有取消导出按钮（`TableTransfer.tsx:84,143`），但缺 Esc 关闭与统一弹窗底栏关闭按钮、零映射无禁用解释、混用两套错误态、未用 `<EnvBadge>`。 | `ImportDialog` 增设导入前预览（来源/预计范围/冲突影响）与防重复提交，支持换文件与部分成功/跳过详情复查，补全四语；`TableTransfer` 迁入 `<Modal>`、保留 PROD 与写入确认及既有取消导出按钮、零映射行内解释禁用、统一可聚焦 `.status.bad` 与 `<EnvBadge>`。 | P1 | Lane A |
 | A-12 | `HealthDialog.tsx:36-61,85-107` 未开始/结束仍显示正在检查，停止后未运行项重置为未测，无仅重试失败，行按钮缺连接名读屏标签。 | 明确五态（待开始/测试中/停止中/已停止/已完成），展示未跑数量，支持「仅重试失败」，保留并发上限与运行中收尾，改用 `useId()` 与带连接名的 `aria-label`。 | P2 | Lane A |
 
 ### 4.4 命令面板、快速跳转、设置、关于与调试控制台（Lane A）
 | ID | 痛点摘要（含源码线索） | 改进方案 | 优先级 | 归属 |
 | --- | --- | --- | --- | --- |
-| A-13 | `appPaletteCommands.ts:57-59` 缺环境与路径；`CommandPalette.tsx:35-83` 悬停与键盘选中同底色、焦点移到收藏/筛选后方向键失效、加载中同报无匹配、关闭未回焦。 | 两入口均展示 DB 图标、分组/库路径与永不被裁的 `<EnvBadge>`；键盘选中项增加左侧 `2.5px` `--sel-indicator` 竖条，悬停仅用 `--surface-2`；对话框层统一接管方向键列表导航；加载中屏蔽无匹配态；关闭自动回焦；保留 IME、收藏与 `navigation.ts` 去重序。 | P1 | Lane A |
+| A-13 | `appPaletteCommands.ts:57-59` 缺环境与路径；`CommandPalette.tsx:35-83` 悬停与键盘选中同底色、焦点移到收藏/筛选后方向键失效、加载中同报无匹配。（注：主命令面板与快速跳转已具备 Esc 关闭回焦且执行命令前不抢回焦点行为，见 `useAppPalettes.ts:26-33` 与 `tests/webkit/workspaceLifecycle.html:971-987`，属须保留基线。） | 两入口均展示 DB 图标、分组/库路径与永不被裁的 `<EnvBadge>`；键盘选中项增加左侧 `2.5px` `--sel-indicator` 竖条，悬停仅用 `--surface-2`；对话框层统一接管方向键列表导航；加载中屏蔽无匹配态；**保留**既有 Esc 回焦、命令执行不抢焦、IME、收藏与 `navigation.ts` 去重序。 | P1 | Lane A |
 | A-14 | `SettingsDialog.tsx:44-79,87-109` 历史切页焦点丢失、主题选中框与焦点框重叠；`McpSettings.tsx:20-55` 缺首载与失败重试（空数组风险）；`AboutDialog.tsx:16` 失败写死 `1.0.0` 而设置页留空。 | 切页焦点丢失时回退到当前导航项；主题卡选中用 `2px` `--accent` + 右上角勾选标，焦点用 `outline-offset: 3px` `--focus-ring` 分离辨识；`McpSettings` 补首载/空态/失败重试与空数组防御；统一版本兜底为「版本暂不可用」（四语）。 | P2 | Lane A |
 | A-15 | `Toast.tsx:22-38,68-85` 复制失败无提示、长消息堆叠超矮窗；`DebugConsole.tsx:21-30,73-85,99-146` 首载/详情留白、三类空态未分、缺恢复跟随。 | Toast 设堆叠上限 3 条并补复制成功复原与失败提示；DebugConsole 补首载与详情 spinner、拆「未记录/无数据/筛选无结果」、上滚后显示「恢复自动跟随」（保留展开暂停），以 `<button aria-expanded>` 承载行展开。 | P2 | Lane A |
 
@@ -234,10 +234,11 @@ DBDock 面向多引擎数据库（MySQL / PostgreSQL / SQLite / Redis / MongoDB 
 | ID | 痛点摘要（含源码线索） | 改进方案 | 优先级 | 归属 | 实施轨道 |
 | --- | --- | --- | --- | --- | --- |
 | B-08 | `DataGrid.tsx:114,208,261-294`、`TableView.tsx:200-224` **可编辑表完全禁用虚拟滚动**（1000×40 表瞬间挂 40,000+ 节点），点击单元格/输入筛选触发全表 O(R×C) 重渲染；>250 行虚拟滚动行高 `28px→24px`、字体 `13px sans→12px mono` 视觉突变。 | 解除 `!editing` 对虚拟滚动的禁用；稳定化 `editing` 回调并拆分 `React.memo` 行组件；`onScroll` 用 `rAF` 合帧；全量统一固定 `28px` 行高与一致字体规则，彻底消除 250 行跳变。 | P1 | Lane B | Track A |
-| B-09 | `DataGrid.tsx:62-100,229-260` 缺 `Tab`/`Shift+Tab`（编辑态按 Tab 直接失焦跳出）、`Home`/`End`/`PageUp`/`PageDown`、`Esc`、多选行、列宽拖拽与右键菜单；失焦后选中框与聚焦态无视觉区分；`td.sel !important` 掩盖 `.dirty` 脏态。 | 补全完整表格键盘模型（含编辑态 Tab 连续切格）、Shift/行号多选、列头拖拽调宽与右键菜单（多格式复制/置 NULL/单格还原/删除/按值筛选）；用 `--grid-cell-selected-ring` 与 `--grid-cell-selected-ring-inactive` 区分焦点归属；`.dirty` 叠加角标/左条使选中时仍清晰可见；复制操作给出轻量反馈。 | P1 | Lane B | Track A + B |
+| B-09 | `DataGrid.tsx:62-100,229-260` 缺 `Tab`/`Shift+Tab`（编辑态按 Tab 直接失焦跳出）、`Home`/`End`/`PageUp`/`PageDown`、`Esc`；失焦后选中框与聚焦态无视觉区分；`td.sel !important` 掩盖 `.dirty` 脏态；复制缺反馈。 | 补全核心表格键盘无障碍模型（`Tab`/`Shift+Tab` 含编辑态连续切格、`Home`/`End`/`PageUp`/`PageDown`、`Esc`）；用 `--grid-cell-selected-ring` 与 `--grid-cell-selected-ring-inactive` 区分焦点归属；`.dirty` 叠加角标/左条使选中时仍清晰可见；复制操作给出轻量反馈。 | P1 | Lane B | Track A + B |
+| B-09b | `DataGrid` 缺少 Shift/行号多选、列头拖拽调宽与网格右键上下文菜单（属新增功能增强，非本次视觉与无障碍必选目标）。 | 视 1.5.0 排期余量增量实现 Shift/行号多选、列头拖拽调宽与右键菜单（多格式复制/置 NULL/单格还原/删除/按值筛选）；**标为 P2，不阻塞 1.5.0 发布**。 | P2 | Lane B | Track A（可选） |
 | B-10 | `DataGrid.tsx:66-73,267-293`、`TableView.tsx:32` 网格中无法将 `NULL` 改为 `""` 或将值清空为 `NULL`；长文本/JSON 塞在单行 textarea 且 200 字静默截断；表头缺主键/类型标示，二进制列静默禁编。 | 区分 `NULL` / `DEFAULT` 微胶囊、布尔值语义色、二进制只读锁标；表头展示主键钥匙与弱化类型；`CellEditor` 补显式「置 NULL / 置空串」与大文本/JSON 弹层编辑入口（复用 `CodeEditor`）。 | P1 | Lane B | Track A + B |
 | B-11 | `TableView.tsx:485-497,616-638` 批量 `Discard` 无二次确认直接清盘；待提交横幅仅显示总数且硬拼英文复数，切结构视图仍残留；Pending SQL 弹窗缺 Esc 与复制反馈。 | `Discard` 增加二次确认（含条数摘要）；待提交条拆分为 `+增 · 改 · -删` 四语模板，仅在数据视图显示；Pending SQL 弹窗迁入 `<Modal>` 并补复制反馈。 | P1 | Lane B | Track A + B |
-| B-12 | `RowDetails.tsx:33-92`、`TableView.tsx:67` 默认展开切掉 44% 网格宽度且不可调宽、不记忆折叠偏好；缺抽屉级 Esc 关闭、回焦与复制反馈；缺 JSON 格式化；`rowDetails.css:65,86` 错借 `--env-staging-*`。 | 建议默认收起并持久化偏好（见第五节）+ 支持左缘拖拽调宽；补抽屉级 Esc 关闭、回焦 `DataGrid`、JSON 格式化/展开编辑与复制反馈；字段头精简为左（名+类型）右（操作）两段；迁移至 `--key-primary` / `--grid-dirty-border` 专用 Token 与统一 `40px` 抽屉头。 | P1 | Lane B | Track A + B |
+| B-12 | `RowDetails.tsx:33-92`、`TableView.tsx:67` 默认展开切掉 44% 网格宽度且不可调宽、不记忆折叠偏好；缺抽屉级 Esc 关闭、回焦与复制反馈；缺 JSON 格式化；`rowDetails.css:65,86` 错借 `--env-staging-*`。 | **默认收起并持久化展开偏好**（已定稿，见第五节）+ 支持左缘拖拽调宽；补抽屉级 Esc 关闭、回焦 `DataGrid`、JSON 格式化/展开编辑与复制反馈；字段头精简为左（名+类型）右（操作）两段；迁移至 `--key-primary` / `--grid-dirty-border` 专用 Token 与统一 `40px` 抽屉头。 | P1 | Lane B | Track A + B |
 | B-13 | `SchemaEditor.tsx:63-184` 点击遮罩静默丢弃未保存表单、缺 Esc 与焦点限域；Alter 模式未回填现有列类型/可空/默认值导致盲改；缺前端重名/空值校验；列编辑行动态换行抖动。 | 迁入 `<Modal>` 并加脏表单关闭确认；传入完整列元数据自动回填当前值；补前端即时校验、自定义类型输入（combobox）与稳定网格排版；预览步补复制 SQL。 | P1 | Lane B | Track A |
 | B-14 | `TableView.tsx:557-576`、`VisualFilter.tsx`、`ObjectInspector.tsx:33-135` 每页条数输入框忽略 `onBlur`、翻页缺顶部进度条与页码跳转；`ObjectInspector` 下拉受侧栏搜索污染且缺 `NOT NULL`/默认值/打开表/复制名，截断提示带孤立前导点。 | `table-page-size` 补 `onBlur` 同步或还原，增加页码/首页与翻页顶部细进度条；受保护连接隐藏 WHERE 时给原因提示；`VisualFilter` 补 Esc 与外部同步；`ObjectInspector` 下拉接收全量表目录并补 `NOT NULL`/默认值、复制名与「打开表数据」、修正孤立前导点。 | P2 | Lane B | Track A + B |
 
@@ -246,28 +247,31 @@ DBDock 面向多引擎数据库（MySQL / PostgreSQL / SQLite / Redis / MongoDB 
 | --- | --- | --- | --- | --- | --- |
 | B-15 | `App.tsx:180-182`、`MongoWorkspace.tsx:464-553`、`RedisWorkspace.tsx:218-319` 均未透传 `connectionName`/`env`/`showTabNumbers`/`dirtyTabs`，**完全缺失顶部环境上下文栏与 PROD 红色警示**；停留在旧 `.workspace`、固定 240px 侧栏、裸搜索框与不可键盘聚焦的 `<li>`/`<div>`。 | `App.tsx` 透传完整会话属性；Mongo 与 Redis 全面接入统一工作区外壳（上下文条 + PROD 红边警示 + 可折叠侧栏 + 统一 `.catalog-search` + 统一可键盘访问的 Tab 栏与列表 `<button>` + 统一空态/加载/错误态）。 | P1 | Lane B（`App.tsx` 配合 Lane A） | Track B |
 | B-16 | `MongoWorkspace.tsx:42-135,141-306` 1000 条大文档无虚拟滚动且表格模式同步 `JSON.stringify` 卡顿；缺可折叠 JSON 树；`DocTable`/`DocList` 不可键盘导航；`DocEditor` 无 `role="dialog"`、点击遮罩静默丢编辑、缺 JSON 格式化；缺加载态与多处未国际化英文。 | 集合表格复用统一虚拟滚动与键盘模型；新增按需懒展开 JSON Tree 视图（默认展开 1–2 层）；`DocEditor` / `Indexes` 迁入 `<Modal>` 补未保存确认、`dirtyTabs` 保护与 JSON 格式化；补加载进度条与四语修复（`of {count}`、`Shell`、对象校验错）。 | P1 | Lane B | Track A + B |
-| B-17 | `RedisWorkspace.tsx:114-207,241-280` 千级 Key 无虚拟滚动且无 `:` 前缀树；点击 Key 无加载态，右栏操作报错错显在左侧栏顶部；CLI 对 `FLUSHALL` / `FLUSHDB` / `KEYS *` / `SHUTDOWN` 无二次确认；类型徽标硬编码 8 组色值且对比不足。 | Key 列表接入虚拟滚动 + 可切换「扁平 / `:` 前缀树」视图 + 键盘导航；解耦左侧 SCAN 错误与右侧 Key 详情加载/错误态；CLI 高危命令（尤其 PROD）强制经 `FeedbackDialog` 确认；接入 `--badge-redis-*` 达标 Token。 | P1 | Lane B | Track A + B |
-| B-18 | `MongoWorkspace.tsx:201-218,405-445`、`RedisWorkspace.tsx:33-94,260-315` Mongo Shell 与 Redis Console 均不可拖拽调高；Mongo 筛选无清除/校验；Redis 无底部状态栏、无复制 Key/Value、无成员筛选、Console 无清空、`gone` 未国际化；Redis 值编辑缺口。 | Mongo Shell 与 Redis Console 均接入统一可拖拽 `<Splitter>`（支持折叠/清空）；Mongo 筛选框补清除与 JSON 语法提示；Redis 补底部状态栏、复制 Key/Value、复合类型成员过滤与 `gone` 国际化；Redis 在线值编辑/改 TTL/新建 Key 范围见第五节待 PM 拍板。 | P2 | Lane B | Track A + B |
+| B-17 | `RedisWorkspace.tsx:114-207,241-280` 千级 Key 无虚拟滚动且无 `:` 前缀树；点击 Key 无加载态，右栏操作报错错显在左侧栏顶部；CLI 高危命令无保护；类型徽标硬编码 8 组色值且对比不足。 | Key 列表接入虚拟滚动 + 可切换「扁平 / `:` 前缀树」视图 + 键盘导航；解耦左侧 SCAN 错误与右侧 Key 详情加载/错误态；CLI 按第五节定稿规则保护高危命令（全环境强制确认破坏性命令、PROD 确认 `KEYS *` 其余环境行内警告，大小写不敏感且忽略前导空格）；接入 `--badge-redis-*` 达标 Token。 | P1 | Lane B | Track A + B |
+| B-18 | `MongoWorkspace.tsx:201-218,405-445`、`RedisWorkspace.tsx:33-94,260-315` Mongo Shell 与 Redis Console 均不可拖拽调高；Mongo 筛选无清除/校验；Redis 无底部状态栏、无复制 Key/Value、无成员筛选、Console 无清空、`gone` 未国际化。 | Mongo Shell 与 Redis Console 均接入统一可拖拽 `<Splitter>`（支持折叠/清空）；Mongo 筛选框补清除与 JSON 语法提示；Redis 补底部状态栏、复制 Key/Value、复合类型成员过滤与 `gone` 国际化（1.5.0 保持 Redis 值为只读，在线编辑与新建 Key 归入 1.6.0，见第五节）。 | P2 | Lane B | Track A + B |
 
 ---
 
-## 五、需 PM / Owner 拍板的边界决策
+## 五、边界决策定稿（已定稿，Owner 可覆写）
 
-在 P0 定稿转入 P1 实现前，以下 4 项产品/范围边界建议由 PM 确认（必要时请示 Owner）：
+以下 5 项产品与安全边界均已定稿为 1.5.0 执行基线（其中 A-08 已由 Owner 亲自确认，其余 4 项由 PM 裁定且 Owner 随时可覆写）：
 
-1. **连接导出默认凭据策略（对应 A-08）**：
-   - **选项 A（推荐，安全默认）**：默认**不勾选**「包含凭据」；勾选包含凭据后默认开启口令加密；若主动选择明文导出凭据，强制弹出显式二次确认。
-   - **选项 B**：保留默认勾选「包含凭据」，仅修复隐藏口令陷阱并补齐明文导出二次确认。
-2. **`RowDetails` 抽屉默认开合（对应 B-12）**：
-   - **推荐**：默认**收起**（并持久化用户展开偏好），避免打开任意表后点选单元格即切掉 44% 表格宽度。
-3. **两套 About 入口是否收敛（对应 A-14）**：
-   - **推荐**：保留菜单栏「关于 DBDock」入口，但与 `Settings -> About` 共用同一 `AboutBrand` 主体与「版本暂不可用」兜底逻辑，消除两套独立维护的 About UI。
-4. **Redis 值在线编辑与新建 Key 是否纳入 1.5.0（对应 B-17/B-18）**：
-   - **选项 A（推荐，严控 1.5.0 范围）**：1.5.0 聚焦 UI 视觉升级、虚拟滚动、前缀树、PROD 上下文警示，保留现有只读值检视；将 String/Hash/List/Set/ZSet 在线编辑、改 TTL、新建 Key 单列为 1.6.0 功能需求。
-   - **选项 B**：在 Lane B 增设独立小 PR 一并实现 Redis 在线编辑与新建 Key。
-5. **Redis CLI 高危命令二次确认范围（对应 B-17，涉及安全行为改动）**：
-   - **选项 A（推荐）**：对 `FLUSHALL` / `FLUSHDB` / `KEYS *` / `SHUTDOWN` 等高危命令在所有环境（或至少 `production` 环境）执行前弹出 `FeedbackDialog` 二次确认。
-   - **选项 B**：仅展示 PROD 警示条，不拦截 CLI 命令执行。
+1. **连接导出默认凭据策略（对应 A-08）— 已定稿（Owner 确认方案 A）**：
+   - 导出连接默认**不勾选**「包含凭据」；
+   - 当用户勾选「包含凭据」时，默认开启口令加密；
+   - 隐藏口令字段在取消勾选时彻底清零，绝不参与校验或暗中加密；
+   - 若用户主动清空口令选择明文导出凭据，必须弹出显式二次确认框。
+2. **`RowDetails` 抽屉默认开合（对应 B-12）— 已定稿**：
+   - 默认**收起**，并持久化用户的展开/收起偏好，避免点选任意单元格即切掉 44% 表格宽度。
+3. **两套 About 入口收敛（对应 A-14）— 已定稿**：
+   - 保留菜单栏「关于 DBDock」入口，与 `Settings > About` 共用同一 `AboutBrand` 主体组件与统一的「版本暂不可用」兜底文案（移除硬编码 `1.0.0`）。
+4. **Redis 值在线编辑与新建 Key 范围（对应 B-17/B-18）— 已定稿（移出 1.5.0）**：
+   - 1.5.0 保持 Redis 值检视为**只读**，聚焦视觉升级、虚拟滚动、前缀树、PROD 警示与 CLI 高危命令保护；
+   - String/Hash/List/Set/ZSet 在线编辑、修改 TTL 与新建 Key 统一归入 **1.6.0**。
+5. **Redis CLI 高危命令保护（对应 B-17）— 已定稿**：
+   - **全环境强制二次确认（`FeedbackDialog`）**：`FLUSHALL`、`FLUSHDB`、`SHUTDOWN`、`CONFIG SET`、`CONFIG REWRITE`、`SCRIPT FLUSH`、`DEBUG`、`CLUSTER RESET`、`SWAPDB`；
+   - **分级保护**：`KEYS *`（以及大 Key 全量扫描命令如 `SMEMBERS`，可选增强）仅在 `production` 环境弹出二次确认，在其余环境给出行内警告提示；
+   - **命令匹配规则**：大小写不敏感，且必须忽略命令前导空格。
 
 ---
 
@@ -284,7 +288,7 @@ DBDock 面向多引擎数据库（MySQL / PostgreSQL / SQLite / Redis / MongoDB 
 #### Lane B（Engineer AGY）
 - **Track A（P0 spec 定稿即可并行，不阻塞于 PR-A0）**：
   - **PR-B1**：`DataGrid` 解除编辑态禁用虚拟滚动 + `React.memo` 行隔离 + `rAF` 节流 + 统一 28px 行高（B-08）。
-  - **PR-B2**：`DataGrid` 完整键盘模型 + 多选 + 列宽拖拽 + 右键菜单 + NULL/空串编辑闭环（B-09, B-10 交互部）。
+  - **PR-B2（P1 键盘无障碍与 NULL 编辑；多选/列宽/右键菜单降级为 P2 可选）**：P1 交付 `DataGrid` 键盘导航（`Tab`/`Shift+Tab` 含编辑态连续切格、`Home`/`End`/`PageUp`/`PageDown`、`Esc`）与 `NULL`/空串显式编辑闭环（B-09, B-10 交互部）；多行多格选择、列头拖拽调宽与网格右键菜单属于新增功能（B-09b，标为 **P2**），可拆出独立可选 PR，**不阻塞 1.5.0 发布**。
   - **PR-B3**：`SqlWorkspace` Tab 状态与溢出下拉 + `SqlInput`/多行编辑器焦点修复 + `QueryView` 执行进度/读秒/报错展开与行号跳转（B-01, B-02, B-04, B-05 交互部）。
   - **PR-B4**：`TableView` `Discard` 确认/分项计数/分页失焦 + `RowDetails` 偏好/调宽/Esc/JSON 入口 + `SchemaEditor` 脏保护/元数据回填 + `ObjectInspector` 完整元数据（B-11, B-12, B-13, B-14 交互部）。
   - **PR-B5**：`AiSupport` Stop 取消与冲突草稿保留 + `DatabaseChat` 安全代码块/智能吸底/切换确认（B-06 交互部）。
@@ -295,6 +299,10 @@ DBDock 面向多引擎数据库（MySQL / PostgreSQL / SQLite / Redis / MongoDB 
   - **PR-B9**：Mongo/Redis 接入统一工作区外壳（上下文栏 + PROD 警示 + Tab 栏）+ 3 套分段控件收口 + 抽屉头 `40px` 与统一 `<Splitter>` + 遗留硬编码英文清零（B-06, B-15, B-16, B-18 视觉部）。
 
 ### 6.2 必过验收门禁与测试矩阵
+0. **运行环境铁律（Owner 强制红线）**：
+   - **严禁运行任何会启动原生桌面窗口、抢占键盘/窗口焦点或移动鼠标指针的测试与脚本**；
+   - 所有 UI 回归测试（含 WebKit 套件）与亮/暗双主题视觉截图**必须完全在无头（headless）环境执行**（基于浏览器构建或无头 WebKit）；
+   - 任何需要启动原生 Tauri 窗口的验证或实机截图，均须先经 PM 向 Owner 单独申请授权，未获授权一律不得启动原生 App 或窗口。
 1. **自动化门禁（每个 PR 必过）**：
    - `pnpm build`（`tsc && vite build`）通过；
    - `pnpm test`（Node 单测 + `tests/webkit/webkit.test.mjs` + `cargo test`）全绿；
