@@ -178,6 +178,8 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
     <div id={id + "-error"} className="field-error" role="alert">{issue.message}</div>;
 
   const pwPlaceholder = editing ? t("unchanged (saved in Keychain)") : "";
+  // Only an omitted field for the original active SSH method can inherit a saved value.
+  const sameSshAuth = editing && isTunnelable(initial.kind) && initial.ssh.enabled && initial.ssh.auth === c.ssh.auth;
   const network = isTunnelable(c.kind);
   const mongoUri = c.kind === "mongodb" && /^mongodb(?:\+srv)?:\/\//i.test(c.host.trim());
 
@@ -438,7 +440,7 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
                       type="password"
                       value={secrets.sshPassphrase ?? ""}
                       onChange={(e) => setSecrets((s) => ({ ...s, sshPassphrase: e.target.value }))}
-                      placeholder={editing ? t("unchanged") : t("only if the key file is encrypted")}
+                      placeholder={sameSshAuth && secrets.sshPassphrase === undefined ? t("unchanged") : t("only if the key file is encrypted")}
                     />
                   </>
                 )}
@@ -449,7 +451,7 @@ export function ConnectionForm({ initial, initialGroup, fromUrl = false, groups,
                       type="password"
                       value={secrets.sshPassword ?? ""}
                       onChange={(e) => setSecrets((s) => ({ ...s, sshPassword: e.target.value }))}
-                      placeholder={pwPlaceholder}
+                      placeholder={sameSshAuth && secrets.sshPassword === undefined ? t("unchanged (saved in Keychain)") : t("Enter SSH password")}
                     />
                   </>
                 )}

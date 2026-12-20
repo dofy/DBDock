@@ -50,6 +50,8 @@ for (const [fixture, name] of [
   ["connections.html?case=export-progress", "shows connection export progress only after the save picker returns a path"],
   ["connections.html?case=forms", "guards connection and SSH drafts and invalid fields"],
   ["connections.html?case=ssh-auth", "drops inactive SSH drafts before testing and saving"],
+  ["connections.html?case=ssh-prompts&auth=password", "prompts for an optional SSH passphrase after password authentication"],
+  ["connections.html?case=ssh-prompts&auth=key", "prompts for an SSH password after key authentication"],
   ["connections.html?case=table", "guards table mappings, production writes and export cancellation"],
   ["card-badge", "keeps the environment badge on one line in narrow connection cards"],
   ["queryRunOptions.html", "run options support mouse and keyboard ANALYZE confirmation"],
