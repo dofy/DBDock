@@ -17,15 +17,28 @@
     if (!condition) throw new Error(message);
   }
 
-  function nextFrame() {
-    return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  function nextTick() {
+    return new Promise((resolve) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => resolve();
+      ch.port2.postMessage(null);
+    });
   }
 
-  async function waitFor(check, message, tries = 40) {
+  function nextFrame() {
+    return new Promise((resolve) => requestAnimationFrame(resolve));
+  }
+
+  async function waitFor(check, message, tries = 120) {
     for (let i = 0; i < tries; i++) {
       const value = check();
       if (value) return value;
-      await new Promise((resolve) => setTimeout(resolve, 16));
+      await nextTick();
+    }
+    for (let i = 0; i < 6; i++) {
+      const value = check();
+      if (value) return value;
+      await nextFrame();
     }
     throw new Error(message);
   }
@@ -256,11 +269,13 @@
     assert(cellEl(3, 1).textContent === "Blur saved" && cellEl(3, 1).classList.contains("dirty"), "Blur did not commit edit");
     assert(document.activeElement === filterInput, "Normal blur stole focus away from the external control");
 
-    // 5. Verify rAF scroll coalescing & scrolling to deep rows in editable virtualized grid.
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    // 5. Verify deterministic rAF scroll coalescing, latest-position read, virtual eviction focus recovery, and unmount cancel.
+    //    Unmount the previous harness and take over requestAnimationFrame BEFORE mounting a fresh controlled harness so
+    //    no un-tracked setup frame can ever race with our coalescing assertions.
+    flushSync(() => root.unmount());
     const realRaf = window.requestAnimationFrame.bind(window);
     const realCancel = window.cancelAnimationFrame.bind(window);
-    let pendingRafCallbacks = new Map();
+    const pendingRafCallbacks = new Map();
     let rafSeq = 1000;
     let rafRequests = 0;
     const cancelledIds = [];
@@ -281,42 +296,87 @@
         for (const [, cb] of entries) cb(performance.now());
       });
     };
+    const drainRafs = () => {
+      for (let i = 0; i < 10 && pendingRafCallbacks.size; i++) flushRafs();
+    };
 
+    const rafRoot = createRoot(document.querySelector("#root"));
+    flushSync(() => rafRoot.render(createElement(EditableHarness)));
+    drainRafs();
+
+    const rafScrollEl = document.querySelector(".grid-scroll");
+    const rafTbody = document.querySelector("tbody");
+    const rafRowEl = (r) => document.querySelector(`tr[aria-rowindex="${r + 2}"]`);
+    const rafCellEl = (r, c) => rafRowEl(r)?.querySelector(`td:nth-child(${c + 2})`);
+
+    // Coalesce 4 rapid scroll events into 1 rAF, and verify latest scrollTop is read even if mutated after scheduling.
     rafRequests = 0;
-    for (const top of [2000, 4000, 8000, 12600]) {
-      scrollEl.scrollTop = top;
-      scrollEl.dispatchEvent(new Event("scroll"));
+    for (const top of [2000, 4000, 8000, 10000]) {
+      rafScrollEl.scrollTop = top;
+      rafScrollEl.dispatchEvent(new Event("scroll"));
     }
     assert(rafRequests === 1, `Expected 4 scroll events in one frame to coalesce into 1 rAF, got ${rafRequests}`);
+    rafScrollEl.scrollTop = 12600; // Mutate position before frame fires without dispatching another scroll event.
     flushRafs();
 
     // Row 450 (top=12600 = 450*28) should now be mounted.
-    assert(rowEl(450), "Row 450 did not mount after rAF scroll");
-    flushSync(() => cellEl(450, 1).dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    assert(rafRowEl(450), "Row 450 did not mount after rAF scroll");
+    flushSync(() => rafCellEl(450, 1).dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
     editor = document.querySelector(".cell-input");
     assert(editor && document.activeElement === editor, "Could not focus editor at row 450 in virtualized grid");
     fillTextarea(editor, "Deep edit 450");
     // Scroll far away while editing: active editor must commit before unmounting and restore focus to tbody without jumping scrollTop.
-    scrollEl.scrollTop = 0;
-    scrollEl.dispatchEvent(new Event("scroll"));
+    drainRafs();
+    rafScrollEl.scrollTop = 0;
+    rafScrollEl.dispatchEvent(new Event("scroll"));
     flushRafs();
     assert(!document.querySelector(".cell-input"), "Scrolled-away editor stayed mounted");
     assert(harnessApi.getEdits()[450]?.[1] === "Deep edit 450", "Scrolling away lost active cell edit draft");
-    assert(document.activeElement === tbody, `Focus dropped to ${document.activeElement?.tagName} after virtual eviction`);
-    assert(scrollEl.scrollTop === 0, `Restoring focus jumped scrollTop to ${scrollEl.scrollTop}`);
+    assert(document.activeElement === rafTbody, `Focus dropped to ${document.activeElement?.tagName} after virtual eviction`);
+    assert(rafScrollEl.scrollTop === 0, `Restoring focus jumped scrollTop to ${rafScrollEl.scrollTop}`);
 
-    // Restore real rAF for reveal & keyboard checks.
+    // 6. Verify cancelAnimationFrame runs on unmount when a scroll rAF is pending (still under controlled rAF).
+    drainRafs();
+    cancelledIds.length = 0;
+    rafScrollEl.scrollTop = 2800;
+    rafScrollEl.dispatchEvent(new Event("scroll"));
+    assert(pendingRafCallbacks.size === 1, `Expected 1 pending scroll rAF before unmount, got ${pendingRafCallbacks.size}`);
+    const pendingId = [...pendingRafCallbacks.keys()][0];
+    flushSync(() => rafRoot.unmount());
+    assert(cancelledIds.includes(pendingId), "Unmount did not cancel pending scroll requestAnimationFrame");
+
+    // Restore real rAF for reveal, keyboard & real TableView checks.
     window.requestAnimationFrame = realRaf;
     window.cancelAnimationFrame = realCancel;
 
+    // Verify reveal + keyboard navigation after virtual eviction without manual tbody.focus().
+    const kbRoot = createRoot(document.querySelector("#root"));
+    flushSync(() => kbRoot.render(createElement(EditableHarness)));
+    await nextFrame();
+    const kbScrollEl = document.querySelector(".grid-scroll");
+    const kbTbody = document.querySelector("tbody");
+    kbScrollEl.scrollTop = 12600;
+    kbScrollEl.dispatchEvent(new Event("scroll"));
+    await waitFor(() => rowEl(450), "Row 450 did not mount in keyboard check");
+    flushSync(() => cellEl(450, 1).dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    editor = await waitFor(() => document.querySelector(".cell-input"), "Row 450 editor did not mount");
+    fillTextarea(editor, "Deep edit 450");
+    kbScrollEl.scrollTop = 0;
+    kbScrollEl.dispatchEvent(new Event("scroll"));
+    await waitFor(() => !document.querySelector(".cell-input"), "Evicted editor did not unmount");
+    assert(document.activeElement === kbTbody, `Expected activeElement === TBODY after eviction, got ${document.activeElement?.tagName}`);
+
     // Without manual tbody.focus(), pressing Enter on the active element should scroll back to row 450 and reopen editor.
     press(document.activeElement, "Enter");
-    editor = await waitFor(() => document.querySelector(".cell-input"), "Enter on evicted selection did not reveal editor");
-    assert(scrollEl.scrollTop > 0, "Enter on off-screen selection did not scroll row 450 into view");
+    editor = await waitFor(() => {
+      const el = document.querySelector(".cell-input");
+      return el && document.activeElement === el ? el : null;
+    }, "Enter on evicted selection did not reveal and focus editor");
+    assert(kbScrollEl.scrollTop > 0, "Enter on off-screen selection did not scroll row 450 into view");
     assert(editor.value === "Deep edit 450", `Expected revealed editor value 'Deep edit 450', got '${editor.value}'`);
     assert(document.activeElement === editor, "Revealed editor did not receive focus");
     press(editor, "Escape");
-    assert(document.activeElement === tbody, "Escape after reveal did not restore focus to tbody");
+    assert(document.activeElement === kbTbody, "Escape after reveal did not restore focus to tbody");
 
     // Keyboard ArrowDown on activeElement moves from 450 to 451.
     press(document.activeElement, "ArrowDown");
@@ -325,7 +385,7 @@
     // Mark row 451 deleted -> row-deleted class & editing blocked.
     flushSync(() => harnessApi.toggleDelete(451));
     assert(rowEl(451).classList.contains("row-deleted"), "Deleted row missing row-deleted class");
-    press(tbody, "Enter");
+    press(kbTbody, "Enter");
     assert(!document.querySelector(".cell-input"), "Deleted row should not open CellEditor");
 
     // Add a pending inserted row at the end (row 600) -> auto-reveals, shows '+', DEFAULT, editable.
@@ -340,28 +400,7 @@
     press(editor, "Enter");
     assert(cellEl(ROW_COUNT, 1).textContent === "New 601" && cellEl(ROW_COUNT, 1).classList.contains("dirty"),
       "Inserted row edit did not commit");
-
-    // 6. Verify cancelAnimationFrame runs on unmount when a scroll rAF is pending.
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    pendingRafCallbacks = new Map();
-    cancelledIds.length = 0;
-    window.requestAnimationFrame = (cb) => {
-      const id = rafSeq++;
-      pendingRafCallbacks.set(id, cb);
-      return id;
-    };
-    window.cancelAnimationFrame = (id) => {
-      cancelledIds.push(id);
-      pendingRafCallbacks.delete(id);
-    };
-    scrollEl.scrollTop = 2800;
-    scrollEl.dispatchEvent(new Event("scroll"));
-    assert(pendingRafCallbacks.size === 1, "Expected pending scroll rAF before unmount");
-    const pendingId = [...pendingRafCallbacks.keys()][0];
-    flushSync(() => root.unmount());
-    assert(cancelledIds.includes(pendingId), "Unmount did not cancel pending scroll requestAnimationFrame");
-    window.requestAnimationFrame = realRaf;
-    window.cancelAnimationFrame = realCancel;
+    flushSync(() => kbRoot.unmount());
 
     // 7. Real TableView regressions:
     //    (a) Cross-page replacement (600 rows/page) without prior blur must never write Page 1 draft into Page 2.

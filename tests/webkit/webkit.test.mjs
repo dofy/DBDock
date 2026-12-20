@@ -78,6 +78,7 @@ for (const [fixture, name] of [
   ["toolbar-geometry", "aligns workspace toolbar actions in both themes and all languages"],
   ["workbench", "shares object metadata, pins AI validation and charts returned rows without executing SQL again"],
   ["dataGridVirtual.html", "virtualizes editable grids with memoized rows, rAF scroll throttling and unified 28px height"],
+  ["dataGridEditSafety.html", "preserves drafts and focus across inserted-row deletion, row insertion jumps and same-frame external focus"],
 ]) {
   test("WebKit " + name, { skip: !macOS }, async () => {
     const path = fixture.endsWith(".html") ? fixture : "workspaceLifecycle.html?case=" + fixture;

@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>DataGrid virtual editing safety (inserted shift, +Row jump, same-frame rAF focus race)</title></head>
+<body>
+<div id="root"></div>
+<script type="module">
+  import { createElement } from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { TableView } from "../../src/components/TableView";
+  import { updateSettings, useSettings } from "../../src/settings";
+  import "../../src/styles.css";
+
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+
+  function nextTick() {
+    return new Promise((resolve) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => resolve();
+      ch.port2.postMessage(null);
+    });
+  }
+
+  function nextFrame() {
+    return new Promise((resolve) => requestAnimationFrame(resolve));
+  }
+
+  async function waitFor(check, message, tries = 120) {
+    for (let i = 0; i < tries; i++) {
+      const value = check();
+      if (value) return value;
+      await nextTick();
+    }
+    for (let i = 0; i < 6; i++) {
+      const value = check();
+      if (value) return value;
+      await nextFrame();
+    }
+    throw new Error(message);
+  }
+
+  function fillTextarea(node, value) {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(node, value);
+    flushSync(() => node.dispatchEvent(new Event("input", { bubbles: true })));
+  }
+
+  function fillInput(node, value) {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(node, value);
+    flushSync(() => node.dispatchEvent(new Event("input", { bubbles: true })));
+  }
+
+  function press(target, key, opts = {}) {
+    flushSync(() => target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...opts })));
+  }
+
+  try {
+    updateSettings({ language: "en", theme: "light" });
+
+    const TOTAL_ROWS = 1200;
+    const previewCalls = [];
+    window.__TAURI_INTERNALS__ = {
+      invoke(cmd, args) {
+        if (cmd === "sql_structure") {
+          return Promise.resolve({
+            columns: ["name", "type", "key"],
+            rows: [["id", "integer", "PRI"], ["name", "text", ""]],
+            elapsedMs: 2,
+          });
+        }
+        if (cmd === "sql_table_data") {
+          const limit = args?.limit ?? 100;
+          const offset = args?.offset ?? 0;
+          const count = Math.max(0, Math.min(limit, TOTAL_ROWS - offset));
+          const pageRows = Array.from({ length: count }, (_, i) => [offset + i + 1, `Name ${offset + i + 1}`]);
+          return Promise.resolve({
+            result: { columns: ["id", "name"], rows: pageRows, elapsedMs: 3 },
+            sql: `SELECT * FROM "public"."items" LIMIT ${limit} OFFSET ${offset}`,
+            hasMore: offset + count < TOTAL_ROWS,
+            rowVersions: pageRows.map(([id]) => `mock-${id}`),
+          });
+        }
+        if (cmd === "sql_table_count") return Promise.resolve(String(TOTAL_ROWS));
+        if (cmd === "sql_preview_changes") {
+          previewCalls.push(args?.changes ?? []);
+          return Promise.resolve([]);
+        }
+        return Promise.resolve(null);
+      },
+      transformCallback() { return 0; },
+    };
+
+    function TableViewHost() {
+      useSettings();
+      return createElement("div", {
+        className: "sql-workspace",
+        style: { height: "380px", display: "flex", flexDirection: "column" },
+      }, createElement(FeedbackDialogProvider, null, createElement(TableView, {
+        sessionId: "tv-edit-safety",
+        kind: "postgres",
+        schema: "public",
+        table: "items",
+        isView: false,
+        sidePanelOpen: false,
+        onRowToggle() {},
+        protection: "automatic",
+        connectionName: "fixture",
+        env: "local",
+        dark: false,
+        onSchemaChanged() {},
+        onReconnected() {},
+        onDirtyChange() {},
+      })));
+    }
+
+    const root = createRoot(document.querySelector("#root"));
+    flushSync(() => root.render(createElement(TableViewHost)));
+
+    const pageSizeInput = await waitFor(() => document.querySelector(".table-page-size"), "Page size input missing");
+    await waitFor(() => document.querySelector("tbody td"), "Initial rows missing");
+    fillInput(pageSizeInput, "600");
+    press(pageSizeInput, "Enter");
+    await waitFor(() => document.querySelector(".table-row-count")?.textContent?.includes("1–600"), "600-row page did not load");
+    await waitFor(() => document.querySelector("table.grid-windowed"), "600-row page did not enable windowing");
+    const scroll = document.querySelector(".grid-scroll");
+
+    const triggerPreviewChanges = async () => {
+      const prevLen = previewCalls.length;
+      const previewBtn = [...document.querySelectorAll(".pending-bar button")].find((b) => b.textContent.includes("Preview SQL"));
+      assert(previewBtn, "Preview SQL button missing");
+      flushSync(() => previewBtn.click());
+      await waitFor(() => previewCalls.length > prevLen, "sql_preview_changes IPC did not fire");
+      const closeBtn = [...document.querySelectorAll(".modal button")].find((b) => b.textContent.trim() === "Close");
+      if (closeBtn) flushSync(() => closeBtn.click());
+      return previewCalls.at(-1);
+    };
+
+    const discardPending = async () => {
+      const discardBtn = [...document.querySelectorAll(".pending-bar button")].find((b) => b.textContent.includes("Discard"));
+      if (discardBtn) {
+        flushSync(() => discardBtn.click());
+        await waitFor(() => !document.querySelector(".pending-bar"), "Discard did not clear pending changes");
+      }
+    };
+
+    // 1. Deleting the first of two inserted rows without blur must NOT overwrite the shifted second inserted row.
+    {
+      const addBtn = document.querySelector('button[aria-label="Add a row"]');
+      const delBtn = document.querySelector('button[aria-label="Delete or restore the selected row"]');
+      flushSync(() => addBtn.click());
+      await waitFor(() => document.querySelector('tr[aria-rowindex="602"]'), "First inserted row missing");
+      flushSync(() => addBtn.click());
+      const secondIns = await waitFor(() => document.querySelector('tr[aria-rowindex="603"]'), "Second inserted row missing");
+
+      // Commit keep-second on the second inserted row via Enter.
+      flushSync(() => secondIns.querySelector("td:nth-child(3)").dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+      let ed = await waitFor(() => document.querySelector(".cell-input"), "Second insert editor missing");
+      fillTextarea(ed, "keep-second");
+      press(ed, "Enter");
+      assert(document.querySelector('tr[aria-rowindex="603"] td:nth-child(3)').textContent === "keep-second", "Second insert did not commit");
+
+      // Edit first inserted row (index 600) with remove-first-draft and directly click Delete without blur.
+      const firstIns = document.querySelector('tr[aria-rowindex="602"]');
+      flushSync(() => firstIns.querySelector("td:nth-child(3)").dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+      ed = await waitFor(() => document.querySelector(".cell-input"), "First insert editor missing");
+      fillTextarea(ed, "remove-first-draft");
+      assert(document.activeElement === ed, "First insert editor must remain focused before Delete");
+      flushSync(() => delBtn.click());
+
+      // Scroll to top so the shifted surviving inserted row leaves the virtual window, then inspect Preview SQL.
+      scroll.scrollTop = 0;
+      scroll.dispatchEvent(new Event("scroll"));
+      await nextFrame();
+      const changes = await triggerPreviewChanges();
+      assert(
+        JSON.stringify(changes) === JSON.stringify([{ op: "insert", values: { name: "keep-second" } }]),
+        `Deleted inserted row draft leaked into surviving insert: ${JSON.stringify(changes)}`,
+      );
+      await discardPending();
+    }
+
+    // 2. Editing id 451 without blur then clicking "+ Row":
+    //    Must commit id 451 UPDATE, allow clicking new row first cell + ArrowUp, and include both UPDATE and INSERT in preview.
+    {
+      scroll.scrollTop = 450 * 28;
+      scroll.dispatchEvent(new Event("scroll"));
+      const r450 = await waitFor(() => document.querySelector('tr[aria-rowindex="452"]'), "Row 450 missing for +Row check");
+      flushSync(() => r450.querySelector("td:nth-child(3)").dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+      const ed = await waitFor(() => document.querySelector(".cell-input"), "Row 450 editor missing");
+      fillTextarea(ed, "old-page-edit");
+      assert(document.activeElement === ed, "Row 450 editor must remain focused before clicking + Row");
+
+      const addBtn = document.querySelector('button[aria-label="Add a row"]');
+      flushSync(() => addBtn.click());
+      const newInsRow = await waitFor(() => document.querySelector('tr[aria-rowindex="602"]'), "New inserted row did not reveal");
+      await nextTick();
+      assert(!document.querySelector(".cell-input"), "Old editor stayed active after + Row jump");
+
+      // Click first data cell of new row and press ArrowUp on activeElement.
+      flushSync(() => newInsRow.querySelector("td:nth-child(2)").click());
+      assert(document.activeElement === document.querySelector("tbody"), "Clicking new row cell did not focus tbody");
+      press(document.activeElement, "ArrowUp");
+      const prevRow = await waitFor(() => document.querySelector('tr[aria-rowindex="601"].sel-row'), "ArrowUp from new row was blocked");
+      assert(prevRow.querySelector("td:nth-child(2)").textContent === "600", "ArrowUp landed on wrong row");
+
+      const changes = await triggerPreviewChanges();
+      const expected = [
+        { op: "update", key: { id: 451 }, version: "mock-451", set: { name: "old-page-edit" } },
+        { op: "insert", values: {} },
+      ];
+      assert(
+        JSON.stringify(changes) === JSON.stringify(expected),
+        `Expected UPDATE for id 451 and empty INSERT, got: ${JSON.stringify(changes)}`,
+      );
+      await discardPending();
+    }
+
+    // 3. Same-frame rAF focus race without flushSync: external .table-page-size taking focus in a later rAF of the
+    //    same frame must NOT have its focus stolen back to TBODY when the evicted editor unmounts.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      scroll.scrollTop = 450 * 28;
+      scroll.dispatchEvent(new Event("scroll"));
+      const r450 = await waitFor(() => document.querySelector('tr[aria-rowindex="452"]'), "Row 450 missing for focus race");
+      flushSync(() => r450.querySelector("td:nth-child(3)").dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+      const ed = await waitFor(() => document.querySelector(".cell-input"), "Row 450 editor missing for focus race");
+      fillTextarea(ed, `race-draft-${attempt}`);
+      assert(document.activeElement === ed, "Editor not focused before focus race");
+
+      // Do NOT flushSync between the eviction scroll rAF and the external control focus rAF.
+      scroll.scrollTop = 0;
+      scroll.dispatchEvent(new Event("scroll"));
+      requestAnimationFrame(() => {
+        pageSizeInput.focus();
+      });
+
+      await waitFor(() => !document.querySelector(".cell-input"), "Evicted editor did not unmount in focus race");
+      await nextTick();
+      await nextFrame();
+      assert(
+        document.activeElement === pageSizeInput,
+        `Attempt ${attempt + 1}: focus was stolen from .table-page-size INPUT to ${document.activeElement?.tagName}`,
+      );
+      const changes = await triggerPreviewChanges();
+      assert(
+        JSON.stringify(changes) === JSON.stringify([{ op: "update", key: { id: 451 }, version: "mock-451", set: { name: `race-draft-${attempt}` } }]),
+        `Attempt ${attempt + 1}: unexpected draft state after focus race: ${JSON.stringify(changes)}`,
+      );
+      await discardPending();
+    }
+
+    flushSync(() => root.unmount());
+    window.webkit.messageHandlers.result.postMessage("ok");
+  } catch (error) {
+    window.webkit.messageHandlers.result.postMessage(`${error?.message || error}\n${error?.stack || ""}`);
+  }
+</script>
+</body>
+</html>
