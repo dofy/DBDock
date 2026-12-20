@@ -2638,6 +2638,19 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 }
 
 /* === Lane B PR-B4 === */
+.tableview {
+  min-width: 0;
+  overflow: hidden;
+}
+.pending-bar {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+.table-status .workspace-tools {
+  flex-wrap: wrap;
+  white-space: normal;
+  row-gap: 4px;
+}
 .pending-bar .pending-summary {
   font-weight: 600;
   color: var(--warn-text);
@@ -2913,9 +2926,13 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 .table-tool .schema-default-slot input:disabled {
   opacity: 0.45;
 }
+.table-tool fieldset {
+  min-width: 0;
+}
 .table-tool .schema-column.schema-alter-panel {
   display: grid;
   gap: 8px;
+  min-width: 0;
   padding: 10px;
   border: 1px solid var(--border-default);
   border-radius: var(--radius-sm);
@@ -2923,17 +2940,30 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 }
 .table-tool .schema-alter-row {
   display: grid;
-  grid-template-columns: minmax(140px, 1fr) minmax(180px, 1.4fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
   gap: 10px;
   align-items: start;
+  min-width: 0;
+}
+.table-tool .schema-alter-row > *,
+.table-tool .schema-alter-default,
+.table-tool .schema-alter-default > * {
+  min-width: 0;
+  max-width: 100%;
 }
 .table-tool .schema-alter-default {
   display: grid;
-  grid-template-columns: auto minmax(120px, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   align-items: center;
 }
 .table-tool .schema-current-meta {
+  min-width: 0;
+  max-width: 100%;
   font: 11px/1.4 var(--mono);
   color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-height: 4.5em;
+  overflow-y: auto;
 }

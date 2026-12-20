@@ -3,7 +3,7 @@ import { ArrowLeft, Check, Copy, Eye, Plus, Trash2 } from "lucide-react";
 import { api, errText, type ColumnDraft, type ColumnType, type Kind, type SchemaChange, type SqlProtection } from "../api";
 import { t, tf } from "../i18n";
 import { confirmSqlWrite } from "../sqlWriteConfirmation";
-import { validateSchemaForm, type AlterSchemaOp, type ColumnMeta } from "../tableViewHelpers";
+import { validateSchemaForm, type AlterDefaultMode, type AlterSchemaOp, type ColumnMeta } from "../tableViewHelpers";
 import { useFeedbackDialog } from "./FeedbackDialog";
 import { Modal } from "./Modal";
 import { useToast } from "./Toast";
@@ -19,8 +19,21 @@ const blank = (): ColumnDraft => ({ name: "", dataType: "text", notNull: false, 
 const isDraftModified = (draft: ColumnDraft) =>
   draft.name !== "" || draft.dataType !== "text" || draft.notNull || draft.primaryKey || draft.defaultValue !== null;
 
-function TypePicker({ id, value, onChange }: { id?: string; value: ColumnType; onChange: (type: ColumnType) => void }) {
-  return <select id={id} aria-label={t("Data type")} value={value} onChange={(e) => onChange(e.target.value as ColumnType)}>
+interface DefaultDraft {
+  mode: AlterDefaultMode;
+  value: string;
+}
+
+const DEFAULT_KEEP: DefaultDraft = { mode: "keep", value: "" };
+
+function TypePicker({ id, value, onChange, keepLabel }: {
+  id?: string;
+  value: ColumnType | "";
+  onChange: (type: ColumnType | "") => void;
+  keepLabel?: string;
+}) {
+  return <select id={id} aria-label={t("Data type")} value={value} onChange={(e) => onChange(e.target.value as ColumnType | "")}>
+    {keepLabel !== undefined && <option value="">{keepLabel}</option>}
     {TYPES.map(([type, label]) => <option value={type} key={type}>{t(label)}</option>)}
   </select>;
 }
@@ -50,7 +63,7 @@ function ColumnFields({ value, set, create, remove, error, onBlurName, autoFocus
         />
         {error && <span className="field-error" id={errId} role="alert">{t(error)}</span>}
       </div>
-      <TypePicker value={value.dataType} onChange={(dataType) => set({ ...value, dataType })} />
+      <TypePicker value={value.dataType} onChange={(dataType) => { if (dataType) set({ ...value, dataType }); }} />
       <div className="schema-column-remove">
         {remove && <button type="button" className="icon-btn" aria-label={t("Remove column")} title={t("Remove column")} onClick={remove}><Trash2 size={14} /></button>}
       </div>
@@ -122,18 +135,25 @@ export function SchemaEditor({
 
   const create = table === undefined;
   const metaByName = useMemo(() => new Map((columnMeta ?? []).map((item) => [item.name, item])), [columnMeta]);
-  const initialColumn = columns[0] ?? columnMeta?.[0]?.name ?? "";
-  const initialMeta = metaByName.get(initialColumn);
+  const availableColumns = useMemo(
+    () => (columns.length ? columns : (columnMeta ?? []).map((item) => item.name)),
+    [columns, columnMeta],
+  );
+  const initialColumn = availableColumns[0] ?? "";
 
   const [name, setName] = useState(table ?? "");
   const [drafts, setDrafts] = useState<ColumnDraft[]>([blank()]);
+  const [addDraft, setAddDraft] = useState<ColumnDraft>(blank);
   const [op, setOp] = useState<AlterSchemaOp>("add");
   const [column, setColumn] = useState(initialColumn);
-  const [newName, setNewName] = useState("");
-  const [dataType, setDataType] = useState<ColumnType>(initialMeta?.dataType ?? "text");
-  const [notNull, setNotNull] = useState<boolean>(initialMeta ? initialMeta.notNull : false);
-  const [setDefault, setSetDefault] = useState<boolean>(initialMeta ? initialMeta.defaultValue !== null : false);
-  const [defaultValue, setDefaultValue] = useState<string>(initialMeta?.defaultValue ?? "");
+
+  // Per-column alter draft maps so switching columns or operations never drops user edits
+  // and late metadata refreshes never overwrite edited fields.
+  const [renameDrafts, setRenameDrafts] = useState<Record<string, string>>({});
+  const [typeDrafts, setTypeDrafts] = useState<Record<string, ColumnType | "">>({});
+  const [nullabilityDrafts, setNullabilityDrafts] = useState<Record<string, boolean>>({});
+  const [defaultDrafts, setDefaultDrafts] = useState<Record<string, DefaultDraft>>({});
+
   const [preview, setPreview] = useState<{ sql: string; target: string; change: SchemaChange }>();
   const [copiedSql, setCopiedSql] = useState(false);
   const copyTimer = useRef<number | null>(null);
@@ -142,91 +162,100 @@ export function SchemaEditor({
   const [submitted, setSubmitted] = useState(false);
   const [touchedTable, setTouchedTable] = useState(false);
   const [touchedCols, setTouchedCols] = useState<Record<number, boolean>>({});
-  const [touchedRename, setTouchedRename] = useState(false);
+  const [touchedAdd, setTouchedAdd] = useState(false);
+  const [touchedRename, setTouchedRename] = useState<Record<string, boolean>>({});
 
   useEffect(() => () => {
     if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
   }, []);
 
-  const syncFromColumnMeta = (colName: string) => {
-    const meta = metaByName.get(colName);
-    setDataType(meta?.dataType ?? "text");
-    setNotNull(meta ? meta.notNull : false);
-    setSetDefault(meta ? meta.defaultValue !== null : false);
-    setDefaultValue(meta?.defaultValue ?? "");
-  };
-
-  // Backfill if metadata loads or updates while the target column is selected.
   useEffect(() => {
-    if (!create && column && metaByName.has(column)) {
-      syncFromColumnMeta(column);
+    if (!create && !column && availableColumns.length > 0) {
+      setColumn(availableColumns[0]);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [create, column, metaByName]);
+  }, [create, column, availableColumns]);
 
   const actions: [AlterSchemaOp, string][] = [["add", "Add column"], ["rename", "Rename column"], ["drop", "Drop column"]];
   if (kind === "postgres") actions.push(["type", "Change type"], ["nullability", "Change nullability"]);
   if (kind === "postgres" || kind === "mysql") actions.push(["default", "Change default"]);
 
-  const availableColumns = useMemo(
-    () => (columns.length ? columns : (columnMeta ?? []).map((item) => item.name)),
-    [columns, columnMeta],
-  );
   const selectedMeta = metaByName.get(column);
+  const newName = renameDrafts[column] ?? "";
+  const baselineType = selectedMeta?.exactDataType ?? "";
+  const dataType: ColumnType | "" = Object.prototype.hasOwnProperty.call(typeDrafts, column)
+    ? typeDrafts[column]
+    : baselineType;
+  const baselineNotNull = selectedMeta ? selectedMeta.notNull : false;
+  const notNull: boolean = Object.prototype.hasOwnProperty.call(nullabilityDrafts, column)
+    ? nullabilityDrafts[column]
+    : baselineNotNull;
+  const defaultDraft: DefaultDraft = defaultDrafts[column] ?? DEFAULT_KEEP;
 
+  const activeDrafts = create ? drafts : [addDraft];
   const validation = useMemo(
     () => validateSchemaForm({
       create,
+      kind,
       tableName: name,
       op,
-      drafts,
+      drafts: activeDrafts,
       existingColumns: availableColumns,
       selectedColumn: column,
       newName,
+      selectedMeta,
+      selectedType: dataType,
+      selectedNotNull: notNull,
+      defaultMode: defaultDraft.mode,
     }),
-    [create, name, op, drafts, availableColumns, column, newName],
+    [create, kind, name, op, activeDrafts, availableColumns, column, newName, selectedMeta, dataType, notNull, defaultDraft.mode],
   );
 
   const anyCreateInteraction = touchedTable || Object.keys(touchedCols).length > 0 || name.trim().length > 0 || drafts.length > 1 || drafts.some(isDraftModified);
   const visibleTableError = (submitted || touchedTable || (create && drafts.some((d) => d.name.trim().length > 0)))
     ? validation.tableError
     : undefined;
-  const visibleRenameError = (submitted || touchedRename || newName.trim().length > 0)
+  const visibleRenameError = (submitted || touchedRename[column] || newName.trim().length > 0)
     ? validation.renameError
     : undefined;
   const visibleColumnError = (index: number) => {
     const err = validation.columnErrors[index];
     if (!err) return undefined;
     if (validation.duplicateIndexes.includes(index)) return err;
-    if (submitted || touchedCols[index] || (create && anyCreateInteraction && name.trim().length > 0)) return err;
+    if (create) {
+      if (submitted || touchedCols[index] || (anyCreateInteraction && name.trim().length > 0)) return err;
+      return undefined;
+    }
+    if (submitted || touchedAdd) return err;
     return undefined;
   };
 
+  // Aggregate dirty state across ALL operations and ALL columns so switching tabs/columns never hides unsaved work.
   const isDirty = useMemo(() => {
     if (preview) return true;
     if (create) return name.trim() !== "" || drafts.length > 1 || drafts.some(isDraftModified);
-    switch (op) {
-      case "add": return isDraftModified(drafts[0]);
-      case "rename": return newName.trim() !== "";
-      case "type": return selectedMeta ? dataType !== selectedMeta.dataType : dataType !== "text";
-      case "nullability": return selectedMeta ? notNull !== selectedMeta.notNull : notNull !== false;
-      case "default": {
-        const currentDefault = setDefault ? defaultValue : null;
-        return selectedMeta ? currentDefault !== selectedMeta.defaultValue : currentDefault !== null;
-      }
-      case "drop": return false;
+    if (isDraftModified(addDraft)) return true;
+    if (Object.values(renameDrafts).some((val) => val.trim() !== "")) return true;
+    for (const [col, val] of Object.entries(typeDrafts)) {
+      const base = metaByName.get(col)?.exactDataType ?? "";
+      if (val !== base) return true;
     }
-  }, [preview, create, name, drafts, op, newName, selectedMeta, dataType, notNull, setDefault, defaultValue]);
+    for (const [col, val] of Object.entries(nullabilityDrafts)) {
+      const base = metaByName.get(col)?.notNull ?? false;
+      if (val !== base) return true;
+    }
+    if (Object.values(defaultDrafts).some((entry) => entry.mode !== "keep")) return true;
+    return false;
+  }, [preview, create, name, drafts, addDraft, renameDrafts, typeDrafts, nullabilityDrafts, defaultDrafts, metaByName]);
 
   const draftChange = (): SchemaChange => {
     if (create) return { op: "create", columns: drafts.map((d) => ({ ...d, name: d.name.trim() })) };
     switch (op) {
-      case "add": return { op, column: { ...drafts[0], name: drafts[0].name.trim() } };
+      case "add": return { op, column: { ...addDraft, name: addDraft.name.trim() } };
       case "rename": return { op, column, newName: newName.trim() };
       case "drop": return { op, column };
-      case "type": return { op, column, dataType };
+      case "type": return { op, column, dataType: dataType as ColumnType };
       case "nullability": return { op, column, notNull };
-      case "default": return { op, column, value: setDefault ? defaultValue : null };
+      case "default": return { op, column, value: defaultDraft.mode === "set" ? defaultDraft.value : null };
     }
   };
 
@@ -286,11 +315,17 @@ export function SchemaEditor({
 
   const selectedMetaDetails = selectedMeta
     ? [
-      selectedMeta.rawType || selectedMeta.dataType,
+      selectedMeta.rawType || selectedMeta.exactDataType,
       selectedMeta.notNull ? "NOT NULL" : "NULL",
       selectedMeta.defaultValue !== null ? `DEFAULT ${selectedMeta.defaultValue}` : null,
     ].filter(Boolean).join(" · ")
     : "";
+
+  const keepTypeLabel = selectedMeta && !selectedMeta.exactDataType
+    ? tf("Keep current ({type})", { type: selectedMeta.rawType || "—" })
+    : undefined;
+
+  const canDropDefault = !selectedMeta || selectedMeta.defaultValue !== null;
 
   const footer = preview ? <>
     <button type="button" disabled={busy} onClick={() => setPreview(undefined)}>
@@ -353,11 +388,9 @@ export function SchemaEditor({
                 data-initial-focus=""
                 value={op}
                 onChange={(e) => {
-                  const nextOp = e.target.value as AlterSchemaOp;
-                  setOp(nextOp);
+                  setOp(e.target.value as AlterSchemaOp);
                   setSubmitted(false);
                   setError("");
-                  if (column) syncFromColumnMeta(column);
                 }}
               >
                 {actions.map(([key, label]) => <option value={key} key={key}>{t(label)}</option>)}
@@ -365,33 +398,38 @@ export function SchemaEditor({
             </div>
           )}
 
-          {(create || op === "add") ? <>
+          {create ? <>
             {drafts.map((value, i) => (
               <ColumnFields
                 key={i}
-                create={create}
+                create
                 value={value}
                 error={visibleColumnError(i)}
                 onBlurName={() => setTouchedCols((prev) => ({ ...prev, [i]: true }))}
                 set={(col) => setDrafts((current) => current.map((entry, j) => i === j ? col : entry))}
-                remove={create && drafts.length > 1 ? () => setDrafts((current) => current.filter((_, j) => i !== j)) : undefined}
+                remove={drafts.length > 1 ? () => setDrafts((current) => current.filter((_, j) => i !== j)) : undefined}
               />
             ))}
-            {create && (
-              <button type="button" onClick={() => setDrafts((current) => [...current, blank()])} disabled={drafts.length >= 100}>
-                <Plus size={14} />{t("Add column")}
-              </button>
-            )}
-          </> : (
+            <button type="button" onClick={() => setDrafts((current) => [...current, blank()])} disabled={drafts.length >= 100}>
+              <Plus size={14} />{t("Add column")}
+            </button>
+          </> : op === "add" ? (
+            <ColumnFields
+              create={false}
+              value={addDraft}
+              error={visibleColumnError(0)}
+              onBlurName={() => setTouchedAdd(true)}
+              set={setAddDraft}
+            />
+          ) : (
             <div className="schema-column schema-alter-panel">
               <div className="schema-alter-row">
                 <select
                   aria-label={t("Column")}
                   value={column}
                   onChange={(e) => {
-                    const nextCol = e.target.value;
-                    setColumn(nextCol);
-                    syncFromColumnMeta(nextCol);
+                    setColumn(e.target.value);
+                    setError("");
                   }}
                 >
                   {availableColumns.map((item) => <option key={item} value={item}>{item}</option>)}
@@ -404,35 +442,61 @@ export function SchemaEditor({
                       aria-invalid={visibleRenameError ? "true" : undefined}
                       aria-describedby={visibleRenameError ? renameErrId : undefined}
                       value={newName}
-                      onBlur={() => setTouchedRename(true)}
-                      onChange={(e) => setNewName(e.target.value)}
+                      onBlur={() => setTouchedRename((prev) => ({ ...prev, [column]: true }))}
+                      onChange={(e) => setRenameDrafts((prev) => ({ ...prev, [column]: e.target.value }))}
                     />
                     {visibleRenameError && <span className="field-error" id={renameErrId} role="alert">{t(visibleRenameError)}</span>}
                   </div>
                 )}
-                {op === "type" && <TypePicker value={dataType} onChange={setDataType} />}
+                {op === "type" && (
+                  <TypePicker
+                    value={dataType}
+                    keepLabel={keepTypeLabel}
+                    onChange={(next) => setTypeDrafts((prev) => ({ ...prev, [column]: next }))}
+                  />
+                )}
                 {op === "nullability" && (
                   <label className="row">
-                    <input type="checkbox" checked={notNull} onChange={(e) => setNotNull(e.target.checked)} /> NOT NULL
+                    <input
+                      type="checkbox"
+                      checked={notNull}
+                      onChange={(e) => setNullabilityDrafts((prev) => ({ ...prev, [column]: e.target.checked }))}
+                    /> NOT NULL
                   </label>
                 )}
                 {op === "default" && (
                   <div className="schema-alter-default">
-                    <label className="row">
-                      <input type="checkbox" checked={setDefault} onChange={(e) => setSetDefault(e.target.checked)} /> {t("Set default value")}
-                    </label>
-                    <input
-                      aria-label={t("Default value")}
-                      placeholder={t("Default value")}
-                      value={defaultValue}
-                      disabled={!setDefault}
-                      onChange={(e) => setDefaultValue(e.target.value)}
-                    />
+                    <select
+                      aria-label={t("Change default")}
+                      value={defaultDraft.mode}
+                      onChange={(e) => {
+                        const mode = e.target.value as AlterDefaultMode;
+                        setDefaultDrafts((prev) => ({
+                          ...prev,
+                          [column]: { mode, value: mode === "set" ? (prev[column]?.value ?? "") : "" },
+                        }));
+                      }}
+                    >
+                      <option value="keep">{t("Keep current default")}</option>
+                      <option value="drop" disabled={!canDropDefault}>{t("Remove default")}</option>
+                      <option value="set">{t("Set new literal default")}</option>
+                    </select>
+                    {defaultDraft.mode === "set" && (
+                      <input
+                        aria-label={t("Default value")}
+                        placeholder={t("New literal value")}
+                        value={defaultDraft.value}
+                        onChange={(e) => setDefaultDrafts((prev) => ({
+                          ...prev,
+                          [column]: { mode: "set", value: e.target.value },
+                        }))}
+                      />
+                    )}
                   </div>
                 )}
               </div>
               {selectedMetaDetails && (
-                <div className="muted schema-current-meta">
+                <div className="muted schema-current-meta" title={selectedMetaDetails}>
                   {tf("Current: {details}", { details: selectedMetaDetails })}
                 </div>
               )}

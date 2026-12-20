@@ -86,7 +86,14 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
   const busy = working || reconnecting;
   const root = useRef<HTMLDivElement>(null);
   const gridBodyRef = useRef<HTMLTableSectionElement>(null);
+  const filterToggleRef = useRef<HTMLButtonElement>(null);
   const restoreGridFocus = useRef(false);
+  const restoreFilterFocus = useRef(false);
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+  const confirmingGuardRef = useRef(false);
+  const skipNextPageBlurRef = useRef(false);
+  const skipNextLimitBlurRef = useRef(false);
   const request = useRef(0);
   const currentRead = useRef<{ cancel: () => void } | null>(null);
   const countScope = useMemo(() => ({ sessionId, schema, table, filter: filter || undefined, visualFilter }),
@@ -195,7 +202,7 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
     return () => { current = false; read.cancel(); };
   }, [mode, sessionId, schema, table, metadataReload]);
 
-  const columnMeta = useMemo(() => parseStructureColumns(structure), [structure]);
+  const columnMeta = useMemo(() => parseStructureColumns(structure, kind), [structure, kind]);
   const colNames = useMemo(() => structure?.rows.map((r) => String(r[0])) ?? [], [structure]);
   const columns = data?.result.columns.length ? data.result.columns : colNames;
   const { pk, colTypes } = useMemo(() => {
@@ -233,6 +240,13 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
       gridBodyRef.current?.focus({ preventScroll: true });
     }
   }, [rowOpen]);
+
+  useLayoutEffect(() => {
+    if (!showFilters && restoreFilterFocus.current) {
+      restoreFilterFocus.current = false;
+      filterToggleRef.current?.focus({ preventScroll: true });
+    }
+  }, [showFilters]);
 
   const toggleRowDetails = () => {
     const next = !rowOpen;
@@ -346,17 +360,22 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
   };
 
   const confirmDiscard = async () => {
-    if (!pendingCount || busy || loading) return;
-    if (!(await ask(tf("Discard {count} uncommitted change(s)?", { count: pendingCount }), {
-      title: t("Discard changes"),
-      kind: "warning",
-      okLabel: t("Discard"),
-    }))) return;
-    clearPending();
+    if (!pendingCount || busy || loading || confirmingGuardRef.current) return;
+    confirmingGuardRef.current = true;
+    try {
+      if (!(await ask(tf("Discard {count} uncommitted change(s)?", { count: pendingCount }), {
+        title: t("Discard changes"),
+        kind: "warning",
+        okLabel: t("Discard"),
+      }))) return;
+      clearPending();
+    } finally {
+      confirmingGuardRef.current = false;
+    }
   };
 
   const commit = async () => {
-    if (!pendingCount || busy || loading || operation) return;
+    if (modeRef.current !== "data" || !pendingCount || busy || loading || operation) return;
     const changes = buildChanges();
     setBusy(true);
     try {
@@ -390,8 +409,8 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      // Never leak Cmd/Ctrl+S through modals, dialogs, palettes or menus.
-      if (e.defaultPrevented || isImeKey(e) || topLayer()) return;
+      // Never leak Cmd/Ctrl+S through modals, dialogs, palettes, menus, or non-data subviews.
+      if (e.defaultPrevented || isImeKey(e) || topLayer() || modeRef.current !== "data") return;
       // Only the visible tab reacts.
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s" && root.current?.offsetParent) {
         e.preventDefault();
@@ -402,23 +421,48 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const guard = async (fn: () => void) => {
-    if (busy || loading) return;
-    if (pendingCount && !(await ask(tf("Discard {count} uncommitted change(s)?", { count: pendingCount }), { title: t("Discard changes"), kind: "warning", okLabel: t("Discard") }))) return;
+  const guard = async (fn: () => void, onCancel?: () => void) => {
+    if (busy || loading || confirmingGuardRef.current) return;
+    if (pendingCount) {
+      confirmingGuardRef.current = true;
+      try {
+        const accepted = await ask(tf("Discard {count} uncommitted change(s)?", { count: pendingCount }), {
+          title: t("Discard changes"),
+          kind: "warning",
+          okLabel: t("Discard"),
+        });
+        if (!accepted) {
+          onCancel?.();
+          return;
+        }
+      } finally {
+        confirmingGuardRef.current = false;
+      }
+    }
     fn();
   };
 
-  const changePage = (nextPage: number | ((current: number) => number)) => void guard(() => {
+  const changePage = (nextPage: number | ((current: number) => number), onCancel?: () => void) => void guard(() => {
     if (!pendingCount && root.current?.querySelector(".cell-input")) {
       toast("info", t("Unsaved cell edit was discarded while changing page."));
     }
     setPage(nextPage);
-  });
+  }, onCancel);
 
-  const applyLimit = (restoreOnInvalid = false) => {
+  const applyLimit = (restoreOnInvalid = false, fromEnter = false) => {
+    if (!fromEnter) {
+      if (skipNextLimitBlurRef.current) {
+        skipNextLimitBlurRef.current = false;
+        return;
+      }
+      if (confirmingGuardRef.current) return;
+    } else {
+      skipNextLimitBlurRef.current = true;
+    }
     const raw = limitDraft.trim();
     const next = Number(raw);
     if (!/^[0-9]+$/.test(raw) || next < 1 || next > MAX_PAGE_SIZE) {
+      if (fromEnter) skipNextLimitBlurRef.current = false;
       if (restoreOnInvalid) {
         setLimitDraft(String(limit));
         setInvalidLimit(false);
@@ -428,14 +472,21 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
       return;
     }
     setInvalidLimit(false);
-    setLimitDraft(String(limit));
-    if (next === limit) return;
+    if (next === limit) {
+      if (fromEnter) skipNextLimitBlurRef.current = false;
+      setLimitDraft(String(limit));
+      return;
+    }
     const changeLimit = () => {
       setLimitDraft(String(next));
       setLimit(next);
       setPage(0);
     };
-    if (data) void guard(changeLimit);
+    const resetLimitDraft = () => {
+      setLimitDraft(String(limit));
+      setInvalidLimit(false);
+    };
+    if (data) void guard(changeLimit, resetLimitDraft);
     else changeLimit();
   };
 
@@ -545,23 +596,37 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
       : tf("{total} total rows", { total: totalText })
     : tf("{range} rows", { range });
 
-  const applyPageJump = () => {
+  const applyPageJump = (fromEnter = false) => {
+    if (!fromEnter) {
+      if (skipNextPageBlurRef.current) {
+        skipNextPageBlurRef.current = false;
+        return;
+      }
+      if (confirmingGuardRef.current) return;
+    } else {
+      skipNextPageBlurRef.current = true;
+    }
     const raw = pageDraft.trim();
     if (!/^[0-9]+$/.test(raw)) {
+      if (fromEnter) skipNextPageBlurRef.current = false;
       setPageDraft(String(page + 1));
       return;
     }
     const parsed = Number(raw);
     if (!Number.isSafeInteger(parsed) || parsed < 1) {
+      if (fromEnter) skipNextPageBlurRef.current = false;
       setPageDraft(String(page + 1));
       return;
     }
     const targetPage = totalPages !== undefined ? Math.min(parsed, totalPages) : parsed;
     if (targetPage - 1 === page) {
+      if (fromEnter) skipNextPageBlurRef.current = false;
       setPageDraft(String(page + 1));
       return;
     }
-    changePage(targetPage - 1);
+    changePage(targetPage - 1, () => {
+      setPageDraft(String(page + 1));
+    });
   };
 
   const pendingBreakdownLabel = tf("{insert} inserted · {update} updated · {delete} deleted", {
@@ -609,7 +674,7 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
 
       {mode === "data" && <>
         <div className="toolbar table-filter-bar">
-          <button disabled={!colNames.length} aria-expanded={showFilters} className={appliedFilter || showFilters ? "on-btn" : ""} onClick={() => setShowFilters((v) => !v)}>
+          <button ref={filterToggleRef} disabled={!colNames.length} aria-expanded={showFilters} className={appliedFilter || showFilters ? "on-btn" : ""} onClick={() => setShowFilters((v) => !v)}>
             <Filter size={14} />{t("Filters")}
           </button>
           {protection === "automatic" && !showFilters && <div className="filter">
@@ -627,7 +692,7 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
             <button className="icon-btn" disabled={busy || loading} onClick={() => applyFilter("")} title={t("Clear filters")} aria-label={t("Clear filters")}><X size={14} /></button>
           </div>}
         </div>
-        {showFilters && <VisualFilter columns={colNames} applied={visualFilter} onClose={() => setShowFilters(false)} onApply={(next) => applyFilter("", next)} />}
+        {showFilters && <VisualFilter columns={colNames} applied={visualFilter} onClose={() => { restoreFilterFocus.current = true; setShowFilters(false); }} onApply={(next) => applyFilter("", next)} />}
       </>}
 
       {mode === "data" && pendingCount > 0 && (
@@ -728,16 +793,17 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
                 aria-label={t("Go to page")}
                 title={totalPages !== undefined ? tf("Page {page} of {total}", { page: page + 1, total: totalPages }) : tf("Page {page}", { page: page + 1 })}
                 disabled={busy || loading || !data}
-                onChange={(e) => setPageDraft(e.target.value)}
-                onBlur={applyPageJump}
+                onChange={(e) => { skipNextPageBlurRef.current = false; setPageDraft(e.target.value); }}
+                onBlur={() => applyPageJump(false)}
                 onKeyDown={(e) => {
                   if (isImeKey(e.nativeEvent)) return;
                   if (e.key === "Enter") {
                     e.preventDefault();
-                    applyPageJump();
+                    applyPageJump(true);
                   } else if (e.key === "Escape") {
                     e.preventDefault();
                     e.stopPropagation();
+                    skipNextPageBlurRef.current = false;
                     setPageDraft(String(page + 1));
                   }
                 }}
@@ -750,16 +816,17 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
             value={limitDraft} aria-label={t("Rows per page")} aria-invalid={invalidLimit}
             aria-describedby={invalidLimit ? limitErrorId : undefined}
             title={t("Rows per page · Enter to apply")} disabled={busy || (loading && !!data)}
-            onChange={(e) => { setLimitDraft(e.target.value); setInvalidLimit(false); }}
-            onBlur={() => applyLimit(true)}
+            onChange={(e) => { skipNextLimitBlurRef.current = false; setLimitDraft(e.target.value); setInvalidLimit(false); }}
+            onBlur={() => applyLimit(true, false)}
             onKeyDown={(e) => {
               if (isImeKey(e.nativeEvent)) return;
               if (e.key === "Enter") {
                 e.preventDefault();
-                applyLimit(false);
+                applyLimit(false, true);
               } else if (e.key === "Escape") {
                 e.preventDefault();
                 e.stopPropagation();
+                skipNextLimitBlurRef.current = false;
                 setLimitDraft(String(limit));
                 setInvalidLimit(false);
               }
@@ -817,13 +884,13 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
           className="wide"
           busy={busy}
           onClose={() => setPreview(null)}
-          footer={<>
+          footer={(dismiss) => <>
             <button type="button" onClick={() => void copyPreviewSql()}>
               {copiedPreview ? <Check size={14} /> : <Copy size={14} />}
               {t(copiedPreview ? "Copied" : "Copy")}
             </button>
             <span className="spacer" />
-            <button type="button" onClick={() => setPreview(null)} disabled={busy}>
+            <button type="button" onClick={dismiss} disabled={busy}>
               <X size={14} />{t("Close")}
             </button>
             <button type="button" className="primary" onClick={() => void commit()} disabled={busy}>

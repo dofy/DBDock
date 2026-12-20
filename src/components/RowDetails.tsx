@@ -5,6 +5,7 @@ import { t, tf } from "../i18n";
 import { isImeKey, topLayer } from "../layers";
 import {
   clampDrawerWidth,
+  computeMaxDrawerWidth,
   DRAWER_MAX_WIDTH,
   DRAWER_MIN_WIDTH,
   isLikelyJson,
@@ -31,6 +32,9 @@ interface Props {
   onClose: () => void;
 }
 
+const jsonErrorMessage = (reason: "invalid" | "duplicate-key") =>
+  t(reason === "duplicate-key" ? "Duplicate JSON key; kept original value" : "Invalid JSON");
+
 export function RowDetails({ columns, types, primaryKeys, row, selected, editing, offset, count, onSelect, onClose }: Props) {
   const { r, c } = selected;
   const toast = useToast();
@@ -42,9 +46,12 @@ export function RowDetails({ columns, types, primaryKeys, row, selected, editing
   const readOnly = !editing || state === "deleted";
 
   const [drawerWidth, setDrawerWidth] = useState<number | null>(() => readStoredWidth(ROW_DETAILS_WIDTH_KEY));
+  const [maxWidth, setMaxWidth] = useState<number>(DRAWER_MAX_WIDTH);
   const [resizing, setResizing] = useState(false);
   const [copiedField, setCopiedField] = useState<number | null>(null);
   const copyTimer = useRef<number | null>(null);
+  const copySeq = useRef(0);
+  const expandCopySeq = useRef(0);
   const [jsonErrors, setJsonErrors] = useState<Record<number, string>>({});
   const [prettyReadOnly, setPrettyReadOnly] = useState<Record<number, string>>({});
   const [expanded, setExpanded] = useState<{ col: number; initial: string; draft: string; error?: string; copied?: boolean } | null>(null);
@@ -57,24 +64,46 @@ export function RowDetails({ columns, types, primaryKeys, row, selected, editing
     setJsonErrors({});
     setPrettyReadOnly({});
     setExpanded(null);
+    setCopiedField(null);
   }, [r]);
+
+  useLayoutEffect(() => {
+    const parent = asideRef.current?.parentElement;
+    if (!parent) return;
+    const syncMax = () => {
+      setMaxWidth(computeMaxDrawerWidth(parent.clientWidth, 0.48, 360));
+    };
+    syncMax();
+    const observer = new ResizeObserver(syncMax);
+    observer.observe(parent);
+    return () => observer.disconnect();
+  }, []);
 
   useLayoutEffect(() => {
     current.current?.scrollIntoView({ block: "nearest" });
   }, [r, c]);
 
+  const effectiveWidth = drawerWidth !== null ? clampDrawerWidth(drawerWidth, drawerWidth, DRAWER_MIN_WIDTH, maxWidth) : null;
+
   const commitWidth = (next: number | null) => {
-    setDrawerWidth(next);
-    writeStoredValue(ROW_DETAILS_WIDTH_KEY, next === null ? null : String(next));
+    if (next === null) {
+      setDrawerWidth(null);
+      writeStoredValue(ROW_DETAILS_WIDTH_KEY, null);
+      return;
+    }
+    const clamped = clampDrawerWidth(next, next, DRAWER_MIN_WIDTH, maxWidth);
+    setDrawerWidth(clamped);
+    writeStoredValue(ROW_DETAILS_WIDTH_KEY, String(clamped));
   };
 
   const startResize = (event: React.PointerEvent<HTMLDivElement>) => {
     if (!event.isPrimary || event.button !== 0 || !asideRef.current) return;
     event.preventDefault();
     const startX = event.clientX;
-    const startWidth = asideRef.current.getBoundingClientRect().width || drawerWidth || 320;
-    const maxWidth = Math.max(DRAWER_MIN_WIDTH, Math.min(DRAWER_MAX_WIDTH, Math.floor((asideRef.current.parentElement?.clientWidth ?? 1280) * 0.65)));
-    let latest = clampDrawerWidth(startWidth, startWidth, DRAWER_MIN_WIDTH, maxWidth);
+    const currentMax = computeMaxDrawerWidth(asideRef.current.parentElement?.clientWidth, 0.48, 360);
+    setMaxWidth(currentMax);
+    const startWidth = asideRef.current.getBoundingClientRect().width || effectiveWidth || 320;
+    let latest = clampDrawerWidth(startWidth, startWidth, DRAWER_MIN_WIDTH, currentMax);
     setResizing(true);
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
@@ -82,7 +111,7 @@ export function RowDetails({ columns, types, primaryKeys, row, selected, editing
       // Synthetic pointer events in headless tests may not support pointer capture.
     }
     const onMove = (moveEvent: PointerEvent) => {
-      latest = clampDrawerWidth(startWidth + (startX - moveEvent.clientX), startWidth, DRAWER_MIN_WIDTH, maxWidth);
+      latest = clampDrawerWidth(startWidth + (startX - moveEvent.clientX), startWidth, DRAWER_MIN_WIDTH, currentMax);
       setDrawerWidth(latest);
     };
     const onEnd = () => {
@@ -98,13 +127,16 @@ export function RowDetails({ columns, types, primaryKeys, row, selected, editing
   };
 
   const copyFieldValue = async (index: number, content: string) => {
+    const seq = ++copySeq.current;
     try {
       await navigator.clipboard.writeText(content);
+      if (copySeq.current !== seq) return;
       setCopiedField(index);
       toast("ok", t("Copied"));
       if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
       copyTimer.current = window.setTimeout(() => setCopiedField(null), 1800);
     } catch {
+      if (copySeq.current !== seq) return;
       setCopiedField(null);
       toast("error", t("Could not copy"));
     }
@@ -114,13 +146,14 @@ export function RowDetails({ columns, types, primaryKeys, row, selected, editing
   const expandedColType = expanded ? types.get(expandedColName) : undefined;
   const expandedEditable = !!expanded && !readOnly && !!editing?.canEdit(expanded.col);
   const expandedDirty = !!expanded && expandedEditable && expanded.draft !== expanded.initial;
+  const renderedWidth = effectiveWidth ?? Math.min(maxWidth, Math.round(asideRef.current?.getBoundingClientRect().width ?? 320));
 
   return <aside
     ref={asideRef}
     tabIndex={-1}
     className={resizing ? "row-details is-resizing" : "row-details"}
     aria-label={t("Row details")}
-    style={drawerWidth ? { width: `${drawerWidth}px` } : undefined}
+    style={effectiveWidth !== null ? { width: `${effectiveWidth}px`, maxWidth: `${maxWidth}px` } : { maxWidth: `${maxWidth}px` }}
     onKeyDown={(e) => {
       if (e.key !== "Escape" || e.defaultPrevented || isImeKey(e.nativeEvent) || topLayer()) return;
       e.preventDefault();
@@ -134,26 +167,26 @@ export function RowDetails({ columns, types, primaryKeys, row, selected, editing
       aria-orientation="vertical"
       aria-label={t("Resize row details")}
       aria-valuemin={DRAWER_MIN_WIDTH}
-      aria-valuemax={DRAWER_MAX_WIDTH}
-      aria-valuenow={drawerWidth ?? Math.round(asideRef.current?.getBoundingClientRect().width ?? 320)}
+      aria-valuemax={maxWidth}
+      aria-valuenow={renderedWidth}
       title={t("Drag to resize. Double-click to reset.")}
       tabIndex={0}
       onPointerDown={startResize}
       onDoubleClick={() => commitWidth(null)}
       onKeyDown={(e) => {
-        const currentWidth = drawerWidth ?? Math.round(asideRef.current?.getBoundingClientRect().width ?? 320);
+        const currentWidth = renderedWidth;
         if (e.key === "ArrowLeft") {
           e.preventDefault();
-          commitWidth(clampDrawerWidth(currentWidth + 16, currentWidth));
+          commitWidth(clampDrawerWidth(currentWidth + 16, currentWidth, DRAWER_MIN_WIDTH, maxWidth));
         } else if (e.key === "ArrowRight") {
           e.preventDefault();
-          commitWidth(clampDrawerWidth(currentWidth - 16, currentWidth));
+          commitWidth(clampDrawerWidth(currentWidth - 16, currentWidth, DRAWER_MIN_WIDTH, maxWidth));
         } else if (e.key === "Home") {
           e.preventDefault();
           commitWidth(DRAWER_MIN_WIDTH);
         } else if (e.key === "End") {
           e.preventDefault();
-          commitWidth(DRAWER_MAX_WIDTH);
+          commitWidth(maxWidth);
         } else if (e.key === "Enter") {
           e.preventDefault();
           commitWidth(null);
@@ -200,9 +233,9 @@ export function RowDetails({ columns, types, primaryKeys, row, selected, editing
         const copied = copiedField === i;
 
         const formatFieldJson = () => {
-          const result = tryFormatJson(text);
+          const result = tryFormatJson(rawText);
           if (!result.ok) {
-            setJsonErrors((prev) => ({ ...prev, [i]: t("Invalid JSON") }));
+            setJsonErrors((prev) => ({ ...prev, [i]: jsonErrorMessage(result.reason) }));
             return;
           }
           setJsonErrors((prev) => {
@@ -214,10 +247,14 @@ export function RowDetails({ columns, types, primaryKeys, row, selected, editing
           if (editable) {
             change(result.formatted);
           } else {
-            setPrettyReadOnly((prev) => ({
-              ...prev,
-              [i]: prev[i] !== undefined ? undefined as unknown as string : result.formatted,
-            }));
+            setPrettyReadOnly((prev) => {
+              if (prev[i] !== undefined) {
+                const next = { ...prev };
+                delete next[i];
+                return next;
+              }
+              return { ...prev, [i]: result.formatted };
+            });
           }
         };
 
@@ -243,6 +280,7 @@ export function RowDetails({ columns, types, primaryKeys, row, selected, editing
               {expandable && <button type="button" className="link" aria-label={tf("Expand {name}", { name })}
                 title={t("Expand editor")} onClick={() => {
                   select();
+                  expandCopySeq.current++;
                   setExpanded({ col: i, initial: rawText, draft: text });
                 }}><Maximize2 size={13} /></button>}
               <button type="button" className={copied ? "link is-copied" : "link"}
@@ -279,26 +317,35 @@ export function RowDetails({ columns, types, primaryKeys, row, selected, editing
         title={expandedColName}
         className="wide row-expand-modal"
         dirty={expandedDirty}
-        onClose={() => setExpanded(null)}
-        footer={<>
+        onClose={() => {
+          expandCopySeq.current++;
+          setExpanded(null);
+        }}
+        footer={(dismiss) => <>
           {isLikelyJson(expanded.draft, expandedColType) && (
             <button type="button" onClick={() => {
               const formatted = tryFormatJson(expanded.draft);
               if (!formatted.ok) {
-                setExpanded((curr) => curr ? { ...curr, error: t("Invalid JSON") } : null);
+                setExpanded((curr) => curr ? { ...curr, error: jsonErrorMessage(formatted.reason) } : null);
               } else {
-                setExpanded((curr) => curr ? { ...curr, draft: formatted.formatted, error: undefined } : null);
+                expandCopySeq.current++;
+                setExpanded((curr) => curr ? { ...curr, draft: formatted.formatted, error: undefined, copied: false } : null);
               }
             }}>
               <Braces size={14} />{t("Format JSON")}
             </button>
           )}
           <button type="button" onClick={async () => {
+            const seq = ++expandCopySeq.current;
+            const snapshot = expanded.draft;
             try {
-              await navigator.clipboard.writeText(expanded.draft);
-              setExpanded((curr) => curr ? { ...curr, copied: true } : null);
+              await navigator.clipboard.writeText(snapshot);
+              if (expandCopySeq.current !== seq) return;
+              setExpanded((curr) => curr && curr.draft === snapshot ? { ...curr, copied: true } : curr);
               toast("ok", t("Copied"));
             } catch {
+              if (expandCopySeq.current !== seq) return;
+              setExpanded((curr) => curr ? { ...curr, copied: false } : curr);
               toast("error", t("Could not copy"));
             }
           }}>
@@ -306,10 +353,11 @@ export function RowDetails({ columns, types, primaryKeys, row, selected, editing
             {t(expanded.copied ? "Copied" : "Copy")}
           </button>
           <span className="spacer" />
-          <button type="button" onClick={() => setExpanded(null)}><X size={14} />{t("Close")}</button>
+          <button type="button" onClick={dismiss}><X size={14} />{t("Close")}</button>
           {expandedEditable && (
             <button type="button" className="primary" onClick={() => {
               editing?.onChange(r, expanded.col, expanded.draft);
+              expandCopySeq.current++;
               setExpanded(null);
             }}>
               <Check size={14} />{t("Save")}
@@ -327,7 +375,10 @@ export function RowDetails({ columns, types, primaryKeys, row, selected, editing
             value={expanded.draft}
             aria-label={expandedColName}
             aria-invalid={expanded.error ? "true" : undefined}
-            onChange={(e) => setExpanded((curr) => curr ? { ...curr, draft: e.target.value, error: undefined } : null)}
+            onChange={(e) => {
+              expandCopySeq.current++;
+              setExpanded((curr) => curr ? { ...curr, draft: e.target.value, error: undefined, copied: false } : null);
+            }}
           />
           {expanded.error && <div className="field-error" role="alert">{expanded.error}</div>}
         </div>

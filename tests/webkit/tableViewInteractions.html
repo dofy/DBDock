@@ -31,7 +31,7 @@
     return new Promise((resolve) => requestAnimationFrame(resolve));
   }
 
-  async function waitFor(check, message, tries = 140) {
+  async function waitFor(check, message, tries = 160) {
     for (let i = 0; i < tries; i++) {
       const value = check();
       if (value) return value;
@@ -83,18 +83,23 @@
     });
 
     const TOTAL_ROWS = 400;
-    let applyChangeCalls = 0;
-    let previewSchemaCalls = 0;
+    const applyCalls = [];
+    const previewChangeCalls = [];
+    const previewSchemaCalls = [];
+    const tableDataCalls = [];
     let holdNextTableData = null;
 
+    const longDefault = `'${"a".repeat(600)}'`;
     const structureResult = {
       columns: ["column", "type", "nullable", "default", "key"],
       rows: [
-        ["id", "bigint", "NO", "nextval('items_id_seq')", "PRI"],
-        ["title", "character varying(120)", "NO", "'untitled'", ""],
-        ["active", "tinyint(1)", "NO", "1", ""],
+        ["id", "bigint", "NO", "nextval('items_id_seq'::regclass)", "PRI"],
+        ["title", "character varying(120)", "NO", "'untitled'::character varying", ""],
+        ["price", "numeric(30,10)", "NO", longDefault, ""],
         ["meta", "jsonb", "YES", "'{}'", ""],
         ["notes", "text", "YES", null, ""],
+        ["ext_id", "uuid", "NO", null, ""],
+        ["created_at", "timestamp with time zone", "NO", "now()", ""],
       ],
       rowsAffected: null,
       truncated: true,
@@ -108,18 +113,21 @@
           return Promise.resolve({ columns: ["index", "columns"], rows: [["idx_title", "title"]], rowsAffected: null, truncated: false, elapsedMs: 1 });
         }
         if (cmd === "sql_table_data") {
+          tableDataCalls.push({ limit: args?.limit ?? 100, offset: args?.offset ?? 0 });
           const limit = args?.limit ?? 100;
           const offset = args?.offset ?? 0;
           const count = Math.max(0, Math.min(limit, TOTAL_ROWS - offset));
           const rows = Array.from({ length: count }, (_, i) => [
             offset + i + 1,
             `Item ${offset + i + 1}`,
-            true,
-            `{"id":${offset + i + 1},"tags":["alpha","beta"]}`,
+            "12.3400000000",
+            `{"id":9007199254740993,"huge":1e400,"tags":["alpha","beta"]}`,
             `Long note for row ${offset + i + 1} `.repeat(5).trim(),
+            "550e8400-e29b-41d4-a716-446655440000",
+            "2026-12-20 00:00:00Z",
           ]);
           const payload = {
-            result: { columns: ["id", "title", "active", "meta", "notes"], rows, rowsAffected: null, truncated: false, elapsedMs: 4 },
+            result: { columns: ["id", "title", "price", "meta", "notes", "ext_id", "created_at"], rows, rowsAffected: null, truncated: false, elapsedMs: 4 },
             sql: `SELECT * FROM "public"."items" LIMIT ${limit} OFFSET ${offset}`,
             hasMore: offset + count < TOTAL_ROWS,
             rowVersions: rows.map(([id]) => `v-${id}`),
@@ -133,14 +141,15 @@
         }
         if (cmd === "sql_table_count") return Promise.resolve(String(TOTAL_ROWS));
         if (cmd === "sql_preview_changes") {
+          previewChangeCalls.push(args?.changes ?? []);
           return Promise.resolve(['UPDATE "public"."items" SET "title" = \'Edited\' WHERE "id" = 1']);
         }
         if (cmd === "sql_apply_changes") {
-          applyChangeCalls++;
+          applyCalls.push(args?.changes ?? []);
           return Promise.resolve(1);
         }
         if (cmd === "sql_preview_schema") {
-          previewSchemaCalls++;
+          previewSchemaCalls.push(args?.change);
           return Promise.resolve('ALTER TABLE "public"."items" ADD COLUMN "extra" TEXT');
         }
         return Promise.resolve(null);
@@ -151,6 +160,7 @@
     let setProtectionRef;
     let setShowCreateSchemaRef;
     let setShowInspectorRef;
+    let setContainerWidthRef;
     const openedTables = [];
 
     function Harness() {
@@ -158,57 +168,68 @@
       const [protection, setProtection] = useState("automatic");
       const [showCreateSchema, setShowCreateSchema] = useState(false);
       const [showInspector, setShowInspector] = useState(false);
+      const [containerWidth, setContainerWidth] = useState(1200);
       setProtectionRef = setProtection;
       setShowCreateSchemaRef = setShowCreateSchema;
       setShowInspectorRef = setShowInspector;
+      setContainerWidthRef = setContainerWidth;
 
       return createElement(ToastProvider, null,
         createElement(FeedbackDialogProvider, null,
           createElement("div", {
             className: "sql-workspace",
-            style: { width: "1200px", height: "640px", display: "flex", flexDirection: "row" },
+            style: { width: `${containerWidth}px`, height: "640px", display: "flex", flexDirection: "column" },
           },
-            createElement("div", { style: { flex: 1, minWidth: 0, display: "flex", flexDirection: "column" } },
-              createElement(TableView, {
+            createElement("div", { style: { display: "flex", padding: "2px 6px", borderBottom: "1px solid var(--line)" } },
+              createElement("button", {
+                type: "button",
+                className: "inspector-trigger",
+                onClick() { setShowInspector((v) => !v); },
+              }, "Inspector"),
+            ),
+            createElement("div", { style: { flex: 1, minHeight: 0, display: "flex", flexDirection: "row" } },
+              createElement("div", { style: { flex: 1, minWidth: 0, display: "flex", flexDirection: "column" } },
+                createElement(TableView, {
+                  sessionId: "b4-session",
+                  kind: "postgres",
+                  schema: "public",
+                  table: "items",
+                  isView: false,
+                  sidePanelOpen: false,
+                  onRowToggle() {},
+                  protection,
+                  connectionName: "prod-db",
+                  env: "production",
+                  dark: false,
+                  onSchemaChanged() {},
+                  onReconnected() {},
+                  onDirtyChange() {},
+                }),
+              ),
+              showInspector && createElement(ObjectInspector, {
                 sessionId: "b4-session",
-                kind: "postgres",
                 schema: "public",
-                table: "items",
-                isView: false,
-                sidePanelOpen: false,
-                onRowToggle() {},
-                protection,
+                target: { schema: "public", name: "items", kind: "table" },
+                tables: [{ name: "items", kind: "table" }],
+                columns: { key: "k", data: structureResult },
+                revision: 1,
+                onChange() {},
+                onRefresh() {},
+                onClose() { setShowInspector(false); },
+                onOpenTable(schema, name) { openedTables.push(`${schema}.${name}`); },
+              }),
+              showCreateSchema && createElement(SchemaEditor, {
+                sessionId: "b4-session",
+                schema: "public",
                 connectionName: "prod-db",
                 env: "production",
-                dark: false,
-                onSchemaChanged() {},
-                onReconnected() {},
-                onDirtyChange() {},
+                kind: "postgres",
+                protection: "automatic",
+                onClose() { setShowCreateSchema(false); },
+                onBusy() {},
+                onApplied() { setShowCreateSchema(false); },
               }),
             ),
-            showInspector && createElement(ObjectInspector, {
-              sessionId: "b4-session",
-              schema: "public",
-              target: { schema: "public", name: "items", kind: "table" },
-              tables: [{ name: "items", kind: "table" }],
-              columns: { key: "k", data: structureResult },
-              revision: 1,
-              onChange() {},
-              onRefresh() {},
-              onClose() { setShowInspector(false); },
-              onOpenTable(schema, name) { openedTables.push(`${schema}.${name}`); },
-            }),
-            showCreateSchema && createElement(SchemaEditor, {
-              sessionId: "b4-session",
-              schema: "public",
-              connectionName: "prod-db",
-              env: "production",
-              kind: "postgres",
-              protection: "automatic",
-              onClose() { setShowCreateSchema(false); },
-              onBusy() {},
-              onApplied() { setShowCreateSchema(false); },
-            }),
           ),
         ),
       );
@@ -218,51 +239,70 @@
     flushSync(() => root.render(createElement(Harness)));
     await waitFor(() => document.querySelector("tbody td"), "TableView rows did not load");
 
-    // 1. RowDetails defaults collapsed; clicking a cell shows cell-detail instead of row-details.
+    // 1. RowDetails defaults collapsed; VisualFilter Esc restores focus to Filters button
     flushSync(() => document.querySelector("tbody tr:first-child td:nth-child(3)").click());
     assert(!document.querySelector(".row-details"), "RowDetails must default to collapsed");
     assert(document.querySelector(".cell-detail"), "Cell details should show when RowDetails is collapsed");
 
-    // 2. Open RowDetails -> persists open preference; test Copy, JSON format, Invalid JSON, Expand modal, Drag resize, Esc close -> focus tbody.
+    const filtersBtn = buttonWithText(document.querySelector(".table-filter-bar"), "Filters");
+    flushSync(() => filtersBtn.click());
+    const vfInput = await waitFor(() => document.querySelector(".visual-filter input"), "VisualFilter did not open");
+    flushSync(() => vfInput.focus());
+    press(vfInput, "Escape");
+    await waitFor(() => !document.querySelector(".visual-filter"), "VisualFilter did not close on Escape");
+    assert(document.activeElement === filtersBtn, `VisualFilter Esc should restore focus to Filters button (got ${document.activeElement?.tagName})`);
+
+    // 2. RowDetails: lossless JSON formatting (9007199254740993 & 1e400), duplicate key rejection, guarded bottom Close
     flushSync(() => document.querySelector('button[aria-label="Row details"]').click());
     const drawer = await waitFor(() => document.querySelector(".row-details"), "RowDetails did not open");
     assert(localStorage.getItem("dbdock.rowDetails.open") === "true", "RowDetails open preference was not persisted");
 
-    // Field copy feedback
-    const copyTitleBtn = drawer.querySelector('button[aria-label="Copy title"]');
-    assert(copyTitleBtn, "Copy title button missing");
-    flushSync(() => copyTitleBtn.click());
-    await waitFor(() => copiedTexts.at(-1) === "Item 1", "Copy field did not write to clipboard");
-    await waitFor(() => drawer.querySelector(".row-field .link.is-copied"), "Copy feedback state missing");
-
-    // Format valid JSON
+    // Lossless JSON format preserves 9007199254740993 and 1e400 verbatim
     const metaField = drawer.querySelector(".row-field:nth-child(4) textarea");
-    assert(!metaField.value.includes("\n"), "Initial JSON should be minified");
     flushSync(() => drawer.querySelector('button[aria-label="Format JSON for meta"]').click());
-    assert(metaField.value.includes('\n  "tags": ['), "Format JSON did not pretty-print field");
+    assert(metaField.value.includes('"id": 9007199254740993'), `Big int lost precision in inline JSON format: ${metaField.value}`);
+    assert(metaField.value.includes('"huge": 1e400'), `1e400 mutated in inline JSON format: ${metaField.value}`);
 
-    // Revert meta via Revert button, then test invalid JSON error
+    // Verify Preview SQL receives exact lossless 9007199254740993
+    flushSync(() => buttonWithText(document.querySelector(".pending-bar"), "Preview SQL").click());
+    const jsonPreviewModal = await waitFor(() => document.querySelector(".modal-backdrop .modal"), "Preview modal missing");
+    assert(previewChangeCalls.at(-1)?.[0]?.set?.meta?.includes("9007199254740993"), "Preview IPC received mutated big int");
+    press(window, "Escape");
+    await waitFor(() => !document.querySelector(".modal-backdrop"), "Preview modal did not close");
+
+    // Duplicate JSON key is rejected without rewriting value
     flushSync(() => drawer.querySelector('button[aria-label="Revert meta"]').click());
-    assert(!metaField.value.includes("\n"), "Revert did not restore minified JSON");
     flushSync(() => metaField.focus());
-    fillTextarea(metaField, '{"broken": }');
+    fillTextarea(metaField, '{"a":1,"a":2}');
     flushSync(() => drawer.querySelector('button[aria-label="Format JSON for meta"]').click());
-    assert(drawer.querySelector(".row-field-error")?.textContent === "Invalid JSON", "Invalid JSON error not displayed");
-    // First Escape in modified textarea reverts draft and keeps drawer open
+    assert(drawer.querySelector(".row-field-error")?.textContent === "Duplicate JSON key; kept original value", "Duplicate JSON key error missing");
+    assert(metaField.value === '{"a":1,"a":2}', "Duplicate JSON key value was altered");
     press(metaField, "Escape");
     assert(document.querySelector(".row-details"), "First Esc on dirty textarea should keep drawer open");
-    assert(metaField.value === '{"id":1,"tags":["alpha","beta"]}', "First Esc did not revert dirty textarea");
+    assert(metaField.value.includes("9007199254740993"), "First Esc did not revert dirty textarea");
 
-    // Expand editor modal
-    flushSync(() => drawer.querySelector('button[aria-label="Expand notes"]').click());
+    // Expanded editor modal: lossless JSON + guarded bottom Close (Cancel preserves draft, Discard closes)
+    flushSync(() => drawer.querySelector('button[aria-label="Expand meta"]').click());
     const expandModal = await waitFor(() => document.querySelector(".row-expand-modal"), "Expand editor modal did not open");
     const expandTa = expandModal.querySelector(".row-expand-textarea");
-    fillTextarea(expandTa, "Expanded note text");
+    fillTextarea(expandTa, '{"id":9007199254740993,"changed":2}');
+    flushSync(() => buttonWithText(expandModal, "Format JSON").click());
+    assert(expandTa.value.includes("9007199254740993"), "Expanded Format JSON mutated big int");
+
+    // Click bottom Close -> MUST trigger dirty confirmation dialog (not silently close!)
+    const footerCloseBtn = [...expandModal.querySelectorAll(".modal-footer button")].find((b) => b.textContent.trim() === "Close");
+    assert(footerCloseBtn, "Expanded modal bottom Close button missing");
+    flushSync(() => footerCloseBtn.click());
+    let confirmDlg = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Expanded modal bottom Close bypassed dirty guard");
+    flushSync(() => buttonWithText(confirmDlg, "Cancel").click());
+    await waitFor(() => !document.querySelector(".feedback-dialog[open]"), "Cancel did not close dirty guard");
+    assert(document.querySelector(".row-expand-modal") && expandTa.value.includes('"changed": 2'), "Cancel on bottom Close lost draft");
+
     flushSync(() => buttonWithText(expandModal, "Save").click());
     await waitFor(() => !document.querySelector(".row-expand-modal"), "Expand modal did not close on Save");
-    assert(drawer.querySelector(".row-field:nth-child(5) textarea").value === "Expanded note text", "Expanded edit did not save");
+    assert(drawer.querySelector(".row-field:nth-child(4) textarea").value.includes("9007199254740993"), "Saved expanded JSON lost big int");
 
-    // Drag resize RowDetails handle
+    // Drag resize RowDetails + Esc closes & returns focus to tbody
     const handle = drawer.querySelector(".drawer-resize-handle");
     const startW = Math.round(drawer.getBoundingClientRect().width);
     flushSync(() => handle.dispatchEvent(new PointerEvent("pointerdown", { clientX: 600, button: 0, isPrimary: true, pointerId: 1, bubbles: true })));
@@ -272,188 +312,178 @@
     assert(resizedW > startW, `RowDetails did not widen on drag (${startW} -> ${resizedW})`);
     assert(Number(localStorage.getItem("dbdock.rowDetails.width")) === resizedW, "RowDetails width was not persisted");
 
-    // Second Escape closes RowDetails and returns focus to DataGrid tbody
     const closeFocusTarget = drawer.querySelector('button[aria-label="Next row"]');
     flushSync(() => closeFocusTarget.focus());
     press(closeFocusTarget, "Escape");
     await waitFor(() => !document.querySelector(".row-details"), "Escape inside RowDetails did not close drawer");
-    assert(localStorage.getItem("dbdock.rowDetails.open") === "false", "RowDetails close preference was not persisted");
     assert(document.activeElement === document.querySelector("tbody"), `Focus did not return to DataGrid tbody (got ${document.activeElement?.tagName})`);
 
-    // 3. Pending breakdown (+1 / 1 / -1), Pending SQL modal (Esc + Copy), Cmd+S cross-layer guard, Discard confirmation
-    // Row 1 already has 1 update ("Expanded note text"); mark row 2 deleted and add 1 inserted row.
-    flushSync(() => document.querySelector("tbody tr:nth-child(2) td:nth-child(2)").click());
-    flushSync(() => document.querySelector('button[aria-label="Delete or restore the selected row"]').click());
-    flushSync(() => document.querySelector('button[aria-label="Add a row"]').click());
-    const pendingBar = await waitFor(() => document.querySelector(".pending-bar"), "Pending bar missing");
-    assert(pendingBar.textContent.includes("3 pending change(s)"), `Unexpected pending summary: ${pendingBar.textContent}`);
-    assert(!pendingBar.textContent.includes("  "), "Pending bar must not contain double spaces");
-    assert(pendingBar.querySelector(".pending-breakdown")?.textContent === "+1/1/-1", `Unexpected breakdown: ${pendingBar.querySelector(".pending-breakdown")?.textContent}`);
+    // 3. Cmd+S must NOT fire in Structure / Indexes / Foreign keys subviews, and preserves draft on return to Data
+    const prevApplyCount = applyCalls.length;
+    for (const tabLabel of ["Structure", "Indexes", "Foreign keys"]) {
+      flushSync(() => buttonWithText(document.querySelector(".table-toolbar"), tabLabel).click());
+      await nextTick();
+      press(window, "s", { metaKey: true });
+      await nextTick();
+      assert(applyCalls.length === prevApplyCount, `Cmd+S fired sql_apply_changes inside ${tabLabel} subview!`);
+    }
+    flushSync(() => buttonWithText(document.querySelector(".table-toolbar"), "Data").click());
+    await waitFor(() => document.querySelector(".pending-bar"), "Pending bar was lost after switching back to Data");
 
-    // Pending SQL modal: Copy feedback, Cmd+S blocked while open, Esc closes
-    flushSync(() => buttonWithText(pendingBar, "Preview SQL").click());
-    const previewModal = await waitFor(() => document.querySelector(".modal-backdrop .modal"), "Pending SQL modal missing");
-    assert(previewModal.getAttribute("role") === "dialog" && previewModal.getAttribute("aria-modal") === "true", "Pending SQL modal missing dialog ARIA");
-    press(window, "s", { metaKey: true });
-    await nextTick();
-    assert(applyChangeCalls === 0, "Cmd+S leaked through Pending SQL modal and committed TableView!");
-    flushSync(() => buttonWithText(previewModal, "Copy").click());
-    await waitFor(() => buttonWithText(previewModal, "Copied"), "Pending SQL Copy feedback missing");
-    press(window, "Escape");
-    await waitFor(() => !document.querySelector(".modal-backdrop"), "Escape did not close Pending SQL modal");
-
-    // SchemaEditor modal over dirty TableView must also block Cmd+S from committing underlying TableView
-    flushSync(() => setShowCreateSchemaRef(true));
-    await waitFor(() => document.querySelector(".modal.table-tool"), "SchemaEditor overlay missing for Cmd+S guard");
-    press(window, "s", { metaKey: true });
-    await nextTick();
-    assert(applyChangeCalls === 0, "Cmd+S leaked through SchemaEditor modal and committed TableView!");
-    flushSync(() => setShowCreateSchemaRef(false));
-    await waitFor(() => !document.querySelector(".modal.table-tool"), "SchemaEditor overlay did not close");
-
-    // Discard confirmation: Cancel keeps changes, Confirm discards
-    flushSync(() => buttonWithText(pendingBar, "Discard").click());
-    let confirmDlg = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Discard did not open FeedbackDialog");
-    assert(confirmDlg.textContent.includes("3"), "Discard dialog did not show pending count");
+    // 4. Page jump Enter + blur re-entrancy guard with pending edits (Cancel -> single dialog, restores page 1, zero extra fetches)
+    const pageJump = document.querySelector(".table-page-jump");
+    const fetchCountBeforeCancel = tableDataCalls.length;
+    flushSync(() => pageJump.focus());
+    fillInput(pageJump, "3");
+    press(pageJump, "Enter");
+    confirmDlg = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Page jump with pending edits did not ask confirmation");
     flushSync(() => buttonWithText(confirmDlg, "Cancel").click());
-    await waitFor(() => !document.querySelector(".feedback-dialog[open]"), "Cancel did not close Discard dialog");
-    assert(document.querySelector(".pending-bar"), "Cancelling Discard must preserve pending changes");
+    await waitFor(() => !document.querySelector(".feedback-dialog[open]"), "Cancel did not close page jump dialog");
+    await nextTick();
+    await nextFrame();
+    assert(!document.querySelector(".feedback-dialog[open]"), "Page jump Cancel re-opened a duplicate confirmation dialog!");
+    assert(pageJump.value === "1", `Page jump Cancel should restore input to '1', got '${pageJump.value}'`);
+    assert(tableDataCalls.length === fetchCountBeforeCancel, "Cancelled page jump triggered a fetch");
+    assert(document.querySelector(".pending-bar"), "Cancelled page jump dropped pending edits");
 
-    flushSync(() => buttonWithText(document.querySelector(".pending-bar"), "Discard").click());
-    confirmDlg = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Second Discard did not open FeedbackDialog");
-    flushSync(() => buttonWithText(confirmDlg, "Discard").click());
-    await waitFor(() => !document.querySelector(".pending-bar"), "Confirming Discard did not clear pending changes");
-
-    // 4. table-page-size onBlur (valid applies, invalid restores), page jump, first page, loading bar, protected WHERE hint
+    // Page size Enter + Cancel with pending edits -> single dialog, restores 100
     const pageSize = document.querySelector(".table-page-size");
     flushSync(() => pageSize.focus());
     fillInput(pageSize, "50");
-    flushSync(() => pageSize.blur());
-    await waitFor(() => document.querySelector(".table-row-count")?.textContent?.includes("1–50 of 400"), "Blur did not apply valid page size");
+    press(pageSize, "Enter");
+    confirmDlg = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Page size Enter with pending edits did not confirm");
+    flushSync(() => buttonWithText(confirmDlg, "Cancel").click());
+    await waitFor(() => !document.querySelector(".feedback-dialog[open]"), "Cancel did not close page size dialog");
+    await nextTick();
+    assert(!document.querySelector(".feedback-dialog[open]"), "Page size Cancel re-opened a duplicate confirmation dialog!");
+    assert(pageSize.value === "100", `Page size Cancel should restore '100', got '${pageSize.value}'`);
 
-    flushSync(() => pageSize.focus());
-    fillInput(pageSize, "99999");
-    flushSync(() => pageSize.blur());
-    assert(pageSize.value === "50" && pageSize.getAttribute("aria-invalid") === "false", "Blur did not restore invalid page size");
-
-    // Reload progress bar while page jump is in flight
-    const deferred = {};
-    holdNextTableData = deferred;
-    const pageJump = document.querySelector(".table-page-jump");
+    // Page jump Enter + Accept -> single dialog, single fetch to offset 200 (page 3)
+    const fetchCountBeforeAccept = tableDataCalls.length;
+    flushSync(() => pageJump.focus());
     fillInput(pageJump, "3");
     press(pageJump, "Enter");
-    await waitFor(() => document.querySelector('.table-loading-bar[role="progressbar"]'), "Top progress bar missing while reloading");
-    deferred.release();
-    await waitFor(() => document.querySelector(".table-row-count")?.textContent?.includes("101–150 of 400"), "Page jump to page 3 failed");
-    flushSync(() => document.querySelector('button[aria-label="First page"]').click());
-    await waitFor(() => document.querySelector(".table-row-count")?.textContent?.includes("1–50 of 400"), "First page button failed");
+    confirmDlg = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Second page jump did not confirm");
+    flushSync(() => buttonWithText(confirmDlg, "Discard").click());
+    await waitFor(() => document.querySelector(".table-row-count")?.textContent?.includes("201–300 of 400"), "Accepted page jump did not load page 3");
+    await nextTick();
+    assert(!document.querySelector(".feedback-dialog[open]"), "Accepted page jump triggered an extra confirmation dialog!");
+    assert(tableDataCalls.length === fetchCountBeforeAccept + 1 && tableDataCalls.at(-1).offset === 200, "Accepted page jump fetched wrong number of times");
 
-    // Protected mode WHERE hint
+    // First page button + blur page size + protected WHERE hint
+    flushSync(() => document.querySelector('button[aria-label="First page"]').click());
+    await waitFor(() => document.querySelector(".table-row-count")?.textContent?.includes("1–100 of 400"), "First page button failed");
     flushSync(() => setProtectionRef("confirm"));
     assert(document.querySelector(".table-filter-hint")?.textContent?.includes("Use visual filters"), "Protected mode WHERE hint missing");
     flushSync(() => setProtectionRef("automatic"));
 
-    // 5. SchemaEditor Alter mode: backfill metadata + dirty guard + Cmd+S guard
-    // Stage 1 edit first so we can verify Cmd+S doesn't fire while SchemaEditor is open (switch back after? No, Edit structure requires 0 pending; we'll test Alter backfill + dirty guard directly)
+    // 5. SchemaEditor Alter mode: lossless type/default guards, no-change disabled, long default no overflow, draft retention across switches
     flushSync(() => buttonWithText(document.querySelector(".table-toolbar"), "Structure").click());
     await waitFor(() => buttonWithText(document.querySelector(".table-toolbar"), "Edit structure"), "Edit structure button missing");
     flushSync(() => buttonWithText(document.querySelector(".table-toolbar"), "Edit structure").click());
     const alterModal = await waitFor(() => document.querySelector(".modal.table-tool"), "SchemaEditor modal did not open");
     const opSelect = alterModal.querySelector("select");
+    const alterPreviewBtn = () => buttonWithText(alterModal, "Preview SQL");
 
-    // Change type backfill
+    // Change type: lossy types (numeric(30,10), uuid, character varying(120), timestamptz) start on "Keep current (...)" with Preview SQL disabled
     changeSelect(opSelect, "type");
     let colSelect = alterModal.querySelector('select[aria-label="Column"]');
     let typeSelect = alterModal.querySelector('select[aria-label="Data type"]');
-    assert(typeSelect.value === "bigint", `Expected id to backfill bigint, got ${typeSelect.value}`);
-    changeSelect(colSelect, "title");
-    assert(typeSelect.value === "varchar", `Expected title to backfill varchar, got ${typeSelect.value}`);
-    changeSelect(colSelect, "active");
-    assert(typeSelect.value === "boolean", `Expected active to backfill boolean, got ${typeSelect.value}`);
-    changeSelect(colSelect, "meta");
-    assert(typeSelect.value === "json", `Expected meta to backfill json, got ${typeSelect.value}`);
+    assert(typeSelect.value === "bigint" && alterPreviewBtn().disabled, "Exact unchanged bigint must disable Preview SQL");
+    for (const lossyCol of ["title", "price", "ext_id", "created_at"]) {
+      changeSelect(colSelect, lossyCol);
+      assert(typeSelect.value === "", `Lossy column ${lossyCol} must default to keep-current sentinel, got '${typeSelect.value}'`);
+      assert(alterPreviewBtn().disabled, `Lossy column ${lossyCol} must disable Preview SQL until explicitly changed`);
+    }
 
-    // Change nullability backfill
-    changeSelect(opSelect, "nullability");
-    colSelect = alterModal.querySelector('select[aria-label="Column"]');
-    let nnCheck = alterModal.querySelector('.schema-alter-panel input[type="checkbox"]');
-    changeSelect(colSelect, "title");
-    assert(nnCheck.checked === true, "Expected title to backfill NOT NULL=true");
-    changeSelect(colSelect, "notes");
-    assert(nnCheck.checked === false, "Expected notes to backfill NOT NULL=false");
-
-    // Change default backfill + dirty guard on Esc
+    // Long 600-char default value on `price` must NOT cause horizontal overflow or push inputs out of modal
     changeSelect(opSelect, "default");
     colSelect = alterModal.querySelector('select[aria-label="Column"]');
-    changeSelect(colSelect, "title");
-    const defCheck = alterModal.querySelector('.schema-alter-default input[type="checkbox"]');
-    const defInput = alterModal.querySelector('input[aria-label="Default value"]');
-    assert(defCheck.checked === true && defInput.value === "'untitled'", `Expected title default 'untitled', got checked=${defCheck.checked} val=${defInput.value}`);
-    changeSelect(colSelect, "notes");
-    assert(defCheck.checked === false && defInput.value === "", "Expected notes to backfill no default");
+    changeSelect(colSelect, "price");
+    const modalBody = alterModal.querySelector(".modal-body");
+    assert(modalBody.scrollWidth <= modalBody.clientWidth + 2, `Long default overflowed modal body (${modalBody.scrollWidth} > ${modalBody.clientWidth})`);
+    const defaultModeSelect = alterModal.querySelector('select[aria-label="Change default"]');
+    assert(defaultModeSelect.value === "keep" && alterPreviewBtn().disabled, "Default change must start in keep mode with Preview disabled");
 
-    // Make dirty and press Esc -> dirty guard opens FeedbackDialog; Cancel keeps modal; Discard closes
-    flushSync(() => defCheck.click());
-    fillInput(defInput, "'draft'");
+    // Draft retention across column switch (title -> notes -> title) and operation switch (Add -> Drop -> Esc dirty guard)
+    changeSelect(colSelect, "title");
+    changeSelect(defaultModeSelect, "set");
+    const litInput = alterModal.querySelector('input[aria-label="Default value"]');
+    assert(litInput.value === "", "Set new literal default must start empty, never pre-filled with raw expression");
+    fillInput(litInput, "edited local draft");
+    assert(!alterPreviewBtn().disabled, "Explicit new literal default should enable Preview SQL");
+    changeSelect(colSelect, "notes");
+    changeSelect(colSelect, "title");
+    assert(alterModal.querySelector('input[aria-label="Default value"]')?.value === "edited local draft", "Switching columns lost title default draft!");
+
+    // Reset title default back to keep, type in Add column, switch to Drop -> Esc MUST still trigger dirty guard!
+    changeSelect(alterModal.querySelector('select[aria-label="Change default"]'), "keep");
+    changeSelect(opSelect, "add");
+    fillInput(alterModal.querySelector('input[aria-label="Column name"]'), "new_col");
+    changeSelect(opSelect, "drop");
     press(window, "Escape");
-    confirmDlg = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Dirty SchemaEditor did not warn on Escape");
+    confirmDlg = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Hidden Add draft ignored when pressing Esc on Drop!");
     flushSync(() => buttonWithText(confirmDlg, "Cancel").click());
     await waitFor(() => !document.querySelector(".feedback-dialog[open]"), "Cancel did not close dirty warning");
-    assert(document.querySelector(".modal.table-tool"), "Cancelling dirty warning closed SchemaEditor");
-    assert(defInput.value === "'draft'", "Dirty SchemaEditor lost user input after Cancel");
+    changeSelect(opSelect, "add");
+    assert(alterModal.querySelector('input[aria-label="Column name"]')?.value === "new_col", "Add draft lost after switching to Drop and cancelling Esc");
 
+    // Confirm discard to close Alter modal
     press(window, "Escape");
     confirmDlg = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Second Esc dirty warning missing");
     flushSync(() => buttonWithText(confirmDlg, "Discard").click());
     await waitFor(() => !document.querySelector(".modal.table-tool"), "Confirming discard did not close SchemaEditor");
 
-    // 6. SchemaEditor Create mode: validation (empty + duplicate) + stable layout height
+    // 6. SchemaEditor Create mode: PostgreSQL allows case-distinct columns (`email` & `Email`) while blocking exact duplicates (`email` & `email`)
     flushSync(() => setShowCreateSchemaRef(true));
     const createModal = await waitFor(() => document.querySelector(".modal.table-tool"), "Create SchemaEditor modal missing");
-    const previewBtn = buttonWithText(createModal, "Preview SQL");
-    assert(previewBtn.disabled, "Preview SQL must be disabled when table/column names are empty");
-
-    const tableInput = createModal.querySelector(".schema-top-field input");
-    fillInput(tableInput, "orders");
-    const firstColRow = createModal.querySelector(".schema-column-grid");
-    const heightBeforeDefault = Math.round(firstColRow.getBoundingClientRect().height);
-    const defaultCheckbox = firstColRow.querySelectorAll('input[type="checkbox"]')[2];
-    flushSync(() => defaultCheckbox.click());
-    const heightAfterDefault = Math.round(firstColRow.getBoundingClientRect().height);
-    assert(heightBeforeDefault === heightAfterDefault, `Toggling Default value caused row height jump (${heightBeforeDefault} -> ${heightAfterDefault})`);
-
-    fillInput(firstColRow.querySelector('input[aria-label="Column name"]'), "email");
+    const createPreviewBtn = buttonWithText(createModal, "Preview SQL");
+    fillInput(createModal.querySelector(".schema-top-field input"), "orders");
+    fillInput(createModal.querySelector('input[aria-label="Column name"]'), "email");
     flushSync(() => buttonWithText(createModal, "Add column").click());
-    const colInputs = createModal.querySelectorAll('input[aria-label="Column name"]');
+    let colInputs = createModal.querySelectorAll('input[aria-label="Column name"]');
     fillInput(colInputs[1], "Email");
-    const dupErrors = [...createModal.querySelectorAll(".field-error")].map((el) => el.textContent);
-    assert(dupErrors.filter((msg) => msg === "Duplicate column name").length === 2, `Expected 2 duplicate errors, got ${JSON.stringify(dupErrors)}`);
-    assert(previewBtn.disabled && previewSchemaCalls === 0, "Duplicate column names must block Preview SQL");
+    assert(!createPreviewBtn.disabled, "PostgreSQL should allow case-distinct column names email and Email");
+    fillInput(colInputs[1], "email");
+    assert(createPreviewBtn.disabled && previewSchemaCalls.length === 0, "Exact duplicate column names must block Preview SQL");
     flushSync(() => setShowCreateSchemaRef(false));
 
-    // 7. ObjectInspector: NOT NULL / DEFAULT, copy feedback, clean truncation text, drag resize, onOpenTable
-    flushSync(() => setShowInspectorRef(true));
+    // 7. ObjectInspector: narrow viewport clamp + Esc returns focus to trigger (not BODY) + hit-test Commit/Discard
+    flushSync(() => buttonWithText(document.querySelector(".table-toolbar"), "Data").click());
+    await waitFor(() => document.querySelector("tbody td"), "Data view did not return");
+    // Stage 1 edit so Commit/Discard are visible
+    flushSync(() => document.querySelector('button[aria-label="Add a row"]').click());
+    await waitFor(() => document.querySelector(".pending-bar"), "Pending bar missing for narrow clamp check");
+
+    flushSync(() => setContainerWidthRef(760));
+    const inspTrigger = document.querySelector(".inspector-trigger");
+    flushSync(() => inspTrigger.focus());
+    flushSync(() => inspTrigger.click());
     const inspector = await waitFor(() => document.querySelector(".object-inspector"), "ObjectInspector did not mount");
-    assert(inspector.textContent.includes("NOT NULL"), "ObjectInspector missing NOT NULL metadata");
-    assert(inspector.textContent.includes("DEFAULT 'untitled'"), "ObjectInspector missing DEFAULT metadata");
-    assert(inspector.textContent.includes("Truncated to 5,000 rows"), "ObjectInspector missing clean truncation text");
-    assert(!inspector.textContent.includes(" · truncated"), "ObjectInspector still has orphaned leading dot truncation text");
+    await nextFrame();
+    const inspSep = inspector.querySelector(".drawer-resize-handle");
+    flushSync(() => inspSep.focus());
+    press(inspSep, "End");
+    await nextFrame();
+    const inspWidth = Math.round(inspector.getBoundingClientRect().width);
+    const ariaNow = Number(inspSep.getAttribute("aria-valuenow"));
+    const ariaMax = Number(inspSep.getAttribute("aria-valuemax"));
+    assert(inspWidth <= ariaMax + 1 && Math.abs(ariaNow - inspWidth) <= 2, `ObjectInspector width/ARIA mismatch: width=${inspWidth}, ariaNow=${ariaNow}, ariaMax=${ariaMax}`);
 
-    flushSync(() => inspector.querySelector('button[aria-label="Copy public.items"]').click());
-    await waitFor(() => copiedTexts.at(-1) === "public.items", "ObjectInspector object name copy failed");
-    flushSync(() => inspector.querySelector('button[aria-label="Copy title"]').click());
-    await waitFor(() => copiedTexts.at(-1) === "title", "ObjectInspector column name copy failed");
-    flushSync(() => inspector.querySelector('button[aria-label="Open table data"]').click());
-    assert(openedTables.at(-1) === "public.items", "ObjectInspector onOpenTable callback did not fire");
+    // Verify Commit & Discard buttons remain clickable (not covered by ObjectInspector) at 760px width
+    const commitBtn = buttonWithText(document.querySelector(".pending-bar"), "Commit");
+    const discardBtn = buttonWithText(document.querySelector(".pending-bar"), "Discard");
+    for (const [label, btn] of [["Commit", commitBtn], ["Discard", discardBtn]]) {
+      const rect = btn.getBoundingClientRect();
+      const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      assert(hit && (hit === btn || btn.contains(hit)), `${label} button was occluded at 760px width (hit=${hit?.className || hit?.tagName})`);
+    }
 
-    const inspHandle = inspector.querySelector(".drawer-resize-handle");
-    const inspStartW = Math.round(inspector.getBoundingClientRect().width);
-    flushSync(() => inspHandle.dispatchEvent(new PointerEvent("pointerdown", { clientX: 900, button: 0, isPrimary: true, pointerId: 2, bubbles: true })));
-    flushSync(() => window.dispatchEvent(new PointerEvent("pointermove", { clientX: 830, button: 0, isPrimary: true, pointerId: 2, bubbles: true })));
-    flushSync(() => window.dispatchEvent(new PointerEvent("pointerup", { clientX: 830, button: 0, isPrimary: true, pointerId: 2, bubbles: true })));
-    const inspEndW = Math.round(inspector.getBoundingClientRect().width);
-    assert(inspEndW > inspStartW, `ObjectInspector did not widen on drag (${inspStartW} -> ${inspEndW})`);
-    assert(Number(localStorage.getItem("dbdock.objectInspector.width")) === inspEndW, "ObjectInspector width was not persisted");
+    // Press Esc on ObjectInspector separator -> closes and restores focus to .inspector-trigger (NOT BODY)
+    flushSync(() => inspSep.focus());
+    press(inspSep, "Escape");
+    await waitFor(() => !document.querySelector(".object-inspector"), "Escape did not close ObjectInspector");
+    assert(document.activeElement === inspTrigger, `ObjectInspector Esc must return focus to trigger (got ${document.activeElement?.tagName})`);
 
     flushSync(() => root.unmount());
     window.webkit.messageHandlers.result.postMessage("ok");

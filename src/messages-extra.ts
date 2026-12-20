@@ -613,6 +613,12 @@ export const extraMessages: Record<string, readonly [string, string, string]> = 
   'Truncated to 5,000 rows': ['已截断至 5,000 行', '已截斷至 5,000 列', '5,000 行に制限'],
   'Open table data': ['打开表数据', '開啟資料表資料', 'テーブルデータを開く'],
   'Copy SQL': ['复制 SQL', '複製 SQL', 'SQL をコピー'],
+  'Duplicate JSON key; kept original value': ['JSON 存在重复键，已保留原文', 'JSON 存在重複鍵，已保留原文', 'JSON に重複するキーがあるため元の値を保持しました'],
+  'Keep current ({type})': ['保持当前类型（{type}）', '保持目前型別（{type}）', '現在の型を保持（{type}）'],
+  'Keep current default': ['保持当前默认值', '保持目前預設值', '現在の既定値を保持'],
+  'Remove default': ['移除默认值', '移除預設值', '既定値を削除'],
+  'Set new literal default': ['设置新字面量默认值', '設定新常值預設值', '新しいリテラル既定値を設定'],
+  'New literal value': ['输入新的默认值', '輸入新的預設值', '新しい既定値を入力'],
 };
 
 /** Messages owned by DBDock; driver and server details stay verbatim. */
