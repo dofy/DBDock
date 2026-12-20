@@ -1,4 +1,4 @@
-.table-content { display: flex; flex: 1; min-height: 0; min-width: 0; }
+.table-content { position: relative; display: flex; flex: 1; min-height: 0; min-width: 0; }
 .table-content .grid td.rownum { cursor: pointer; }
 .sql-workspace .table-tools .row-details-toggle[aria-expanded="true"] {
   background: var(--sel);
@@ -6,16 +6,20 @@
   border-color: transparent;
 }
 .row-details {
+  position: relative;
   display: flex;
   flex-direction: column;
   flex: none;
   width: min(var(--panel-width), max(248px, 44%));
+  min-width: 240px;
   max-width: 65%;
   min-height: 0;
   background: var(--bg2);
   border-left: 1px solid var(--line);
 }
-.row-details .panel-heading { padding: 0 8px 0 14px; gap: 4px; height: 38px; }
+.row-details:focus { outline: none; }
+.row-details.is-resizing { user-select: none; }
+.row-details .panel-heading { padding: 0 8px 0 14px; gap: 4px; height: 40px; }
 .row-details .panel-heading strong { padding-left: 3px; font-size: 13px; }
 .row-details .link {
   display: inline-flex;
@@ -29,6 +33,7 @@
   border-radius: 5px;
 }
 .row-details .link:enabled:hover { background: var(--bg3); color: var(--accent); }
+.row-details .link.is-copied { color: var(--ok-text); }
 .row-position { font: 12px var(--mono); color: var(--muted); }
 .row-readonly {
   display: flex;
@@ -45,7 +50,9 @@
   background: color-mix(in srgb, var(--sel) 65%, transparent);
   box-shadow: inset 2px 0 var(--accent);
 }
-.row-field-head { display: flex; align-items: center; gap: 3px; margin-bottom: 4px; color: var(--muted); }
+.row-field-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px; color: var(--muted); }
+.row-field-meta { display: flex; align-items: center; gap: 4px; min-width: 0; flex: 1; }
+.row-field-actions { display: flex; align-items: center; gap: 2px; flex: none; }
 .row-field-head svg { flex: none; }
 .row-field-head label {
   min-width: 0;
@@ -64,7 +71,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.row-field .row-key, .row-field .row-revert { color: var(--env-staging-text); }
+.row-field .row-key, .row-field .row-revert { color: var(--key-primary); }
 .row-field textarea {
   display: block;
   font: 12px/18px var(--mono);
@@ -83,5 +90,21 @@
 .row-field textarea:focus, .row-field textarea:not([rows="1"]) { resize: vertical; }
 .row-field textarea::placeholder { font-style: italic; color: var(--null); }
 .row-field textarea:read-only { background: transparent; }
-.row-field[data-dirty="true"] textarea { border-color: var(--env-staging-bg); }
+.row-field[data-dirty="true"] textarea { border-color: var(--grid-dirty-border); }
 .row-field textarea:focus { outline: 2px solid var(--focus-ring); outline-offset: -1px; }
+.row-field-error { margin-top: 4px; }
+.row-expand-body { display: grid; gap: 8px; }
+.row-expand-meta { font-size: 12px; }
+.row-expand-textarea {
+  width: 100%;
+  min-height: 320px;
+  max-height: 55vh;
+  resize: vertical;
+  font: 12px/1.6 var(--mono);
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 10px 12px;
+}
+.row-expand-textarea:focus { outline: 2px solid var(--focus-ring); outline-offset: -1px; }

@@ -1,6 +1,9 @@
 import { t, tf } from "../i18n";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useFeedbackDialog } from "./FeedbackDialog";
+import { useToast } from "./Toast";
+import { Modal } from "./Modal";
+import { isImeKey, topLayer } from "../layers";
 import { api, cancellableBrowserRequest, errorDiagnostic, errText, type Cell, type Change, type Kind, type MetadataKind, type QueryResult, type SqlProtection, type TableData, type TableFilter } from "../api";
 import { DataGrid, ResultEmpty, type GridEditing, type RowState, type Selection } from "./DataGrid";
 import { RowDetails } from "./RowDetails";
@@ -9,7 +12,8 @@ import { describeVisualFilter, VisualFilter } from "./VisualFilter";
 import { SchemaEditor } from "./SchemaEditor";
 import { TableTransfer } from "./TableTransfer";
 import { confirmSqlWrite } from "../sqlWriteConfirmation";
-import { Check, CircleSlash, Copy, Eye, FileDown, FileUp, Filter, Info, List, Minus, Plus, RefreshCw, Settings2, Undo2, X } from "lucide-react";
+import { countPendingChanges, parseStructureColumns, readStoredBool, ROW_DETAILS_OPEN_KEY, writeStoredValue } from "../tableViewHelpers";
+import { Check, ChevronLeft, ChevronRight, ChevronsLeft, CircleSlash, Copy, Eye, FileDown, FileUp, Filter, Info, List, Minus, Plus, RefreshCw, Settings2, Undo2, X } from "lucide-react";
 
 interface Props {
   sessionId: string;
@@ -40,12 +44,14 @@ interface InsertedRow {
 
 export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpen, onRowToggle, protection, connectionName, env, dark, onSchemaChanged, onReconnected, onDirtyChange }: Props) {
   const { ask } = useFeedbackDialog();
+  const toast = useToast();
   const [mode, setMode] = useState<"data" | "structure" | MetadataKind>("data");
   const [data, setData] = useState<TableData | null>(null);
   const [loadedOffset, setLoadedOffset] = useState(0);
   const [structure, setStructure] = useState<QueryResult | null>(null);
   const [structureLoading, setStructureLoading] = useState(true);
   const [structureReload, setStructureReload] = useState(0);
+  const [structureVersion, setStructureVersion] = useState(0);
   const [structureError, setStructureError] = useState<string | null>(null);
   const [error, setError] = useState<{ text: string; reconnectable?: boolean } | null>(null);
   const [loading, setLoading] = useState(true);
@@ -54,6 +60,7 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
   const [invalidLimit, setInvalidLimit] = useState(false);
   const limitErrorId = useId();
   const [page, setPage] = useState(0);
+  const [pageDraft, setPageDraft] = useState("1");
   const [orderBy, setOrderBy] = useState<string | undefined>();
   const [orderDesc, setOrderDesc] = useState(false);
   const [filterDraft, setFilterDraft] = useState("");
@@ -71,12 +78,23 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
   const nextInsertId = useRef(1);
   const [inserted, setInserted] = useState<InsertedRow[]>([]);
   const [sel, setSel] = useState<Selection | null>(null);
-  const [showRow, setShowRow] = useState(true);
+  const [showRow, setShowRow] = useState(() => readStoredBool(ROW_DETAILS_OPEN_KEY, false));
   const [preview, setPreview] = useState<string[] | null>(null);
+  const [copiedPreview, setCopiedPreview] = useState(false);
+  const copyTimer = useRef<number | null>(null);
   const [working, setBusy] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const busy = working || reconnecting;
   const root = useRef<HTMLDivElement>(null);
+  const gridBodyRef = useRef<HTMLTableSectionElement>(null);
+  const filterToggleRef = useRef<HTMLButtonElement>(null);
+  const restoreGridFocus = useRef(false);
+  const restoreFilterFocus = useRef(false);
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+  const confirmingGuardRef = useRef(false);
+  const skipNextPageBlurRef = useRef(false);
+  const skipNextLimitBlurRef = useRef(false);
   const request = useRef(0);
   const currentRead = useRef<{ cancel: () => void } | null>(null);
   const countScope = useMemo(() => ({ sessionId, schema, table, filter: filter || undefined, visualFilter }),
@@ -93,7 +111,12 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
   useEffect(() => () => {
     currentCount.current?.cancel?.();
     currentCount.current = null;
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
   }, []);
+
+  useEffect(() => {
+    setPageDraft(String(page + 1));
+  }, [page]);
 
   const baseRows = data?.result.rows.length ?? 0;
   const clearPending = () => {
@@ -151,14 +174,22 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
     return () => { request.current++; currentRead.current?.cancel(); currentRead.current = null; };
   }, [load]);
 
+  const structureTargetRef = useRef("");
   useEffect(() => {
     let current = true;
-    setStructure(null);
+    const targetKey = `${sessionId}\0${schema}\0${table}`;
+    if (structureTargetRef.current !== targetKey) {
+      structureTargetRef.current = targetKey;
+      setStructure(null);
+    }
     setStructureError(null);
     setStructureLoading(true);
     const read = cancellableBrowserRequest((requestId) => api.structure(sessionId, schema, table, requestId));
     read.promise.then((result) => {
-      if (current) setStructure(result);
+      if (current) {
+        setStructure(result);
+        setStructureVersion((v) => v + 1);
+      }
     }).catch((e) => {
       if (current) setStructureError(errText(e));
     }).finally(() => {
@@ -180,6 +211,7 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
     return () => { current = false; read.cancel(); };
   }, [mode, sessionId, schema, table, metadataReload]);
 
+  const columnMeta = useMemo(() => parseStructureColumns(structure, kind), [structure, kind]);
   const colNames = useMemo(() => structure?.rows.map((r) => String(r[0])) ?? [], [structure]);
   const columns = data?.result.columns.length ? data.result.columns : colNames;
   const { pk, colTypes } = useMemo(() => {
@@ -191,7 +223,11 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
   }, [structure]);
 
   const editable = protection !== "browseOnly" && !isView && pk.length > 0 && pk.every((k) => columns.includes(k)) && data?.rowVersions.length === baseRows;
-  const pendingCount = Object.keys(edits).filter((r) => !deleted.has(Number(r))).length + deleted.size + inserted.length;
+  const pendingBreakdown = useMemo(
+    () => countPendingChanges(edits, deleted, inserted.length),
+    [edits, deleted, inserted.length],
+  );
+  const pendingCount = pendingBreakdown.total;
   useEffect(() => {
     onDirtyChange(pendingCount > 0, busy);
     return () => onDirtyChange(false, false);
@@ -206,11 +242,35 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
 
   const rowSelected = sel && display?.rows[sel.r] ? sel : null;
   const rowOpen = !!rowSelected && showRow && !sidePanelOpen;
+
+  useLayoutEffect(() => {
+    if (!rowOpen && restoreGridFocus.current) {
+      restoreGridFocus.current = false;
+      gridBodyRef.current?.focus({ preventScroll: true });
+    }
+  }, [rowOpen]);
+
+  useLayoutEffect(() => {
+    if (!showFilters && restoreFilterFocus.current) {
+      restoreFilterFocus.current = false;
+      filterToggleRef.current?.focus({ preventScroll: true });
+    }
+  }, [showFilters]);
+
   const toggleRowDetails = () => {
-    if (!rowSelected) setSel({ r: 0, c: 0 });
-    setShowRow(!rowOpen);
-    onRowToggle(!rowOpen);
+    const next = !rowOpen;
+    if (next && !rowSelected) setSel({ r: 0, c: 0 });
+    setShowRow(next);
+    writeStoredValue(ROW_DETAILS_OPEN_KEY, String(next));
+    onRowToggle(next);
   };
+  const closeRowDetails = useCallback(() => {
+    restoreGridFocus.current = true;
+    setShowRow(false);
+    writeStoredValue(ROW_DETAILS_OPEN_KEY, "false");
+    onRowToggle(false);
+  }, [onRowToggle]);
+
   const canEdit = useCallback(
     (c: number) => !loading && !busy && !BINARY.test(colTypes.get(columns[c]) ?? ""),
     [loading, busy, colTypes, columns],
@@ -287,14 +347,44 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
 
   const showPreview = async () => {
     try {
+      setCopiedPreview(false);
       setPreview(await api.previewChanges(sessionId, schema, table, buildChanges()));
     } catch (e) {
       setError({ text: errText(e) });
     }
   };
 
+  const copyPreviewSql = async () => {
+    if (!preview) return;
+    try {
+      await navigator.clipboard.writeText(preview.map((s) => `${s};`).join("\n"));
+      setCopiedPreview(true);
+      toast("ok", t("Copied"));
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => setCopiedPreview(false), 1800);
+    } catch {
+      setCopiedPreview(false);
+      toast("error", t("Copy failed. Try again."));
+    }
+  };
+
+  const confirmDiscard = async () => {
+    if (!pendingCount || busy || loading || confirmingGuardRef.current) return;
+    confirmingGuardRef.current = true;
+    try {
+      if (!(await ask(tf("Discard {count} uncommitted change(s)?", { count: pendingCount }), {
+        title: t("Discard changes"),
+        kind: "warning",
+        okLabel: t("Discard"),
+      }))) return;
+      clearPending();
+    } finally {
+      confirmingGuardRef.current = false;
+    }
+  };
+
   const commit = async () => {
-    if (!pendingCount || busy || loading || operation) return;
+    if (modeRef.current !== "data" || !pendingCount || busy || loading || operation) return;
     const changes = buildChanges();
     setBusy(true);
     try {
@@ -328,8 +418,10 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // Never leak Cmd/Ctrl+S through modals, dialogs, palettes, menus, or non-data subviews.
+      if (e.defaultPrevented || isImeKey(e) || topLayer() || modeRef.current !== "data") return;
       // Only the visible tab reacts.
-      if ((e.metaKey || e.ctrlKey) && e.key === "s" && !e.isComposing && root.current?.offsetParent) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s" && root.current?.offsetParent) {
         e.preventDefault();
         void commitRef.current();
       }
@@ -338,28 +430,72 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const guard = async (fn: () => void) => {
-    if (busy || loading) return;
-    if (pendingCount && !(await ask(tf("Discard {count} uncommitted change(s)?", { count: pendingCount }), { title: t("Discard changes"), kind: "warning", okLabel: t("Discard") }))) return;
+  const guard = async (fn: () => void, onCancel?: () => void) => {
+    if (busy || loading || confirmingGuardRef.current) return;
+    if (pendingCount) {
+      confirmingGuardRef.current = true;
+      try {
+        const accepted = await ask(tf("Discard {count} uncommitted change(s)?", { count: pendingCount }), {
+          title: t("Discard changes"),
+          kind: "warning",
+          okLabel: t("Discard"),
+        });
+        if (!accepted) {
+          onCancel?.();
+          return;
+        }
+      } finally {
+        confirmingGuardRef.current = false;
+      }
+    }
     fn();
   };
 
-  const applyLimit = () => {
+  const changePage = (nextPage: number | ((current: number) => number), onCancel?: () => void) => void guard(() => {
+    if (!pendingCount && root.current?.querySelector(".cell-input")) {
+      toast("info", t("Unsaved cell edit was discarded while changing page."));
+    }
+    setPage(nextPage);
+  }, onCancel);
+
+  const applyLimit = (restoreOnInvalid = false, fromEnter = false) => {
+    if (!fromEnter) {
+      if (skipNextLimitBlurRef.current) {
+        skipNextLimitBlurRef.current = false;
+        return;
+      }
+      if (confirmingGuardRef.current) return;
+    } else {
+      skipNextLimitBlurRef.current = true;
+    }
     const raw = limitDraft.trim();
     const next = Number(raw);
     if (!/^[0-9]+$/.test(raw) || next < 1 || next > MAX_PAGE_SIZE) {
-      setInvalidLimit(true);
+      if (fromEnter) skipNextLimitBlurRef.current = false;
+      if (restoreOnInvalid) {
+        setLimitDraft(String(limit));
+        setInvalidLimit(false);
+      } else {
+        setInvalidLimit(true);
+      }
       return;
     }
     setInvalidLimit(false);
-    setLimitDraft(String(limit));
-    if (next === limit) return;
+    if (next === limit) {
+      if (fromEnter) skipNextLimitBlurRef.current = false;
+      setLimitDraft(String(limit));
+      return;
+    }
     const changeLimit = () => {
       setLimitDraft(String(next));
       setLimit(next);
       setPage(0);
     };
-    if (data) void guard(changeLimit);
+    const resetLimitDraft = () => {
+      setLimitDraft(String(limit));
+      setInvalidLimit(false);
+    };
+    if (data) void guard(changeLimit, resetLimitDraft);
     else changeLimit();
   };
 
@@ -459,20 +595,65 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
   const range = baseRows
     ? `${(loadedOffset + 1).toLocaleString(locale)}–${(loadedOffset + baseRows).toLocaleString(locale)}`
     : "0";
-  const totalText = count && !count.error ? BigInt(count.result).toLocaleString(locale) : undefined;
+  const totalBig = count && !count.error ? BigInt(count.result) : undefined;
+  const totalText = totalBig !== undefined ? totalBig.toLocaleString(locale) : undefined;
+  const totalPages = totalBig !== undefined
+    ? Math.max(1, Number((totalBig + BigInt(limit - 1)) / BigInt(limit)))
+    : undefined;
   const rangeText = totalText !== undefined
     ? baseRows ? tf("{range} of {total} rows", { range, total: totalText })
       : tf("{total} total rows", { total: totalText })
     : tf("{range} rows", { range });
+
+  const applyPageJump = (fromEnter = false) => {
+    if (!fromEnter) {
+      if (skipNextPageBlurRef.current) {
+        skipNextPageBlurRef.current = false;
+        return;
+      }
+      if (confirmingGuardRef.current) return;
+    } else {
+      skipNextPageBlurRef.current = true;
+    }
+    const raw = pageDraft.trim();
+    if (!/^[0-9]+$/.test(raw)) {
+      if (fromEnter) skipNextPageBlurRef.current = false;
+      setPageDraft(String(page + 1));
+      return;
+    }
+    const parsed = Number(raw);
+    if (!Number.isSafeInteger(parsed) || parsed < 1) {
+      if (fromEnter) skipNextPageBlurRef.current = false;
+      setPageDraft(String(page + 1));
+      return;
+    }
+    const targetPage = totalPages !== undefined ? Math.min(parsed, totalPages) : parsed;
+    if (targetPage - 1 === page) {
+      if (fromEnter) skipNextPageBlurRef.current = false;
+      setPageDraft(String(page + 1));
+      return;
+    }
+    changePage(targetPage - 1, () => {
+      setPageDraft(String(page + 1));
+    });
+  };
+
+  const pendingBreakdownLabel = tf("{insert} inserted · {update} updated · {delete} deleted", {
+    insert: pendingBreakdown.inserted,
+    update: pendingBreakdown.updated,
+    delete: pendingBreakdown.deleted,
+  });
 
   return (
     <div className="tableview" ref={root}>
       <div className="toolbar table-toolbar">
         <div className="seg" role="group" aria-label={t("Table view")}>
           <button className={mode === "data" ? "on" : ""} aria-pressed={mode === "data"} onClick={() => setMode("data")}>
-             {t("Data")} </button>
+            {t("Data")}
+          </button>
           <button className={mode === "structure" ? "on" : ""} aria-pressed={mode === "structure"} onClick={() => setMode("structure")}>
-             {t("Structure")} </button>
+            {t("Structure")}
+          </button>
           <button className={mode === "indexes" ? "on" : ""} aria-pressed={mode === "indexes"} onClick={() => setMode("indexes")}>{t("Indexes")}</button>
           <button className={mode === "foreignKeys" ? "on" : ""} aria-pressed={mode === "foreignKeys"} onClick={() => setMode("foreignKeys")}>{t("Foreign keys")}</button>
         </div>
@@ -502,7 +683,7 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
 
       {mode === "data" && <>
         <div className="toolbar table-filter-bar">
-          <button disabled={!colNames.length} aria-expanded={showFilters} className={appliedFilter || showFilters ? "on-btn" : ""} onClick={() => setShowFilters((v) => !v)}>
+          <button ref={filterToggleRef} disabled={!colNames.length} aria-expanded={showFilters} className={appliedFilter || showFilters ? "on-btn" : ""} onClick={() => setShowFilters((v) => !v)}>
             <Filter size={14} />{t("Filters")}
           </button>
           {protection === "automatic" && !showFilters && <div className="filter">
@@ -510,23 +691,34 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
             <SqlInput kind={kind} table={table} columns={colNames} value={filterDraft} onChange={setFilterDraft}
               onSubmit={() => applyFilter(filterDraft.trim())} placeholder={t("id > 10 AND name LIKE 'a%'   (Enter to apply)")} dark={dark} />
           </div>}
+          {protection !== "automatic" && !showFilters && <span className="muted table-filter-hint">
+            <Info size={13} aria-hidden="true" />
+            {t("Use visual filters on protected connections")}
+          </span>}
           {appliedFilter && <div className="applied-filter">
             <span className="muted">{t("Applied filter")}</span>
             <code title={appliedFilter}>{appliedFilter}</code>
             <button className="icon-btn" disabled={busy || loading} onClick={() => applyFilter("")} title={t("Clear filters")} aria-label={t("Clear filters")}><X size={14} /></button>
           </div>}
         </div>
-        {showFilters && <VisualFilter columns={colNames} applied={visualFilter} onClose={() => setShowFilters(false)} onApply={(next) => applyFilter("", next)} />}
+        {showFilters && <VisualFilter columns={colNames} applied={visualFilter} onClose={() => { restoreFilterFocus.current = true; setShowFilters(false); }} onApply={(next) => applyFilter("", next)} />}
       </>}
 
-      {pendingCount > 0 && (
+      {mode === "data" && pendingCount > 0 && (
         <div className="pending-bar">
-          <span>
-            {pendingCount}  {t("pending change")}{pendingCount > 1 && t("pending change") === "pending change" ? "s" : ""}
+          <span className="pending-summary">
+            {tf("{count} pending changes", { count: pendingCount })}
+          </span>
+          <span className="pending-breakdown" title={pendingBreakdownLabel} aria-label={pendingBreakdownLabel}>
+            <span className={`pending-chip is-insert${pendingBreakdown.inserted ? " is-active" : ""}`}>+{pendingBreakdown.inserted}</span>
+            <span className="pending-sep" aria-hidden="true">/</span>
+            <span className={`pending-chip is-update${pendingBreakdown.updated ? " is-active" : ""}`}>{pendingBreakdown.updated}</span>
+            <span className="pending-sep" aria-hidden="true">/</span>
+            <span className={`pending-chip is-delete${pendingBreakdown.deleted ? " is-active" : ""}`}>-{pendingBreakdown.deleted}</span>
           </span>
           <span className="spacer" />
           <button onClick={showPreview} disabled={busy}><Eye size={14} />{t("Preview SQL")}</button>
-          <button onClick={clearPending} disabled={busy || loading}><Undo2 size={14} />{t("Discard")}</button>
+          <button onClick={() => void confirmDiscard()} disabled={busy || loading}><Undo2 size={14} />{t("Discard")}</button>
           <button className="primary" onClick={() => void commit()} disabled={busy}>
             <Check size={14} />
             {working ? t("Committing…") : t("Commit ⌘S")}
@@ -559,7 +751,8 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
       </>}
 
       {mode === "data" && display && (
-        <div className="table-content">
+        <div className="table-content" data-reloading={loading ? "true" : undefined}>
+          {loading && <div className="table-loading-bar" role="progressbar" aria-label={t("Loading rows…")} />}
           <DataGrid
             result={display}
             fallbackColumns={colNames}
@@ -572,58 +765,94 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
             selection={gridSelection}
             hideCellDetails={rowOpen}
             emptyState={display.rows.length ? undefined : (emptyState || undefined)}
+            bodyRef={gridBodyRef}
           />
           {rowOpen && rowSelected && <RowDetails
             columns={columns} types={colTypes} primaryKeys={pk}
             row={display.rows[rowSelected.r]} selected={rowSelected} editing={editing}
             offset={loadedOffset} count={display.rows.length} onSelect={setSel}
-            onClose={toggleRowDetails} />}
+            onClose={closeRowDetails} />}
         </div>
       )}
 
       {mode === "data" && <div className="statusbar table-status">
-          <div className="workspace-tools" role="group" aria-label={t("Pagination")}>
-            <button disabled={page === 0 || loading || busy} title={t("Previous page")} aria-label={t("Previous page")} onClick={() => void guard(() => setPage((p) => p - 1))}>
-              ‹
-            </button>
-            <span className="table-row-count" aria-live="polite" title={count?.error}>
-              {data ? rangeText : "—"}
-              {data && totalText === undefined && ` · ${t(count?.error || error ? "Total unavailable" : "Counting…")}`}
+        <div className="workspace-tools" role="group" aria-label={t("Pagination")}>
+          <button type="button" disabled={page === 0 || loading || busy} title={t("First page")} aria-label={t("First page")} onClick={() => changePage(0)}>
+            <ChevronsLeft size={14} />
+          </button>
+          <button type="button" disabled={page === 0 || loading || busy} title={t("Previous page")} aria-label={t("Previous page")} onClick={() => changePage((p) => p - 1)}>
+            <ChevronLeft size={14} />
+          </button>
+          <span className="table-row-count" aria-live="polite" title={count?.error}>
+            {data ? rangeText : "—"}
+            {data && totalText === undefined && ` · ${t(count?.error || error ? "Total unavailable" : "Counting…")}`}
+          </span>
+          <button type="button" disabled={!data?.hasMore || loading || busy} title={t("Next page")} aria-label={t("Next page")} onClick={() => changePage((p) => p + 1)}>
+            <ChevronRight size={14} />
+          </button>
+          {(totalPages === undefined || totalPages > 1 || page > 0) && (
+            <span className="table-page-jump-wrap">
+              <input
+                className="table-page-jump"
+                type="text"
+                inputMode="numeric"
+                autoComplete="off"
+                spellCheck={false}
+                value={pageDraft}
+                aria-label={t("Go to page")}
+                title={totalPages !== undefined ? tf("Page {page} of {total}", { page: page + 1, total: totalPages }) : tf("Page {page}", { page: page + 1 })}
+                disabled={busy || loading || !data}
+                onChange={(e) => { skipNextPageBlurRef.current = false; setPageDraft(e.target.value); }}
+                onBlur={() => applyPageJump(false)}
+                onKeyDown={(e) => {
+                  if (isImeKey(e.nativeEvent)) return;
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    applyPageJump(true);
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    skipNextPageBlurRef.current = false;
+                    setPageDraft(String(page + 1));
+                  }
+                }}
+              />
+              {totalPages !== undefined && <span className="muted table-page-total">/ {totalPages.toLocaleString(locale)}</span>}
             </span>
-            <button disabled={!data?.hasMore || loading || busy} title={t("Next page")} aria-label={t("Next page")} onClick={() => void guard(() => setPage((p) => p + 1))}>
-              ›
-            </button>
-            <input
-              className="table-page-size" type="text" inputMode="numeric" autoComplete="off" spellCheck={false}
-              value={limitDraft} aria-label={t("Rows per page")} aria-invalid={invalidLimit}
-              aria-describedby={invalidLimit ? limitErrorId : undefined}
-              title={t("Rows per page · Enter to apply")} disabled={busy || (loading && !!data)}
-              onChange={(e) => { setLimitDraft(e.target.value); setInvalidLimit(false); }}
-              onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing) return;
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  applyLimit();
-                } else if (e.key === "Escape") {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setLimitDraft(String(limit));
-                  setInvalidLimit(false);
-                }
-              }}
-            />
-            <span className="muted">{t("/ page")}</span>
-          </div>
-          {invalidLimit && <span className="table-page-error" id={limitErrorId} role="alert">
-            {tf("Enter a whole number from 1 to {max}.", { max: MAX_PAGE_SIZE })}
-          </span>}
-          {loading ? <span className="loading-status" role="status"><span className="loading-spinner" aria-hidden="true" />{t("Loading rows…")}</span> : data && <>
-            {(kind === "postgres" || kind === "mysql") && <span className="muted table-info" title={t("Table browsing uses a separate connection and shows committed data.")} aria-label={t("Table browsing uses a separate connection and shows committed data.")}><Info size={14} /></span>}
-            {!editable && structure && protection !== "browseOnly" && <span className="muted">{t(isView ? "view · read-only" : "no primary key · read-only")}</span>}
-            {editable && <span className="muted table-edit-hint">{t("double-click to edit · Enter saves · Esc cancels")}</span>}
-            <code className="muted sql-line" title={data.sql}>{data.sql}</code>
-            <span className="muted table-elapsed">{data.result.elapsedMs} ms</span>
-          </>}
+          )}
+          <input
+            className="table-page-size" type="text" inputMode="numeric" autoComplete="off" spellCheck={false}
+            value={limitDraft} aria-label={t("Rows per page")} aria-invalid={invalidLimit}
+            aria-describedby={invalidLimit ? limitErrorId : undefined}
+            title={t("Rows per page · Enter to apply")} disabled={busy || (loading && !!data)}
+            onChange={(e) => { skipNextLimitBlurRef.current = false; setLimitDraft(e.target.value); setInvalidLimit(false); }}
+            onBlur={() => applyLimit(true, false)}
+            onKeyDown={(e) => {
+              if (isImeKey(e.nativeEvent)) return;
+              if (e.key === "Enter") {
+                e.preventDefault();
+                applyLimit(false, true);
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                skipNextLimitBlurRef.current = false;
+                setLimitDraft(String(limit));
+                setInvalidLimit(false);
+              }
+            }}
+          />
+          <span className="muted">{t("/ page")}</span>
+        </div>
+        {invalidLimit && <span className="table-page-error" id={limitErrorId} role="alert">
+          {tf("Enter a whole number from 1 to {max}.", { max: MAX_PAGE_SIZE })}
+        </span>}
+        {loading ? <span className="loading-status" role="status"><span className="loading-spinner" aria-hidden="true" />{t("Loading rows…")}</span> : data && <>
+          {(kind === "postgres" || kind === "mysql") && <span className="muted table-info" title={t("Table browsing uses a separate connection and shows committed data.")} aria-label={t("Table browsing uses a separate connection and shows committed data.")}><Info size={14} /></span>}
+          {!editable && structure && protection !== "browseOnly" && <span className="muted">{t(isView ? "view · read-only" : "no primary key · read-only")}</span>}
+          {editable && <span className="muted table-edit-hint">{t("double-click to edit · Enter saves · Esc cancels")}</span>}
+          <code className="muted sql-line" title={data.sql}>{data.sql}</code>
+          <span className="muted table-elapsed">{data.result.elapsedMs} ms</span>
+        </>}
       </div>}
 
       {mode === "structure" && structure && <DataGrid result={structure} />}
@@ -634,10 +863,22 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
           : <div className="statusbar loading-status" role="status"><span className="loading-spinner" aria-hidden="true" />{t("Loading structure…")}</div>)}
 
       {operation === "schema" && <SchemaEditor sessionId={sessionId} schema={schema} table={table} columns={colNames}
+        columnMeta={columnMeta}
+        structureVersion={structureVersion}
+        structureRefreshing={structureLoading}
+        structureRefreshError={structureError}
+        onRetryStructureRefresh={() => {
+          setStructureError(null);
+          setStructureLoading(true);
+          setStructureReload((n) => n + 1);
+        }}
         connectionName={connectionName} env={env} kind={kind} protection={protection} onBusy={setBusy}
         onClose={() => setOperation(undefined)}
-        onApplied={() => {
-          setOperation(undefined);
+        onApplied={(_appliedTable, options) => {
+          if (!options?.keepOpen) setOperation(undefined);
+          // Mark refresh in flight synchronously so an open or reopened modal never observes a stale non-refreshing frame.
+          setStructureError(null);
+          setStructureLoading(true);
           setStructureReload((n) => n + 1);
           setMetadataReload((n) => n + 1);
           const changedQuery = page !== 0 || !!orderBy || !!filter || !!visualFilter;
@@ -658,23 +899,31 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
         onImported={() => { setOperation(undefined); void load(true); }} />}
 
       {preview && (
-        <div className="modal-backdrop" onMouseDown={() => setPreview(null)}>
-          <div className="modal wide" role="dialog" aria-modal="true" aria-label={t("Pending SQL")} onMouseDown={(e) => e.stopPropagation()}>
-            <h2>{t("Pending SQL")}</h2>
-            <p className="sql-dialog-target" data-production={env === "production"}>{env === "production" && <span>{t("PROD")} · </span>}
-              {connectionName} / {schema}.{table}
-            </p>
-            <pre className="sql-preview">{preview.map((s) => `${s};`).join("\n")}</pre>
-            <p className="muted small">{t("Runs in one transaction. Each UPDATE / DELETE must match exactly one row, or everything is rolled back.")}</p>
-            <div className="actions">
-              <button onClick={() => navigator.clipboard.writeText(preview.map((s) => `${s};`).join("\n"))}><Copy size={14} />{t("Copy")}</button>
-              <span className="spacer" />
-              <button onClick={() => setPreview(null)}><X size={14} />{t("Close")}</button>
-              <button className="primary" onClick={() => void commit()} disabled={busy}>
-                <Check size={14} />{t("Commit")} </button>
-            </div>
-          </div>
-        </div>
+        <Modal
+          title={t("Pending SQL")}
+          className="wide"
+          busy={busy}
+          onClose={() => setPreview(null)}
+          footer={(dismiss) => <>
+            <button type="button" onClick={() => void copyPreviewSql()}>
+              {copiedPreview ? <Check size={14} /> : <Copy size={14} />}
+              {t(copiedPreview ? "Copied" : "Copy")}
+            </button>
+            <span className="spacer" />
+            <button type="button" onClick={dismiss} disabled={busy}>
+              <X size={14} />{t("Close")}
+            </button>
+            <button type="button" className="primary" onClick={() => void commit()} disabled={busy}>
+              <Check size={14} />{t("Commit")}
+            </button>
+          </>}
+        >
+          <p className="sql-dialog-target" data-production={env === "production"}>{env === "production" && <span>{t("PROD")} · </span>}
+            {connectionName} / {schema}.{table}
+          </p>
+          <pre className="sql-preview">{preview.map((s) => `${s};`).join("\n")}</pre>
+          <p className="muted small">{t("Runs in one transaction. Each UPDATE / DELETE must match exactly one row, or everything is rolled back.")}</p>
+        </Modal>
       )}
     </div>
   );

@@ -460,6 +460,7 @@
     click(activePane().querySelector('button[aria-label="Next page"]'));
     await waitFor(() => caption().includes("101–200 of 1,660 rows"), "The range did not advance to page two");
     click(activePane().querySelector("td.rownum"));
+    click(activePane().querySelector('button[aria-label="Row details"]'));
     assert(activePane().querySelector(".row-position")?.textContent === "#101", "Row details lost the page offset");
     assert(ipc("sql_table_data").at(-1).offset === 100 && pendingCounts.length === 1,
       "Paging should use the selected limit and reuse the total");
@@ -2209,6 +2210,8 @@
     await waitFor(() => tool("Add a row") && get("tbody td"), "Table not ready");
     assert(!get(".row-details"), "Opened details without selecting a row");
     click(get("td.rownum"));
+    assert(!get(".row-details") && get(".cell-detail"), "Row details should default to collapsed");
+    click(tool("Row details"));
     assert(get(".row-details") && !get(".cell-detail") && get(".grid-scroll").clientWidth > 180, "Row panel did not fit beside the grid");
     for (const icon of activePane().querySelectorAll(".row-details button.link")) {
       assert(icon.offsetWidth === 22 && icon.offsetHeight === 22, "Row details icons should stay 22px square");
@@ -2284,7 +2287,10 @@
     click(buttonWithText(confirm, "Cancel"));
     await waitFor(() => !field(2).readOnly, "Cancelled commit left the panel locked");
     click(buttonWithText(get(".pending-bar"), "Discard"));
-    assert(!get(".pending-bar") && field(2).value === "Coastal plants" && field(4).placeholder === "NULL", "Discard did not restore the row");
+    const discardConfirm = await waitFor(dialog, "Discard bypassed confirmation dialog");
+    click(buttonWithText(discardConfirm, "Discard"));
+    await waitFor(() => !get(".pending-bar"), "Discard confirmation did not clear pending edits");
+    assert(field(2).value === "Coastal plants" && field(4).placeholder === "NULL", "Discard did not restore the row");
     change(field(2), "Revised");
     click(buttonWithText(get(".pending-bar"), "Commit ⌘S"));
     click(buttonWithText(await waitFor(dialog, "Missing write confirmation"), "Commit"));

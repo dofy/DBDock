@@ -67,6 +67,8 @@ interface Props {
   /** Selection resets when this changes (defaults to `result`). */
   resetKey?: unknown;
   emptyState?: ReactNode;
+  /** Optional ref to the focusable grid tbody (e.g. for returning focus when a side drawer closes). */
+  bodyRef?: RefObject<HTMLTableSectionElement | null>;
 }
 
 export function ResultEmpty({ title, detail, action, illustrated }: {
@@ -240,7 +242,7 @@ const GridRow = memo(function GridRow({
   );
 });
 
-export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, rowOffset = 0, editing, selection, hideCellDetails, resetKey, emptyState }: Props) {
+export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, rowOffset = 0, editing, selection, hideCellDetails, resetKey, emptyState, bodyRef }: Props) {
   // Subscribe to settings so language changes update localized labels and controls immediately.
   useSettings();
   const [localSelection, setLocalSelection] = useState<Selection | null>(null);
@@ -274,6 +276,10 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
   editCellRef.current = activeEdit;
   const activeEditorRef = useRef<ActiveEditorHandle | null>(null);
   const gridBody = useRef<HTMLTableSectionElement>(null);
+  const attachGridBody = useCallback((node: HTMLTableSectionElement | null) => {
+    gridBody.current = node;
+    if (bodyRef) bodyRef.current = node;
+  }, [bodyRef]);
   const selectedCell = useRef<HTMLTableCellElement>(null);
   const restoreFocus = useRef(false);
   const revealCell = useRef(false);
@@ -544,7 +550,7 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
             </tr>
           </thead>
           <tbody
-            ref={gridBody}
+            ref={attachGridBody}
             tabIndex={result.rows.length ? 0 : undefined}
             onFocus={(e) => {
               if (e.target === e.currentTarget && !sel && result.rows.length && e.currentTarget.matches(":focus-visible")) {
