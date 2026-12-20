@@ -93,6 +93,13 @@ const MONGO_JSON_LIST_PADDING = 8;
 let seq = 0;
 const newId = () => `m${++seq}`;
 
+function formatMenuTabLabel(label: string, maxLen = 22): string {
+  if (label.length <= maxLen) return label;
+  const headLen = Math.ceil((maxLen - 1) * 0.5);
+  const tailLen = maxLen - 1 - headLen;
+  return `${label.slice(0, headLen)}…${label.slice(label.length - tailLen)}`;
+}
+
 function mongoInputErrorText(kind: MongoInputErrorKind): string {
   switch (kind) {
     case "not-object":
@@ -2285,11 +2292,12 @@ export function MongoWorkspace({ session, dark, connectionName, env, dirtyTabs, 
               <Menu
                 anchor={allTabsButtonRef.current}
                 label={t("All open tabs")}
-                className="menu sql-tab-menu sql-tab-all-menu"
+                className="menu sql-tab-menu sql-tab-all-menu mongo-tab-menu"
                 onClose={() => setShowAllTabs(false)}
               >
                 {tabs.map((tab) => {
                   const label = tab.type === "coll" ? tab.coll : t("Shell");
+                  const displayLabel = formatMenuTabLabel(label);
                   const isCurrent = tab.id === active;
                   const isDirty = !!dirtyMap[tab.id];
                   return (
@@ -2298,6 +2306,8 @@ export function MongoWorkspace({ session, dark, connectionName, env, dirtyTabs, 
                       ref={isCurrent ? activeMenuItemRef : undefined}
                       type="button"
                       role="menuitem"
+                      aria-label={label}
+                      title={label}
                       aria-current={isCurrent ? "true" : undefined}
                       className={`sql-tab-menu-item${isCurrent ? " on" : ""}`}
                       onClick={() => {
@@ -2310,7 +2320,7 @@ export function MongoWorkspace({ session, dark, connectionName, env, dirtyTabs, 
                       ) : (
                         <SquareTerminal size={14} aria-hidden="true" />
                       )}
-                      <span className="sql-tab-menu-label">{label}</span>
+                      <span className="sql-tab-menu-label">{displayLabel}</span>
                       {isDirty && (
                         <span className="sql-tab-dirty nosql-dirty-dot" role="img" aria-label={t("Unsaved changes")} />
                       )}

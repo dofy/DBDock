@@ -444,9 +444,11 @@ test('PR-B9 styles.css section has zero hardcoded hex colors, balanced braces, a
   assert.ok(endIdx !== -1, 'Missing /* === End Lane B PR-B9 === */ end marker in src/styles.css');
   const prB9Css = css.slice(startIdx, endIdx + endMarker.length);
 
-  // Zero hardcoded hex colors strictly within PR-B9 block
+  // Zero hardcoded hex or rgb/hsl colors strictly within PR-B9 block
   const hexMatches = prB9Css.match(/#[0-9a-fA-F]{3,8}\b/g);
   assert.equal(hexMatches, null, `Found hardcoded hex color(s) in PR-B9 CSS: ${JSON.stringify(hexMatches)}`);
+  const funcColorMatches = prB9Css.match(/\b(?:rgb|rgba|hsl|hsla)\s*\(/gi);
+  assert.equal(funcColorMatches, null, `Found hardcoded rgb/hsl color(s) in PR-B9 CSS: ${JSON.stringify(funcColorMatches)}`);
 
   // Balanced braces across full file and PR-B9 block
   const countBraces = (text) => {

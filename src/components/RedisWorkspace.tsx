@@ -90,6 +90,11 @@ function isFocusableVisible(el: HTMLElement | null): el is HTMLElement {
   return rect.width > 0 && rect.height > 0;
 }
 
+function isDisabledInWorkspace(root: HTMLElement | null, el: Element | null): boolean {
+  if (!root || !(el instanceof HTMLElement) || !root.contains(el)) return false;
+  return "disabled" in el && Boolean((el as HTMLButtonElement | HTMLSelectElement | HTMLInputElement).disabled);
+}
+
 function tryFocusFirst(candidates: Array<HTMLElement | null>): boolean {
   for (const el of candidates) {
     if (!isFocusableVisible(el)) continue;
@@ -445,25 +450,28 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
     paneRef: consoleRef,
   });
 
-  useLayoutEffect(() => {
+  const recoverWorkspaceFocus = useCallback(() => {
     const source = focusRecoveryRef.current;
     if (!source) return;
-    if (topLayer() || workspaceRef.current?.closest("[hidden]")) {
-      if (!switchingDb && !cmdExecuting) focusRecoveryRef.current = null;
+    const ws = workspaceRef.current;
+    if (!ws || ws.closest("[hidden]")) {
+      if (!switchingDbRef.current && !cmdExecutingRef.current) focusRecoveryRef.current = null;
       return;
     }
+    if (topLayer()) return;
 
     const ae = document.activeElement;
-    if (switchingDb || cmdExecuting) {
+    const lostOrDisabled = !ae || ae === document.body || isDisabledInWorkspace(ws, ae);
+    if (switchingDbRef.current || cmdExecutingRef.current) {
       // Hold focus on the neutral workspace container while the triggering control
       // is disabled/unmounted, avoiding a BODY drop without auto-focusing the CLI.
-      if (!ae || ae === document.body) {
-        workspaceRef.current?.focus({ preventScroll: true });
+      if (lostOrDisabled && isFocusableVisible(ws)) {
+        ws.focus({ preventScroll: true });
       }
       return;
     }
 
-    const canRecover = !ae || ae === document.body || ae === workspaceRef.current;
+    const canRecover = lostOrDisabled || ae === ws;
     if (!canRecover) {
       focusRecoveryRef.current = null;
       return;
@@ -480,15 +488,30 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
 
     const candidates: Array<HTMLElement | null> =
       source === "db-select"
-        ? [visibleSelect, visibleFirstKey, visibleCli, visibleToggle]
+        ? [visibleSelect, visibleFirstKey, visibleCli, visibleToggle, ws]
         : source === "scan-retry"
-          ? [visibleScanRetry, visibleSelect, visibleFirstKey, visibleCli, visibleToggle]
-          : [visibleEmptyRetry, visibleFirstKey, visibleSelect, visibleCli, visibleToggle];
+          ? [visibleScanRetry, visibleSelect, visibleFirstKey, visibleCli, visibleToggle, ws]
+          : [visibleEmptyRetry, visibleFirstKey, visibleSelect, visibleCli, visibleToggle, ws];
 
     if (tryFocusFirst(candidates)) {
       focusRecoveryRef.current = null;
     }
-  }, [switchingDb, cmdExecuting, dbUnknown, sidebarOpen, keys.length]);
+  }, [dbUnknown, sidebarOpen]);
+
+  useLayoutEffect(() => {
+    recoverWorkspaceFocus();
+  }, [recoverWorkspaceFocus, switchingDb, cmdExecuting, keys.length]);
+
+  useEffect(() => {
+    const onDialogClose = (event: Event) => {
+      if (!(event.target instanceof HTMLDialogElement) || !focusRecoveryRef.current) return;
+      queueMicrotask(() => {
+        recoverWorkspaceFocus();
+      });
+    };
+    document.addEventListener("close", onDialogClose, true);
+    return () => document.removeEventListener("close", onDialogClose, true);
+  }, [recoverWorkspaceFocus]);
 
   const cancelPendingFocus = useCallback(() => {
     pendingFocusIdRef.current = null;

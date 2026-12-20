@@ -4465,4 +4465,21 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
   background: var(--surface-1);
   border-top: 1px solid var(--border-default);
 }
+.menu.mongo-tab-menu {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-x: hidden;
+}
+.menu.mongo-tab-menu .sql-tab-menu-item {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+.menu.mongo-tab-menu .sql-tab-menu-label {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 /* === End Lane B PR-B9 === */

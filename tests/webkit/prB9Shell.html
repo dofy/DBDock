@@ -200,6 +200,8 @@
             "products",
             "sessions",
             "very_long_production_audit_events_collection_2026",
+            `prod_${"M".repeat(62)}_01`,
+            `prod_${"M".repeat(62)}_14`,
           ]);
         case "mongo_find":
           return Promise.resolve({ docs: mongoDocs, hasMore: false, elapsedMs: 2 });
@@ -407,17 +409,21 @@
           ),
         ),
       );
-      await waitFor(() => document.querySelectorAll("aside .nosql-list-btn").length === 5, `5 collections (${lang})`);
+      await waitFor(() => document.querySelectorAll("aside .nosql-list-btn").length === 7, `7 collections (${lang})`);
+      const longSamePrefix01 = `prod_${"M".repeat(62)}_01`;
+      const longSamePrefix14 = `prod_${"M".repeat(62)}_14`;
       const openNames = [
         "orders",
         "customers",
         "products",
         "sessions",
         "very_long_production_audit_events_collection_2026",
+        longSamePrefix01,
+        longSamePrefix14,
       ];
       for (const collName of openNames) {
         const btn = [...document.querySelectorAll("aside .nosql-list-btn")].find((b) =>
-          b.textContent.includes(collName),
+          b.title === collName || b.textContent.includes(collName),
         );
         btn.focus();
         flushSync(() => btn.click());
@@ -437,7 +443,8 @@
         );
       }
 
-      // Overflow indicator & All open tabs menu opens and switches back to orders
+      // Overflow indicator & P2-2: All open tabs menu has ZERO horizontal overflow, visible/hittable check icon,
+      // distinct visible labels for same-prefix long names, and Esc focus return to trigger button.
       const wrap = document.querySelector(".nosql-tab-strip-wrap");
       assert(
         wrap.classList.contains("overflow-left") || wrap.classList.contains("overflow-right"),
@@ -446,14 +453,62 @@
       const allTabsBtn = document.querySelector(".nosql-tab-all");
       assertCenterHit(allTabsBtn, `All open tabs trigger (${lang})`);
       flushSync(() => allTabsBtn.click());
-      const menu = await waitFor(() => document.querySelector('.menu.sql-tab-all-menu[role="menu"]'), `All tabs menu (${lang})`);
-      const ordersItem = [...menu.querySelectorAll('button[role="menuitem"]')].find((b) =>
-        b.textContent.includes("orders"),
+      const menu = await waitFor(
+        () => document.querySelector('.menu.mongo-tab-menu[role="menu"]'),
+        `All tabs menu (${lang})`,
+      );
+      await flushFrames(1);
+      const menuRect = assertVisible(menu, `All tabs menu (${lang})`);
+      assert(
+        menu.scrollWidth <= menu.clientWidth + 0.5,
+        `Mongo All-tabs menu overflowed horizontally (${lang}): scrollWidth=${menu.scrollWidth} > clientWidth=${menu.clientWidth}`,
+      );
+      assert(menuRect.right <= 760.5, `Mongo All-tabs menu right edge overflowed 760px (${lang}): right=${menuRect.right}`);
+
+      const activeItem = menu.querySelector("button.sql-tab-menu-item.on");
+      const activeItemRect = assertCenterHit(activeItem, `Active menu item (${lang})`);
+      assert(
+        activeItemRect.left >= menuRect.left - 0.5 && activeItemRect.right <= menuRect.right + 0.5,
+        `Active menu item outside menu bounds (${lang})`,
+      );
+      const checkIcon = activeItem.querySelector(".sql-tab-menu-check");
+      const checkRect = assertCenterHit(checkIcon, `Active menu check icon (${lang})`);
+      assert(
+        checkRect.right <= menuRect.right + 0.5 && checkRect.right <= 760.5,
+        `Check icon clipped outside menu (${lang}): checkRight=${checkRect.right}, menuRight=${menuRect.right}`,
+      );
+
+      // Verify same-prefix long names are visibly distinguishable without horizontal scrolling
+      const item01 = [...menu.querySelectorAll('button[role="menuitem"]')].find((b) => b.title === longSamePrefix01);
+      const item14 = [...menu.querySelectorAll('button[role="menuitem"]')].find((b) => b.title === longSamePrefix14);
+      assert(Boolean(item01 && item14), `Both same-prefix long items must exist in menu (${lang})`);
+      const label01 = item01.querySelector(".sql-tab-menu-label");
+      const label14 = item14.querySelector(".sql-tab-menu-label");
+      assert(
+        label01.textContent !== label14.textContent && label01.textContent.endsWith("_01") && label14.textContent.endsWith("_14"),
+        `Same-prefix long names must show distinct suffixes (${lang}): "${label01.textContent}" vs "${label14.textContent}"`,
+      );
+      assert(
+        label01.scrollWidth <= label01.clientWidth + 0.5 && label14.scrollWidth <= label14.clientWidth + 0.5,
+        `Middle-truncated labels must not clip their suffix (${lang})`,
+      );
+
+      // Escape closes menu and returns focus to allTabsBtn
+      flushSync(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+      await flushFrames(1);
+      assert(!document.querySelector('.menu.mongo-tab-menu[role="menu"]'), `Esc must close All-tabs menu (${lang})`);
+      assert(document.activeElement === allTabsBtn, `Esc must return focus to All-tabs trigger (${lang})`);
+
+      // Reopen menu and switch back to orders
+      flushSync(() => allTabsBtn.click());
+      const menu2 = await waitFor(() => document.querySelector('.menu.mongo-tab-menu[role="menu"]'), `All tabs menu 2 (${lang})`);
+      const ordersItem = [...menu2.querySelectorAll('button[role="menuitem"]')].find((b) =>
+        b.title === "orders" || b.textContent.includes("orders"),
       );
       assert(Boolean(ordersItem), `orders item in All tabs menu (${lang})`);
       flushSync(() => ordersItem.click());
       await flushFrames(1);
-      assert(!document.querySelector('.menu.sql-tab-all-menu[role="menu"]'), `All tabs menu closed (${lang})`);
+      assert(!document.querySelector('.menu.mongo-tab-menu[role="menu"]'), `All tabs menu closed (${lang})`);
       const ordersTabBtn = document.querySelector('.nosql-tab.on button[role="tab"]');
       assert(ordersTabBtn.textContent.includes("orders"), `Switched to orders via menu (${lang})`);
       assertCenterHit(ordersTabBtn, `orders tab scrolled back into view (${lang})`);
@@ -728,12 +783,14 @@
       ),
     );
     await waitFor(() => document.querySelector(".redis-key-btn"), "initial keys");
+    const redisWs = document.querySelector(".redis-workspace");
     const toggleBtn = document.querySelector(".nosql-context-bar .sidebar-toggle");
     const cli = document.querySelector(".console-in");
 
-    // 1. P2-1 exact Codex repro: Collapse sidebar -> CLI `"SELECT" 3` succeeds but metadata sync fails ->
-    //    focus right-pane Retry -> first Retry fails (focus returns to Retry) -> second Retry succeeds with fast SCAN ->
-    //    NO manual .blur()! Verify focus NEVER lands on hidden sidebar key or BODY across 3 frames, lands on visible CLI!
+    // 1. P2-1 exact Codex repro (ZERO manual blur!): Collapse sidebar -> CLI `"SELECT" 3` metadata fail ->
+    //    focus right-pane Retry -> pending wait MUST hold neutral workspace focus across 3+2 frames (NEVER BODY or CLI) ->
+    //    first Retry fails (focus returns to Retry) -> second Retry succeeds with fast SCAN ->
+    //    focus NEVER lands on hidden sidebar key or BODY across 3 frames, lands on visible CLI!
     flushSync(() => toggleBtn.click());
     await flushFrames(1);
     assert(document.querySelector("aside.nosql-sidebar").hidden, "Sidebar must be collapsed");
@@ -746,21 +803,44 @@
       "right-pane Retry after SELECT 3 metadata fail",
     );
 
-    // First Retry fails -> focus recovers back to visible Retry button (NOT BODY!)
-    redisSelectMode = "fail-once";
+    // First Retry deferred -> observe 3 frames + ArrowDown + 2 frames on neutral workspace, then reject -> returns to Retry
+    redisSelectMode = "defer";
+    pendingRedisSelect = null;
     emptyRetry1.focus();
-    assert(document.activeElement === emptyRetry1, "Empty Retry holds focus before fail-once");
+    assert(document.activeElement === emptyRetry1, "Empty Retry holds focus before deferred fail");
     flushSync(() => emptyRetry1.click());
+    await waitFor(() => pendingRedisSelect && emptyRetry1.disabled, "emptyRetry disabled while deferred");
+    for (let f = 0; f < 3; f++) {
+      await flushFrames(1);
+      assert(
+        document.activeElement === redisWs,
+        `Collapsed Retry wait must hold neutral workspace (frame ${f}), got ${document.activeElement?.tagName}.${document.activeElement?.className}`,
+      );
+    }
+    flushSync(() => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
+    for (let f = 0; f < 2; f++) {
+      await flushFrames(1);
+      assert(document.activeElement === redisWs, `ArrowDown during collapsed Retry wait must not drop to BODY (frame ${f})`);
+    }
+    pendingRedisSelect.reject("transient failure");
+    pendingRedisSelect = null;
     await waitFor(() => !emptyRetry1.disabled, "emptyRetry re-enabled after failure");
-    await flushFrames(2);
+    await flushFrames(1);
     assert(
       document.activeElement === emptyRetry1,
       `Failed Retry must keep/return focus to visible Retry, got ${document.activeElement?.tagName}`,
     );
 
-    // Second Retry succeeds with immediate fast SCAN returning 2 keys in hidden sidebar!
+    // Second Retry deferred -> succeeds with immediate fast SCAN returning 2 keys in hidden sidebar!
+    redisSelectMode = "defer";
     redisScanMode = "immediate";
+    pendingRedisSelect = null;
     flushSync(() => emptyRetry1.click());
+    await waitFor(() => pendingRedisSelect && emptyRetry1.disabled, "emptyRetry 2 disabled");
+    await flushFrames(1);
+    assert(document.activeElement === redisWs, "Collapsed Retry 2 wait must hold neutral workspace");
+    pendingRedisSelect.resolve();
+    pendingRedisSelect = null;
     await waitFor(() => document.querySelector(".nosql-context-db")?.textContent === "db3", "db3 recovered");
     for (let f = 0; f < 3; f++) {
       await flushFrames(1);
@@ -787,7 +867,7 @@
     pendingRedisScan = null;
     redisScanMode = "immediate";
 
-    // 3. Expanded sidebar + fast SCAN: Retry recovers to visible key/select (ArrowDown moves to db3:only!)
+    // 3. Expanded sidebar + fast SCAN: Sidebar Retry and Right Retry hold neutral workspace during wait & recover cleanly
     flushSync(() => toggleBtn.click());
     await flushFrames(1);
     assert(!document.querySelector("aside.nosql-sidebar").hidden, "Sidebar expanded");
@@ -796,16 +876,24 @@
     flushSync(() => setNativeInputValue(cli, '"SELECT" 3'));
     flushSync(() => cli.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
     const expandedRetry = await waitFor(() => document.querySelector(".key-pane .result-empty button"), "expanded Retry btn");
-    redisSelectMode = "immediate";
+    redisSelectMode = "defer";
     redisScanMode = "immediate";
+    pendingRedisSelect = null;
     expandedRetry.focus();
     flushSync(() => expandedRetry.click());
+    await waitFor(() => pendingRedisSelect && expandedRetry.disabled, "expanded Retry disabled");
+    for (let f = 0; f < 3; f++) {
+      await flushFrames(1);
+      assert(document.activeElement === redisWs, `Expanded right Retry wait must hold workspace (frame ${f})`);
+    }
+    pendingRedisSelect.resolve();
+    pendingRedisSelect = null;
     await waitFor(() => document.querySelector('button[data-key-id="db3:only"]'), "db3 keys mounted");
-    await flushFrames(2);
+    await flushFrames(1);
     const activeAfterOpen = document.activeElement;
     assertVisible(activeAfterOpen, "Expanded Retry recovered element");
     assert(
-      activeAfterOpen !== document.body && document.querySelector(".redis-workspace").contains(activeAfterOpen),
+      activeAfterOpen !== document.body && redisWs.contains(activeAfterOpen),
       `Expanded Retry must land on visible workspace control, got ${activeAfterOpen?.tagName}`,
     );
     if (activeAfterOpen.dataset?.keyId === "db3:alpha") {
@@ -814,22 +902,73 @@
       assert(document.activeElement?.dataset?.keyId === "db3:only", "ArrowDown must move to db3:only");
     }
 
-    // 4. Expanded <select> DB switch: disabled wait stays off BODY (on workspace container, NOT CLI), then returns to <select>
+    // 4. P2-1 Expanded <select> DB switch: 3 frames + ArrowDown + 2 frames strictly on neutral workspace (NEVER BODY, NEVER CLI), then returns to <select>
     const dbSelect = document.querySelector("aside select");
     redisSelectMode = "defer";
     pendingRedisSelect = null;
     dbSelect.focus();
     flushSync(() => setNativeSelectValue(dbSelect, "1"));
     await waitFor(() => pendingRedisSelect && dbSelect.disabled, "dbSelect disabled during switch");
-    await flushFrames(1);
-    assert(document.activeElement !== cli, "Disabled wait must NOT auto-focus CLI input");
+    for (let f = 0; f < 3; f++) {
+      await flushFrames(1);
+      assert(
+        document.activeElement === redisWs,
+        `dbSelect wait must hold neutral workspace (frame ${f}), got ${document.activeElement?.tagName}.${document.activeElement?.className}`,
+      );
+    }
+    let receivedArrow = false;
+    const onArrow = () => { receivedArrow = true; };
+    redisWs.addEventListener("keydown", onArrow, { once: true });
+    flushSync(() => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
+    assert(receivedArrow, "ArrowDown during dbSelect wait must be received by neutral workspace");
+    for (let f = 0; f < 2; f++) {
+      await flushFrames(1);
+      assert(document.activeElement === redisWs, `Post-ArrowDown wait must remain on neutral workspace (frame ${f})`);
+    }
     pendingRedisSelect.resolve();
     pendingRedisSelect = null;
     await waitFor(() => !dbSelect.disabled, "dbSelect re-enabled");
     await flushFrames(1);
     assert(document.activeElement === dbSelect, `Focus must recover to dbSelect, got ${document.activeElement?.tagName}`);
 
-    // 5. External focus moved during switch is NEVER stolen
+    // 5. P2-1 Top-layer quit confirmation dialog opened during pending switch -> sync completes while open -> cancel modal -> focus recovers cleanly (NEVER BODY, NEVER CLI!)
+    redisSelectMode = "defer";
+    pendingRedisSelect = null;
+    dbSelect.focus();
+    flushSync(() => setNativeSelectValue(dbSelect, "4"));
+    await waitFor(() => pendingRedisSelect && dbSelect.disabled, "db4 switch pending before modal");
+    await flushFrames(1);
+    assert(document.activeElement === redisWs, "Workspace holds focus before modal opens");
+
+    const quitDlg = document.createElement("dialog");
+    quitDlg.className = "feedback-dialog";
+    const cancelModalBtn = document.createElement("button");
+    cancelModalBtn.type = "button";
+    cancelModalBtn.textContent = "Cancel";
+    cancelModalBtn.addEventListener("click", () => quitDlg.close());
+    quitDlg.appendChild(cancelModalBtn);
+    document.body.appendChild(quitDlg);
+    quitDlg.showModal();
+    cancelModalBtn.focus();
+    assert(document.activeElement === cancelModalBtn, "Top-layer modal holds focus");
+
+    // Resolve DB switch while modal is open -> modal MUST keep focus (topLayer protection!)
+    pendingRedisSelect.resolve();
+    pendingRedisSelect = null;
+    await waitFor(() => !dbSelect.disabled, "db4 switch completed behind modal");
+    await flushFrames(2);
+    assert(document.activeElement === cancelModalBtn, "Sync finishing behind modal must NOT steal modal focus");
+
+    // Cancel/close modal -> focus must recover to visible workspace control (dbSelect or workspace), NEVER BODY and NEVER CLI!
+    flushSync(() => cancelModalBtn.click());
+    quitDlg.remove();
+    await flushFrames(2);
+    assert(
+      document.activeElement !== document.body && document.activeElement !== cli && redisWs.contains(document.activeElement),
+      `After cancelling modal opened during pending switch, focus must return inside workspace (not BODY/CLI), got ${document.activeElement?.tagName}.${document.activeElement?.className}`,
+    );
+
+    // 6. External focus moved during switch is NEVER stolen
     redisSelectMode = "defer";
     pendingRedisSelect = null;
     dbSelect.focus();
@@ -843,7 +982,7 @@
     await flushFrames(1);
     assert(document.activeElement === cli, "Focus recovery must NEVER steal user CLI focus");
 
-    // 6. Structured cliNotice live language switch (en -> ja) and 100% clean clear
+    // 7. Structured cliNotice live language switch (en -> ja) and 100% clean clear
     redisSelectMode = "defer";
     pendingRedisSelect = null;
     flushSync(() => setNativeSelectValue(dbSelect, "5"));
