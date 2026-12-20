@@ -93,11 +93,38 @@ const MONGO_JSON_LIST_PADDING = 8;
 let seq = 0;
 const newId = () => `m${++seq}`;
 
-function formatMenuTabLabel(label: string, maxLen = 22): string {
-  if (label.length <= maxLen) return label;
-  const headLen = Math.ceil((maxLen - 1) * 0.5);
-  const tailLen = maxLen - 1 - headLen;
-  return `${label.slice(0, headLen)}…${label.slice(label.length - tailLen)}`;
+interface GraphemeSegmenter {
+  segment(input: string): Iterable<{ segment: string }>;
+}
+
+const SegmenterCtor = (Intl as typeof Intl & {
+  Segmenter?: new (locales?: string | string[], options?: { granularity?: "grapheme" | "word" | "sentence" }) => GraphemeSegmenter;
+}).Segmenter;
+
+const graphemeSegmenter: GraphemeSegmenter | null =
+  typeof SegmenterCtor === "function" ? new SegmenterCtor(undefined, { granularity: "grapheme" }) : null;
+
+function splitGraphemes(text: string): string[] {
+  if (graphemeSegmenter) {
+    return Array.from(graphemeSegmenter.segment(text), (entry) => entry.segment);
+  }
+  return Array.from(text);
+}
+
+/**
+ * Split long tab labels along grapheme cluster boundaries into a shrinkable
+ * prefix and a protected trailing suffix so narrow/scrolling menus keep
+ * distinguishing suffixes (e.g. `_01`..`_14`, CJK, or emoji) 100% visible
+ * without splitting UTF-16 surrogate pairs.
+ */
+function splitMenuTabLabel(label: string, suffixGraphemes = 5): { prefix: string; suffix: string } | null {
+  const units = splitGraphemes(label);
+  if (units.length <= suffixGraphemes + 5) return null;
+  const splitAt = units.length - suffixGraphemes;
+  return {
+    prefix: units.slice(0, splitAt).join(""),
+    suffix: units.slice(splitAt).join(""),
+  };
 }
 
 function mongoInputErrorText(kind: MongoInputErrorKind): string {
@@ -2297,7 +2324,7 @@ export function MongoWorkspace({ session, dark, connectionName, env, dirtyTabs, 
               >
                 {tabs.map((tab) => {
                   const label = tab.type === "coll" ? tab.coll : t("Shell");
-                  const displayLabel = formatMenuTabLabel(label);
+                  const parts = splitMenuTabLabel(label);
                   const isCurrent = tab.id === active;
                   const isDirty = !!dirtyMap[tab.id];
                   return (
@@ -2320,7 +2347,16 @@ export function MongoWorkspace({ session, dark, connectionName, env, dirtyTabs, 
                       ) : (
                         <SquareTerminal size={14} aria-hidden="true" />
                       )}
-                      <span className="sql-tab-menu-label">{displayLabel}</span>
+                      <span className="sql-tab-menu-label mongo-tab-menu-label">
+                        {parts ? (
+                          <>
+                            <span className="mongo-tab-menu-prefix">{parts.prefix}</span>
+                            <span className="mongo-tab-menu-suffix">{parts.suffix}</span>
+                          </>
+                        ) : (
+                          <span className="mongo-tab-menu-prefix">{label}</span>
+                        )}
+                      </span>
                       {isDirty && (
                         <span className="sql-tab-dirty nosql-dirty-dot" role="img" aria-label={t("Unsaved changes")} />
                       )}

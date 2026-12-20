@@ -458,7 +458,10 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
       if (!switchingDbRef.current && !cmdExecutingRef.current) focusRecoveryRef.current = null;
       return;
     }
-    if (topLayer()) return;
+    if (topLayer()) {
+      if (!switchingDbRef.current && !cmdExecutingRef.current) focusRecoveryRef.current = null;
+      return;
+    }
 
     const ae = document.activeElement;
     const lostOrDisabled = !ae || ae === document.body || isDisabledInWorkspace(ws, ae);
@@ -501,17 +504,6 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
   useLayoutEffect(() => {
     recoverWorkspaceFocus();
   }, [recoverWorkspaceFocus, switchingDb, cmdExecuting, keys.length]);
-
-  useEffect(() => {
-    const onDialogClose = (event: Event) => {
-      if (!(event.target instanceof HTMLDialogElement) || !focusRecoveryRef.current) return;
-      queueMicrotask(() => {
-        recoverWorkspaceFocus();
-      });
-    };
-    document.addEventListener("close", onDialogClose, true);
-    return () => document.removeEventListener("close", onDialogClose, true);
-  }, [recoverWorkspaceFocus]);
 
   const cancelPendingFocus = useCallback(() => {
     pendingFocusIdRef.current = null;

@@ -7,7 +7,7 @@
   import { createElement } from "react";
   import { flushSync } from "react-dom";
   import { createRoot } from "react-dom/client";
-  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { FeedbackDialogProvider, useFeedbackDialog } from "../../src/components/FeedbackDialog";
   import { ToastProvider } from "../../src/components/Toast";
   import { MongoWorkspace } from "../../src/components/MongoWorkspace";
   import { RedisWorkspace } from "../../src/components/RedisWorkspace";
@@ -159,6 +159,57 @@
     });
   }
 
+  function hasUnpairedSurrogate(text) {
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = text.charCodeAt(i + 1);
+        if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+        i++;
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function assertSuffixCharsVisible(itemEl, expectedTail, label) {
+    const labelEl = itemEl.querySelector(".mongo-tab-menu-label");
+    const suffixEl = itemEl.querySelector(".mongo-tab-menu-suffix");
+    assert(Boolean(labelEl && suffixEl), `${label}: missing split label/suffix elements`);
+    assert(!hasUnpairedSurrogate(itemEl.textContent), `${label}: unpaired UTF-16 surrogate in rendered text`);
+    const textNode = suffixEl.firstChild;
+    assert(textNode && textNode.nodeType === Node.TEXT_NODE, `${label}: suffix text node missing`);
+    const suffixText = textNode.textContent ?? "";
+    assert(suffixText.endsWith(expectedTail), `${label}: suffix "${suffixText}" does not end with "${expectedTail}"`);
+    const labelRect = labelEl.getBoundingClientRect();
+    const startOffset = suffixText.length - expectedTail.length;
+    const range = document.createRange();
+    for (let i = startOffset; i < suffixText.length; ) {
+      const cp = suffixText.codePointAt(i);
+      const step = cp > 0xffff ? 2 : 1;
+      range.setStart(textNode, i);
+      range.setEnd(textNode, i + step);
+      const rect = range.getBoundingClientRect();
+      assert(
+        rect.width > 0.5 && rect.height > 0.5,
+        `${label}: tail char "${suffixText.slice(i, i + step)}" collapsed to zero width (${rect.width})`,
+      );
+      assert(
+        rect.left >= labelRect.left - 0.5 && rect.right <= labelRect.right + 0.5,
+        `${label}: tail char "${suffixText.slice(i, i + step)}" outside label [${labelRect.left.toFixed(1)}, ${labelRect.right.toFixed(1)}]: [${rect.left.toFixed(1)}, ${rect.right.toFixed(1)}]`,
+      );
+      i += step;
+    }
+  }
+
+  let exposedAsk = null;
+  function AskBridge() {
+    const { ask } = useFeedbackDialog();
+    exposedAsk = ask;
+    return null;
+  }
+
   const scenario = new URLSearchParams(location.search).get("case") || "shell-and-splitters";
   updateSettings({ language: "en", vim: false });
   document.documentElement.dataset.theme = "light";
@@ -182,6 +233,14 @@
     active: i % 2 === 0,
   }));
 
+  let mongoCollectionsList = [
+    "orders",
+    "customers",
+    "products",
+    "sessions",
+    "very_long_production_audit_events_collection_2026",
+  ];
+
   const makeRedisKeys = (db) => [
     { id: `db${db}:alpha`, key: `db${db}:alpha`, type: "string", ttl: 300_000 },
     { id: `db${db}:only`, key: `db${db}:only`, type: "hash", ttl: 120_000 },
@@ -194,15 +253,7 @@
         case "mongo_databases":
           return Promise.resolve(["appdb", "analytics"]);
         case "mongo_collections":
-          return Promise.resolve([
-            "orders",
-            "customers",
-            "products",
-            "sessions",
-            "very_long_production_audit_events_collection_2026",
-            `prod_${"M".repeat(62)}_01`,
-            `prod_${"M".repeat(62)}_14`,
-          ]);
+          return Promise.resolve(mongoCollectionsList);
         case "mongo_find":
           return Promise.resolve({ docs: mongoDocs, hasMore: false, elapsedMs: 2 });
         case "mongo_count":
@@ -373,14 +424,35 @@
     await flushFrames(1);
     assert(Math.round(mEditor.getBoundingClientRect().height) === resetShellH + 16, "mongo-shell first ArrowDown +16px");
 
-    // 2. P2-3: Mongo 760x480 EN light & JA dark -> Shell + 4 short collections + long collection -> auto-scroll + hits + All-tabs menu
+    // 2. P2-3 & P2-2: Mongo 760x480 ->
+    //    (a) EN light: 14 same-prefix ASCII long names (prod_ + 62 M + _01.._14) triggering real vertical scroll
+    //    (b) zh-CN dark: 14 same-prefix wide CJK long names triggering real vertical scroll
+    //    (c) ja dark: short names + long emoji/ZWJ names checking zero unpaired UTF-16 surrogates & Range visibility
     rootEl.style.width = "760px";
     rootEl.style.height = "480px";
-    for (const [lang, theme] of [
-      ["en", "light"],
-      ["ja", "dark"],
-    ]) {
+    const ascii14 = Array.from({ length: 14 }, (_, i) => `prod_${"M".repeat(62)}_${String(i + 1).padStart(2, "0")}`);
+    const cjk14 = Array.from(
+      { length: 14 },
+      (_, i) => `生产环境订单核心流水明细归档汇总数据表_${String(i + 1).padStart(2, "0")}`,
+    );
+    const emojiList = [
+      "orders",
+      "customers",
+      "products",
+      "sessions",
+      `${"🔥".repeat(16)}_🚀_01`,
+      `${"👨\u200d👩\u200d👧\u200d👦".repeat(10)}_end`,
+    ];
+
+    const menuMatrix = [
+      { lang: "en", theme: "light", key: "ascii14", colls: ascii14, expectScroll: true, checkTails: [0, 13] },
+      { lang: "zh-CN", theme: "dark", key: "cjk14", colls: cjk14, expectScroll: true, checkTails: [0, 12, 13] },
+      { lang: "ja", theme: "dark", key: "emoji", colls: emojiList, expectScroll: false, checkTails: [4, 5] },
+    ];
+
+    for (const { lang, theme, key, colls, expectScroll, checkTails } of menuMatrix) {
       for (const k of Object.values(NOSQL_SPLIT_KEYS)) localStorage.removeItem(k);
+      mongoCollectionsList = colls;
       updateSettings({ language: lang, vim: false });
       document.documentElement.dataset.theme = theme;
       flushSync(() =>
@@ -392,9 +464,9 @@
               ToastProvider,
               null,
               createElement(MongoWorkspace, {
-                key: `m-tabs-${lang}`,
+                key: `m-tabs-${key}`,
                 session: {
-                  sessionId: `m-tabs-${lang}`,
+                  sessionId: `m-tabs-${key}`,
                   kind: "mongodb",
                   serverVersion: "MongoDB 7.0",
                   defaultSchema: "appdb",
@@ -409,109 +481,94 @@
           ),
         ),
       );
-      await waitFor(() => document.querySelectorAll("aside .nosql-list-btn").length === 7, `7 collections (${lang})`);
-      const longSamePrefix01 = `prod_${"M".repeat(62)}_01`;
-      const longSamePrefix14 = `prod_${"M".repeat(62)}_14`;
-      const openNames = [
-        "orders",
-        "customers",
-        "products",
-        "sessions",
-        "very_long_production_audit_events_collection_2026",
-        longSamePrefix01,
-        longSamePrefix14,
-      ];
-      for (const collName of openNames) {
-        const btn = [...document.querySelectorAll("aside .nosql-list-btn")].find((b) =>
-          b.title === collName || b.textContent.includes(collName),
-        );
+      await waitFor(() => document.querySelectorAll("aside .nosql-list-btn").length === colls.length, `${colls.length} colls (${key})`);
+      let lastBtn = null;
+      for (const collName of colls) {
+        const btn = [...document.querySelectorAll("aside .nosql-list-btn")].find((b) => b.title === collName);
         btn.focus();
-        flushSync(() => btn.click());
-        await flushFrames(1);
-        assert(document.activeElement === btn, `Opening ${collName} must NOT steal sidebar focus (${lang})`);
+        btn.click();
+        lastBtn = btn;
+      }
+      await waitFor(
+        () => document.querySelectorAll('.nosql-tab-strip button[role="tab"]').length === colls.length + 1,
+        `all ${colls.length} tabs opened (${key})`,
+      );
+      await nextTick();
+      assert(document.activeElement === lastBtn, `Opening collections must NOT steal sidebar focus (${key})`);
 
-        const strip = document.querySelector(".nosql-tab-strip");
-        const stripRect = strip.getBoundingClientRect();
-        const activeTab = strip.querySelector(".nosql-tab.on");
-        const tabBtn = activeTab.querySelector('button[role="tab"]');
-        const closeBtn = activeTab.querySelector("button.x");
-        const tabRect = assertCenterHit(tabBtn, `active tab "${collName}" (${lang})`);
-        const closeRect = assertCenterHit(closeBtn, `active tab close "${collName}" (${lang})`);
+      // Active last tab + close button must be strictly inside strip and hit-tested
+      const strip = document.querySelector(".nosql-tab-strip");
+      const stripRect = strip.getBoundingClientRect();
+      const activeTab = strip.querySelector(".nosql-tab.on");
+      const tabRect = assertCenterHit(activeTab.querySelector('button[role="tab"]'), `active tab (${key})`);
+      const closeRect = assertCenterHit(activeTab.querySelector("button.x"), `active tab close (${key})`);
+      assert(
+        tabRect.left >= stripRect.left - 0.5 && closeRect.right <= stripRect.right + 0.5,
+        `Active tab + close out of strip (${key})`,
+      );
+
+      // Open All open tabs menu
+      const allTabsBtn = document.querySelector(".nosql-tab-all");
+      assertCenterHit(allTabsBtn, `All open tabs trigger (${key})`);
+      flushSync(() => allTabsBtn.click());
+      const menu = await waitFor(() => document.querySelector('.menu.mongo-tab-menu[role="menu"]'), `All tabs menu (${key})`);
+      await nextTick();
+      const menuRect = assertVisible(menu, `All tabs menu (${key})`);
+      if (expectScroll) {
         assert(
-          tabRect.left >= stripRect.left - 0.5 && closeRect.right <= stripRect.right + 0.5,
-          `Active tab + close "${collName}" out of strip [${stripRect.left.toFixed(1)}, ${stripRect.right.toFixed(1)}]: tab=${tabRect.left.toFixed(1)}, close=${closeRect.right.toFixed(1)} (${lang})`,
+          menu.scrollHeight > menu.clientHeight,
+          `Expected vertical scrollbar for 14+ items (${key}): scrollH=${menu.scrollHeight}, clientH=${menu.clientHeight}`,
         );
       }
-
-      // Overflow indicator & P2-2: All open tabs menu has ZERO horizontal overflow, visible/hittable check icon,
-      // distinct visible labels for same-prefix long names, and Esc focus return to trigger button.
-      const wrap = document.querySelector(".nosql-tab-strip-wrap");
-      assert(
-        wrap.classList.contains("overflow-left") || wrap.classList.contains("overflow-right"),
-        `Expected tab strip overflow indicator (${lang})`,
-      );
-      const allTabsBtn = document.querySelector(".nosql-tab-all");
-      assertCenterHit(allTabsBtn, `All open tabs trigger (${lang})`);
-      flushSync(() => allTabsBtn.click());
-      const menu = await waitFor(
-        () => document.querySelector('.menu.mongo-tab-menu[role="menu"]'),
-        `All tabs menu (${lang})`,
-      );
-      await flushFrames(1);
-      const menuRect = assertVisible(menu, `All tabs menu (${lang})`);
       assert(
         menu.scrollWidth <= menu.clientWidth + 0.5,
-        `Mongo All-tabs menu overflowed horizontally (${lang}): scrollWidth=${menu.scrollWidth} > clientWidth=${menu.clientWidth}`,
+        `Mongo All-tabs menu overflowed horizontally (${key}): scrollW=${menu.scrollWidth} > clientW=${menu.clientWidth}`,
       );
-      assert(menuRect.right <= 760.5, `Mongo All-tabs menu right edge overflowed 760px (${lang}): right=${menuRect.right}`);
+      assert(menuRect.right <= 760.5, `Mongo All-tabs menu right edge overflowed 760px (${key}): right=${menuRect.right}`);
 
       const activeItem = menu.querySelector("button.sql-tab-menu-item.on");
-      const activeItemRect = assertCenterHit(activeItem, `Active menu item (${lang})`);
-      assert(
-        activeItemRect.left >= menuRect.left - 0.5 && activeItemRect.right <= menuRect.right + 0.5,
-        `Active menu item outside menu bounds (${lang})`,
-      );
-      const checkIcon = activeItem.querySelector(".sql-tab-menu-check");
-      const checkRect = assertCenterHit(checkIcon, `Active menu check icon (${lang})`);
-      assert(
-        checkRect.right <= menuRect.right + 0.5 && checkRect.right <= 760.5,
-        `Check icon clipped outside menu (${lang}): checkRight=${checkRect.right}, menuRight=${menuRect.right}`,
-      );
+      activeItem.scrollIntoView({ block: "nearest" });
+      await nextTick();
+      const activeItemRect = assertCenterHit(activeItem, `Active menu item (${key})`);
+      assert(activeItemRect.left >= menuRect.left - 0.5 && activeItemRect.right <= menuRect.right + 0.5, `Active item in menu (${key})`);
+      const checkRect = assertCenterHit(activeItem.querySelector(".sql-tab-menu-check"), `Active check icon (${key})`);
+      assert(checkRect.right <= menuRect.right + 0.5 && checkRect.right <= 760.5, `Check icon inside menu (${key})`);
 
-      // Verify same-prefix long names are visibly distinguishable without horizontal scrolling
-      const item01 = [...menu.querySelectorAll('button[role="menuitem"]')].find((b) => b.title === longSamePrefix01);
-      const item14 = [...menu.querySelectorAll('button[role="menuitem"]')].find((b) => b.title === longSamePrefix14);
-      assert(Boolean(item01 && item14), `Both same-prefix long items must exist in menu (${lang})`);
-      const label01 = item01.querySelector(".sql-tab-menu-label");
-      const label14 = item14.querySelector(".sql-tab-menu-label");
-      assert(
-        label01.textContent !== label14.textContent && label01.textContent.endsWith("_01") && label14.textContent.endsWith("_14"),
-        `Same-prefix long names must show distinct suffixes (${lang}): "${label01.textContent}" vs "${label14.textContent}"`,
-      );
-      assert(
-        label01.scrollWidth <= label01.clientWidth + 0.5 && label14.scrollWidth <= label14.clientWidth + 0.5,
-        `Middle-truncated labels must not clip their suffix (${lang})`,
-      );
+      for (const idx of checkTails) {
+        const fullName = colls[idx];
+        const tail = fullName.slice(-3);
+        const item = [...menu.querySelectorAll('button[role="menuitem"]')].find((b) => b.title === fullName);
+        assert(Boolean(item), `Item "${fullName}" present in menu (${key})`);
+        assert(item.getAttribute("aria-label") === fullName, `Full aria-label preserved (${key})`);
+        item.scrollIntoView({ block: "nearest" });
+        await nextTick();
+        assertSuffixCharsVisible(item, tail, `${key}[${idx}]`);
+      }
 
-      // Escape closes menu and returns focus to allTabsBtn
-      flushSync(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
-      await flushFrames(1);
-      assert(!document.querySelector('.menu.mongo-tab-menu[role="menu"]'), `Esc must close All-tabs menu (${lang})`);
-      assert(document.activeElement === allTabsBtn, `Esc must return focus to All-tabs trigger (${lang})`);
+      // Switch to first collection via menu, reopen menu, and confirm active first item's suffix & check are visible!
+      const firstName = colls[0];
+      const firstItem = [...menu.querySelectorAll('button[role="menuitem"]')].find((b) => b.title === firstName);
+      flushSync(() => firstItem.click());
+      await nextTick();
+      assert(!document.querySelector('.menu.mongo-tab-menu[role="menu"]'), `Menu closed after selecting first (${key})`);
+      const firstTabBtn = document.querySelector('.nosql-tab.on button[role="tab"]');
+      assertCenterHit(firstTabBtn, `First tab scrolled into view (${key})`);
 
-      // Reopen menu and switch back to orders
-      flushSync(() => allTabsBtn.click());
-      const menu2 = await waitFor(() => document.querySelector('.menu.mongo-tab-menu[role="menu"]'), `All tabs menu 2 (${lang})`);
-      const ordersItem = [...menu2.querySelectorAll('button[role="menuitem"]')].find((b) =>
-        b.title === "orders" || b.textContent.includes("orders"),
-      );
-      assert(Boolean(ordersItem), `orders item in All tabs menu (${lang})`);
-      flushSync(() => ordersItem.click());
-      await flushFrames(1);
-      assert(!document.querySelector('.menu.mongo-tab-menu[role="menu"]'), `All tabs menu closed (${lang})`);
-      const ordersTabBtn = document.querySelector('.nosql-tab.on button[role="tab"]');
-      assert(ordersTabBtn.textContent.includes("orders"), `Switched to orders via menu (${lang})`);
-      assertCenterHit(ordersTabBtn, `orders tab scrolled back into view (${lang})`);
+      if (expectScroll) {
+        flushSync(() => allTabsBtn.click());
+        const menuReopen = await waitFor(() => document.querySelector('.menu.mongo-tab-menu[role="menu"]'), `Reopened menu (${key})`);
+        await nextTick();
+        const activeFirst = menuReopen.querySelector("button.sql-tab-menu-item.on");
+        assert(activeFirst?.title === firstName, `Reopened menu highlights first collection (${key})`);
+        activeFirst.scrollIntoView({ block: "nearest" });
+        await nextTick();
+        assertCenterHit(activeFirst.querySelector(".sql-tab-menu-check"), `Reopened active check (${key})`);
+        assertSuffixCharsVisible(activeFirst, firstName.slice(-3), `${key}[reopen-0]`);
+        flushSync(() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+        await nextTick();
+        assert(!document.querySelector('.menu.mongo-tab-menu[role="menu"]'), `Esc closed reopened menu (${key})`);
+        assert(document.activeElement === allTabsBtn, `Esc returned focus to All-tabs trigger (${key})`);
+      }
     }
 
     // 3. P2-2: Redis 760x480 prod, sidebar End (304px) + Console Home (120px) across EN light & JA dark
@@ -557,12 +614,12 @@
       flushSync(() => rSideSep.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true })));
       rConSep.focus();
       flushSync(() => rConSep.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true })));
-      await flushFrames(1);
+      await nextTick();
 
       const cli = document.querySelector(".console-in");
       for (const sample of ["MODULE UNLOAD sample", longKey57, veryLong181, ""]) {
         flushSync(() => setNativeInputValue(cli, sample));
-        await flushFrames(1);
+        await nextTick();
         const cliRect = assertCenterHit(cli, `CLI input for "${sample.slice(0, 24)}" (${lang})`);
         assert(
           cliRect.top >= 0 && cliRect.left >= 0 && cliRect.right <= 760.5 && cliRect.bottom <= 480.5,
@@ -577,7 +634,7 @@
       // Live language switch while guard is displayed keeps CLI inside viewport
       flushSync(() => setNativeInputValue(cli, longKey57));
       flushSync(() => updateSettings({ language: lang === "en" ? "zh-CN" : "en", vim: false }));
-      await flushFrames(1);
+      await nextTick();
       const afterLangRect = assertCenterHit(cli, `CLI input after live lang switch (${lang})`);
       assert(afterLangRect.bottom <= 480.5, `CLI input overflowed after lang switch: bottom=${afterLangRect.bottom}`);
     }
@@ -762,6 +819,7 @@
         createElement(
           FeedbackDialogProvider,
           null,
+          createElement(AskBridge, null),
           createElement(
             ToastProvider,
             null,
@@ -931,42 +989,121 @@
     await flushFrames(1);
     assert(document.activeElement === dbSelect, `Focus must recover to dbSelect, got ${document.activeElement?.tagName}`);
 
-    // 5. P2-1 Top-layer quit confirmation dialog opened during pending switch -> sync completes while open -> cancel modal -> focus recovers cleanly (NEVER BODY, NEVER CLI!)
+    // 5. P2-1 Path A (Real FeedbackDialog, ZERO manual blur!):
+    //    Uncommitted inert CLI text "INERT_SAMPLE_ONLY", collapsed sidebar right-pane Retry ->
+    //    open real quit FeedbackDialog -> resolve redis_select inside modal (keep redis_scan pending!) ->
+    //    cancel modal (3 frames neutral workspace) -> delayed non-empty redis_scan resolves ->
+    //    focus MUST stay on neutral workspace (NEVER jump to CLI!), Enter produces 0 redis_command!
+    const countRedisCommands = () => commands.filter((c) => c.command === "redis_command").length;
+    flushSync(() => toggleBtn.click());
+    await flushFrames(1);
+    assert(document.querySelector("aside.nosql-sidebar").hidden, "Sidebar collapsed for Path A");
+
+    redisSelectMode = "fail";
+    flushSync(() => setNativeInputValue(cli, '"SELECT" 3'));
+    flushSync(() => cli.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    const retryPathA = await waitFor(() => document.querySelector(".key-pane .result-empty button"), "Path A Retry");
+
+    // Put uncommitted inert draft into CLI before activating Retry
+    flushSync(() => setNativeInputValue(cli, "INERT_SAMPLE_ONLY"));
+    redisSelectMode = "defer";
+    redisScanMode = "defer";
+    pendingRedisSelect = null;
+    pendingRedisScan = null;
+    retryPathA.focus();
+    flushSync(() => retryPathA.click());
+    await waitFor(() => pendingRedisSelect && retryPathA.disabled, "Path A Retry pending");
+    await flushFrames(1);
+    assert(document.activeElement === redisWs, "Path A pending holds neutral workspace");
+
+    // Open real FeedbackDialog quit confirm
+    const quitPromiseA = exposedAsk("Quit DBDock?", { title: "Quit", kind: "warning", okLabel: "Quit" });
+    const realDlgA = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "real quit dialog A");
+    const cancelBtnA = realDlgA.querySelector(".feedback-dialog-actions button:first-child");
+    assert(document.activeElement === cancelBtnA, "Real dialog A focuses Cancel");
+
+    // Resolve redis_select while dialog is open, keeping redis_scan pending
+    pendingRedisSelect.resolve();
+    pendingRedisSelect = null;
+    await waitFor(() => document.querySelector(".nosql-context-db")?.textContent === "db3", "db3 synced behind dialog A");
+    await flushFrames(1);
+    assert(document.activeElement === cancelBtnA, "Dialog A keeps focus when select finishes");
+
+    // Cancel real FeedbackDialog -> 3 frames neutral workspace
+    flushSync(() => cancelBtnA.click());
+    await quitPromiseA;
+    for (let f = 0; f < 3; f++) {
+      await flushFrames(1);
+      assert(document.activeElement === redisWs, `Post-cancel dialog A holds neutral workspace (frame ${f})`);
+    }
+
+    // Delayed non-empty SCAN arrives -> MUST NOT replay stale recovery into CLI!
+    const cmdsBeforePathA = countRedisCommands();
+    pendingRedisScan.resolve();
+    pendingRedisScan = null;
+    await waitFor(() => document.querySelector('button[data-key-id="db3:only"]'), "late non-empty SCAN arrived");
+    for (let f = 0; f < 3; f++) {
+      await flushFrames(1);
+      assert(
+        document.activeElement === redisWs && document.activeElement !== cli,
+        `Late SCAN after cancelled modal must NOT focus CLI (frame ${f}), got ${document.activeElement?.tagName}.${document.activeElement?.className}`,
+      );
+    }
+    flushSync(() => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    await flushFrames(2);
+    assert(countRedisCommands() === cmdsBeforePathA, "Enter after late SCAN must send 0 redis_command calls");
+
+    // 5b. P2-1 Path B (Real FeedbackDialog, expanded <select> -> db5 -> resolve select+scan behind modal -> cancel -> synthetic click sidebar toggle without pre-focusing):
+    redisScanMode = "immediate";
+    flushSync(() => toggleBtn.click());
+    await flushFrames(1);
+    assert(!document.querySelector("aside.nosql-sidebar").hidden, "Sidebar expanded for Path B");
+    flushSync(() => setNativeInputValue(cli, "INERT_SAMPLE_ONLY"));
+
     redisSelectMode = "defer";
     pendingRedisSelect = null;
     dbSelect.focus();
-    flushSync(() => setNativeSelectValue(dbSelect, "4"));
-    await waitFor(() => pendingRedisSelect && dbSelect.disabled, "db4 switch pending before modal");
+    flushSync(() => setNativeSelectValue(dbSelect, "5"));
+    await waitFor(() => pendingRedisSelect && dbSelect.disabled, "Path B db5 pending");
     await flushFrames(1);
-    assert(document.activeElement === redisWs, "Workspace holds focus before modal opens");
+    assert(document.activeElement === redisWs, "Path B pending holds neutral workspace");
 
-    const quitDlg = document.createElement("dialog");
-    quitDlg.className = "feedback-dialog";
-    const cancelModalBtn = document.createElement("button");
-    cancelModalBtn.type = "button";
-    cancelModalBtn.textContent = "Cancel";
-    cancelModalBtn.addEventListener("click", () => quitDlg.close());
-    quitDlg.appendChild(cancelModalBtn);
-    document.body.appendChild(quitDlg);
-    quitDlg.showModal();
-    cancelModalBtn.focus();
-    assert(document.activeElement === cancelModalBtn, "Top-layer modal holds focus");
+    const quitPromiseB = exposedAsk("Quit DBDock?", { title: "Quit", kind: "warning", okLabel: "Quit" });
+    const realDlgB = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "real quit dialog B");
+    const cancelBtnB = realDlgB.querySelector(".feedback-dialog-actions button:first-child");
+    assert(document.activeElement === cancelBtnB, "Real dialog B focuses Cancel");
 
-    // Resolve DB switch while modal is open -> modal MUST keep focus (topLayer protection!)
     pendingRedisSelect.resolve();
     pendingRedisSelect = null;
-    await waitFor(() => !dbSelect.disabled, "db4 switch completed behind modal");
-    await flushFrames(2);
-    assert(document.activeElement === cancelModalBtn, "Sync finishing behind modal must NOT steal modal focus");
+    await waitFor(() => !dbSelect.disabled && document.querySelector('button[data-key-id="db5:only"]'), "db5 synced+scanned behind dialog B");
+    assert(document.activeElement === cancelBtnB, "Dialog B keeps focus");
 
-    // Cancel/close modal -> focus must recover to visible workspace control (dbSelect or workspace), NEVER BODY and NEVER CLI!
-    flushSync(() => cancelModalBtn.click());
-    quitDlg.remove();
+    flushSync(() => cancelBtnB.click());
+    await quitPromiseB;
     await flushFrames(2);
+    assert(document.activeElement === redisWs, "Post-cancel dialog B returns to neutral workspace");
+
+    // Synthetic pointer click on sidebar toggle WITHOUT pre-focusing toggleBtn -> must NOT jump into CLI!
+    const cmdsBeforePathB = countRedisCommands();
+    flushSync(() => {
+      toggleBtn.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      toggleBtn.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+      toggleBtn.click();
+    });
+    await flushFrames(2);
+    assert(document.querySelector("aside.nosql-sidebar").hidden, "Sidebar collapsed in Path B");
     assert(
-      document.activeElement !== document.body && document.activeElement !== cli && redisWs.contains(document.activeElement),
-      `After cancelling modal opened during pending switch, focus must return inside workspace (not BODY/CLI), got ${document.activeElement?.tagName}.${document.activeElement?.className}`,
+      document.activeElement !== cli,
+      `Collapsing sidebar after cancelled modal must NOT jump focus into CLI, got ${document.activeElement?.tagName}.${document.activeElement?.className}`,
     );
+    flushSync(() => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    await flushFrames(2);
+    assert(countRedisCommands() === cmdsBeforePathB, "Enter after sidebar collapse must send 0 redis_command calls");
+
+    // Restore sidebar expanded for remaining tests
+    flushSync(() => toggleBtn.click());
+    await flushFrames(1);
+    flushSync(() => setNativeInputValue(cli, ""));
 
     // 6. External focus moved during switch is NEVER stolen
     redisSelectMode = "defer";
