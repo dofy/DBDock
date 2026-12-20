@@ -172,7 +172,7 @@
       // Scroll to top so the shifted surviving inserted row leaves the virtual window, then inspect Preview SQL.
       scroll.scrollTop = 0;
       scroll.dispatchEvent(new Event("scroll"));
-      await nextFrame();
+      await waitFor(() => !document.querySelector('tr[aria-rowindex="602"]'), "Shifted insert still mounted");
       const changes = await triggerPreviewChanges();
       assert(
         JSON.stringify(changes) === JSON.stringify([{ op: "insert", values: { name: "keep-second" } }]),
