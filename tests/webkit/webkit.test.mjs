@@ -77,6 +77,7 @@ for (const [fixture, name] of [
   ["catalog-pages", "pages and searches the catalog independently from AI references"],
   ["toolbar-geometry", "aligns workspace toolbar actions in both themes and all languages"],
   ["workbench", "shares object metadata, pins AI validation and charts returned rows without executing SQL again"],
+  ["dataGridVirtual.html", "virtualizes editable grids with memoized rows, rAF scroll throttling and unified 28px height"],
 ]) {
   test("WebKit " + name, { skip: !macOS }, async () => {
     const path = fixture.endsWith(".html") ? fixture : "workspaceLifecycle.html?case=" + fixture;

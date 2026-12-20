@@ -1,0 +1,361 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>DataGrid editable virtual scroll, memo, rAF and 28px row height</title></head>
+<body>
+<div id="root"></div>
+<script type="module">
+  import { createElement, useCallback, useMemo, useState } from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import { DataGrid } from "../../src/components/DataGrid";
+  import { updateSettings } from "../../src/settings";
+  import "../../src/styles.css";
+
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+
+  function nextFrame() {
+    return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  }
+
+  async function waitFor(check, message, tries = 40) {
+    for (let i = 0; i < tries; i++) {
+      const value = check();
+      if (value) return value;
+      await new Promise((resolve) => setTimeout(resolve, 16));
+    }
+    throw new Error(message);
+  }
+
+  function fillTextarea(node, value) {
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    setter.call(node, value);
+    flushSync(() => node.dispatchEvent(new Event("input", { bubbles: true })));
+  }
+
+  try {
+    updateSettings({ language: "en", theme: "light" });
+
+    // Intercept clipboard writes for Cmd/Ctrl+C verification.
+    let copiedText = "";
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText(text) {
+          copiedText = String(text);
+          return Promise.resolve();
+        },
+      },
+    });
+
+    // 1. Compare <=250 non-windowed vs >250 windowed geometry & typography (28px unified row height).
+    const smallResult = {
+      columns: ["id", "name", "note"],
+      rows: Array.from({ length: 250 }, (_, i) => [i + 1, `Row ${i + 1}`, i % 3 === 0 ? null : `Note ${i + 1}`]),
+      elapsedMs: 4,
+    };
+    const root = createRoot(document.querySelector("#root"));
+    flushSync(() => root.render(createElement("div", {
+      className: "sql-workspace",
+      style: { height: "320px", display: "flex", flexDirection: "column" },
+    }, createElement(DataGrid, { result: smallResult, onSort() {} }))));
+
+    const smallTable = document.querySelector("table.grid");
+    assert(smallTable && !smallTable.classList.contains("grid-windowed"), "250 rows should not enable windowing");
+    const smallHeaderH = Math.round(smallTable.querySelector("thead th:nth-child(2)").getBoundingClientRect().height);
+    const smallRowH = Math.round(smallTable.querySelector("tbody tr:not(.grid-spacer) td:nth-child(3)").getBoundingClientRect().height);
+    const smallTextCs = getComputedStyle(smallTable.querySelector("tbody tr td:nth-child(3)"));
+    const smallNumCs = getComputedStyle(smallTable.querySelector("tbody tr td.num"));
+    const smallTextStyle = { fontFamily: smallTextCs.fontFamily, fontSize: smallTextCs.fontSize };
+    const smallNumStyle = { fontFamily: smallNumCs.fontFamily, fontSize: smallNumCs.fontSize };
+    assert(smallHeaderH === 28, `Expected 28px header height for 250 rows, got ${smallHeaderH}`);
+    assert(smallRowH === 28, `Expected 28px row height for 250 rows, got ${smallRowH}`);
+
+    // 2. Mount 600-row editable grid with per-row read counters to verify React.memo isolation.
+    const ROW_COUNT = 600;
+    const rowReads = new Array(ROW_COUNT + 5).fill(0);
+    const makeTrackedRow = (r, raw) => new Proxy(raw, {
+      get(target, prop, receiver) {
+        if (prop === "0") rowReads[r] = (rowReads[r] || 0) + 1;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    const baseRows = Array.from({ length: ROW_COUNT }, (_, i) =>
+      makeTrackedRow(i, [i + 1, `Item ${i + 1}`, i % 5 === 0 ? null : `Details ${i + 1}`]));
+    const baseResult = { columns: ["id", "name", "details"], rows: baseRows, elapsedMs: 6 };
+
+    let harnessApi;
+    function EditableHarness() {
+      const [edits, setEdits] = useState({});
+      const [deleted, setDeleted] = useState(() => new Set());
+      const [inserted, setInserted] = useState([]);
+      const [sel, setSel] = useState(null);
+      const [filterText, setFilterText] = useState("");
+      const emptyInsertedRow = useMemo(() => baseResult.columns.map(() => undefined), []);
+
+      const result = useMemo(() => {
+        if (!inserted.length) return baseResult;
+        return {
+          ...baseResult,
+          rows: [...baseResult.rows, ...inserted.map((_, idx) => makeTrackedRow(ROW_COUNT + idx, emptyInsertedRow))],
+        };
+      }, [inserted, emptyInsertedRow]);
+
+      const canEdit = useCallback((c) => c !== 0, []);
+      const pending = useCallback(
+        (r, c) => (r >= ROW_COUNT ? inserted[r - ROW_COUNT]?.[c] : edits[r]?.[c]),
+        [inserted, edits],
+      );
+      const pendingRow = useCallback(
+        (r) => (r >= ROW_COUNT ? inserted[r - ROW_COUNT] : edits[r]),
+        [inserted, edits],
+      );
+      const rowState = useCallback(
+        (r) => (r >= ROW_COUNT ? "inserted" : deleted.has(r) ? "deleted" : undefined),
+        [deleted],
+      );
+      const onChange = useCallback((r, c, v) => {
+        if (r >= ROW_COUNT) {
+          setInserted((rows) => rows.map((row, idx) => (idx === r - ROW_COUNT ? row.map((x, j) => (j === c ? v : x)) : row)));
+          return;
+        }
+        setEdits((prev) => {
+          if (v === undefined) {
+            if (prev[r]?.[c] === undefined) return prev;
+            const next = { ...prev, [r]: { ...prev[r] } };
+            delete next[r][c];
+            if (!Object.keys(next[r]).length) delete next[r];
+            return next;
+          }
+          return { ...prev, [r]: { ...prev[r], [c]: v } };
+        });
+      }, []);
+
+      const editing = useMemo(
+        () => ({ canEdit, pending, pendingRow, rowState, onChange }),
+        [canEdit, pending, pendingRow, rowState, onChange],
+      );
+      const selection = useMemo(() => ({ current: sel, onChange: setSel }), [sel]);
+
+      harnessApi = {
+        setFilterText,
+        addRow: () => {
+          setInserted((rows) => [...rows, baseResult.columns.map(() => undefined)]);
+          setSel({ r: ROW_COUNT + inserted.length, c: 1 });
+        },
+        toggleDelete: (r) => {
+          setDeleted((prev) => {
+            const next = new Set(prev);
+            if (next.has(r)) next.delete(r);
+            else next.add(r);
+            return next;
+          });
+        },
+        getEdits: () => edits,
+      };
+
+      return createElement("div", {
+        className: "sql-workspace",
+        style: { height: "320px", display: "flex", flexDirection: "column" },
+      },
+        createElement("input", {
+          className: "harness-filter",
+          value: filterText,
+          onChange: (e) => setFilterText(e.target.value),
+        }),
+        createElement(DataGrid, {
+          result,
+          editing,
+          selection,
+          onSort() {},
+          resetKey: baseResult,
+        }),
+      );
+    }
+
+    flushSync(() => root.render(createElement(EditableHarness)));
+    await nextFrame();
+
+    const table = document.querySelector("table.grid");
+    const scrollEl = document.querySelector(".grid-scroll");
+    assert(table.classList.contains("grid-windowed"), "Editable >250 row grid must enable virtual scrolling");
+    const renderedRows = table.querySelectorAll("tbody tr:not(.grid-spacer)");
+    assert(renderedRows.length > 0 && renderedRows.length < 80, `Expected bounded DOM rows, got ${renderedRows.length}`);
+
+    // Verify 28px row height & typography match <=250 grid identically.
+    const bigHeaderH = Math.round(table.querySelector("thead th:nth-child(2)").getBoundingClientRect().height);
+    const bigRowH = Math.round(table.querySelector("tbody tr:not(.grid-spacer) td:nth-child(3)").getBoundingClientRect().height);
+    const bigTextStyle = getComputedStyle(table.querySelector("tbody tr:not(.grid-spacer) td:nth-child(3)"));
+    const bigNumStyle = getComputedStyle(table.querySelector("tbody tr:not(.grid-spacer) td.num"));
+    assert(bigHeaderH === 28, `Expected 28px windowed header height, got ${bigHeaderH}`);
+    assert(bigRowH === 28, `Expected 28px windowed row height, got ${bigRowH}`);
+    assert(bigTextStyle.fontFamily === smallTextStyle.fontFamily && bigTextStyle.fontSize === smallTextStyle.fontSize,
+      `Typography jumped at 250-row threshold: ${smallTextStyle.fontSize}/${smallTextStyle.fontFamily} vs ${bigTextStyle.fontSize}/${bigTextStyle.fontFamily}`);
+    assert(bigNumStyle.fontFamily === smallNumStyle.fontFamily && bigNumStyle.fontSize === smallNumStyle.fontSize,
+      "Numeric typography jumped at 250-row threshold");
+
+    // Verify scrollHeight aligns with (1 header + 600 rows) * 28px.
+    const expectedHeight = (ROW_COUNT + 1) * 28;
+    assert(Math.abs(table.getBoundingClientRect().height - expectedHeight) <= 2,
+      `Expected table height ~${expectedHeight}px, got ${table.getBoundingClientRect().height}px`);
+
+    // 3. Verify React.memo row isolation on unrelated parent state & single-cell selection changes.
+    rowReads.fill(0);
+    flushSync(() => harnessApi.setFilterText("typing in filter"));
+    assert(rowReads.every((n) => n === 0), `Filter input update re-rendered grid rows: ${rowReads.slice(0, 10)}`);
+
+    const rowEl = (r) => document.querySelector(`tr[aria-rowindex="${r + 2}"]`);
+    const cellEl = (r, c) => rowEl(r)?.querySelector(`td:nth-child(${c + 2})`);
+
+    flushSync(() => cellEl(0, 1).click());
+    rowReads.fill(0);
+    flushSync(() => cellEl(1, 1).click());
+    assert(rowReads[0] > 0 && rowReads[1] > 0, "Previously and newly selected rows should update");
+    assert(rowReads[5] === 0 && rowReads[8] === 0, `Unaffected rows re-rendered on selection move: row5=${rowReads[5]}, row8=${rowReads[8]}`);
+
+    // 4. Verify inline editing: Enter commit, Esc cancel, blur commit, 28px height stability, and memo isolation.
+    const tbody = document.querySelector("tbody");
+    assert(tbody.tabIndex === 0, "Grid tbody must be keyboard reachable via Tab");
+    const press = (target, key, opts = {}) => flushSync(() => target.dispatchEvent(
+      new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...opts })));
+
+    press(tbody, "Enter");
+    let editor = await waitFor(() => document.querySelector(".cell-input"), "Enter did not open CellEditor");
+    assert(Math.round(rowEl(1).getBoundingClientRect().height) === 28,
+      `Editing row shifted height to ${rowEl(1).getBoundingClientRect().height}px`);
+    rowReads.fill(0);
+    fillTextarea(editor, "Edited 1");
+    press(editor, "Enter");
+    assert(cellEl(1, 1).textContent === "Edited 1" && cellEl(1, 1).classList.contains("dirty"), "Enter did not commit edit");
+    assert(document.activeElement === tbody, "Enter commit did not restore focus to tbody");
+    assert(rowReads[5] === 0 && rowReads[8] === 0, "Single cell edit re-rendered unaffected rows");
+
+    // Copy selected cell with Cmd+C.
+    press(tbody, "c", { metaKey: true });
+    assert(copiedText === "Edited 1", `Cmd+C copied wrong text: ${copiedText}`);
+
+    // Esc cancels edit.
+    flushSync(() => cellEl(2, 1).dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    editor = await waitFor(() => document.querySelector(".cell-input"), "Double-click did not open CellEditor");
+    fillTextarea(editor, "Discard me");
+    press(editor, "Escape");
+    assert(cellEl(2, 1).textContent === "Item 3" && !cellEl(2, 1).classList.contains("dirty"), "Escape did not cancel edit");
+    assert(document.activeElement === tbody, "Escape did not restore focus to tbody");
+
+    // Blur commits edit.
+    flushSync(() => cellEl(3, 1).dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    editor = await waitFor(() => document.querySelector(".cell-input"), "Double-click on row 3 failed");
+    fillTextarea(editor, "Blur saved");
+    flushSync(() => editor.blur());
+    assert(cellEl(3, 1).textContent === "Blur saved" && cellEl(3, 1).classList.contains("dirty"), "Blur did not commit edit");
+
+    // 5. Verify rAF scroll coalescing & scrolling to deep rows in editable virtualized grid.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const realRaf = window.requestAnimationFrame.bind(window);
+    const realCancel = window.cancelAnimationFrame.bind(window);
+    let pendingRafCallbacks = new Map();
+    let rafSeq = 1000;
+    let rafRequests = 0;
+    const cancelledIds = [];
+    window.requestAnimationFrame = (cb) => {
+      rafRequests++;
+      const id = rafSeq++;
+      pendingRafCallbacks.set(id, cb);
+      return id;
+    };
+    window.cancelAnimationFrame = (id) => {
+      cancelledIds.push(id);
+      pendingRafCallbacks.delete(id);
+    };
+    const flushRafs = () => {
+      const entries = [...pendingRafCallbacks.entries()];
+      pendingRafCallbacks.clear();
+      flushSync(() => {
+        for (const [, cb] of entries) cb(performance.now());
+      });
+    };
+
+    rafRequests = 0;
+    for (const top of [2000, 4000, 8000, 12600]) {
+      scrollEl.scrollTop = top;
+      scrollEl.dispatchEvent(new Event("scroll"));
+    }
+    assert(rafRequests === 1, `Expected 4 scroll events in one frame to coalesce into 1 rAF, got ${rafRequests}`);
+    flushRafs();
+
+    // Row 450 (top=12600 = 450*28) should now be mounted.
+    assert(rowEl(450), "Row 450 did not mount after rAF scroll");
+    flushSync(() => cellEl(450, 1).dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    editor = document.querySelector(".cell-input");
+    assert(editor, "Could not edit row 450 in virtualized grid");
+    fillTextarea(editor, "Deep edit 450");
+    // Scroll far away while editing: active editor must commit before unmounting instead of losing draft or deadlocking.
+    scrollEl.scrollTop = 0;
+    scrollEl.dispatchEvent(new Event("scroll"));
+    flushRafs();
+    assert(!document.querySelector(".cell-input"), "Scrolled-away editor stayed mounted");
+    assert(harnessApi.getEdits()[450]?.[1] === "Deep edit 450", "Scrolling away lost active cell edit draft");
+
+    // Restore real rAF for reveal & keyboard checks.
+    window.requestAnimationFrame = realRaf;
+    window.cancelAnimationFrame = realCancel;
+
+    // Pressing Enter while selection (450, 1) is scrolled off-screen should reveal row 450 and mount editor.
+    tbody.focus();
+    press(tbody, "Enter");
+    editor = await waitFor(() => document.querySelector(".cell-input"), "Enter on off-screen selection did not reveal editor");
+    assert(editor.value === "Deep edit 450", `Expected revealed editor value 'Deep edit 450', got '${editor.value}'`);
+    press(editor, "Escape");
+
+    // Keyboard ArrowDown moves from 450 to 451.
+    press(tbody, "ArrowDown");
+    await waitFor(() => cellEl(451, 1)?.classList.contains("sel"), "ArrowDown did not move selection to row 451");
+
+    // Mark row 451 deleted -> row-deleted class & editing blocked.
+    flushSync(() => harnessApi.toggleDelete(451));
+    assert(rowEl(451).classList.contains("row-deleted"), "Deleted row missing row-deleted class");
+    press(tbody, "Enter");
+    assert(!document.querySelector(".cell-input"), "Deleted row should not open CellEditor");
+
+    // Add a pending inserted row at the end (row 600) -> auto-reveals, shows '+', DEFAULT, editable.
+    flushSync(() => harnessApi.addRow());
+    const insertedRow = await waitFor(() => rowEl(ROW_COUNT), "Inserted row at index 600 did not reveal");
+    assert(insertedRow.classList.contains("row-inserted"), "Inserted row missing row-inserted class");
+    assert(insertedRow.querySelector("td.rownum").textContent === "+", "Inserted row should display '+' row number");
+    assert(cellEl(ROW_COUNT, 1).textContent === "DEFAULT", "Inserted cell should display DEFAULT");
+    flushSync(() => cellEl(ROW_COUNT, 1).dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    editor = await waitFor(() => document.querySelector(".cell-input"), "Inserted row not editable");
+    fillTextarea(editor, "New 601");
+    press(editor, "Enter");
+    assert(cellEl(ROW_COUNT, 1).textContent === "New 601" && cellEl(ROW_COUNT, 1).classList.contains("dirty"),
+      "Inserted row edit did not commit");
+
+    // 6. Verify cancelAnimationFrame runs on unmount when a scroll rAF is pending.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    pendingRafCallbacks = new Map();
+    cancelledIds.length = 0;
+    window.requestAnimationFrame = (cb) => {
+      const id = rafSeq++;
+      pendingRafCallbacks.set(id, cb);
+      return id;
+    };
+    window.cancelAnimationFrame = (id) => {
+      cancelledIds.push(id);
+      pendingRafCallbacks.delete(id);
+    };
+    scrollEl.scrollTop = 2800;
+    scrollEl.dispatchEvent(new Event("scroll"));
+    assert(pendingRafCallbacks.size === 1, "Expected pending scroll rAF before unmount");
+    const pendingId = [...pendingRafCallbacks.keys()][0];
+    flushSync(() => root.unmount());
+    assert(cancelledIds.includes(pendingId), "Unmount did not cancel pending scroll requestAnimationFrame");
+
+    window.webkit.messageHandlers.result.postMessage("ok");
+  } catch (error) {
+    window.webkit.messageHandlers.result.postMessage(`${error?.message || error}\n${error?.stack || ""}`);
+  }
+</script>
+</body>
+</html>

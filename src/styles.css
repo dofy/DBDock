@@ -1556,7 +1556,6 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 .plan-node-details dd { margin: 0; color: var(--fg); }
 .plan-raw { margin: 0; padding: 10px 12px; font: 12px/1.45 var(--mono); overflow: auto; user-select: text; }
 
-.grid-windowed td, .grid-windowed th { height: 24px; box-sizing: border-box; line-height: 16px; }
 .query-result-status button.stale-sql { color: var(--danger-text); }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1565,4 +1564,58 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
     animation: none !important;
     transition: none !important;
   }
+}
+
+/* ===== Lane B PR-B1: DataGrid unified 28px row height & typography ===== */
+.grid.data-grid :is(th, td):not(.grid-spacer-cell),
+.grid-windowed :is(th, td):not(.grid-spacer-cell) {
+  height: var(--grid-row-height, 28px);
+  box-sizing: border-box;
+  line-height: 20px;
+}
+.grid.data-grid :is(th, td):not(.editing, .sortable, .grid-spacer-cell) {
+  padding: 3px 8px;
+}
+.grid.data-grid th.sortable {
+  padding: 0;
+}
+.grid.data-grid .grid-sort {
+  height: 100%;
+  min-height: 0;
+  padding: 3px 8px;
+  line-height: 20px;
+  align-items: center;
+}
+.grid.data-grid td.editing {
+  height: var(--grid-row-height, 28px);
+  padding: 0;
+  overflow: visible;
+}
+.grid.data-grid td.editing .cell-input {
+  height: calc(var(--grid-row-height, 28px) - 1px);
+  min-height: calc(var(--grid-row-height, 28px) - 1px);
+  padding: 3px 8px;
+  line-height: 20px;
+  font-style: normal;
+  box-sizing: border-box;
+}
+.grid.data-grid td:not(.num, .rownum, .grid-spacer-cell) {
+  font-family: var(--ui);
+  font-size: 13px;
+}
+.grid.data-grid td.num,
+.grid.data-grid td.rownum {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.grid.data-grid.grid-windowed tbody tr:not(.grid-spacer) {
+  height: var(--grid-row-height, 28px);
+}
+.grid.data-grid tbody tr.grid-spacer,
+.grid.data-grid tbody td.grid-spacer-cell {
+  height: auto;
+  padding: 0;
+  border: 0;
+  line-height: 0;
 }
