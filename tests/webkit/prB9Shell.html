@@ -1,0 +1,765 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>PR-B9 NoSQL Shell, Splitters, and Redis Guards</title></head>
+<body>
+<div id="root"></div>
+<script type="module">
+  import { createElement } from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { ToastProvider } from "../../src/components/Toast";
+  import { MongoWorkspace } from "../../src/components/MongoWorkspace";
+  import { RedisWorkspace } from "../../src/components/RedisWorkspace";
+  import { NOSQL_SPLIT_KEYS } from "../../src/nosqlSplit";
+  import { updateSettings } from "../../src/settings";
+  import "../../src/styles.css";
+
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+
+  function nextTick() {
+    return new Promise((resolve) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => resolve();
+      ch.port2.postMessage(null);
+    });
+  }
+
+  function nextFrame() {
+    return new Promise((resolve) => requestAnimationFrame(resolve));
+  }
+
+  async function flushFrames(count = 1) {
+    for (let i = 0; i < count; i++) {
+      await nextFrame();
+      await nextTick();
+    }
+  }
+
+  async function waitFor(predicate, label, tries = 120) {
+    for (let i = 0; i < tries; i++) {
+      const value = predicate();
+      if (value) return value;
+      await nextTick();
+    }
+    for (let i = 0; i < 16; i++) {
+      const value = predicate();
+      if (value) return value;
+      await nextFrame();
+    }
+    throw new Error(`Timed out waiting for: ${label}`);
+  }
+
+  function setNativeInputValue(input, value) {
+    const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+    desc.set.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  function setNativeSelectValue(select, value) {
+    const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+    desc.set.call(select, value);
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  function dragSplitter(handle, { dx = 0, dy = 0 }) {
+    const rect = handle.getBoundingClientRect();
+    const startX = Math.round(rect.left + rect.width / 2);
+    const startY = Math.round(rect.top + rect.height / 2);
+    flushSync(() => {
+      handle.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          isPrimary: true,
+          pointerId: 1,
+          clientX: startX,
+          clientY: startY,
+        }),
+      );
+    });
+    flushSync(() => {
+      window.dispatchEvent(
+        new PointerEvent("pointermove", {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          isPrimary: true,
+          pointerId: 1,
+          clientX: startX + dx,
+          clientY: startY + dy,
+        }),
+      );
+    });
+    flushSync(() => {
+      window.dispatchEvent(
+        new PointerEvent("pointerup", {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          isPrimary: true,
+          pointerId: 1,
+          clientX: startX + dx,
+          clientY: startY + dy,
+        }),
+      );
+    });
+  }
+
+  const scenario = new URLSearchParams(location.search).get("case") || "shell-and-splitters";
+  updateSettings({ language: "en", vim: false });
+  document.documentElement.dataset.theme = "light";
+  document.body.style.margin = "0";
+  const rootEl = document.querySelector("#root");
+  rootEl.style.height = "100vh";
+  rootEl.style.display = "flex";
+  rootEl.style.flexDirection = "column";
+
+  const commands = [];
+  let redisCurrentDb = 0;
+  let redisSelectMode = "immediate"; // "immediate" | "defer" | "fail"
+  let pendingRedisSelect = null;
+
+  const mongoDocs = Array.from({ length: 12 }, (_, i) => ({
+    _id: { $oid: `507f1f77bcf86cd79943${String(i).padStart(4, "0")}` },
+    name: `User ${i}`,
+    active: i % 2 === 0,
+  }));
+
+  const redisKeys = Array.from({ length: 24 }, (_, i) => ({
+    id: `user:profile:${String(i).padStart(3, "0")}`,
+    key: `user:profile:${String(i).padStart(3, "0")}`,
+    type: i % 2 === 0 ? "string" : "hash",
+    ttl: 300_000,
+  }));
+
+  window.__TAURI_INTERNALS__ = {
+    invoke: (command, args = {}) => {
+      commands.push({ command, args });
+      switch (command) {
+        case "mongo_databases":
+          return Promise.resolve(["appdb", "analytics"]);
+        case "mongo_collections":
+          return Promise.resolve(["users", "orders"]);
+        case "mongo_find":
+          return Promise.resolve({ docs: mongoDocs, hasMore: false, elapsedMs: 2 });
+        case "mongo_count":
+          return Promise.resolve(mongoDocs.length);
+        case "redis_select": {
+          const targetDb = typeof args.db === "number" ? args.db : redisCurrentDb;
+          if (redisSelectMode === "fail") {
+            return Promise.reject("redis connection reset");
+          }
+          if (redisSelectMode === "defer") {
+            return new Promise((resolve, reject) => {
+              pendingRedisSelect = {
+                resolve: () => {
+                  redisCurrentDb = targetDb;
+                  resolve({ db: redisCurrentDb, dbsize: redisKeys.length });
+                },
+                reject: (err) => reject(err),
+              };
+            });
+          }
+          redisCurrentDb = targetDb;
+          return Promise.resolve({ db: redisCurrentDb, dbsize: redisKeys.length });
+        }
+        case "redis_scan":
+          return Promise.resolve({ cursor: 0, keys: redisKeys });
+        case "redis_get":
+          return Promise.resolve({
+            id: args.key,
+            key: args.key,
+            type: "string",
+            ttl: 120_000,
+            size: 18,
+            truncated: false,
+            value: '{"ok":true}',
+          });
+        case "redis_command":
+          return Promise.resolve("OK");
+        default:
+          return Promise.resolve(null);
+      }
+    },
+    transformCallback: () => 0,
+    unregisterCallback: () => {},
+  };
+
+  const root = createRoot(rootEl);
+
+  async function runShellAndSplittersCase() {
+    for (const k of Object.values(NOSQL_SPLIT_KEYS)) localStorage.removeItem(k);
+
+    const longName = "Prod Mongo Primary Cluster Very Long Connection Name 0123456789";
+
+    // 1. Mongo production workspace: PROD 2px rail, EnvBadge, NO SQL protection toggle, unified tab bar & seg.pill
+    flushSync(() =>
+      root.render(
+        createElement(
+          FeedbackDialogProvider,
+          null,
+          createElement(
+            ToastProvider,
+            null,
+            createElement(MongoWorkspace, {
+              key: "mongo-prod",
+              session: {
+                sessionId: "m-prod",
+                kind: "mongodb",
+                serverVersion: "MongoDB 7.0",
+                defaultSchema: "appdb",
+                sqlProtection: "confirm",
+                canCancelQuery: false,
+              },
+              connectionName: longName,
+              env: "production",
+              showTabNumbers: true,
+              dark: false,
+            }),
+          ),
+        ),
+      ),
+    );
+
+    const prodRail = await waitFor(() => document.querySelector(".workspace-prod-rail"), "mongo prod rail");
+    assert(Math.round(prodRail.getBoundingClientRect().height) === 2, "PROD rail must be 2px tall");
+    const ctxBar = document.querySelector(".nosql-context-bar");
+    assert(ctxBar?.classList.contains("production"), "Context bar must carry .production class");
+    assert(ctxBar.querySelector(".env-badge")?.textContent === "PROD", "Context bar must render PROD EnvBadge");
+    assert(!document.querySelector(".sql-protection"), "Mongo workspace must NOT render SQL write protection toggle");
+    assert(!ctxBar.textContent.includes("Confirm writes"), "Mongo context bar must NOT mention Confirm writes");
+    assert(document.querySelector(".nosql-tab-bar.sql-tab-bar"), "Mongo tab bar must align with .sql-tab-bar");
+    assert(
+      document.querySelector(".tab-number.nosql-tab-num")?.textContent === "1",
+      "Mongo tab bar must render unified .tab-number badge when showTabNumbers is true",
+    );
+
+    // Mongo sidebar splitter: ARIA, pointer drag, persistence, End -> Enter reset, immediate +16px ArrowRight
+    const mSidebar = document.querySelector("aside.nosql-sidebar");
+    const mSidebarSep = document.querySelector('[data-splitter="mongo-sidebar"]');
+    assert(mSidebarSep.getAttribute("role") === "separator", "mongo-sidebar role");
+    assert(mSidebarSep.getAttribute("aria-orientation") === "vertical", "mongo-sidebar vertical orientation");
+    assert(mSidebarSep.getAttribute("tabindex") === "0", "mongo-sidebar tabIndex");
+    assert(mSidebarSep.getAttribute("aria-label")?.length > 0, "mongo-sidebar aria-label");
+    await flushFrames(1);
+
+    const initialMSidebarW = Math.round(mSidebar.getBoundingClientRect().width);
+    assert(
+      Math.abs(Number(mSidebarSep.getAttribute("aria-valuenow")) - initialMSidebarW) <= 1,
+      `mongo-sidebar initial aria-valuenow mismatch: ${mSidebarSep.getAttribute("aria-valuenow")} vs ${initialMSidebarW}`,
+    );
+
+    dragSplitter(mSidebarSep, { dx: 36 });
+    await flushFrames(1);
+    const draggedMSidebarW = Math.round(mSidebar.getBoundingClientRect().width);
+    assert(draggedMSidebarW >= initialMSidebarW + 30, `mongo-sidebar drag failed: ${initialMSidebarW} -> ${draggedMSidebarW}`);
+    assert(Number(localStorage.getItem(NOSQL_SPLIT_KEYS.mongoSidebar)) === draggedMSidebarW, "mongo-sidebar width must persist");
+
+    mSidebarSep.focus();
+    flushSync(() => mSidebarSep.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true })));
+    await flushFrames(1);
+    const maxMSidebarW = Number(mSidebarSep.getAttribute("aria-valuemax"));
+    assert(Math.round(mSidebar.getBoundingClientRect().width) === maxMSidebarW, "mongo-sidebar End should hit max");
+
+    flushSync(() => mSidebarSep.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    await flushFrames(1);
+    assert(localStorage.getItem(NOSQL_SPLIT_KEYS.mongoSidebar) === null, "Enter must clear persisted mongo-sidebar width");
+    const resetMSidebarW = Math.round(mSidebar.getBoundingClientRect().width);
+    assert(
+      Number(mSidebarSep.getAttribute("aria-valuenow")) === resetMSidebarW,
+      `After Enter reset, aria-valuenow (${mSidebarSep.getAttribute("aria-valuenow")}) must equal measured width (${resetMSidebarW})`,
+    );
+
+    flushSync(() => mSidebarSep.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })));
+    await flushFrames(1);
+    const steppedMSidebarW = Math.round(mSidebar.getBoundingClientRect().width);
+    assert(
+      steppedMSidebarW === resetMSidebarW + 16,
+      `First ArrowRight after reset must move +16px: ${resetMSidebarW} -> ${steppedMSidebarW}`,
+    );
+
+    // Mongo Shell vertical splitter: ARIA, drag, persistence, End -> dblclick reset, immediate +16px ArrowDown
+    const mEditor = document.querySelector(".mongo-editor");
+    const mShellSep = document.querySelector('[data-splitter="mongo-shell"]');
+    assert(mShellSep.getAttribute("aria-orientation") === "horizontal", "mongo-shell horizontal orientation");
+    await flushFrames(1);
+
+    const initialShellH = Math.round(mEditor.getBoundingClientRect().height);
+    dragSplitter(mShellSep, { dy: 32 });
+    await flushFrames(1);
+    const draggedShellH = Math.round(mEditor.getBoundingClientRect().height);
+    assert(draggedShellH >= initialShellH + 26, `mongo-shell drag failed: ${initialShellH} -> ${draggedShellH}`);
+    assert(Number(localStorage.getItem(NOSQL_SPLIT_KEYS.mongoShellEditor)) === draggedShellH, "mongo-shell height must persist");
+
+    mShellSep.focus();
+    flushSync(() => mShellSep.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true })));
+    await flushFrames(1);
+    flushSync(() => mShellSep.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    await flushFrames(1);
+    assert(localStorage.getItem(NOSQL_SPLIT_KEYS.mongoShellEditor) === null, "Double-click must reset mongo-shell height");
+    const resetShellH = Math.round(mEditor.getBoundingClientRect().height);
+    assert(
+      Math.abs(Number(mShellSep.getAttribute("aria-valuenow")) - resetShellH) <= 1,
+      `After dblclick reset, mongo-shell aria-valuenow (${mShellSep.getAttribute("aria-valuenow")}) must equal measured (${resetShellH})`,
+    );
+
+    flushSync(() => mShellSep.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
+    await flushFrames(1);
+    const steppedShellH = Math.round(mEditor.getBoundingClientRect().height);
+    assert(
+      steppedShellH === resetShellH + 16,
+      `First ArrowDown after reset must move +16px: ${resetShellH} -> ${steppedShellH}`,
+    );
+
+    // Open users collection and verify .seg.pill
+    const usersBtn = await waitFor(
+      () => [...document.querySelectorAll("aside .nosql-list-btn")].find((b) => b.textContent.includes("users")),
+      "users collection button",
+    );
+    flushSync(() => usersBtn.click());
+    await waitFor(() => document.querySelector(".mongo-action-toolbar .seg.pill"), "mongo .seg.pill view switcher");
+
+    // 2. Development env has NO PROD rail
+    flushSync(() =>
+      root.render(
+        createElement(
+          FeedbackDialogProvider,
+          null,
+          createElement(
+            ToastProvider,
+            null,
+            createElement(MongoWorkspace, {
+              key: "mongo-dev",
+              session: {
+                sessionId: "m-dev",
+                kind: "mongodb",
+                serverVersion: "MongoDB 7.0",
+                defaultSchema: "appdb",
+                sqlProtection: "confirm",
+                canCancelQuery: false,
+              },
+              connectionName: "Dev Mongo",
+              env: "development",
+              dark: false,
+            }),
+          ),
+        ),
+      ),
+    );
+    await flushFrames(1);
+    assert(!document.querySelector(".workspace-prod-rail"), "Development workspace must NOT render PROD rail");
+    assert(!document.querySelector(".nosql-context-bar.production"), "Development context bar must NOT have .production");
+    assert(document.querySelector(".nosql-context-bar .env-badge")?.textContent === "DEV", "Dev workspace must show DEV badge");
+
+    // 3. Redis production workspace: PROD rail, EnvBadge, NO SQL protection, .seg.pill, sidebar & console splitters
+    flushSync(() =>
+      root.render(
+        createElement(
+          FeedbackDialogProvider,
+          null,
+          createElement(
+            ToastProvider,
+            null,
+            createElement(RedisWorkspace, {
+              key: "redis-prod",
+              session: {
+                sessionId: "r-prod",
+                kind: "redis",
+                serverVersion: "Redis 7.2",
+                defaultSchema: "0",
+                sqlProtection: "confirm",
+                canCancelQuery: false,
+              },
+              connectionName: "Prod Redis Cache Primary Node 0123456789",
+              env: "production",
+            }),
+          ),
+        ),
+      ),
+    );
+
+    await waitFor(() => document.querySelector(".redis-key-btn"), "redis keys loaded");
+    assert(Math.round(document.querySelector(".workspace-prod-rail")?.getBoundingClientRect().height) === 2, "Redis PROD rail must be 2px");
+    assert(document.querySelector(".nosql-context-bar.production .env-badge")?.textContent === "PROD", "Redis PROD EnvBadge");
+    assert(!document.querySelector(".sql-protection"), "Redis workspace must NOT render SQL write protection toggle");
+    assert(document.querySelector(".redis-view-bar .seg.pill"), "Redis must use .seg.pill for List/Tree");
+
+    // Redis sidebar splitter
+    const rSidebar = document.querySelector("aside.nosql-sidebar");
+    const rSidebarSep = document.querySelector('[data-splitter="redis-sidebar"]');
+    await flushFrames(1);
+    const initialRSidebarW = Math.round(rSidebar.getBoundingClientRect().width);
+    dragSplitter(rSidebarSep, { dx: 30 });
+    await flushFrames(1);
+    const draggedRSidebarW = Math.round(rSidebar.getBoundingClientRect().width);
+    assert(draggedRSidebarW >= initialRSidebarW + 24, `redis-sidebar drag failed: ${initialRSidebarW} -> ${draggedRSidebarW}`);
+    assert(Number(localStorage.getItem(NOSQL_SPLIT_KEYS.redisSidebar)) === draggedRSidebarW, "redis-sidebar width must persist");
+
+    rSidebarSep.focus();
+    flushSync(() => rSidebarSep.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true })));
+    await flushFrames(1);
+    flushSync(() => rSidebarSep.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    await flushFrames(1);
+    const resetRSidebarW = Math.round(rSidebar.getBoundingClientRect().width);
+    assert(Number(rSidebarSep.getAttribute("aria-valuenow")) === resetRSidebarW, "redis-sidebar reset aria-valuenow mismatch");
+    flushSync(() => rSidebarSep.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })));
+    await flushFrames(1);
+    assert(Math.round(rSidebar.getBoundingClientRect().width) === resetRSidebarW + 16, "redis-sidebar first ArrowRight must be +16px");
+
+    // Redis console splitter (drag UP grows console, ArrowUp +16px)
+    const rConsole = document.querySelector(".redis-split-body > .console");
+    const rConsoleSep = document.querySelector('[data-splitter="redis-console"]');
+    assert(rConsoleSep.getAttribute("aria-orientation") === "horizontal", "redis-console horizontal orientation");
+    await flushFrames(1);
+    const initialConsoleH = Math.round(rConsole.getBoundingClientRect().height);
+    dragSplitter(rConsoleSep, { dy: -32 });
+    await flushFrames(1);
+    const draggedConsoleH = Math.round(rConsole.getBoundingClientRect().height);
+    assert(draggedConsoleH >= initialConsoleH + 26, `redis-console drag up failed: ${initialConsoleH} -> ${draggedConsoleH}`);
+    assert(Number(localStorage.getItem(NOSQL_SPLIT_KEYS.redisConsole)) === draggedConsoleH, "redis-console height must persist");
+
+    rConsoleSep.focus();
+    flushSync(() => rConsoleSep.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true })));
+    await flushFrames(1);
+    flushSync(() => rConsoleSep.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    await flushFrames(1);
+    assert(localStorage.getItem(NOSQL_SPLIT_KEYS.redisConsole) === null, "Enter must reset redis-console height");
+    const resetConsoleH = Math.round(rConsole.getBoundingClientRect().height);
+    assert(
+      Math.abs(Number(rConsoleSep.getAttribute("aria-valuenow")) - resetConsoleH) <= 1,
+      `redis-console reset aria-valuenow (${rConsoleSep.getAttribute("aria-valuenow")}) must match measured (${resetConsoleH})`,
+    );
+    flushSync(() => rConsoleSep.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true })));
+    await flushFrames(1);
+    assert(
+      Math.round(rConsole.getBoundingClientRect().height) === resetConsoleH + 16,
+      `redis-console first ArrowUp after reset must be +16px: ${resetConsoleH} -> ${Math.round(rConsole.getBoundingClientRect().height)}`,
+    );
+
+    // 4. Narrow 760x480 check across all 4 locales with maximized sidebars & long names: zero overflow
+    rootEl.style.width = "760px";
+    rootEl.style.height = "480px";
+    for (const lang of ["en", "zh-CN", "zh-TW", "ja"]) {
+      updateSettings({ language: lang, vim: false });
+      for (const k of Object.values(NOSQL_SPLIT_KEYS)) localStorage.removeItem(k);
+
+      flushSync(() =>
+        root.render(
+          createElement(
+            FeedbackDialogProvider,
+            null,
+            createElement(
+              ToastProvider,
+              null,
+              createElement(MongoWorkspace, {
+                key: `m-narrow-${lang}`,
+                session: {
+                  sessionId: `m-n-${lang}`,
+                  kind: "mongodb",
+                  serverVersion: "MongoDB 7.0",
+                  defaultSchema: "appdb_very_long_production_database_name",
+                  sqlProtection: "confirm",
+                  canCancelQuery: false,
+                },
+                connectionName: longName,
+                env: "production",
+                dark: false,
+              }),
+            ),
+          ),
+        ),
+      );
+      await flushFrames(1);
+      const sepM = document.querySelector('[data-splitter="mongo-sidebar"]');
+      sepM.focus();
+      flushSync(() => sepM.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true })));
+      await flushFrames(1);
+      const mCtx = document.querySelector(".nosql-context-bar");
+      assert(mCtx.getBoundingClientRect().height <= 40.5, `Mongo context bar wrapped in ${lang}: h=${mCtx.getBoundingClientRect().height}`);
+      assert(mCtx.scrollWidth <= mCtx.clientWidth + 0.5, `Mongo context bar overflowed in ${lang}`);
+      const mBadge = mCtx.querySelector(".env-badge");
+      assert(mBadge.getBoundingClientRect().width > 20 && mBadge.scrollWidth <= mBadge.clientWidth + 0.5, `Mongo PROD badge clipped in ${lang}`);
+      assert(rootEl.scrollWidth <= 760.5, `Mongo root overflowed 760px in ${lang}`);
+
+      flushSync(() =>
+        root.render(
+          createElement(
+            FeedbackDialogProvider,
+            null,
+            createElement(
+              ToastProvider,
+              null,
+              createElement(RedisWorkspace, {
+                key: `r-narrow-${lang}`,
+                session: {
+                  sessionId: `r-n-${lang}`,
+                  kind: "redis",
+                  serverVersion: "Redis 7.2",
+                  defaultSchema: "0",
+                  sqlProtection: "confirm",
+                  canCancelQuery: false,
+                },
+                connectionName: longName,
+                env: "production",
+              }),
+            ),
+          ),
+        ),
+      );
+      await waitFor(() => document.querySelector(".redis-key-btn"), `redis keys in ${lang}`);
+      const sepR = document.querySelector('[data-splitter="redis-sidebar"]');
+      sepR.focus();
+      flushSync(() => sepR.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true })));
+      await flushFrames(1);
+      const rCtx = document.querySelector(".nosql-context-bar");
+      assert(rCtx.getBoundingClientRect().height <= 40.5, `Redis context bar wrapped in ${lang}: h=${rCtx.getBoundingClientRect().height}`);
+      assert(rCtx.scrollWidth <= rCtx.clientWidth + 0.5, `Redis context bar overflowed in ${lang}`);
+      const rBadge = rCtx.querySelector(".env-badge");
+      assert(rBadge.getBoundingClientRect().width > 20 && rBadge.scrollWidth <= rBadge.clientWidth + 0.5, `Redis PROD badge clipped in ${lang}`);
+      assert(rootEl.scrollWidth <= 760.5, `Redis root overflowed 760px in ${lang}`);
+    }
+  }
+
+  async function runRedisGuardsAndFocusCase() {
+    for (const k of Object.values(NOSQL_SPLIT_KEYS)) localStorage.removeItem(k);
+    const cliCount = () => commands.filter((c) => c.command === "redis_command").length;
+
+    // 1. Production confirmations for EVAL, EVALSHA, FCALL, ACL DELUSER, MODULE UNLOAD
+    flushSync(() =>
+      root.render(
+        createElement(
+          FeedbackDialogProvider,
+          null,
+          createElement(
+            ToastProvider,
+            null,
+            createElement(RedisWorkspace, {
+              key: "redis-prod-guards",
+              session: {
+                sessionId: "r-prod-g",
+                kind: "redis",
+                serverVersion: "Redis 7.2",
+                defaultSchema: "0",
+                sqlProtection: "confirm",
+                canCancelQuery: false,
+              },
+              connectionName: "Prod Redis",
+              env: "production",
+            }),
+          ),
+        ),
+      ),
+    );
+
+    const cli = await waitFor(() => document.querySelector(".console-in"), "redis cli");
+    await waitFor(() => document.querySelector(".redis-key-btn"), "redis keys loaded");
+
+    for (const testCmd of [
+      'EVAL "return 1" 0',
+      'FCALL myfunc 0',
+      '  "acl"   deluser  bob ',
+      "MoDuLe   UnLoAd  rejson",
+    ]) {
+      const before = cliCount();
+      flushSync(() => setNativeInputValue(cli, testCmd));
+      await waitFor(() => document.querySelector('.redis-cli-guard[data-guard="confirm"]'), `prod confirm banner for ${testCmd}`);
+      flushSync(() => cli.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+      const dlg = await waitFor(() => document.querySelector(".feedback-dialog[open]"), `confirm dialog for ${testCmd}`);
+      await flushFrames(1);
+      assert(
+        document.activeElement?.textContent === "Cancel",
+        `Default focus must be on Cancel for "${testCmd}", got "${document.activeElement?.textContent}"`,
+      );
+      flushSync(() => [...dlg.querySelectorAll("button")].find((b) => b.textContent === "Cancel").click());
+      await waitFor(() => !document.querySelector(".feedback-dialog[open]"), `dialog closed on Cancel (${testCmd})`);
+      assert(cliCount() === before, `Cancel must send 0 IPC calls for "${testCmd}"`);
+
+      // Re-submit and confirm -> exactly 1 IPC call
+      flushSync(() => cli.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+      const dlg2 = await waitFor(() => document.querySelector(".feedback-dialog[open]"), `confirm dialog 2 for ${testCmd}`);
+      flushSync(() => [...dlg2.querySelectorAll("button")].find((b) => b.textContent === "Run command").click());
+      await waitFor(() => cliCount() === before + 1, `Confirm must send 1 IPC call for "${testCmd}"`);
+    }
+
+    // 2. Development env dispatches directly with inline warning (no confirm dialog)
+    flushSync(() =>
+      root.render(
+        createElement(
+          FeedbackDialogProvider,
+          null,
+          createElement(
+            ToastProvider,
+            null,
+            createElement(RedisWorkspace, {
+              key: "redis-dev-guards",
+              session: {
+                sessionId: "r-dev-g",
+                kind: "redis",
+                serverVersion: "Redis 7.2",
+                defaultSchema: "0",
+                sqlProtection: "confirm",
+                canCancelQuery: false,
+              },
+              connectionName: "Dev Redis",
+              env: "development",
+            }),
+          ),
+        ),
+      ),
+    );
+    const devCli = await waitFor(() => document.querySelector(".console-in"), "dev redis cli");
+    await waitFor(() => document.querySelector(".redis-key-btn"), "dev redis keys loaded");
+    for (const devCmd of ['EVAL "return 1" 0', "ACL DELUSER bob"]) {
+      const before = cliCount();
+      const beforeWarns = document.querySelectorAll(".redis-cli-inline-warn").length;
+      flushSync(() => setNativeInputValue(devCli, devCmd));
+      await waitFor(() => document.querySelector('.redis-cli-guard[data-guard="warn"]'), `dev warn banner for ${devCmd}`);
+      flushSync(() => devCli.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+      await waitFor(
+        () => cliCount() === before + 1 && document.querySelectorAll(".redis-cli-inline-warn").length === beforeWarns + 1,
+        `dev ${devCmd} dispatched directly with inline warning`,
+      );
+      assert(!document.querySelector(".feedback-dialog[open]"), `dev ${devCmd} must NOT open confirm modal`);
+    }
+
+    // 3. Focus recovery when focused <select> becomes disabled during DB switch
+    const dbSelect = document.querySelector("aside select");
+    redisSelectMode = "defer";
+    pendingRedisSelect = null;
+    dbSelect.focus();
+    assert(document.activeElement === dbSelect, "dbSelect must hold focus before switch");
+    flushSync(() => setNativeSelectValue(dbSelect, "1"));
+    await waitFor(() => pendingRedisSelect && dbSelect.disabled, "dbSelect disabled during switch");
+    // Browser drops focus from disabled select to BODY
+    if (document.activeElement === dbSelect) dbSelect.blur();
+    assert(document.activeElement === document.body, "Focus fell to BODY while select is disabled");
+
+    pendingRedisSelect.resolve();
+    pendingRedisSelect = null;
+    await waitFor(() => !dbSelect.disabled, "dbSelect re-enabled");
+    await flushFrames(2);
+    assert(
+      document.activeElement === dbSelect,
+      `Focus must recover to dbSelect after unlock, got ${document.activeElement?.tagName}`,
+    );
+
+    // 4. Do NOT steal valid external focus moved during DB switch
+    redisSelectMode = "defer";
+    pendingRedisSelect = null;
+    dbSelect.focus();
+    flushSync(() => setNativeSelectValue(dbSelect, "2"));
+    await waitFor(() => pendingRedisSelect && dbSelect.disabled, "dbSelect disabled for switch 2");
+    devCli.focus();
+    assert(document.activeElement === devCli, "User moved focus to CLI during switch");
+    pendingRedisSelect.resolve();
+    pendingRedisSelect = null;
+    await waitFor(() => !dbSelect.disabled, "dbSelect re-enabled 2");
+    await flushFrames(2);
+    assert(document.activeElement === devCli, "Focus recovery must NEVER steal valid CLI focus");
+
+    // 5. Focus recovery when Retry button becomes disabled/unmounted during dbUnknown recovery
+    redisSelectMode = "fail";
+    dbSelect.focus();
+    flushSync(() => setNativeSelectValue(dbSelect, "3"));
+    const emptyRetryBtn = await waitFor(
+      () => document.querySelector(".key-pane .result-empty button"),
+      "empty-pane Retry button",
+    );
+    redisSelectMode = "defer";
+    pendingRedisSelect = null;
+    emptyRetryBtn.focus();
+    assert(document.activeElement === emptyRetryBtn, "Empty-pane Retry button holds focus");
+    flushSync(() => emptyRetryBtn.click());
+    await waitFor(() => pendingRedisSelect && emptyRetryBtn.disabled, "Empty-pane Retry button disabled while syncing");
+    if (document.activeElement === emptyRetryBtn) emptyRetryBtn.blur();
+    assert(document.activeElement === document.body, "Focus fell to BODY when Retry disabled");
+
+    pendingRedisSelect.resolve();
+    pendingRedisSelect = null;
+    await waitFor(() => !document.querySelector(".redis-db-unknown-box") && !dbSelect.disabled, "dbUnknown recovered");
+    await flushFrames(2);
+    assert(
+      document.activeElement && document.activeElement !== document.body && document.querySelector(".redis-workspace").contains(document.activeElement),
+      `Focus must recover off BODY after Retry succeeds, got ${document.activeElement?.tagName}`,
+    );
+
+    // Also verify sidebar Retry button (which unmounts when scanError clears) recovers focus cleanly
+    redisSelectMode = "fail";
+    flushSync(() => setNativeSelectValue(dbSelect, "5"));
+    const sidebarRetryBtn = await waitFor(
+      () => document.querySelector(".redis-db-unknown-box button"),
+      "sidebar Retry button",
+    );
+    redisSelectMode = "defer";
+    pendingRedisSelect = null;
+    sidebarRetryBtn.focus();
+    assert(document.activeElement === sidebarRetryBtn, "Sidebar Retry button holds focus");
+    flushSync(() => sidebarRetryBtn.click());
+    await waitFor(() => pendingRedisSelect && !sidebarRetryBtn.isConnected, "Sidebar Retry unmounted while syncing");
+    if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+    pendingRedisSelect.resolve();
+    pendingRedisSelect = null;
+    await waitFor(() => !document.querySelector(".redis-db-unknown-box") && !dbSelect.disabled, "dbUnknown recovered 2");
+    await flushFrames(2);
+    assert(
+      document.activeElement && document.activeElement !== document.body && document.querySelector(".redis-workspace").contains(document.activeElement),
+      `Focus must recover off BODY after sidebar Retry succeeds, got ${document.activeElement?.tagName}`,
+    );
+
+    // 6. Structured cliNotice live language switch & exact cleanup
+    updateSettings({ language: "en", vim: false });
+    redisSelectMode = "defer";
+    pendingRedisSelect = null;
+    flushSync(() => setNativeSelectValue(dbSelect, "4"));
+    await waitFor(() => pendingRedisSelect && dbSelect.disabled, "db4 switch pending");
+
+    flushSync(() => setNativeInputValue(devCli, "PING"));
+    flushSync(() => devCli.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    const enNotice = await waitFor(
+      () => {
+        const el = document.querySelector('.redis-cli-guard[role="alert"]');
+        return el?.textContent.includes("Wait for the database switch to finish") ? el : null;
+      },
+      "English wait-switch notice",
+    );
+    assert(Boolean(enNotice), "English wait-switch notice visible");
+
+    // Switch language to Japanese mid-switch -> notice must live-update to Japanese
+    flushSync(() => updateSettings({ language: "ja", vim: false }));
+    await waitFor(
+      () => {
+        const el = document.querySelector('.redis-cli-guard[role="alert"]');
+        return el?.textContent.includes("データベースの切り替えが完了してから") ? el : null;
+      },
+      "Japanese live-updated wait-switch notice",
+    );
+
+    // Resolve switch -> notice must clear 100% cleanly (no residual English or Japanese text)
+    pendingRedisSelect.resolve();
+    pendingRedisSelect = null;
+    await waitFor(() => !dbSelect.disabled, "db4 switch done");
+    await flushFrames(2);
+    assert(
+      !document.querySelector('.redis-cli-guard[role="alert"]'),
+      `wait-switch notice must clear after switch finishes even after language change, found: ${document.querySelector(".redis-cli-guard")?.textContent}`,
+    );
+    updateSettings({ language: "en", vim: false });
+  }
+
+  try {
+    if (scenario === "shell-and-splitters") await runShellAndSplittersCase();
+    else if (scenario === "redis-guards-and-focus") await runRedisGuardsAndFocusCase();
+    else throw new Error(`Unknown scenario: ${scenario}`);
+    window.webkit.messageHandlers.result.postMessage("ok");
+  } catch (error) {
+    window.webkit.messageHandlers.result.postMessage(
+      `${error?.message || error}\n${error?.stack || ""}\ncommands=${JSON.stringify(commands.map((c) => c.command))}`,
+    );
+  }
+</script>
+</body>
+</html>

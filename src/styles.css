@@ -4122,3 +4122,287 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
   font: var(--text-xs)/1.4 var(--font-mono);
 }
 /* === End Lane B PR-B8 === */
+
+/* === Lane B PR-B9 === */
+.nosql-workspace {
+  flex-direction: column;
+}
+.workspace-prod-rail {
+  height: 2px;
+  flex: none;
+  background: var(--env-prod-rail);
+}
+.nosql-workspace-body {
+  flex: 1;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+}
+.nosql-workspace-body.is-resizing,
+.mongo-shell-query.is-resizing,
+.redis-split-body.is-resizing {
+  user-select: none;
+}
+.nosql-sidebar {
+  border-right: none;
+  background: var(--surface-1);
+  gap: var(--space-2);
+  padding: var(--space-2);
+}
+.nosql-sidebar[hidden] {
+  display: none;
+}
+
+.nosql-context-bar {
+  height: var(--bar-height);
+  min-height: var(--bar-height);
+  padding: 0 var(--space-3);
+  gap: var(--space-2);
+  flex-wrap: nowrap;
+  overflow: hidden;
+  background: var(--surface-0);
+  border-bottom: 1px solid var(--border-default);
+}
+.nosql-context-bar .sidebar-toggle {
+  color: inherit;
+  width: var(--tool-size);
+  height: var(--tool-size);
+  flex: none;
+  padding: 0;
+  justify-content: center;
+}
+.nosql-context-bar .sidebar-toggle:hover {
+  background: var(--surface-2);
+}
+.nosql-context-bar .nosql-context-name {
+  flex: 0 100 auto;
+  min-width: 60px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.nosql-context-bar .nosql-context-kind {
+  flex: none;
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+}
+.nosql-context-bar .nosql-context-db {
+  flex: 0 1 auto;
+  min-width: 36px;
+  font-size: var(--text-sm);
+}
+.nosql-context-bar.production .sql-context-database {
+  color: var(--env-production-text);
+  border-left-color: color-mix(in srgb, var(--env-prod-rail) 35%, var(--border-default));
+}
+
+.nosql-tab-bar {
+  min-height: var(--bar-height);
+  height: var(--bar-height);
+  padding: 0 var(--space-2) 0 0;
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--border-default);
+}
+.nosql-tab-strip {
+  flex: 1;
+  margin-block: 0;
+  scrollbar-width: none;
+}
+.nosql-tab-strip::-webkit-scrollbar {
+  display: none;
+}
+.nosql-tab-bar .nosql-tab {
+  max-width: 240px;
+  padding: 0 var(--space-2);
+  gap: var(--tool-gap);
+  border-right: 1px solid var(--border-default);
+  border-radius: 0;
+  background: transparent;
+}
+.nosql-tab-bar .nosql-tab.on {
+  background: var(--surface-0);
+  color: var(--text-primary);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+.nosql-tab-bar .nosql-tab:not(.on):hover {
+  background: var(--surface-2);
+}
+.nosql-tab-bar .nosql-tab-btn {
+  height: 100%;
+  padding: 0 var(--space-1);
+  gap: 6px;
+  min-width: 0;
+  border-radius: 0;
+}
+.nosql-tab-bar .nosql-tab-btn svg {
+  margin-right: 0;
+  flex: none;
+  color: var(--text-secondary);
+}
+.nosql-tab-bar .nosql-tab.on .nosql-tab-btn svg {
+  color: var(--accent);
+}
+.nosql-tab-bar .tab-number.nosql-tab-num {
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: var(--accent);
+  color: var(--accent-fg);
+  font: 600 10px/16px var(--font-ui);
+}
+.nosql-tab-bar > .nosql-tab-add {
+  width: auto;
+  padding-inline: var(--space-2);
+  gap: var(--tool-gap);
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+.nosql-tab-bar > .nosql-tab-add:enabled:hover {
+  background: var(--surface-2);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+}
+
+.nosql-workspace .seg.pill {
+  flex: none;
+  padding: 2px;
+  gap: 2px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+}
+.nosql-workspace .seg.pill > button {
+  height: calc(var(--tool-size) - 4px);
+  padding: 0 var(--space-2);
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-weight: 500;
+  box-shadow: none;
+}
+.nosql-workspace .seg.pill > button:not(.on, [aria-pressed="true"]):enabled:hover {
+  background: color-mix(in srgb, var(--surface-0) 60%, transparent);
+  border-color: transparent;
+  color: var(--text-primary);
+}
+.nosql-workspace .seg.pill > button:is(.on, [aria-pressed="true"]) {
+  background: var(--surface-0);
+  color: var(--text-primary);
+  border-color: transparent;
+  box-shadow: var(--shadow-control);
+}
+
+.nosql-splitter {
+  position: relative;
+  flex: none;
+  touch-action: none;
+  user-select: none;
+  background: var(--surface-1);
+  transition: background var(--dur-fast) var(--ease-out);
+}
+.nosql-splitter:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+  z-index: var(--z-sticky);
+}
+.nosql-splitter--vertical {
+  width: 6px;
+  cursor: col-resize;
+}
+.nosql-splitter--vertical::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 2px;
+  width: 1px;
+  background: var(--border-default);
+  transition: background var(--dur-fast) var(--ease-out), width var(--dur-fast) var(--ease-out);
+}
+.nosql-splitter--vertical:hover::before,
+.nosql-splitter--vertical:focus-visible::before,
+.nosql-splitter--vertical.is-resizing::before {
+  width: 2px;
+  background: var(--accent);
+}
+.nosql-splitter--horizontal {
+  height: 8px;
+  cursor: row-resize;
+  display: grid;
+  place-items: center;
+  border-top: 1px solid var(--border-default);
+  border-bottom: 1px solid var(--border-default);
+}
+.nosql-splitter--horizontal::before {
+  content: "";
+  width: 28px;
+  height: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--border-strong);
+  transition: background var(--dur-fast) var(--ease-out);
+}
+.nosql-splitter--horizontal:hover,
+.nosql-splitter--horizontal.is-resizing {
+  background: var(--sel);
+}
+.nosql-splitter--horizontal:hover::before,
+.nosql-splitter--horizontal:focus-visible::before,
+.nosql-splitter--horizontal.is-resizing::before {
+  background: var(--accent);
+}
+
+.mongo-shell-query {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+.mongo-shell-query > .mongo-editor {
+  flex: none;
+  height: 38%;
+  min-height: 96px;
+  border-bottom: none;
+}
+.mongo-shell-toolbar {
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+.mongo-shell-hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-sm);
+}
+.mongo-shell-query > .shell-out {
+  flex: 1;
+  min-height: 0;
+}
+
+.redis-split-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+.redis-split-body > .key-pane {
+  flex: 1;
+  min-height: 0;
+}
+.redis-split-body > .console {
+  flex: none;
+  border-top: none;
+  min-height: 112px;
+  background: var(--surface-1);
+}
+.nosql-workspace .statusbar {
+  min-height: var(--status-height);
+  padding: var(--space-1) var(--space-2);
+  background: var(--surface-1);
+  border-top: 1px solid var(--border-default);
+}
