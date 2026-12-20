@@ -173,9 +173,14 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
     return () => { request.current++; currentRead.current?.cancel(); currentRead.current = null; };
   }, [load]);
 
+  const structureTargetRef = useRef("");
   useEffect(() => {
     let current = true;
-    setStructure(null);
+    const targetKey = `${sessionId}\0${schema}\0${table}`;
+    if (structureTargetRef.current !== targetKey) {
+      structureTargetRef.current = targetKey;
+      setStructure(null);
+    }
     setStructureError(null);
     setStructureLoading(true);
     const read = cancellableBrowserRequest((requestId) => api.structure(sessionId, schema, table, requestId));
@@ -355,7 +360,7 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
       copyTimer.current = window.setTimeout(() => setCopiedPreview(false), 1800);
     } catch {
       setCopiedPreview(false);
-      toast("error", t("Could not copy"));
+      toast("error", t("Copy failed. Try again."));
     }
   };
 
@@ -698,7 +703,7 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
       {mode === "data" && pendingCount > 0 && (
         <div className="pending-bar">
           <span className="pending-summary">
-            {tf("{count} pending change(s)", { count: pendingCount })}
+            {tf("{count} pending changes", { count: pendingCount })}
           </span>
           <span className="pending-breakdown" title={pendingBreakdownLabel} aria-label={pendingBreakdownLabel}>
             <span className={`pending-chip is-insert${pendingBreakdown.inserted ? " is-active" : ""}`}>+{pendingBreakdown.inserted}</span>
@@ -857,8 +862,8 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
         columnMeta={columnMeta}
         connectionName={connectionName} env={env} kind={kind} protection={protection} onBusy={setBusy}
         onClose={() => setOperation(undefined)}
-        onApplied={() => {
-          setOperation(undefined);
+        onApplied={(_appliedTable, options) => {
+          if (!options?.keepOpen) setOperation(undefined);
           setStructureReload((n) => n + 1);
           setMetadataReload((n) => n + 1);
           const changedQuery = page !== 0 || !!orderBy || !!filter || !!visualFilter;

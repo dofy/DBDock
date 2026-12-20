@@ -47,6 +47,7 @@ export function RowDetails({ columns, types, primaryKeys, row, selected, editing
 
   const [drawerWidth, setDrawerWidth] = useState<number | null>(() => readStoredWidth(ROW_DETAILS_WIDTH_KEY));
   const [maxWidth, setMaxWidth] = useState<number>(DRAWER_MAX_WIDTH);
+  const [measuredWidth, setMeasuredWidth] = useState<number>(320);
   const [resizing, setResizing] = useState(false);
   const [copiedField, setCopiedField] = useState<number | null>(null);
   const copyTimer = useRef<number | null>(null);
@@ -68,16 +69,25 @@ export function RowDetails({ columns, types, primaryKeys, row, selected, editing
   }, [r]);
 
   useLayoutEffect(() => {
-    const parent = asideRef.current?.parentElement;
-    if (!parent) return;
-    const syncMax = () => {
+    const aside = asideRef.current;
+    const parent = aside?.parentElement;
+    if (!aside || !parent) return;
+    const syncGeometry = () => {
       setMaxWidth(computeMaxDrawerWidth(parent.clientWidth, 0.48, 360));
+      const actual = Math.round(aside.getBoundingClientRect().width);
+      if (actual > 0) setMeasuredWidth(actual);
     };
-    syncMax();
-    const observer = new ResizeObserver(syncMax);
+    syncGeometry();
+    const observer = new ResizeObserver(syncGeometry);
     observer.observe(parent);
+    observer.observe(aside);
     return () => observer.disconnect();
   }, []);
+
+  useLayoutEffect(() => {
+    const actual = Math.round(asideRef.current?.getBoundingClientRect().width ?? 0);
+    if (actual > 0) setMeasuredWidth(actual);
+  }, [drawerWidth, maxWidth]);
 
   useLayoutEffect(() => {
     current.current?.scrollIntoView({ block: "nearest" });
@@ -138,7 +148,7 @@ export function RowDetails({ columns, types, primaryKeys, row, selected, editing
     } catch {
       if (copySeq.current !== seq) return;
       setCopiedField(null);
-      toast("error", t("Could not copy"));
+      toast("error", t("Copy failed. Try again."));
     }
   };
 
@@ -146,7 +156,7 @@ export function RowDetails({ columns, types, primaryKeys, row, selected, editing
   const expandedColType = expanded ? types.get(expandedColName) : undefined;
   const expandedEditable = !!expanded && !readOnly && !!editing?.canEdit(expanded.col);
   const expandedDirty = !!expanded && expandedEditable && expanded.draft !== expanded.initial;
-  const renderedWidth = effectiveWidth ?? Math.min(maxWidth, Math.round(asideRef.current?.getBoundingClientRect().width ?? 320));
+  const renderedWidth = effectiveWidth ?? measuredWidth;
 
   return <aside
     ref={asideRef}
@@ -174,19 +184,20 @@ export function RowDetails({ columns, types, primaryKeys, row, selected, editing
       onPointerDown={startResize}
       onDoubleClick={() => commitWidth(null)}
       onKeyDown={(e) => {
-        const currentWidth = renderedWidth;
+        const liveMax = computeMaxDrawerWidth(asideRef.current?.parentElement?.clientWidth, 0.48, 360);
+        const currentWidth = Math.round(asideRef.current?.getBoundingClientRect().width ?? renderedWidth);
         if (e.key === "ArrowLeft") {
           e.preventDefault();
-          commitWidth(clampDrawerWidth(currentWidth + 16, currentWidth, DRAWER_MIN_WIDTH, maxWidth));
+          commitWidth(clampDrawerWidth(currentWidth + 16, currentWidth, DRAWER_MIN_WIDTH, liveMax));
         } else if (e.key === "ArrowRight") {
           e.preventDefault();
-          commitWidth(clampDrawerWidth(currentWidth - 16, currentWidth, DRAWER_MIN_WIDTH, maxWidth));
+          commitWidth(clampDrawerWidth(currentWidth - 16, currentWidth, DRAWER_MIN_WIDTH, liveMax));
         } else if (e.key === "Home") {
           e.preventDefault();
           commitWidth(DRAWER_MIN_WIDTH);
         } else if (e.key === "End") {
           e.preventDefault();
-          commitWidth(maxWidth);
+          commitWidth(liveMax);
         } else if (e.key === "Enter") {
           e.preventDefault();
           commitWidth(null);
@@ -346,7 +357,7 @@ export function RowDetails({ columns, types, primaryKeys, row, selected, editing
             } catch {
               if (expandCopySeq.current !== seq) return;
               setExpanded((curr) => curr ? { ...curr, copied: false } : curr);
-              toast("error", t("Could not copy"));
+              toast("error", t("Copy failed. Try again."));
             }
           }}>
             {expanded.copied ? <Check size={14} /> : <Copy size={14} />}

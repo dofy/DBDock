@@ -108,7 +108,36 @@ interface Props extends TableActionTarget {
   columnMeta?: ColumnMeta[];
   onClose: () => void;
   onBusy: (busy: boolean) => void;
-  onApplied: (table: string) => void;
+  onApplied: (table: string, options?: { keepOpen?: boolean }) => void;
+}
+
+function hasAlterDrafts(
+  addDraft: ColumnDraft,
+  renameDrafts: ReadonlyMap<string, string>,
+  typeDrafts: ReadonlyMap<string, ColumnType | "">,
+  nullabilityDrafts: ReadonlyMap<string, boolean>,
+  defaultDrafts: ReadonlyMap<string, DefaultDraft>,
+  metaByName: ReadonlyMap<string, ColumnMeta>,
+  renamedFrom?: { oldName: string; newName: string },
+): boolean {
+  if (isDraftModified(addDraft)) return true;
+  for (const val of renameDrafts.values()) {
+    if (val.trim() !== "") return true;
+  }
+  const metaFor = (col: string) =>
+    metaByName.get(col) ?? (renamedFrom && col === renamedFrom.newName ? metaByName.get(renamedFrom.oldName) : undefined);
+  for (const [col, val] of typeDrafts.entries()) {
+    const base = metaFor(col)?.exactDataType ?? "";
+    if (val !== base) return true;
+  }
+  for (const [col, val] of nullabilityDrafts.entries()) {
+    const base = metaFor(col)?.notNull ?? false;
+    if (val !== base) return true;
+  }
+  for (const entry of defaultDrafts.values()) {
+    if (entry.mode !== "keep") return true;
+  }
+  return false;
 }
 
 export function SchemaEditor({
@@ -147,31 +176,41 @@ export function SchemaEditor({
   const [op, setOp] = useState<AlterSchemaOp>("add");
   const [column, setColumn] = useState(initialColumn);
 
-  // Per-column alter draft maps so switching columns or operations never drops user edits
-  // and late metadata refreshes never overwrite edited fields.
-  const [renameDrafts, setRenameDrafts] = useState<Record<string, string>>({});
-  const [typeDrafts, setTypeDrafts] = useState<Record<string, ColumnType | "">>({});
-  const [nullabilityDrafts, setNullabilityDrafts] = useState<Record<string, boolean>>({});
-  const [defaultDrafts, setDefaultDrafts] = useState<Record<string, DefaultDraft>>({});
+  // Use Map/Set for all column-name-keyed caches so valid SQL column names like
+  // "constructor", "toString", or "__proto__" never collide with Object.prototype.
+  const [renameDrafts, setRenameDrafts] = useState<Map<string, string>>(() => new Map());
+  const [typeDrafts, setTypeDrafts] = useState<Map<string, ColumnType | "">>(() => new Map());
+  const [nullabilityDrafts, setNullabilityDrafts] = useState<Map<string, boolean>>(() => new Map());
+  const [defaultDrafts, setDefaultDrafts] = useState<Map<string, DefaultDraft>>(() => new Map());
 
   const [preview, setPreview] = useState<{ sql: string; target: string; change: SchemaChange }>();
   const [copiedSql, setCopiedSql] = useState(false);
   const copyTimer = useRef<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [submitted, setSubmitted] = useState(false);
   const [touchedTable, setTouchedTable] = useState(false);
   const [touchedCols, setTouchedCols] = useState<Record<number, boolean>>({});
   const [touchedAdd, setTouchedAdd] = useState(false);
-  const [touchedRename, setTouchedRename] = useState<Record<string, boolean>>({});
+  const [touchedRename, setTouchedRename] = useState<Set<string>>(() => new Set());
 
   useEffect(() => () => {
     if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
   }, []);
 
+  const prevAvailableRef = useRef(availableColumns);
   useEffect(() => {
-    if (!create && !column && availableColumns.length > 0) {
+    if (create || !availableColumns.length) return;
+    if (!column) {
       setColumn(availableColumns[0]);
+      return;
+    }
+    if (prevAvailableRef.current !== availableColumns) {
+      prevAvailableRef.current = availableColumns;
+      if (!availableColumns.includes(column)) {
+        setColumn(availableColumns[0]);
+      }
     }
   }, [create, column, availableColumns]);
 
@@ -180,16 +219,16 @@ export function SchemaEditor({
   if (kind === "postgres" || kind === "mysql") actions.push(["default", "Change default"]);
 
   const selectedMeta = metaByName.get(column);
-  const newName = renameDrafts[column] ?? "";
+  const newName = renameDrafts.get(column) ?? "";
   const baselineType = selectedMeta?.exactDataType ?? "";
-  const dataType: ColumnType | "" = Object.prototype.hasOwnProperty.call(typeDrafts, column)
-    ? typeDrafts[column]
+  const dataType: ColumnType | "" = typeDrafts.has(column)
+    ? (typeDrafts.get(column) ?? "")
     : baselineType;
   const baselineNotNull = selectedMeta ? selectedMeta.notNull : false;
-  const notNull: boolean = Object.prototype.hasOwnProperty.call(nullabilityDrafts, column)
-    ? nullabilityDrafts[column]
+  const notNull: boolean = nullabilityDrafts.has(column)
+    ? (nullabilityDrafts.get(column) ?? false)
     : baselineNotNull;
-  const defaultDraft: DefaultDraft = defaultDrafts[column] ?? DEFAULT_KEEP;
+  const defaultDraft: DefaultDraft = defaultDrafts.get(column) ?? DEFAULT_KEEP;
 
   const activeDrafts = create ? drafts : [addDraft];
   const validation = useMemo(
@@ -214,7 +253,7 @@ export function SchemaEditor({
   const visibleTableError = (submitted || touchedTable || (create && drafts.some((d) => d.name.trim().length > 0)))
     ? validation.tableError
     : undefined;
-  const visibleRenameError = (submitted || touchedRename[column] || newName.trim().length > 0)
+  const visibleRenameError = (submitted || touchedRename.has(column) || newName.trim().length > 0)
     ? validation.renameError
     : undefined;
   const visibleColumnError = (index: number) => {
@@ -233,18 +272,7 @@ export function SchemaEditor({
   const isDirty = useMemo(() => {
     if (preview) return true;
     if (create) return name.trim() !== "" || drafts.length > 1 || drafts.some(isDraftModified);
-    if (isDraftModified(addDraft)) return true;
-    if (Object.values(renameDrafts).some((val) => val.trim() !== "")) return true;
-    for (const [col, val] of Object.entries(typeDrafts)) {
-      const base = metaByName.get(col)?.exactDataType ?? "";
-      if (val !== base) return true;
-    }
-    for (const [col, val] of Object.entries(nullabilityDrafts)) {
-      const base = metaByName.get(col)?.notNull ?? false;
-      if (val !== base) return true;
-    }
-    if (Object.values(defaultDrafts).some((entry) => entry.mode !== "keep")) return true;
-    return false;
+    return hasAlterDrafts(addDraft, renameDrafts, typeDrafts, nullabilityDrafts, defaultDrafts, metaByName);
   }, [preview, create, name, drafts, addDraft, renameDrafts, typeDrafts, nullabilityDrafts, defaultDrafts, metaByName]);
 
   const draftChange = (): SchemaChange => {
@@ -268,6 +296,7 @@ export function SchemaEditor({
     const target = name.trim();
     setBusy(true);
     setError("");
+    setNotice("");
     setCopiedSql(false);
     try {
       const sql = await api.previewSchema(sessionId, schema, target, change);
@@ -286,7 +315,7 @@ export function SchemaEditor({
       copyTimer.current = window.setTimeout(() => setCopiedSql(false), 1800);
     } catch {
       setCopiedSql(false);
-      toast("error", t("Could not copy"));
+      toast("error", t("Copy failed. Try again."));
     }
   };
 
@@ -296,19 +325,95 @@ export function SchemaEditor({
     onBusy(true);
     setError("");
     try {
-      const destructive = preview.change.op === "drop";
+      const applied = preview.change;
+      const destructive = applied.op === "drop";
       const confirmed = destructive || protection === "confirm";
       if (confirmed) {
-        const summary = preview.change.op === "drop"
-          ? tf("Drop {column} and its data from {table}?", { column: preview.change.column, table: `${schema}.${preview.target}` })
-          : t(preview.change.op === "create" ? "New table" : actions.find(([key]) => key === preview.change.op)?.[1] ?? "Edit structure");
+        const summary = applied.op === "drop"
+          ? tf("Drop {column} and its data from {table}?", { column: applied.column, table: `${schema}.${preview.target}` })
+          : t(applied.op === "create" ? "New table" : actions.find(([key]) => key === applied.op)?.[1] ?? "Edit structure");
         if (!(await confirmSqlWrite(ask, {
           connectionName, env, object: `${schema}.${preview.target}`, summary, sql: preview.sql,
           title: t("Confirm schema change"), action: t(destructive ? "Drop column" : "Apply"), destructive,
         }))) return;
       }
-      await api.applySchema(sessionId, schema, preview.target, preview.change, confirmed);
-      onApplied(preview.target);
+      await api.applySchema(sessionId, schema, preview.target, applied, confirmed);
+
+      if (applied.op === "create") {
+        onApplied(preview.target);
+        return;
+      }
+
+      // Clear only the applied draft and safely migrate/prune references for rename/drop
+      // so other unsaved alter drafts are never silently discarded.
+      const nextAddDraft = applied.op === "add" ? blank() : addDraft;
+      const nextRenameDrafts = new Map(renameDrafts);
+      const nextTypeDrafts = new Map(typeDrafts);
+      const nextNullabilityDrafts = new Map(nullabilityDrafts);
+      const nextDefaultDrafts = new Map(defaultDrafts);
+      const nextTouchedRename = new Set(touchedRename);
+
+      if (applied.op === "rename") {
+        nextRenameDrafts.delete(applied.column);
+        nextTouchedRename.delete(applied.column);
+        if (nextTypeDrafts.has(applied.column)) {
+          nextTypeDrafts.set(applied.newName, nextTypeDrafts.get(applied.column)!);
+          nextTypeDrafts.delete(applied.column);
+        }
+        if (nextNullabilityDrafts.has(applied.column)) {
+          nextNullabilityDrafts.set(applied.newName, nextNullabilityDrafts.get(applied.column)!);
+          nextNullabilityDrafts.delete(applied.column);
+        }
+        if (nextDefaultDrafts.has(applied.column)) {
+          nextDefaultDrafts.set(applied.newName, nextDefaultDrafts.get(applied.column)!);
+          nextDefaultDrafts.delete(applied.column);
+        }
+      } else if (applied.op === "drop") {
+        nextRenameDrafts.delete(applied.column);
+        nextTypeDrafts.delete(applied.column);
+        nextNullabilityDrafts.delete(applied.column);
+        nextDefaultDrafts.delete(applied.column);
+        nextTouchedRename.delete(applied.column);
+      } else if (applied.op === "type") {
+        nextTypeDrafts.delete(applied.column);
+      } else if (applied.op === "nullability") {
+        nextNullabilityDrafts.delete(applied.column);
+      } else if (applied.op === "default") {
+        nextDefaultDrafts.delete(applied.column);
+      }
+
+      const renamedFrom = applied.op === "rename" ? { oldName: applied.column, newName: applied.newName } : undefined;
+      const stillDirty = hasAlterDrafts(
+        nextAddDraft,
+        nextRenameDrafts,
+        nextTypeDrafts,
+        nextNullabilityDrafts,
+        nextDefaultDrafts,
+        metaByName,
+        renamedFrom,
+      );
+
+      if (!stillDirty) {
+        onApplied(preview.target);
+        return;
+      }
+
+      setAddDraft(nextAddDraft);
+      if (applied.op === "add") setTouchedAdd(false);
+      setRenameDrafts(nextRenameDrafts);
+      setTypeDrafts(nextTypeDrafts);
+      setNullabilityDrafts(nextNullabilityDrafts);
+      setDefaultDrafts(nextDefaultDrafts);
+      setTouchedRename(nextTouchedRename);
+      if (applied.op === "rename" && column === applied.column) {
+        setColumn(applied.newName);
+      } else if (applied.op === "drop" && column === applied.column) {
+        setColumn(availableColumns.find((item) => item !== applied.column) ?? "");
+      }
+      setPreview(undefined);
+      setSubmitted(false);
+      setNotice(t("Applied change. Remaining unsaved drafts were kept."));
+      onApplied(preview.target, { keepOpen: true });
     } catch (e) { setError(errText(e)); }
     finally { onBusy(false); setBusy(false); }
   };
@@ -358,6 +463,7 @@ export function SchemaEditor({
     <p className="sql-dialog-target" data-production={env === "production"}>{env === "production" && <span>{t("PROD")} · </span>}
       {connectionName} / {schema}{preview || table ? `.${preview?.target ?? table}` : ""}
     </p>
+    {notice && <div className="status ok" role="status">{notice}</div>}
     {error && <pre className="error" role="alert">{error}</pre>}
     {preview ? (
       <pre className="sql-preview">{preview.sql};</pre>
@@ -419,7 +525,7 @@ export function SchemaEditor({
               value={addDraft}
               error={visibleColumnError(0)}
               onBlurName={() => setTouchedAdd(true)}
-              set={setAddDraft}
+              set={(next) => { setNotice(""); setAddDraft(next); }}
             />
           ) : (
             <div className="schema-column schema-alter-panel">
@@ -442,8 +548,20 @@ export function SchemaEditor({
                       aria-invalid={visibleRenameError ? "true" : undefined}
                       aria-describedby={visibleRenameError ? renameErrId : undefined}
                       value={newName}
-                      onBlur={() => setTouchedRename((prev) => ({ ...prev, [column]: true }))}
-                      onChange={(e) => setRenameDrafts((prev) => ({ ...prev, [column]: e.target.value }))}
+                      onBlur={() => setTouchedRename((prev) => {
+                        const next = new Set(prev);
+                        next.add(column);
+                        return next;
+                      })}
+                      onChange={(e) => {
+                        setNotice("");
+                        const val = e.target.value;
+                        setRenameDrafts((prev) => {
+                          const next = new Map(prev);
+                          next.set(column, val);
+                          return next;
+                        });
+                      }}
                     />
                     {visibleRenameError && <span className="field-error" id={renameErrId} role="alert">{t(visibleRenameError)}</span>}
                   </div>
@@ -452,7 +570,14 @@ export function SchemaEditor({
                   <TypePicker
                     value={dataType}
                     keepLabel={keepTypeLabel}
-                    onChange={(next) => setTypeDrafts((prev) => ({ ...prev, [column]: next }))}
+                    onChange={(nextType) => {
+                      setNotice("");
+                      setTypeDrafts((prev) => {
+                        const next = new Map(prev);
+                        next.set(column, nextType);
+                        return next;
+                      });
+                    }}
                   />
                 )}
                 {op === "nullability" && (
@@ -460,7 +585,15 @@ export function SchemaEditor({
                     <input
                       type="checkbox"
                       checked={notNull}
-                      onChange={(e) => setNullabilityDrafts((prev) => ({ ...prev, [column]: e.target.checked }))}
+                      onChange={(e) => {
+                        setNotice("");
+                        const checked = e.target.checked;
+                        setNullabilityDrafts((prev) => {
+                          const next = new Map(prev);
+                          next.set(column, checked);
+                          return next;
+                        });
+                      }}
                     /> NOT NULL
                   </label>
                 )}
@@ -470,11 +603,14 @@ export function SchemaEditor({
                       aria-label={t("Change default")}
                       value={defaultDraft.mode}
                       onChange={(e) => {
+                        setNotice("");
                         const mode = e.target.value as AlterDefaultMode;
-                        setDefaultDrafts((prev) => ({
-                          ...prev,
-                          [column]: { mode, value: mode === "set" ? (prev[column]?.value ?? "") : "" },
-                        }));
+                        setDefaultDrafts((prev) => {
+                          const next = new Map(prev);
+                          const existingVal = prev.get(column)?.value ?? "";
+                          next.set(column, { mode, value: mode === "set" ? existingVal : "" });
+                          return next;
+                        });
                       }}
                     >
                       <option value="keep">{t("Keep current default")}</option>
@@ -486,10 +622,15 @@ export function SchemaEditor({
                         aria-label={t("Default value")}
                         placeholder={t("New literal value")}
                         value={defaultDraft.value}
-                        onChange={(e) => setDefaultDrafts((prev) => ({
-                          ...prev,
-                          [column]: { mode: "set", value: e.target.value },
-                        }))}
+                        onChange={(e) => {
+                          setNotice("");
+                          const val = e.target.value;
+                          setDefaultDrafts((prev) => {
+                            const next = new Map(prev);
+                            next.set(column, { mode: "set", value: val });
+                            return next;
+                          });
+                        }}
                       />
                     )}
                   </div>

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { Calendar, Check, Copy, ExternalLink, Eye, Hash, KeyRound, Link2, ListTree, PanelRight, RefreshCw, Table2, Type, X } from "lucide-react";
 import { api, cancellableBrowserRequest, errText, type MetadataKind, type QueryResult, type TableInfo } from "../api";
 import { t, tf } from "../i18n";
@@ -17,6 +17,28 @@ import { useToast } from "./Toast";
 
 export type CatalogObject = TableInfo & { schema: string };
 type Read = { key: string; data?: QueryResult; error?: string };
+
+function isValidFocusTarget(el: unknown): el is HTMLElement {
+  if (!(el instanceof HTMLElement)) return false;
+  if (!el.isConnected || el === document.body || el === document.documentElement) return false;
+  if (el.matches(":disabled") || el.getAttribute("aria-disabled") === "true") return false;
+  if (el.closest("[hidden]")) return false;
+  if (el.tabIndex < 0) return false;
+  if (!el.getClientRects().length) return false;
+  const style = getComputedStyle(el);
+  return style.visibility !== "hidden" && style.display !== "none";
+}
+
+function findScopedRestoreTarget(scope: HTMLElement | null): HTMLElement | null {
+  if (!scope || !scope.isConnected || scope.closest("[hidden]")) return null;
+  for (const selector of [".inspector-trigger", 'tbody[tabindex="0"]', "button:not(:disabled)"]) {
+    const candidates = scope.querySelectorAll<HTMLElement>(selector);
+    for (const candidate of candidates) {
+      if (isValidFocusTarget(candidate)) return candidate;
+    }
+  }
+  return null;
+}
 
 // Key both the request and the rendered data. A late reply must never show
 // one table's columns under another table (including same-name schemas).
@@ -46,7 +68,7 @@ function ReadStatus({ read, empty }: { read?: Read; empty: string }) {
   if (!read) return <small role="status">{t("Loading structure…")}</small>;
   if (read.error) return <small className="bad" role="alert">{read.error}</small>;
   if (!read.data?.rows.length) return <small>{empty}</small>;
-  return read.data.truncated ? <small>{t("Truncated to 5,000 rows")}</small> : null;
+  return read.data.truncated ? <small>{t("Truncated to 5000 rows")}</small> : null;
 }
 
 export function ObjectColumns({ read, detailed = false }: { read?: Read; detailed?: boolean }) {
@@ -80,7 +102,7 @@ export function ObjectColumns({ read, detailed = false }: { read?: Read; detaile
     } catch {
       if (copySeq.current !== seq) return;
       setCopiedKey(null);
-      toast("error", t("Could not copy"));
+      toast("error", t("Copy failed. Try again."));
     }
   };
 
@@ -174,13 +196,17 @@ interface Props {
   onRefresh: () => void;
   onClose: () => void;
   onOpenTable?: (schema: string, name: string) => void;
+  triggerRef?: RefObject<HTMLElement | null>;
 }
 
-export function ObjectInspector({ sessionId, schema, target, tables, columns, revision, onChange, onRefresh, onClose, onOpenTable }: Props) {
+export function ObjectInspector({ sessionId, schema, target, tables, columns, revision, onChange, onRefresh, onClose, onOpenTable, triggerRef }: Props) {
   const toast = useToast();
   const asideRef = useRef<HTMLElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
+  const scopeRef = useRef<HTMLElement | null>(null);
   const restoreFocusRef = useRef(false);
+  const triggerRefLatest = useRef(triggerRef);
+  triggerRefLatest.current = triggerRef;
   const table = target?.kind === "table" ? target : undefined;
   const keys = useObjectRead(sessionId, table, revision, "foreignKeys");
   const indexes = useObjectRead(sessionId, table, revision, "indexes");
@@ -189,38 +215,53 @@ export function ObjectInspector({ sessionId, schema, target, tables, columns, re
 
   const [drawerWidth, setDrawerWidth] = useState<number | null>(() => readStoredWidth(OBJECT_INSPECTOR_WIDTH_KEY));
   const [maxWidth, setMaxWidth] = useState<number>(DRAWER_MAX_WIDTH);
+  const [measuredWidth, setMeasuredWidth] = useState<number>(300);
   const [resizing, setResizing] = useState(false);
   const [copiedTarget, setCopiedTarget] = useState(false);
   const copyTimer = useRef<number | null>(null);
   const copySeq = useRef(0);
 
   useLayoutEffect(() => {
+    const aside = asideRef.current;
     const active = document.activeElement;
-    if (active instanceof HTMLElement && (!asideRef.current || !asideRef.current.contains(active))) {
+    if (isValidFocusTarget(active) && (!aside || !aside.contains(active))) {
       openerRef.current = active;
     }
+    scopeRef.current = aside?.closest<HTMLElement>(".sql-workspace, .workspace-pane, .table-view, main") ?? null;
+
     return () => {
       if (!restoreFocusRef.current) return;
       restoreFocusRef.current = false;
-      const opener = openerRef.current;
-      const fallback = document.querySelector<HTMLElement>(".inspector-trigger");
-      const targetEl = (opener && opener.isConnected && !opener.matches(":disabled") ? opener : null)
-        ?? (fallback && !fallback.matches(":disabled") ? fallback : null);
+      const explicitTrigger = triggerRefLatest.current?.current;
+      const targetEl = (isValidFocusTarget(explicitTrigger) ? explicitTrigger : null)
+        ?? (isValidFocusTarget(openerRef.current) ? openerRef.current : null)
+        ?? findScopedRestoreTarget(scopeRef.current);
       targetEl?.focus({ preventScroll: true });
     };
   }, []);
 
   useLayoutEffect(() => {
-    const parent = asideRef.current?.parentElement;
-    if (!parent) return;
-    const syncMax = () => {
+    const aside = asideRef.current;
+    const parent = aside?.parentElement;
+    if (!aside || !parent) return;
+    const syncGeometry = () => {
       setMaxWidth(computeMaxDrawerWidth(parent.clientWidth, 0.45, 420));
+      const actual = Math.round(aside.getBoundingClientRect().width);
+      if (actual > 0) setMeasuredWidth(actual);
     };
-    syncMax();
-    const observer = new ResizeObserver(syncMax);
+    syncGeometry();
+    const observer = new ResizeObserver(syncGeometry);
     observer.observe(parent);
+    observer.observe(aside);
     return () => observer.disconnect();
   }, []);
+
+  // Re-measure synchronously after width state transitions (e.g. Enter/double-click reset to null)
+  // so aria-valuenow matches actual laid-out CSS width immediately.
+  useLayoutEffect(() => {
+    const actual = Math.round(asideRef.current?.getBoundingClientRect().width ?? 0);
+    if (actual > 0) setMeasuredWidth(actual);
+  }, [drawerWidth, maxWidth]);
 
   useEffect(() => () => {
     copySeq.current++;
@@ -233,7 +274,7 @@ export function ObjectInspector({ sessionId, schema, target, tables, columns, re
   }, [target?.schema, target?.name]);
 
   const effectiveWidth = drawerWidth !== null ? clampDrawerWidth(drawerWidth, drawerWidth, DRAWER_MIN_WIDTH, maxWidth) : null;
-  const renderedWidth = effectiveWidth ?? Math.min(maxWidth, Math.round(asideRef.current?.getBoundingClientRect().width ?? 300));
+  const ariaWidth = effectiveWidth ?? measuredWidth;
 
   const commitWidth = (next: number | null) => {
     if (next === null) {
@@ -241,7 +282,9 @@ export function ObjectInspector({ sessionId, schema, target, tables, columns, re
       writeStoredValue(OBJECT_INSPECTOR_WIDTH_KEY, null);
       return;
     }
-    const clamped = clampDrawerWidth(next, next, DRAWER_MIN_WIDTH, maxWidth);
+    const liveMax = computeMaxDrawerWidth(asideRef.current?.parentElement?.clientWidth, 0.45, 420);
+    setMaxWidth(liveMax);
+    const clamped = clampDrawerWidth(next, next, DRAWER_MIN_WIDTH, liveMax);
     setDrawerWidth(clamped);
     writeStoredValue(OBJECT_INSPECTOR_WIDTH_KEY, String(clamped));
   };
@@ -257,7 +300,7 @@ export function ObjectInspector({ sessionId, schema, target, tables, columns, re
     const startX = event.clientX;
     const currentMax = computeMaxDrawerWidth(asideRef.current.parentElement?.clientWidth, 0.45, 420);
     setMaxWidth(currentMax);
-    const startWidth = asideRef.current.getBoundingClientRect().width || effectiveWidth || 300;
+    const startWidth = Math.round(asideRef.current.getBoundingClientRect().width) || effectiveWidth || measuredWidth;
     let latest = clampDrawerWidth(startWidth, startWidth, DRAWER_MIN_WIDTH, currentMax);
     setResizing(true);
     try {
@@ -297,7 +340,7 @@ export function ObjectInspector({ sessionId, schema, target, tables, columns, re
     } catch {
       if (copySeq.current !== seq) return;
       setCopiedTarget(false);
-      toast("error", t("Could not copy"));
+      toast("error", t("Copy failed. Try again."));
     }
   };
 
@@ -321,25 +364,26 @@ export function ObjectInspector({ sessionId, schema, target, tables, columns, re
       aria-label={t("Resize object details")}
       aria-valuemin={DRAWER_MIN_WIDTH}
       aria-valuemax={maxWidth}
-      aria-valuenow={renderedWidth}
+      aria-valuenow={ariaWidth}
       title={t("Drag to resize. Double-click to reset.")}
       tabIndex={0}
       onPointerDown={startResize}
       onDoubleClick={() => commitWidth(null)}
       onKeyDown={(e) => {
-        const currentWidth = renderedWidth;
+        const liveMax = computeMaxDrawerWidth(asideRef.current?.parentElement?.clientWidth, 0.45, 420);
+        const liveWidth = Math.round(asideRef.current?.getBoundingClientRect().width ?? ariaWidth);
         if (e.key === "ArrowLeft") {
           e.preventDefault();
-          commitWidth(clampDrawerWidth(currentWidth + 16, currentWidth, DRAWER_MIN_WIDTH, maxWidth));
+          commitWidth(clampDrawerWidth(liveWidth + 16, liveWidth, DRAWER_MIN_WIDTH, liveMax));
         } else if (e.key === "ArrowRight") {
           e.preventDefault();
-          commitWidth(clampDrawerWidth(currentWidth - 16, currentWidth, DRAWER_MIN_WIDTH, maxWidth));
+          commitWidth(clampDrawerWidth(liveWidth - 16, liveWidth, DRAWER_MIN_WIDTH, liveMax));
         } else if (e.key === "Home") {
           e.preventDefault();
           commitWidth(DRAWER_MIN_WIDTH);
         } else if (e.key === "End") {
           e.preventDefault();
-          commitWidth(maxWidth);
+          commitWidth(liveMax);
         } else if (e.key === "Enter") {
           e.preventDefault();
           commitWidth(null);

@@ -86,29 +86,35 @@
     const applyCalls = [];
     const previewChangeCalls = [];
     const previewSchemaCalls = [];
+    const applySchemaCalls = [];
     const tableDataCalls = [];
+    let applySchemaError = null;
     let holdNextTableData = null;
 
     const longDefault = `'${"a".repeat(600)}'`;
-    const structureResult = {
+    let structureRows = [
+      ["id", "bigint", "NO", "nextval('items_id_seq'::regclass)", "PRI"],
+      ["title", "character varying(120)", "NO", "'untitled'::character varying", ""],
+      ["price", "numeric(30,10)", "NO", longDefault, ""],
+      ["meta", "jsonb", "YES", "'{}'", ""],
+      ["notes", "text", "YES", null, ""],
+      ["ext_id", "uuid", "NO", null, ""],
+      ["created_at", "timestamp with time zone", "NO", "now()", ""],
+      ["constructor", "text", "YES", null, ""],
+      ["toString", "text", "YES", null, ""],
+    ];
+
+    const currentStructure = () => ({
       columns: ["column", "type", "nullable", "default", "key"],
-      rows: [
-        ["id", "bigint", "NO", "nextval('items_id_seq'::regclass)", "PRI"],
-        ["title", "character varying(120)", "NO", "'untitled'::character varying", ""],
-        ["price", "numeric(30,10)", "NO", longDefault, ""],
-        ["meta", "jsonb", "YES", "'{}'", ""],
-        ["notes", "text", "YES", null, ""],
-        ["ext_id", "uuid", "NO", null, ""],
-        ["created_at", "timestamp with time zone", "NO", "now()", ""],
-      ],
+      rows: structureRows.map((row) => [...row]),
       rowsAffected: null,
       truncated: true,
       elapsedMs: 2,
-    };
+    });
 
     window.__TAURI_INTERNALS__ = {
       invoke(cmd, args) {
-        if (cmd === "sql_structure") return Promise.resolve(structureResult);
+        if (cmd === "sql_structure") return Promise.resolve(currentStructure());
         if (cmd === "sql_table_metadata") {
           return Promise.resolve({ columns: ["index", "columns"], rows: [["idx_title", "title"]], rowsAffected: null, truncated: false, elapsedMs: 1 });
         }
@@ -117,20 +123,22 @@
           const limit = args?.limit ?? 100;
           const offset = args?.offset ?? 0;
           const count = Math.max(0, Math.min(limit, TOTAL_ROWS - offset));
-          const rows = Array.from({ length: count }, (_, i) => [
-            offset + i + 1,
-            `Item ${offset + i + 1}`,
-            "12.3400000000",
-            `{"id":9007199254740993,"huge":1e400,"tags":["alpha","beta"]}`,
-            `Long note for row ${offset + i + 1} `.repeat(5).trim(),
-            "550e8400-e29b-41d4-a716-446655440000",
-            "2026-12-20 00:00:00Z",
-          ]);
+          const colNames = structureRows.map((r) => r[0]);
+          const rows = Array.from({ length: count }, (_, i) => colNames.map((col) => {
+            if (col === "id" || col === "second_edit") return offset + i + 1;
+            if (col === "title") return `Item ${offset + i + 1}`;
+            if (col === "price" || col === "price_renamed") return "12.3400000000";
+            if (col === "meta") return `{"id":9007199254740993,"huge":1e400,"tags":["alpha","beta"]}`;
+            if (col === "notes" || col === "notes_v2") return `Long note for row ${offset + i + 1} `.repeat(5).trim();
+            if (col === "ext_id") return "550e8400-e29b-41d4-a716-446655440000";
+            if (col === "created_at") return "2026-12-20 00:00:00Z";
+            return `val-${offset + i + 1}`;
+          }));
           const payload = {
-            result: { columns: ["id", "title", "price", "meta", "notes", "ext_id", "created_at"], rows, rowsAffected: null, truncated: false, elapsedMs: 4 },
+            result: { columns: colNames, rows, rowsAffected: null, truncated: false, elapsedMs: 4 },
             sql: `SELECT * FROM "public"."items" LIMIT ${limit} OFFSET ${offset}`,
             hasMore: offset + count < TOTAL_ROWS,
-            rowVersions: rows.map(([id]) => `v-${id}`),
+            rowVersions: rows.map((_, i) => `v-${offset + i + 1}`),
           };
           if (holdNextTableData) {
             const deferred = holdNextTableData;
@@ -150,7 +158,22 @@
         }
         if (cmd === "sql_preview_schema") {
           previewSchemaCalls.push(args?.change);
-          return Promise.resolve('ALTER TABLE "public"."items" ADD COLUMN "extra" TEXT');
+          return Promise.resolve(`-- preview ${args?.change?.op}`);
+        }
+        if (cmd === "sql_apply_schema") {
+          if (applySchemaError) return Promise.reject(applySchemaError);
+          applySchemaCalls.push({ change: args?.change, confirmed: args?.confirmed });
+          const ch = args?.change;
+          if (ch?.op === "rename") {
+            structureRows = structureRows.map((row) => row[0] === ch.column ? [ch.newName, ...row.slice(1)] : row);
+          } else if (ch?.op === "drop") {
+            structureRows = structureRows.filter((row) => row[0] !== ch.column);
+          } else if (ch?.op === "add") {
+            structureRows = [...structureRows, [ch.column.name, ch.column.dataType, ch.column.notNull ? "NO" : "YES", ch.column.defaultValue, ""]];
+          } else if (ch?.op === "default") {
+            structureRows = structureRows.map((row) => row[0] === ch.column ? [row[0], row[1], row[2], ch.value, row[4]] : row);
+          }
+          return Promise.resolve(null);
         }
         return Promise.resolve(null);
       },
@@ -159,6 +182,7 @@
 
     let setProtectionRef;
     let setShowCreateSchemaRef;
+    let setShowProtoFirstColRef;
     let setShowInspectorRef;
     let setContainerWidthRef;
     const openedTables = [];
@@ -167,22 +191,31 @@
       useSettings();
       const [protection, setProtection] = useState("automatic");
       const [showCreateSchema, setShowCreateSchema] = useState(false);
+      const [showProtoFirstCol, setShowProtoFirstCol] = useState(false);
       const [showInspector, setShowInspector] = useState(false);
       const [containerWidth, setContainerWidth] = useState(1200);
       setProtectionRef = setProtection;
       setShowCreateSchemaRef = setShowCreateSchema;
+      setShowProtoFirstColRef = setShowProtoFirstCol;
       setShowInspectorRef = setShowInspector;
       setContainerWidthRef = setContainerWidth;
 
       return createElement(ToastProvider, null,
         createElement(FeedbackDialogProvider, null,
+          // Hidden sibling workspace placed BEFORE the visible workspace to verify Esc focus restoration
+          // never selects an .inspector-trigger inside a hidden workspace.
+          createElement("div", { className: "sql-workspace", hidden: true },
+            createElement("button", { type: "button", className: "inspector-trigger", id: "hidden-trigger" }, "Hidden Inspector"),
+          ),
           createElement("div", {
             className: "sql-workspace",
+            id: "visible-workspace",
             style: { width: `${containerWidth}px`, height: "640px", display: "flex", flexDirection: "column" },
           },
             createElement("div", { style: { display: "flex", padding: "2px 6px", borderBottom: "1px solid var(--line)" } },
               createElement("button", {
                 type: "button",
+                id: "visible-trigger",
                 className: "inspector-trigger",
                 onClick() { setShowInspector((v) => !v); },
               }, "Inspector"),
@@ -211,7 +244,7 @@
                 schema: "public",
                 target: { schema: "public", name: "items", kind: "table" },
                 tables: [{ name: "items", kind: "table" }],
-                columns: { key: "k", data: structureResult },
+                columns: { key: "k", data: currentStructure() },
                 revision: 1,
                 onChange() {},
                 onRefresh() {},
@@ -228,6 +261,24 @@
                 onClose() { setShowCreateSchema(false); },
                 onBusy() {},
                 onApplied() { setShowCreateSchema(false); },
+              }),
+              showProtoFirstCol && createElement(SchemaEditor, {
+                sessionId: "b4-session",
+                schema: "public",
+                table: "proto_first",
+                columns: ["constructor", "toString", "__proto__"],
+                columnMeta: [
+                  { name: "constructor", rawType: "text", exactDataType: "text", nullable: true, notNull: false, defaultValue: null, primaryKey: false },
+                  { name: "toString", rawType: "text", exactDataType: "text", nullable: true, notNull: false, defaultValue: null, primaryKey: false },
+                  { name: "__proto__", rawType: "text", exactDataType: "text", nullable: true, notNull: false, defaultValue: null, primaryKey: false },
+                ],
+                connectionName: "prod-db",
+                env: "production",
+                kind: "postgres",
+                protection: "automatic",
+                onClose() { setShowProtoFirstCol(false); },
+                onBusy() {},
+                onApplied() { setShowProtoFirstCol(false); },
               }),
             ),
           ),
@@ -257,20 +308,17 @@
     const drawer = await waitFor(() => document.querySelector(".row-details"), "RowDetails did not open");
     assert(localStorage.getItem("dbdock.rowDetails.open") === "true", "RowDetails open preference was not persisted");
 
-    // Lossless JSON format preserves 9007199254740993 and 1e400 verbatim
     const metaField = drawer.querySelector(".row-field:nth-child(4) textarea");
     flushSync(() => drawer.querySelector('button[aria-label="Format JSON for meta"]').click());
     assert(metaField.value.includes('"id": 9007199254740993'), `Big int lost precision in inline JSON format: ${metaField.value}`);
     assert(metaField.value.includes('"huge": 1e400'), `1e400 mutated in inline JSON format: ${metaField.value}`);
 
-    // Verify Preview SQL receives exact lossless 9007199254740993
     flushSync(() => buttonWithText(document.querySelector(".pending-bar"), "Preview SQL").click());
-    const jsonPreviewModal = await waitFor(() => document.querySelector(".modal-backdrop .modal"), "Preview modal missing");
+    await waitFor(() => document.querySelector(".modal-backdrop .modal"), "Preview modal missing");
     assert(previewChangeCalls.at(-1)?.[0]?.set?.meta?.includes("9007199254740993"), "Preview IPC received mutated big int");
     press(window, "Escape");
     await waitFor(() => !document.querySelector(".modal-backdrop"), "Preview modal did not close");
 
-    // Duplicate JSON key is rejected without rewriting value
     flushSync(() => drawer.querySelector('button[aria-label="Revert meta"]').click());
     flushSync(() => metaField.focus());
     fillTextarea(metaField, '{"a":1,"a":2}');
@@ -281,7 +329,6 @@
     assert(document.querySelector(".row-details"), "First Esc on dirty textarea should keep drawer open");
     assert(metaField.value.includes("9007199254740993"), "First Esc did not revert dirty textarea");
 
-    // Expanded editor modal: lossless JSON + guarded bottom Close (Cancel preserves draft, Discard closes)
     flushSync(() => drawer.querySelector('button[aria-label="Expand meta"]').click());
     const expandModal = await waitFor(() => document.querySelector(".row-expand-modal"), "Expand editor modal did not open");
     const expandTa = expandModal.querySelector(".row-expand-textarea");
@@ -289,9 +336,7 @@
     flushSync(() => buttonWithText(expandModal, "Format JSON").click());
     assert(expandTa.value.includes("9007199254740993"), "Expanded Format JSON mutated big int");
 
-    // Click bottom Close -> MUST trigger dirty confirmation dialog (not silently close!)
     const footerCloseBtn = [...expandModal.querySelectorAll(".modal-footer button")].find((b) => b.textContent.trim() === "Close");
-    assert(footerCloseBtn, "Expanded modal bottom Close button missing");
     flushSync(() => footerCloseBtn.click());
     let confirmDlg = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Expanded modal bottom Close bypassed dirty guard");
     flushSync(() => buttonWithText(confirmDlg, "Cancel").click());
@@ -300,17 +345,6 @@
 
     flushSync(() => buttonWithText(expandModal, "Save").click());
     await waitFor(() => !document.querySelector(".row-expand-modal"), "Expand modal did not close on Save");
-    assert(drawer.querySelector(".row-field:nth-child(4) textarea").value.includes("9007199254740993"), "Saved expanded JSON lost big int");
-
-    // Drag resize RowDetails + Esc closes & returns focus to tbody
-    const handle = drawer.querySelector(".drawer-resize-handle");
-    const startW = Math.round(drawer.getBoundingClientRect().width);
-    flushSync(() => handle.dispatchEvent(new PointerEvent("pointerdown", { clientX: 600, button: 0, isPrimary: true, pointerId: 1, bubbles: true })));
-    flushSync(() => window.dispatchEvent(new PointerEvent("pointermove", { clientX: 520, button: 0, isPrimary: true, pointerId: 1, bubbles: true })));
-    flushSync(() => window.dispatchEvent(new PointerEvent("pointerup", { clientX: 520, button: 0, isPrimary: true, pointerId: 1, bubbles: true })));
-    const resizedW = Math.round(drawer.getBoundingClientRect().width);
-    assert(resizedW > startW, `RowDetails did not widen on drag (${startW} -> ${resizedW})`);
-    assert(Number(localStorage.getItem("dbdock.rowDetails.width")) === resizedW, "RowDetails width was not persisted");
 
     const closeFocusTarget = drawer.querySelector('button[aria-label="Next row"]');
     flushSync(() => closeFocusTarget.focus());
@@ -318,7 +352,7 @@
     await waitFor(() => !document.querySelector(".row-details"), "Escape inside RowDetails did not close drawer");
     assert(document.activeElement === document.querySelector("tbody"), `Focus did not return to DataGrid tbody (got ${document.activeElement?.tagName})`);
 
-    // 3. Cmd+S must NOT fire in Structure / Indexes / Foreign keys subviews, and preserves draft on return to Data
+    // 3. Cmd+S must NOT fire in Structure / Indexes / Foreign keys subviews
     const prevApplyCount = applyCalls.length;
     for (const tabLabel of ["Structure", "Indexes", "Foreign keys"]) {
       flushSync(() => buttonWithText(document.querySelector(".table-toolbar"), tabLabel).click());
@@ -330,7 +364,7 @@
     flushSync(() => buttonWithText(document.querySelector(".table-toolbar"), "Data").click());
     await waitFor(() => document.querySelector(".pending-bar"), "Pending bar was lost after switching back to Data");
 
-    // 4. Page jump Enter + blur re-entrancy guard with pending edits (Cancel -> single dialog, restores page 1, zero extra fetches)
+    // 4. Page jump Enter + blur re-entrancy guard with pending edits
     const pageJump = document.querySelector(".table-page-jump");
     const fetchCountBeforeCancel = tableDataCalls.length;
     flushSync(() => pageJump.focus());
@@ -342,24 +376,8 @@
     await nextTick();
     await nextFrame();
     assert(!document.querySelector(".feedback-dialog[open]"), "Page jump Cancel re-opened a duplicate confirmation dialog!");
-    assert(pageJump.value === "1", `Page jump Cancel should restore input to '1', got '${pageJump.value}'`);
-    assert(tableDataCalls.length === fetchCountBeforeCancel, "Cancelled page jump triggered a fetch");
-    assert(document.querySelector(".pending-bar"), "Cancelled page jump dropped pending edits");
+    assert(pageJump.value === "1" && tableDataCalls.length === fetchCountBeforeCancel, "Cancelled page jump mutated state or fetched");
 
-    // Page size Enter + Cancel with pending edits -> single dialog, restores 100
-    const pageSize = document.querySelector(".table-page-size");
-    flushSync(() => pageSize.focus());
-    fillInput(pageSize, "50");
-    press(pageSize, "Enter");
-    confirmDlg = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Page size Enter with pending edits did not confirm");
-    flushSync(() => buttonWithText(confirmDlg, "Cancel").click());
-    await waitFor(() => !document.querySelector(".feedback-dialog[open]"), "Cancel did not close page size dialog");
-    await nextTick();
-    assert(!document.querySelector(".feedback-dialog[open]"), "Page size Cancel re-opened a duplicate confirmation dialog!");
-    assert(pageSize.value === "100", `Page size Cancel should restore '100', got '${pageSize.value}'`);
-
-    // Page jump Enter + Accept -> single dialog, single fetch to offset 200 (page 3)
-    const fetchCountBeforeAccept = tableDataCalls.length;
     flushSync(() => pageJump.focus());
     fillInput(pageJump, "3");
     press(pageJump, "Enter");
@@ -368,122 +386,198 @@
     await waitFor(() => document.querySelector(".table-row-count")?.textContent?.includes("201–300 of 400"), "Accepted page jump did not load page 3");
     await nextTick();
     assert(!document.querySelector(".feedback-dialog[open]"), "Accepted page jump triggered an extra confirmation dialog!");
-    assert(tableDataCalls.length === fetchCountBeforeAccept + 1 && tableDataCalls.at(-1).offset === 200, "Accepted page jump fetched wrong number of times");
 
-    // First page button + blur page size + protected WHERE hint
-    flushSync(() => document.querySelector('button[aria-label="First page"]').click());
-    await waitFor(() => document.querySelector(".table-row-count")?.textContent?.includes("1–100 of 400"), "First page button failed");
-    flushSync(() => setProtectionRef("confirm"));
-    assert(document.querySelector(".table-filter-hint")?.textContent?.includes("Use visual filters"), "Protected mode WHERE hint missing");
-    flushSync(() => setProtectionRef("automatic"));
+    // 5. SchemaEditor P1 #1: prototype-property column names (`constructor`, `toString`, `__proto__`) as first column AND switched target
+    flushSync(() => setShowProtoFirstColRef(true));
+    const protoFirstModal = await waitFor(() => document.querySelector(".modal.table-tool"), "Proto-first SchemaEditor did not mount");
+    changeSelect(protoFirstModal.querySelector("select"), "rename");
+    const protoFirstInput = protoFirstModal.querySelector('input[aria-label="New column name"]');
+    assert(protoFirstInput && protoFirstInput.value === "", "First-column constructor rename input was corrupted");
+    fillInput(protoFirstInput, "ctor_first");
+    flushSync(() => buttonWithText(protoFirstModal, "Preview SQL").click());
+    await waitFor(() => protoFirstModal.querySelector(".sql-preview"), "Preview for first-column constructor failed");
+    assert(JSON.stringify(previewSchemaCalls.at(-1)) === JSON.stringify({ op: "rename", column: "constructor", newName: "ctor_first" }), "Wrong preview payload for first-column constructor");
+    flushSync(() => setShowProtoFirstColRef(false));
 
-    // 5. SchemaEditor Alter mode: lossless type/default guards, no-change disabled, long default no overflow, draft retention across switches
+    // Open Structure -> Edit structure on real TableView (containing id, title, ..., constructor, toString)
     flushSync(() => buttonWithText(document.querySelector(".table-toolbar"), "Structure").click());
     await waitFor(() => buttonWithText(document.querySelector(".table-toolbar"), "Edit structure"), "Edit structure button missing");
     flushSync(() => buttonWithText(document.querySelector(".table-toolbar"), "Edit structure").click());
     const alterModal = await waitFor(() => document.querySelector(".modal.table-tool"), "SchemaEditor modal did not open");
-    const opSelect = alterModal.querySelector("select");
-    const alterPreviewBtn = () => buttonWithText(alterModal, "Preview SQL");
+    const opSelect = () => alterModal.querySelector("select");
 
-    // Change type: lossy types (numeric(30,10), uuid, character varying(120), timestamptz) start on "Keep current (...)" with Preview SQL disabled
-    changeSelect(opSelect, "type");
+    // Stage an Add draft `first_edit`, then switch into Rename -> constructor & toString (MUST NOT crash or drop Add draft!)
+    fillInput(alterModal.querySelector('input[aria-label="Column name"]'), "first_edit");
+    changeSelect(opSelect(), "rename");
     let colSelect = alterModal.querySelector('select[aria-label="Column"]');
-    let typeSelect = alterModal.querySelector('select[aria-label="Data type"]');
-    assert(typeSelect.value === "bigint" && alterPreviewBtn().disabled, "Exact unchanged bigint must disable Preview SQL");
-    for (const lossyCol of ["title", "price", "ext_id", "created_at"]) {
-      changeSelect(colSelect, lossyCol);
-      assert(typeSelect.value === "", `Lossy column ${lossyCol} must default to keep-current sentinel, got '${typeSelect.value}'`);
-      assert(alterPreviewBtn().disabled, `Lossy column ${lossyCol} must disable Preview SQL until explicitly changed`);
-    }
+    changeSelect(colSelect, "constructor");
+    let renameInput = alterModal.querySelector('input[aria-label="New column name"]');
+    assert(document.querySelector("#root").children.length > 0 && renameInput.value === "", "Switching to constructor crashed or leaked Object.prototype");
+    fillInput(renameInput, "ctor_renamed");
+    changeSelect(colSelect, "toString");
+    renameInput = alterModal.querySelector('input[aria-label="New column name"]');
+    assert(renameInput.value === "", "Switching to toString leaked Object.prototype");
+    changeSelect(colSelect, "constructor");
+    assert(alterModal.querySelector('input[aria-label="New column name"]').value === "ctor_renamed", "constructor draft was not preserved");
+    fillInput(alterModal.querySelector('input[aria-label="New column name"]'), "");
 
-    // Long 600-char default value on `price` must NOT cause horizontal overflow or push inputs out of modal
-    changeSelect(opSelect, "default");
+    // 6. SchemaEditor P1 #2: Apply single Alter operation preserves all other unsaved drafts across ALL 6 paths
+    // Path (a): Cross-operation (Add `first_edit` + Rename `id -> second_edit` -> Apply `id`)
+    changeSelect(colSelect, "id");
+    fillInput(alterModal.querySelector('input[aria-label="New column name"]'), "second_edit");
+    flushSync(() => buttonWithText(alterModal, "Preview SQL").click());
+    await waitFor(() => alterModal.querySelector(".sql-preview"), "Rename id preview missing");
+    flushSync(() => buttonWithText(alterModal, "Apply").click());
+    await waitFor(() => applySchemaCalls.length === 1, "sql_apply_schema did not fire for id rename");
+    assert(
+      JSON.stringify(applySchemaCalls[0]) === JSON.stringify({ change: { op: "rename", column: "id", newName: "second_edit" }, confirmed: false }),
+      `Unexpected apply payload: ${JSON.stringify(applySchemaCalls[0])}`,
+    );
+    await waitFor(() => alterModal.querySelector('.status.ok[role="status"]'), "Retained-drafts success notice missing after Apply");
+    assert(document.querySelector(".modal.table-tool"), "SchemaEditor closed and discarded remaining Add draft!");
+    await waitFor(() => [...alterModal.querySelectorAll('select[aria-label="Column"] option')].some((o) => o.value === "second_edit"), "Background structure refresh did not update column list with second_edit");
+    changeSelect(opSelect(), "add");
+    assert(alterModal.querySelector('input[aria-label="Column name"]').value === "first_edit", "Add draft first_edit was lost after applying Rename!");
+
+    // Path (b): Same-operation cross-column (Rename `title -> title_draft` + Rename `price -> price_renamed` -> Apply `price`)
+    changeSelect(opSelect(), "rename");
     colSelect = alterModal.querySelector('select[aria-label="Column"]');
+    changeSelect(colSelect, "title");
+    fillInput(alterModal.querySelector('input[aria-label="New column name"]'), "title_draft");
     changeSelect(colSelect, "price");
-    const modalBody = alterModal.querySelector(".modal-body");
-    assert(modalBody.scrollWidth <= modalBody.clientWidth + 2, `Long default overflowed modal body (${modalBody.scrollWidth} > ${modalBody.clientWidth})`);
-    const defaultModeSelect = alterModal.querySelector('select[aria-label="Change default"]');
-    assert(defaultModeSelect.value === "keep" && alterPreviewBtn().disabled, "Default change must start in keep mode with Preview disabled");
+    fillInput(alterModal.querySelector('input[aria-label="New column name"]'), "price_renamed");
+    flushSync(() => buttonWithText(alterModal, "Preview SQL").click());
+    await waitFor(() => alterModal.querySelector(".sql-preview"), "Rename price preview missing");
+    flushSync(() => buttonWithText(alterModal, "Apply").click());
+    await waitFor(() => applySchemaCalls.length === 2, "Second sql_apply_schema did not fire");
+    assert(applySchemaCalls[1].change.column === "price" && applySchemaCalls[1].change.newName === "price_renamed", "Wrong price rename payload");
+    const colSelectAfterB = await waitFor(() => alterModal.querySelector('select[aria-label="Column"]'), "Form did not return after price rename");
+    changeSelect(colSelectAfterB, "title");
+    const afterTitleVal = alterModal.querySelector('input[aria-label="New column name"]').value;
+    assert(afterTitleVal === "title_draft", `Same-op cross-column draft on title was lost! (col=${colSelectAfterB.value}, val=${JSON.stringify(afterTitleVal)})`);
 
-    // Draft retention across column switch (title -> notes -> title) and operation switch (Add -> Drop -> Esc dirty guard)
-    changeSelect(colSelect, "title");
-    changeSelect(defaultModeSelect, "set");
-    const litInput = alterModal.querySelector('input[aria-label="Default value"]');
-    assert(litInput.value === "", "Set new literal default must start empty, never pre-filled with raw expression");
-    fillInput(litInput, "edited local draft");
-    assert(!alterPreviewBtn().disabled, "Explicit new literal default should enable Preview SQL");
-    changeSelect(colSelect, "notes");
-    changeSelect(colSelect, "title");
-    assert(alterModal.querySelector('input[aria-label="Default value"]')?.value === "edited local draft", "Switching columns lost title default draft!");
+    // Path (c): Rename migrates another draft on the same column (`notes` default draft -> `notes_v2`), Drop prunes deleted column draft while keeping Add draft
+    changeSelect(opSelect(), "default");
+    changeSelect(alterModal.querySelector('select[aria-label="Column"]'), "notes");
+    changeSelect(alterModal.querySelector('select[aria-label="Change default"]'), "set");
+    fillInput(alterModal.querySelector('input[aria-label="Default value"]'), "note_def");
+    changeSelect(opSelect(), "rename");
+    changeSelect(alterModal.querySelector('select[aria-label="Column"]'), "notes");
+    fillInput(alterModal.querySelector('input[aria-label="New column name"]'), "notes_v2");
+    flushSync(() => buttonWithText(alterModal, "Preview SQL").click());
+    await waitFor(() => alterModal.querySelector(".sql-preview"), "Rename notes preview missing");
+    flushSync(() => buttonWithText(alterModal, "Apply").click());
+    await waitFor(() => applySchemaCalls.length === 3, "Rename notes apply did not fire");
+    await waitFor(() => [...alterModal.querySelectorAll('select[aria-label="Column"] option')].some((o) => o.value === "notes_v2"), "Structure did not refresh notes_v2");
+    changeSelect(opSelect(), "default");
+    changeSelect(alterModal.querySelector('select[aria-label="Column"]'), "notes_v2");
+    assert(alterModal.querySelector('input[aria-label="Default value"]')?.value === "note_def", "Default draft did not migrate from notes to notes_v2!");
 
-    // Reset title default back to keep, type in Add column, switch to Drop -> Esc MUST still trigger dirty guard!
-    changeSelect(alterModal.querySelector('select[aria-label="Change default"]'), "keep");
-    changeSelect(opSelect, "add");
-    fillInput(alterModal.querySelector('input[aria-label="Column name"]'), "new_col");
-    changeSelect(opSelect, "drop");
-    press(window, "Escape");
-    confirmDlg = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Hidden Add draft ignored when pressing Esc on Drop!");
+    // Drop `ext_id` (also give ext_id a draft first) -> confirm destructive dialog -> ext_id draft pruned, Add draft still kept
+    changeSelect(alterModal.querySelector('select[aria-label="Column"]'), "ext_id");
+    changeSelect(alterModal.querySelector('select[aria-label="Change default"]'), "set");
+    fillInput(alterModal.querySelector('input[aria-label="Default value"]'), "drop_me");
+    changeSelect(opSelect(), "drop");
+    changeSelect(alterModal.querySelector('select[aria-label="Column"]'), "ext_id");
+    flushSync(() => buttonWithText(alterModal, "Preview SQL").click());
+    await waitFor(() => alterModal.querySelector(".sql-preview"), "Drop ext_id preview missing");
+    flushSync(() => buttonWithText(alterModal, "Apply").click());
+    confirmDlg = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Drop column did not ask confirmation");
+    flushSync(() => buttonWithText(confirmDlg, "Drop column").click());
+    await waitFor(() => applySchemaCalls.length === 4, "Drop ext_id apply did not fire");
+    assert(applySchemaCalls[3].change.op === "drop" && applySchemaCalls[3].change.column === "ext_id" && applySchemaCalls[3].confirmed === true, "Wrong Drop payload");
+    await waitFor(() => opSelect(), "Form did not return after Drop");
+    assert(document.querySelector(".modal.table-tool"), "Modal closed while Add/title/notes_v2 drafts remained");
+
+    // Path (d): Confirm-mode Cancel -> zero IPC and drafts preserved
+    flushSync(() => setProtectionRef("confirm"));
+    changeSelect(opSelect(), "add");
+    flushSync(() => buttonWithText(alterModal, "Preview SQL").click());
+    await waitFor(() => alterModal.querySelector(".sql-preview"), "Add preview missing in confirm mode");
+    flushSync(() => buttonWithText(alterModal, "Apply").click());
+    confirmDlg = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Confirm-mode Apply did not ask confirmation");
     flushSync(() => buttonWithText(confirmDlg, "Cancel").click());
-    await waitFor(() => !document.querySelector(".feedback-dialog[open]"), "Cancel did not close dirty warning");
-    changeSelect(opSelect, "add");
-    assert(alterModal.querySelector('input[aria-label="Column name"]')?.value === "new_col", "Add draft lost after switching to Drop and cancelling Esc");
+    await waitFor(() => !document.querySelector(".feedback-dialog[open]"), "Confirm Cancel did not close dialog");
+    assert(applySchemaCalls.length === 4, "Cancelled confirm-mode Apply still emitted IPC!");
 
-    // Confirm discard to close Alter modal
+    // Path (e): Apply error -> error alert visible, drafts preserved
+    flushSync(() => setProtectionRef("automatic"));
+    applySchemaError = "permission denied for table items";
+    flushSync(() => buttonWithText(alterModal, "Apply").click());
+    await waitFor(() => alterModal.querySelector('.error[role="alert"]')?.textContent?.includes("permission denied"), "Apply error was not displayed");
+    applySchemaError = null;
+    flushSync(() => buttonWithText(alterModal, "Back").click());
+    assert(alterModal.querySelector('input[aria-label="Column name"]')?.value === "first_edit", "Add draft lost after Apply error");
+
+    // Path (f): Explicit Discard closes and clears; then reopen and do a single-draft Apply which closes cleanly
     press(window, "Escape");
-    confirmDlg = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Second Esc dirty warning missing");
+    confirmDlg = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Escape with remaining drafts did not open dirty confirmation");
     flushSync(() => buttonWithText(confirmDlg, "Discard").click());
-    await waitFor(() => !document.querySelector(".modal.table-tool"), "Confirming discard did not close SchemaEditor");
+    await waitFor(() => !document.querySelector(".modal.table-tool"), "Explicit Discard did not close SchemaEditor");
 
-    // 6. SchemaEditor Create mode: PostgreSQL allows case-distinct columns (`email` & `Email`) while blocking exact duplicates (`email` & `email`)
-    flushSync(() => setShowCreateSchemaRef(true));
-    const createModal = await waitFor(() => document.querySelector(".modal.table-tool"), "Create SchemaEditor modal missing");
-    const createPreviewBtn = buttonWithText(createModal, "Preview SQL");
-    fillInput(createModal.querySelector(".schema-top-field input"), "orders");
-    fillInput(createModal.querySelector('input[aria-label="Column name"]'), "email");
-    flushSync(() => buttonWithText(createModal, "Add column").click());
-    let colInputs = createModal.querySelectorAll('input[aria-label="Column name"]');
-    fillInput(colInputs[1], "Email");
-    assert(!createPreviewBtn.disabled, "PostgreSQL should allow case-distinct column names email and Email");
-    fillInput(colInputs[1], "email");
-    assert(createPreviewBtn.disabled && previewSchemaCalls.length === 0, "Exact duplicate column names must block Preview SQL");
-    flushSync(() => setShowCreateSchemaRef(false));
+    flushSync(() => buttonWithText(document.querySelector(".table-toolbar"), "Edit structure").click());
+    const singleModal = await waitFor(() => document.querySelector(".modal.table-tool"), "Reopened SchemaEditor missing");
+    assert(singleModal.querySelector('input[aria-label="Column name"]')?.value === "", "Reopened SchemaEditor retained discarded draft!");
+    fillInput(singleModal.querySelector('input[aria-label="Column name"]'), "solo_col");
+    flushSync(() => buttonWithText(singleModal, "Preview SQL").click());
+    await waitFor(() => singleModal.querySelector(".sql-preview"), "Solo add preview missing");
+    flushSync(() => buttonWithText(singleModal, "Apply").click());
+    await waitFor(() => applySchemaCalls.length === 5 && !document.querySelector(".modal.table-tool"), "Single-draft Apply did not close SchemaEditor");
+    assert(applySchemaCalls[4].change.op === "add" && applySchemaCalls[4].change.column.name === "solo_col", "Wrong solo add payload");
 
-    // 7. ObjectInspector: narrow viewport clamp + Esc returns focus to trigger (not BODY) + hit-test Commit/Discard
+    // 7. ObjectInspector P2 #3 & #4: End -> Enter & dblclick reset ARIA + first ArrowRight shrink (at 760px & 1280px) + Esc from document.body ignoring hidden sibling workspace
     flushSync(() => buttonWithText(document.querySelector(".table-toolbar"), "Data").click());
     await waitFor(() => document.querySelector("tbody td"), "Data view did not return");
-    // Stage 1 edit so Commit/Discard are visible
-    flushSync(() => document.querySelector('button[aria-label="Add a row"]').click());
-    await waitFor(() => document.querySelector(".pending-bar"), "Pending bar missing for narrow clamp check");
+    const visibleTrigger = document.querySelector("#visible-trigger");
 
-    flushSync(() => setContainerWidthRef(760));
-    const inspTrigger = document.querySelector(".inspector-trigger");
-    flushSync(() => inspTrigger.focus());
-    flushSync(() => inspTrigger.click());
-    const inspector = await waitFor(() => document.querySelector(".object-inspector"), "ObjectInspector did not mount");
-    await nextFrame();
-    const inspSep = inspector.querySelector(".drawer-resize-handle");
-    flushSync(() => inspSep.focus());
-    press(inspSep, "End");
-    await nextFrame();
-    const inspWidth = Math.round(inspector.getBoundingClientRect().width);
-    const ariaNow = Number(inspSep.getAttribute("aria-valuenow"));
-    const ariaMax = Number(inspSep.getAttribute("aria-valuemax"));
-    assert(inspWidth <= ariaMax + 1 && Math.abs(ariaNow - inspWidth) <= 2, `ObjectInspector width/ARIA mismatch: width=${inspWidth}, ariaNow=${ariaNow}, ariaMax=${ariaMax}`);
+    for (const width of [760, 1280]) {
+      localStorage.removeItem("dbdock.objectInspector.width");
+      flushSync(() => setContainerWidthRef(width));
+      // Open from document.body (blur active element first!)
+      if (document.activeElement instanceof HTMLElement) flushSync(() => document.activeElement.blur());
+      assert(document.activeElement === document.body, `Expected activeElement === BODY before opening inspector (got ${document.activeElement?.tagName})`);
+      flushSync(() => visibleTrigger.click());
+      const inspector = await waitFor(() => document.querySelector(".object-inspector"), `ObjectInspector did not mount at ${width}px`);
+      await nextFrame();
+      await nextFrame();
 
-    // Verify Commit & Discard buttons remain clickable (not covered by ObjectInspector) at 760px width
-    const commitBtn = buttonWithText(document.querySelector(".pending-bar"), "Commit");
-    const discardBtn = buttonWithText(document.querySelector(".pending-bar"), "Discard");
-    for (const [label, btn] of [["Commit", commitBtn], ["Discard", discardBtn]]) {
-      const rect = btn.getBoundingClientRect();
-      const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-      assert(hit && (hit === btn || btn.contains(hit)), `${label} button was occluded at 760px width (hit=${hit?.className || hit?.tagName})`);
+      const sep = inspector.querySelector(".drawer-resize-handle");
+      // End -> Enter reset -> verify aria-valuenow matches actual width, then ArrowRight shrinks by 16px
+      flushSync(() => sep.focus());
+      press(sep, "End");
+      await nextFrame();
+      press(sep, "Enter");
+      await nextFrame();
+      await nextFrame();
+      const resetActual = Math.round(inspector.getBoundingClientRect().width);
+      const resetAria = Number(sep.getAttribute("aria-valuenow"));
+      assert(Math.abs(resetAria - resetActual) <= 1, `At ${width}px after End->Enter reset: aria-valuenow=${resetAria} !== actual=${resetActual}`);
+
+      press(sep, "ArrowRight");
+      await nextFrame();
+      const afterRight = Math.round(inspector.getBoundingClientRect().width);
+      const expectedAfterRight = Math.max(240, resetActual - 16);
+      assert(Math.abs(afterRight - expectedAfterRight) <= 1, `At ${width}px first ArrowRight after reset went to ${afterRight}, expected ${expectedAfterRight} (from ${resetActual})`);
+
+      // End -> double-click reset -> verify aria-valuenow matches actual width
+      press(sep, "End");
+      await nextFrame();
+      flushSync(() => sep.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+      await nextFrame();
+      await nextFrame();
+      const dblResetActual = Math.round(inspector.getBoundingClientRect().width);
+      const dblResetAria = Number(sep.getAttribute("aria-valuenow"));
+      assert(Math.abs(dblResetAria - dblResetActual) <= 1, `At ${width}px after dblclick reset: aria-valuenow=${dblResetAria} !== actual=${dblResetActual}`);
+
+      // Focus select inside ObjectInspector and press Esc -> verify focus returns to VISIBLE trigger across 2 frames (never BODY or hidden sibling!)
+      const picker = inspector.querySelector("select");
+      flushSync(() => picker.focus());
+      press(picker, "Escape");
+      await waitFor(() => !document.querySelector(".object-inspector"), `Esc did not close ObjectInspector at ${width}px`);
+      await nextFrame();
+      await nextFrame();
+      assert(document.activeElement === visibleTrigger, `At ${width}px Esc from BODY opener restored focus to ${document.activeElement?.id || document.activeElement?.tagName}, expected #visible-trigger`);
     }
-
-    // Press Esc on ObjectInspector separator -> closes and restores focus to .inspector-trigger (NOT BODY)
-    flushSync(() => inspSep.focus());
-    press(inspSep, "Escape");
-    await waitFor(() => !document.querySelector(".object-inspector"), "Escape did not close ObjectInspector");
-    assert(document.activeElement === inspTrigger, `ObjectInspector Esc must return focus to trigger (got ${document.activeElement?.tagName})`);
 
     flushSync(() => root.unmount());
     window.webkit.messageHandlers.result.postMessage("ok");

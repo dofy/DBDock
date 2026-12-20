@@ -589,14 +589,12 @@ export const extraMessages: Record<string, readonly [string, string, string]> = 
   'Running previous SQL snapshot': ['正在运行历史 SQL 快照', '正在執行歷史 SQL 快照', '前回の SQL スナップショットを実行中'],
 
   // Lane B PR-B4
-  '{count} pending change(s)': ['{count} 项待提交变更', '{count} 項待提交變更', '未確定の変更 {count} 件'],
   'First page': ['回到首页', '回到首頁', '最初のページ'],
   'Go to page': ['跳转到页码', '跳轉至頁碼', 'ページへ移動'],
   'Page {page} of {total}': ['第 {page} / {total} 页', '第 {page} / {total} 頁', '{page} / {total} ページ'],
   'Page {page}': ['第 {page} 页', '第 {page} 頁', '{page} ページ'],
   'Use visual filters on protected connections': ['受保护的连接请使用可视化筛选', '受保護的連線請使用視覺化篩選', '保護された接続では視覚フィルターを使ってください'],
   'Unsaved cell edit was discarded while changing page.': ['翻页时已放弃未提交的单元格草稿。', '換頁時已捨棄未提交的儲存格草稿。', 'ページ移動により未確定のセル編集を破棄しました。'],
-  'Could not copy': ['无法复制', '無法複製', 'コピーできませんでした'],
   'Resize row details': ['调整行详情抽屉宽度', '調整資料列詳情抽屜寬度', '行の詳細パネルの幅を調整'],
   'Resize object details': ['调整对象详情抽屉宽度', '調整物件詳情抽屜寬度', 'オブジェクトの詳細パネルの幅を調整'],
   'Format JSON': ['格式化 JSON', '格式化 JSON', 'JSON を整形'],
@@ -610,7 +608,6 @@ export const extraMessages: Record<string, readonly [string, string, string]> = 
   'Column already exists': ['该列已存在', '該欄位已存在', 'この列は既に存在します'],
   'New column name must be different': ['新列名不能与原列名相同', '新欄位名稱不可與原欄位相同', '新しい列名は現在の列名と異なる必要があります'],
   'Current: {details}': ['当前：{details}', '目前：{details}', '現在: {details}'],
-  'Truncated to 5,000 rows': ['已截断至 5,000 行', '已截斷至 5,000 列', '5,000 行に制限'],
   'Open table data': ['打开表数据', '開啟資料表資料', 'テーブルデータを開く'],
   'Copy SQL': ['复制 SQL', '複製 SQL', 'SQL をコピー'],
   'Duplicate JSON key; kept original value': ['JSON 存在重复键，已保留原文', 'JSON 存在重複鍵，已保留原文', 'JSON に重複するキーがあるため元の値を保持しました'],
@@ -619,6 +616,7 @@ export const extraMessages: Record<string, readonly [string, string, string]> = 
   'Remove default': ['移除默认值', '移除預設值', '既定値を削除'],
   'Set new literal default': ['设置新字面量默认值', '設定新常值預設值', '新しいリテラル既定値を設定'],
   'New literal value': ['输入新的默认值', '輸入新的預設值', '新しい既定値を入力'],
+  'Applied change. Remaining unsaved drafts were kept.': ['变更已应用，其余未保存草稿已保留。', '變更已套用，其餘未儲存草稿已保留。', '変更を適用しました。残りの未保存の下書きは保持されています。'],
 };
 
 /** Messages owned by DBDock; driver and server details stay verbatim. */

@@ -146,9 +146,13 @@ export interface SchemaValidationResult {
   noChange?: boolean;
 }
 
+function toAsciiLowerCase(text: string): string {
+  return text.replace(/[A-Z]/g, (ch) => ch.toLowerCase());
+}
+
 function comparableIdentifier(name: string, kind: Kind): string {
   const trimmed = name.trim();
-  return kind === "postgres" ? trimmed : trimmed.toLowerCase();
+  return kind === "postgres" ? trimmed : toAsciiLowerCase(trimmed);
 }
 
 export function validateSchemaForm(input: SchemaValidationInput): SchemaValidationResult {

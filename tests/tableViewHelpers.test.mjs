@@ -78,7 +78,7 @@ test("parseStructureColumns preserves raw DB definitions and only maps exact los
   assert.equal(parsed[10].exactDataType, "varchar");
 });
 
-test("validateSchemaForm respects dialect case sensitivity and blocks unchanged Alter operations", () => {
+test("validateSchemaForm aligns ASCII case folding with Rust backend and supports prototype-property column names", () => {
   // PostgreSQL is case-sensitive for quoted identifiers
   const pgCaseCreate = helpers.validateSchemaForm({
     create: true,
@@ -124,15 +124,15 @@ test("validateSchemaForm respects dialect case sensitivity and blocks unchanged 
   });
   assert.equal(pgCaseRename.valid, true);
 
-  // MySQL is case-insensitive
+  // MySQL / SQLite fold ASCII A-Z only (matching Rust to_ascii_lowercase())
   const mysqlCaseDup = helpers.validateSchemaForm({
     create: true,
     kind: "mysql",
     tableName: "orders",
     op: "add",
     drafts: [
-      { name: "email", dataType: "text", notNull: true, primaryKey: false, defaultValue: null },
-      { name: "Email", dataType: "varchar", notNull: false, primaryKey: false, defaultValue: null },
+      { name: "title", dataType: "text", notNull: true, primaryKey: false, defaultValue: null },
+      { name: "Title", dataType: "varchar", notNull: false, primaryKey: false, defaultValue: null },
     ],
     existingColumns: [],
     selectedColumn: "",
@@ -140,6 +140,36 @@ test("validateSchemaForm respects dialect case sensitivity and blocks unchanged 
   });
   assert.equal(mysqlCaseDup.valid, false);
   assert.equal(mysqlCaseDup.columnErrors[1], "Duplicate column name");
+
+  const mysqlNonAsciiDistinct = helpers.validateSchemaForm({
+    create: true,
+    kind: "mysql",
+    tableName: "orders",
+    op: "add",
+    drafts: [
+      { name: "É", dataType: "text", notNull: false, primaryKey: false, defaultValue: null },
+      { name: "é", dataType: "text", notNull: false, primaryKey: false, defaultValue: null },
+    ],
+    existingColumns: [],
+    selectedColumn: "",
+    newName: "",
+  });
+  assert.equal(mysqlNonAsciiDistinct.valid, true);
+
+  const sqliteNonAsciiDistinct = helpers.validateSchemaForm({
+    create: true,
+    kind: "sqlite",
+    tableName: "orders",
+    op: "add",
+    drafts: [
+      { name: "É", dataType: "text", notNull: false, primaryKey: false, defaultValue: null },
+      { name: "é", dataType: "text", notNull: false, primaryKey: false, defaultValue: null },
+    ],
+    existingColumns: [],
+    selectedColumn: "",
+    newName: "",
+  });
+  assert.equal(sqliteNonAsciiDistinct.valid, true);
 
   const mysqlCaseRename = helpers.validateSchemaForm({
     create: false,
@@ -153,6 +183,21 @@ test("validateSchemaForm respects dialect case sensitivity and blocks unchanged 
   });
   assert.equal(mysqlCaseRename.valid, false);
   assert.equal(mysqlCaseRename.renameError, "New column name must be different");
+
+  // Prototype-property column names are valid identifiers
+  for (const special of ["constructor", "toString", "__proto__", "valueOf"]) {
+    const res = helpers.validateSchemaForm({
+      create: false,
+      kind: "postgres",
+      tableName: "orders",
+      op: "rename",
+      drafts: [],
+      existingColumns: ["id", "constructor", "toString", "__proto__", "valueOf"],
+      selectedColumn: special,
+      newName: `${special}_next`,
+    });
+    assert.equal(res.valid, true, `Should validate rename for ${special}`);
+  }
 
   // Alter no-change guards
   const numericMeta = {
@@ -272,16 +317,16 @@ test("drawer width clamping reserves workspace main width and persists cleanly",
   assert.equal(helpers.readStoredWidth(helpers.ROW_DETAILS_WIDTH_KEY), null);
 });
 
-test("all PR-B4 i18n keys are translated across en, zh-CN, zh-TW and ja", () => {
+test("all PR-B4 and reused PR-A3 i18n keys are translated across en, zh-CN, zh-TW and ja", () => {
   const keys = [
-    "{count} pending change(s)",
+    "{count} pending changes",
     "First page",
     "Go to page",
     "Page {page} of {total}",
     "Page {page}",
     "Use visual filters on protected connections",
     "Unsaved cell edit was discarded while changing page.",
-    "Could not copy",
+    "Copy failed. Try again.",
     "Resize row details",
     "Resize object details",
     "Format JSON",
@@ -301,9 +346,10 @@ test("all PR-B4 i18n keys are translated across en, zh-CN, zh-TW and ja", () => 
     "Remove default",
     "Set new literal default",
     "New literal value",
-    "Truncated to 5,000 rows",
+    "Truncated to 5000 rows",
     "Open table data",
     "Copy SQL",
+    "Applied change. Remaining unsaved drafts were kept.",
   ];
   for (const language of ["en", "zh-CN", "zh-TW", "ja"]) {
     updateSettings({ language });
@@ -322,7 +368,7 @@ test("all PR-B4 i18n keys are translated across en, zh-CN, zh-TW and ja", () => 
         assert.notEqual(rendered, rawFallback, `${language}: missing translation for "${key}"`);
       }
     }
-    assert.ok(t("Truncated to 5,000 rows").startsWith("·") === false, `${language}: truncated text should not start with leading dot`);
+    assert.ok(t("Truncated to 5000 rows").startsWith("·") === false, `${language}: truncated text should not start with leading dot`);
   }
   updateSettings({ language: "en" });
 });
