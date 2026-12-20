@@ -79,6 +79,7 @@ test("createRafThrottle coalesces rapid triggers into one frame and cancels on c
 
 test("styles.css unifies DataGrid windowed and non-windowed row heights at 28px", async () => {
   const css = await readFile(new URL("../src/styles.css", import.meta.url), "utf8");
+  assert.match(css, /--grid-row-height:\s*28px\s*;/);
   assert.doesNotMatch(css, /\.grid-windowed\s+td[^{]*\{[^}]*height:\s*24px/);
-  assert.match(css, /\.grid\.data-grid\s+:is\(th,\s*td\):not\(\.grid-spacer-cell\)\s*\{[^}]*height:\s*28px/);
+  assert.match(css, /\.grid\.data-grid\s+:is\(th,\s*td\):not\(\.grid-spacer-cell\)[\s\S]*?height:\s*(?:28px|var\(--grid-row-height,\s*28px\))/);
 });

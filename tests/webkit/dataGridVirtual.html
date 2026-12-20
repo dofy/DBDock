@@ -8,7 +8,9 @@
   import { flushSync } from "react-dom";
   import { createRoot } from "react-dom/client";
   import { DataGrid } from "../../src/components/DataGrid";
-  import { updateSettings } from "../../src/settings";
+  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { TableView } from "../../src/components/TableView";
+  import { updateSettings, useSettings } from "../../src/settings";
   import "../../src/styles.css";
 
   function assert(condition, message) {
@@ -77,7 +79,7 @@
     const rowReads = new Array(ROW_COUNT + 5).fill(0);
     const makeTrackedRow = (r, raw) => new Proxy(raw, {
       get(target, prop, receiver) {
-        if (prop === "0") rowReads[r] = (rowReads[r] || 0) + 1;
+        if (prop === "map") rowReads[r] = (rowReads[r] || 0) + 1;
         return Reflect.get(target, prop, receiver);
       },
     });
@@ -230,7 +232,8 @@
     press(editor, "Enter");
     assert(cellEl(1, 1).textContent === "Edited 1" && cellEl(1, 1).classList.contains("dirty"), "Enter did not commit edit");
     assert(document.activeElement === tbody, "Enter commit did not restore focus to tbody");
-    assert(rowReads[5] === 0 && rowReads[8] === 0, "Single cell edit re-rendered unaffected rows");
+    assert(rowReads[1] > 0 && rowReads[5] === 0 && rowReads[8] === 0,
+      `Single cell edit re-rendered unaffected rows: ${JSON.stringify(rowReads.slice(0, 12))}`);
 
     // Copy selected cell with Cmd+C.
     press(tbody, "c", { metaKey: true });
@@ -244,12 +247,14 @@
     assert(cellEl(2, 1).textContent === "Item 3" && !cellEl(2, 1).classList.contains("dirty"), "Escape did not cancel edit");
     assert(document.activeElement === tbody, "Escape did not restore focus to tbody");
 
-    // Blur commits edit.
+    // Blur to an external control commits edit and must NOT steal focus back to tbody.
+    const filterInput = document.querySelector(".harness-filter");
     flushSync(() => cellEl(3, 1).dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
     editor = await waitFor(() => document.querySelector(".cell-input"), "Double-click on row 3 failed");
     fillTextarea(editor, "Blur saved");
-    flushSync(() => editor.blur());
+    flushSync(() => filterInput.focus());
     assert(cellEl(3, 1).textContent === "Blur saved" && cellEl(3, 1).classList.contains("dirty"), "Blur did not commit edit");
+    assert(document.activeElement === filterInput, "Normal blur stole focus away from the external control");
 
     // 5. Verify rAF scroll coalescing & scrolling to deep rows in editable virtualized grid.
     await new Promise((resolve) => setTimeout(resolve, 60));
@@ -289,28 +294,32 @@
     assert(rowEl(450), "Row 450 did not mount after rAF scroll");
     flushSync(() => cellEl(450, 1).dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
     editor = document.querySelector(".cell-input");
-    assert(editor, "Could not edit row 450 in virtualized grid");
+    assert(editor && document.activeElement === editor, "Could not focus editor at row 450 in virtualized grid");
     fillTextarea(editor, "Deep edit 450");
-    // Scroll far away while editing: active editor must commit before unmounting instead of losing draft or deadlocking.
+    // Scroll far away while editing: active editor must commit before unmounting and restore focus to tbody without jumping scrollTop.
     scrollEl.scrollTop = 0;
     scrollEl.dispatchEvent(new Event("scroll"));
     flushRafs();
     assert(!document.querySelector(".cell-input"), "Scrolled-away editor stayed mounted");
     assert(harnessApi.getEdits()[450]?.[1] === "Deep edit 450", "Scrolling away lost active cell edit draft");
+    assert(document.activeElement === tbody, `Focus dropped to ${document.activeElement?.tagName} after virtual eviction`);
+    assert(scrollEl.scrollTop === 0, `Restoring focus jumped scrollTop to ${scrollEl.scrollTop}`);
 
     // Restore real rAF for reveal & keyboard checks.
     window.requestAnimationFrame = realRaf;
     window.cancelAnimationFrame = realCancel;
 
-    // Pressing Enter while selection (450, 1) is scrolled off-screen should reveal row 450 and mount editor.
-    tbody.focus();
-    press(tbody, "Enter");
-    editor = await waitFor(() => document.querySelector(".cell-input"), "Enter on off-screen selection did not reveal editor");
+    // Without manual tbody.focus(), pressing Enter on the active element should scroll back to row 450 and reopen editor.
+    press(document.activeElement, "Enter");
+    editor = await waitFor(() => document.querySelector(".cell-input"), "Enter on evicted selection did not reveal editor");
+    assert(scrollEl.scrollTop > 0, "Enter on off-screen selection did not scroll row 450 into view");
     assert(editor.value === "Deep edit 450", `Expected revealed editor value 'Deep edit 450', got '${editor.value}'`);
+    assert(document.activeElement === editor, "Revealed editor did not receive focus");
     press(editor, "Escape");
+    assert(document.activeElement === tbody, "Escape after reveal did not restore focus to tbody");
 
-    // Keyboard ArrowDown moves from 450 to 451.
-    press(tbody, "ArrowDown");
+    // Keyboard ArrowDown on activeElement moves from 450 to 451.
+    press(document.activeElement, "ArrowDown");
     await waitFor(() => cellEl(451, 1)?.classList.contains("sel"), "ArrowDown did not move selection to row 451");
 
     // Mark row 451 deleted -> row-deleted class & editing blocked.
@@ -351,6 +360,142 @@
     const pendingId = [...pendingRafCallbacks.keys()][0];
     flushSync(() => root.unmount());
     assert(cancelledIds.includes(pendingId), "Unmount did not cancel pending scroll requestAnimationFrame");
+    window.requestAnimationFrame = realRaf;
+    window.cancelAnimationFrame = realCancel;
+
+    // 7. Real TableView regressions:
+    //    (a) Cross-page replacement (600 rows/page) without prior blur must never write Page 1 draft into Page 2.
+    //    (b) Dynamic i18n language switch (en -> zh-CN) with stable result & selection updates DataGrid labels immediately.
+    const TOTAL_ROWS = 1200;
+    let previewCalls = [];
+    window.__TAURI_INTERNALS__ = {
+      invoke(cmd, args) {
+        if (cmd === "sql_structure") {
+          return Promise.resolve({
+            columns: ["name", "type", "key"],
+            rows: [["id", "integer", "PRI"], ["name", "text", ""]],
+            elapsedMs: 2,
+          });
+        }
+        if (cmd === "sql_table_data") {
+          const limit = args?.limit ?? 100;
+          const offset = args?.offset ?? 0;
+          const count = Math.max(0, Math.min(limit, TOTAL_ROWS - offset));
+          const pageRows = Array.from({ length: count }, (_, i) => [offset + i + 1, `Name ${offset + i + 1}`]);
+          return Promise.resolve({
+            result: { columns: ["id", "name"], rows: pageRows, elapsedMs: 3 },
+            sql: `SELECT * FROM "public"."items" LIMIT ${limit} OFFSET ${offset}`,
+            hasMore: offset + count < TOTAL_ROWS,
+            rowVersions: pageRows.map(([id]) => `mock-${id}`),
+          });
+        }
+        if (cmd === "sql_table_count") {
+          return Promise.resolve(String(TOTAL_ROWS));
+        }
+        if (cmd === "sql_preview_changes") {
+          previewCalls.push(args?.changes ?? []);
+          return Promise.resolve([]);
+        }
+        return Promise.resolve(null);
+      },
+      transformCallback() { return 0; },
+    };
+
+    const fillInput = (el, value) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, value);
+      flushSync(() => el.dispatchEvent(new Event("input", { bubbles: true })));
+    };
+
+    function TableViewHost({ sidePanelOpen }) {
+      useSettings();
+      return createElement("div", {
+        className: "sql-workspace",
+        style: { height: "380px", display: "flex", flexDirection: "column" },
+      }, createElement(FeedbackDialogProvider, null, createElement(TableView, {
+        sessionId: "tv-regression",
+        kind: "postgres",
+        schema: "public",
+        table: "items",
+        isView: false,
+        sidePanelOpen,
+        onRowToggle() {},
+        protection: "automatic",
+        connectionName: "fixture",
+        env: "local",
+        dark: false,
+        onSchemaChanged() {},
+        onReconnected() {},
+        onDirtyChange() {},
+      })));
+    }
+
+    const tvRoot = createRoot(document.querySelector("#root"));
+    const renderTableView = (sidePanelOpen) => flushSync(() => tvRoot.render(
+      createElement(TableViewHost, { sidePanelOpen }),
+    ));
+
+    // (a) Cross-page replacement without prior blur.
+    updateSettings({ language: "en", theme: "light" });
+    renderTableView(false);
+    const pageSizeInput = await waitFor(() => document.querySelector(".table-page-size"), "TableView page size input missing");
+    await waitFor(() => document.querySelector("tbody td"), "TableView initial rows missing");
+    fillInput(pageSizeInput, "600");
+    press(pageSizeInput, "Enter");
+    await waitFor(() => document.querySelector(".table-row-count")?.textContent?.includes("1–600"), "Page 1 (600 rows) did not load");
+    await waitFor(() => document.querySelector("table.grid-windowed"), "TableView 600 rows did not enable windowing");
+
+    const tvScroll = document.querySelector(".grid-scroll");
+    tvScroll.scrollTop = 450 * 28;
+    tvScroll.dispatchEvent(new Event("scroll"));
+    const page1Row450 = await waitFor(() => document.querySelector('tr[aria-rowindex="452"]'), "Page 1 row 450 did not mount");
+    const page1Cell450 = page1Row450.querySelector("td:nth-child(3)");
+    assert(page1Cell450.textContent === "Name 451", `Unexpected Page 1 row 450 cell: ${page1Cell450.textContent}`);
+    flushSync(() => page1Cell450.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    const page1Editor = await waitFor(() => document.querySelector(".cell-input"), "Page 1 editor did not open");
+    fillTextarea(page1Editor, "old-page-edit");
+    assert(document.activeElement === page1Editor, "Page 1 editor must remain focused before clicking Next page");
+
+    // Click Next page directly via DOM without blurring the active editor first.
+    const nextPageBtn = document.querySelector('button[aria-label="Next page"]');
+    flushSync(() => nextPageBtn.click());
+    await waitFor(() => document.querySelector(".table-row-count")?.textContent?.includes("601–1,200"), "Page 2 did not load");
+    await nextFrame();
+    assert(!document.querySelector(".pending-bar"), "Page replacement leaked an old-page edit into pending changes");
+    assert(!document.querySelector(".cell-input"), "Old-page editor remained mounted on Page 2");
+    assert(previewCalls.length === 0, "Unexpected preview SQL call during page replacement");
+
+    // Scroll Page 2 to index 450 (id 1051) and verify it has clean data and zero dirty state.
+    tvScroll.scrollTop = 450 * 28;
+    tvScroll.dispatchEvent(new Event("scroll"));
+    const page2Row450 = await waitFor(() => document.querySelector('tr[aria-rowindex="452"]'), "Page 2 row 450 did not mount");
+    const page2Id450 = page2Row450.querySelector("td:nth-child(2)");
+    const page2Name450 = page2Row450.querySelector("td:nth-child(3)");
+    assert(page2Id450.textContent === "1051", `Expected Page 2 row 450 id 1051, got ${page2Id450.textContent}`);
+    assert(page2Name450.textContent === "Name 1051" && !page2Name450.classList.contains("dirty"),
+      `Page 2 row 450 corrupted by Page 1 draft: text='${page2Name450.textContent}', class='${page2Name450.className}'`);
+    assert(!document.querySelector("td.dirty"), "Page 2 should contain zero dirty cells");
+
+    // (b) Dynamic language switch with stable result & selection while .cell-detail is visible.
+    renderTableView(true);
+    flushSync(() => page2Name450.click());
+    const detailBar = await waitFor(() => document.querySelector(".cell-detail"), "Cell details bar did not open");
+    assert(document.querySelector(".grid-scroll").getAttribute("aria-label") === "Data grid", "Expected English Data grid aria-label");
+    assert(detailBar.querySelector("button").textContent.trim() === "Copy", "Expected English Copy button");
+    assert(detailBar.querySelector('button[aria-label="Close cell details"]'), "Expected English Close cell details label");
+
+    flushSync(() => updateSettings({ language: "zh-CN" }));
+    assert(document.querySelector('button[aria-label="添加行"]'), "TableView toolbar did not switch to zh-CN");
+    assert(document.querySelector(".grid-scroll").getAttribute("aria-label") === "数据网格",
+      `DataGrid region aria-label stayed stale: ${document.querySelector(".grid-scroll").getAttribute("aria-label")}`);
+    assert(document.querySelector(".cell-detail button").textContent.trim() === "复制",
+      `DataGrid Copy button stayed stale: ${document.querySelector(".cell-detail button").textContent}`);
+    assert(document.querySelector('.cell-detail button[aria-label="关闭单元格详情"]'),
+      "DataGrid Close cell details aria-label stayed stale");
+
+    flushSync(() => {
+      updateSettings({ language: "en" });
+      tvRoot.unmount();
+    });
 
     window.webkit.messageHandlers.result.postMessage("ok");
   } catch (error) {

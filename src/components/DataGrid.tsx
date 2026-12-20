@@ -1,6 +1,7 @@
 import { t, tf } from "../i18n";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { Cell, QueryResult } from "../api";
+import { useSettings } from "../settings";
 import { Copy } from "lucide-react";
 import emptyResultsArt from "../assets/empty-results.webp";
 import {
@@ -30,6 +31,20 @@ export interface GridEditing {
 export interface Selection {
   r: number;
   c: number;
+}
+
+interface EditTarget extends Selection {
+  datasetKey: unknown;
+  datasetGen: number;
+}
+
+interface ActiveEditorHandle {
+  datasetKey: unknown;
+  datasetGen: number;
+  r: number;
+  c: number;
+  element: () => HTMLTextAreaElement | null;
+  commit: (restoreFocus: boolean) => void;
 }
 
 const EMPTY_COLUMNS: readonly string[] = [];
@@ -73,11 +88,15 @@ function show(v: Cell | undefined): string {
   return String(v);
 }
 
-function CellEditor({ initial, label, onDone, registerCommit }: {
+function CellEditor({ initial, label, r, c, datasetKey, datasetGen, onDone, registerEditor }: {
   initial: Cell | undefined;
   label: string;
+  r: number;
+  c: number;
+  datasetKey: unknown;
+  datasetGen: number;
   onDone: (v: Cell | undefined, restoreFocus: boolean) => void;
-  registerCommit?: (fn: (() => void) | null) => void;
+  registerEditor?: (handle: ActiveEditorHandle | null, previous?: ActiveEditorHandle) => void;
 }) {
   const init = initial === null || initial === undefined ? "" : String(initial);
   const [v, setV] = useState(init);
@@ -97,10 +116,18 @@ function CellEditor({ initial, label, onDone, registerCommit }: {
     ref.current?.select();
   }, []);
   useEffect(() => {
-    if (!registerCommit) return;
-    registerCommit(() => finishRef.current(latestValue.current, false));
-    return () => registerCommit(null);
-  }, [registerCommit]);
+    if (!registerEditor) return;
+    const handle: ActiveEditorHandle = {
+      datasetKey,
+      datasetGen,
+      r,
+      c,
+      element: () => ref.current,
+      commit: (restoreFocus: boolean) => finishRef.current(latestValue.current, restoreFocus),
+    };
+    registerEditor(handle);
+    return () => registerEditor(null, handle);
+  }, [registerEditor, datasetKey, datasetGen, r, c]);
   return (
     <textarea
       ref={ref}
@@ -136,11 +163,13 @@ interface GridRowProps {
   pendingFn: ((row: number, col: number) => Cell | undefined) | undefined;
   selectedCol: number;
   editingCol: number;
+  editorDatasetKey: unknown;
+  editorDatasetGen: number;
   selectedCellRef: RefObject<HTMLTableCellElement | null>;
   onSelectCell: (r: number, c: number) => void;
   onStartEdit: (r: number, c: number) => void;
-  onFinishEdit: (r: number, c: number, value: Cell | undefined, focusGrid: boolean) => void;
-  registerCommit: (fn: (() => void) | null) => void;
+  onFinishEdit: (datasetKey: unknown, datasetGen: number, r: number, c: number, value: Cell | undefined, focusGrid: boolean) => void;
+  registerEditor: (handle: ActiveEditorHandle | null, previous?: ActiveEditorHandle) => void;
 }
 
 const GridRow = memo(function GridRow({
@@ -153,11 +182,13 @@ const GridRow = memo(function GridRow({
   pendingFn,
   selectedCol,
   editingCol,
+  editorDatasetKey,
+  editorDatasetGen,
   selectedCellRef,
   onSelectCell,
   onStartEdit,
   onFinishEdit,
-  registerCommit,
+  registerEditor,
 }: GridRowProps) {
   return (
     <tr aria-rowindex={r + 2} className={`${selectedCol >= 0 ? "sel-row" : ""} ${rowState ? `row-${rowState}` : ""}`}>
@@ -179,10 +210,15 @@ const GridRow = memo(function GridRow({
           >
             {isEditing ? (
               <CellEditor
+                key={`${editorDatasetGen}:${r}:${c}`}
                 initial={v}
                 label={columns[c]}
-                registerCommit={registerCommit}
-                onDone={(nv, focusGrid) => onFinishEdit(r, c, nv, focusGrid)}
+                r={r}
+                c={c}
+                datasetKey={editorDatasetKey}
+                datasetGen={editorDatasetGen}
+                registerEditor={registerEditor}
+                onDone={(nv, focusGrid) => onFinishEdit(editorDatasetKey, editorDatasetGen, r, c, nv, focusGrid)}
               />
             ) : (
               show(v).slice(0, 200)
@@ -194,7 +230,9 @@ const GridRow = memo(function GridRow({
   );
 });
 
-export const DataGrid = memo(function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, rowOffset = 0, editing, selection, hideCellDetails, resetKey, emptyState }: Props) {
+export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, rowOffset = 0, editing, selection, hideCellDetails, resetKey, emptyState }: Props) {
+  // Subscribe to settings so language changes update localized labels and controls immediately.
+  useSettings();
   const [localSelection, setLocalSelection] = useState<Selection | null>(null);
   const sel = selection ? selection.current : localSelection;
   const setSel = selection?.onChange ?? setLocalSelection;
@@ -202,25 +240,50 @@ export const DataGrid = memo(function DataGrid({ result, fallbackColumns, orderB
   setSelRef.current = setSel;
   const editingRef = useRef(editing);
   editingRef.current = editing;
-  const [editCell, setEditCell] = useState<Selection | null>(null);
-  const editCellRef = useRef(editCell);
-  editCellRef.current = editCell;
-  const activeEditorCommit = useRef<(() => void) | null>(null);
+  const columns = result.columns.length ? result.columns : (fallbackColumns ?? EMPTY_COLUMNS);
+  const datasetKey = resetKey ?? result;
+  const currentDatasetKeyRef = useRef(datasetKey);
+  currentDatasetKeyRef.current = datasetKey;
+  const datasetGenRef = useRef(0);
+  const rowCountRef = useRef(result.rows.length);
+  rowCountRef.current = result.rows.length;
+
+  const [editCell, setEditCell] = useState<EditTarget | null>(null);
+  const activeEdit =
+    editCell && Object.is(editCell.datasetKey, datasetKey) && editCell.r < result.rows.length && editCell.c < columns.length
+      ? editCell
+      : null;
+  const editCellRef = useRef<EditTarget | null>(activeEdit);
+  editCellRef.current = activeEdit;
+  const activeEditorRef = useRef<ActiveEditorHandle | null>(null);
   const gridBody = useRef<HTMLTableSectionElement>(null);
   const selectedCell = useRef<HTMLTableCellElement>(null);
   const restoreFocus = useRef(false);
   const revealCell = useRef(false);
-  const columns = result.columns.length ? result.columns : (fallbackColumns ?? EMPTY_COLUMNS);
 
   const viewport = useRef<HTMLDivElement>(null);
   const windowed = shouldWindowRows(result.rows.length);
   const [windowRows, setWindowRows] = useState<GridWindow>({ start: 0, count: 48 });
 
-  const measure = useCallback((el: HTMLDivElement) => {
+  const measure = useCallback((el: HTMLDivElement, evictEditor = false) => {
     const next = computeGridWindow(el.scrollTop, el.clientHeight, GRID_ROW_HEIGHT);
-    const activeEdit = editCellRef.current;
-    if (activeEdit && !revealCell.current && (activeEdit.r < next.start || activeEdit.r >= next.start + next.count)) {
-      activeEditorCommit.current?.();
+    if (evictEditor) {
+      const currentEdit = editCellRef.current;
+      const handle = activeEditorRef.current;
+      if (
+        currentEdit &&
+        handle &&
+        !revealCell.current &&
+        Object.is(currentEdit.datasetKey, currentDatasetKeyRef.current) &&
+        Object.is(handle.datasetKey, currentDatasetKeyRef.current) &&
+        handle.datasetGen === datasetGenRef.current &&
+        (currentEdit.r < next.start || currentEdit.r >= next.start + next.count)
+      ) {
+        const editorEl = handle.element();
+        const editorHadFocus =
+          !!editorEl && (document.activeElement === editorEl || editorEl.contains(document.activeElement));
+        handle.commit(editorHadFocus);
+      }
     }
     setWindowRows((old) => (old.start === next.start && old.count === next.count ? old : next));
   }, []);
@@ -229,7 +292,7 @@ export const DataGrid = memo(function DataGrid({ result, fallbackColumns, orderB
   const scheduleMeasure = useCallback(() => {
     if (!scrollThrottle.current) {
       scrollThrottle.current = createRafThrottle(() => {
-        if (viewport.current) measure(viewport.current);
+        if (viewport.current) measure(viewport.current, true);
       });
     }
     scrollThrottle.current.trigger();
@@ -241,20 +304,45 @@ export const DataGrid = memo(function DataGrid({ result, fallbackColumns, orderB
     };
   }, [windowed]);
 
+  // Reset scroll, selection (uncontrolled), and active editor synchronously on dataset replacement
+  // before measuring the new window, so a stale editor can never write into the replacement dataset.
   useLayoutEffect(() => {
-    const el = viewport.current;
-    if (!el) return;
+    datasetGenRef.current += 1;
+    activeEditorRef.current = null;
+    editCellRef.current = null;
+    restoreFocus.current = false;
     scrollThrottle.current?.cancel();
-    el.scrollTop = 0;
-    if (windowed) measure(el);
-    // Reset scroll position only when the dataset identity changes, not when toggling windowed via row inserts.
+    const el = viewport.current;
+    if (el) {
+      el.scrollTop = 0;
+      if (windowed) measure(el, false);
+    }
+    if (!selection) {
+      setLocalSelection(gridBody.current === document.activeElement && result.rows.length && columns.length
+        ? { r: 0, c: 0 } : null);
+    }
+    setEditCell(null);
+    // Reset only when dataset identity changes, not when toggling windowed via row inserts.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resetKey ?? result]);
+  }, [datasetKey]);
+
+  // Clear stale edit coordinates and recover scroll window if rows shrink under the same resetKey.
+  useLayoutEffect(() => {
+    if (editCell && (editCell.r >= result.rows.length || editCell.c >= columns.length)) {
+      activeEditorRef.current = null;
+      editCellRef.current = null;
+      setEditCell(null);
+    }
+    const el = viewport.current;
+    if (el && windowed && windowRows.start >= result.rows.length && result.rows.length > 0) {
+      measure(el, false);
+    }
+  }, [editCell, result.rows.length, columns.length, windowed, windowRows.start, measure]);
 
   useLayoutEffect(() => {
     const el = viewport.current;
     if (!el || !windowed) return;
-    measure(el);
+    measure(el, false);
     const observer = new ResizeObserver(() => scheduleMeasure());
     observer.observe(el);
     return () => {
@@ -282,29 +370,34 @@ export const DataGrid = memo(function DataGrid({ result, fallbackColumns, orderB
     if (!ed || !ed.canEdit(c) || ed.rowState(r) === "deleted") return;
     revealCell.current = true;
     setSelRef.current({ r, c });
-    setEditCell({ r, c });
+    const target: EditTarget = {
+      r,
+      c,
+      datasetKey: currentDatasetKeyRef.current,
+      datasetGen: datasetGenRef.current,
+    };
+    editCellRef.current = target;
+    setEditCell(target);
   }, []);
 
-  const finishEdit = useCallback((r: number, c: number, nv: Cell | undefined, focusGrid: boolean) => {
+  const finishEdit = useCallback((editorDatasetKey: unknown, editorDatasetGen: number, r: number, c: number, nv: Cell | undefined, focusGrid: boolean) => {
+    if (!Object.is(editorDatasetKey, currentDatasetKeyRef.current) || editorDatasetGen !== datasetGenRef.current) {
+      return;
+    }
+    if (r >= rowCountRef.current) return;
     restoreFocus.current = focusGrid;
+    editCellRef.current = null;
     setEditCell(null);
     if (nv !== undefined && editingRef.current) editingRef.current.onChange(r, c, nv);
   }, []);
 
-  const registerCommit = useCallback((fn: (() => void) | null) => {
-    activeEditorCommit.current = fn;
-  }, []);
-
-  // TableView clears its own selection when it replaces a page. Other grids
-  // manage selection here and keep the first cell reachable from the keyboard.
-  useLayoutEffect(() => {
-    if (!selection) {
-      setLocalSelection(gridBody.current === document.activeElement && result.rows.length && columns.length
-        ? { r: 0, c: 0 } : null);
+  const registerEditor = useCallback((handle: ActiveEditorHandle | null, previous?: ActiveEditorHandle) => {
+    if (handle) {
+      activeEditorRef.current = handle;
+    } else if (!previous || activeEditorRef.current === previous) {
+      activeEditorRef.current = null;
     }
-    setEditCell(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resetKey ?? result]);
+  }, []);
 
   // Follow changes from the row panel, but let the user scroll the virtual
   // grid away from the selection without snapping back on every render.
@@ -315,21 +408,24 @@ export const DataGrid = memo(function DataGrid({ result, fallbackColumns, orderB
 
   const hasSel = sel !== null && sel.r < result.rows.length;
 
-  useEffect(() => {
-    if (restoreFocus.current && !editCell) {
+  useLayoutEffect(() => {
+    if (restoreFocus.current && !activeEdit) {
       restoreFocus.current = false;
       gridBody.current?.focus({ preventScroll: true });
     }
+  }, [activeEdit]);
+
+  useEffect(() => {
     if (revealCell.current) {
       if (windowed && hasSel && sel && (sel.r < firstRow || sel.r >= endRow || !selectedCell.current) && viewport.current) {
         viewport.current.scrollTop = sel.r * GRID_ROW_HEIGHT;
-        measure(viewport.current);
+        measure(viewport.current, false);
         return;
       }
       revealCell.current = false;
       selectedCell.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
-  }, [editCell, sel, hasSel, firstRow, endRow, windowed, hideCellDetails, measure]);
+  }, [activeEdit, sel, hasSel, firstRow, endRow, windowed, hideCellDetails, measure]);
 
   const valueAt = (r: number, c: number): Cell | undefined => {
     const p = editing?.pending(r, c);
@@ -387,7 +483,7 @@ export const DataGrid = memo(function DataGrid({ result, fallbackColumns, orderB
               }
             }}
             onKeyDown={(e) => {
-              if (e.target !== e.currentTarget || editCell || !result.rows.length) return;
+              if (e.target !== e.currentTarget || activeEdit || !result.rows.length) return;
               const move = (dr: number, dc: number) => {
                 e.preventDefault();
                 revealCell.current = true;
@@ -411,6 +507,7 @@ export const DataGrid = memo(function DataGrid({ result, fallbackColumns, orderB
             {result.rows.slice(firstRow, endRow).map((row, index) => {
               const r = firstRow + index;
               const state = editing?.rowState(r);
+              const isEditingRow = activeEdit?.r === r;
               return (
                 <GridRow
                   key={r}
@@ -422,12 +519,14 @@ export const DataGrid = memo(function DataGrid({ result, fallbackColumns, orderB
                   rowPending={editing?.pendingRow ? editing.pendingRow(r) : undefined}
                   pendingFn={fallbackPendingFn}
                   selectedCol={sel?.r === r ? sel.c : -1}
-                  editingCol={editCell?.r === r ? editCell.c : -1}
+                  editingCol={isEditingRow ? activeEdit.c : -1}
+                  editorDatasetKey={isEditingRow ? activeEdit.datasetKey : undefined}
+                  editorDatasetGen={isEditingRow ? activeEdit.datasetGen : -1}
                   selectedCellRef={selectedCell}
                   onSelectCell={selectCell}
                   onStartEdit={startEdit}
                   onFinishEdit={finishEdit}
-                  registerCommit={registerCommit}
+                  registerEditor={registerEditor}
                 />
               );
             })}
@@ -454,4 +553,4 @@ export const DataGrid = memo(function DataGrid({ result, fallbackColumns, orderB
       )}
     </div>
   );
-});
+}
