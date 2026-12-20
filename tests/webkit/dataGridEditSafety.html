@@ -132,8 +132,12 @@
       assert(previewBtn, "Preview SQL button missing");
       flushSync(() => previewBtn.click());
       await waitFor(() => previewCalls.length > prevLen, "sql_preview_changes IPC did not fire");
-      const closeBtn = [...document.querySelectorAll(".modal button")].find((b) => b.textContent.trim() === "Close");
-      if (closeBtn) flushSync(() => closeBtn.click());
+      const closeBtn = await waitFor(
+        () => [...document.querySelectorAll(".modal button")].find((b) => b.textContent.trim() === "Close"),
+        "Preview SQL modal Close button missing",
+      );
+      flushSync(() => closeBtn.click());
+      await waitFor(() => !document.querySelector(".modal-backdrop"), "Preview SQL modal did not close");
       return previewCalls.at(-1);
     };
 
@@ -141,6 +145,10 @@
       const discardBtn = [...document.querySelectorAll(".pending-bar button")].find((b) => b.textContent.includes("Discard"));
       if (discardBtn) {
         flushSync(() => discardBtn.click());
+        const confirmDlg = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Discard did not open confirmation dialog");
+        const confirmBtn = [...confirmDlg.querySelectorAll("button")].find((b) => b.textContent.trim() === "Discard");
+        assert(confirmBtn, "Discard confirmation button missing");
+        flushSync(() => confirmBtn.click());
         await waitFor(() => !document.querySelector(".pending-bar"), "Discard did not clear pending changes");
       }
     };

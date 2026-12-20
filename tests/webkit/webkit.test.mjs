@@ -107,6 +107,7 @@ for (const [fixture, name] of [
   ["prB3Round4.html?case=top-focus", "PR-B3 Round 4 (M1): preserves valid SessionTabs focus on table return and middle-click close while recovering BODY"],
   ["prB3Round4.html?case=same-paste", "PR-B3 Round 4 (M2): preserves exact [10,40) highlight across identical prefix/full/batch overwrites and liveRestoreError"],
   ["prB3Round4.html?case=error-jump", "PR-B3 Round 4 (M3): isolates PG echo SQL comments, handles trailing backslash identifiers, and hides MySQL 1054 jump"],
+  ["tableViewInteractions.html", "guards TableView discard/Cmd+S, persists RowDetails drawer preferences, backfills SchemaEditor metadata and shows ObjectInspector column metadata"],
 ]) {
   test("WebKit " + name, { skip: !macOS }, async () => {
     const path = fixture.includes(".html") ? fixture : "workspaceLifecycle.html?case=" + fixture;

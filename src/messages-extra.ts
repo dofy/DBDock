@@ -587,6 +587,32 @@ export const extraMessages: Record<string, readonly [string, string, string]> = 
   '{count} SQL draft(s) exceed the 10-item reopen limit and will be permanently lost.': ['有 {count} 份 SQL 草稿超出最近 10 条可恢复上限，关闭后将永久丢失。', '有 {count} 份 SQL 草稿超出最近 10 筆可還原上限，關閉後將永久遺失。', '{count} 件の SQL 下書きが再オープン上限（10 件）を超えているため完全に失われます。'],
   '{count} running or committing tab(s) will stay open.': ['{count} 个正在运行或提交中的标签页将保持打开。', '{count} 個正在執行或提交中的分頁將保持開啟。', '実行中またはコミット中の {count} 件のタブは開いたままになります。'],
   'Running previous SQL snapshot': ['正在运行历史 SQL 快照', '正在執行歷史 SQL 快照', '前回の SQL スナップショットを実行中'],
+
+  // Lane B PR-B4
+  '{count} pending change(s)': ['{count} 项待提交变更', '{count} 項待提交變更', '未確定の変更 {count} 件'],
+  'First page': ['回到首页', '回到首頁', '最初のページ'],
+  'Go to page': ['跳转到页码', '跳轉至頁碼', 'ページへ移動'],
+  'Page {page} of {total}': ['第 {page} / {total} 页', '第 {page} / {total} 頁', '{page} / {total} ページ'],
+  'Page {page}': ['第 {page} 页', '第 {page} 頁', '{page} ページ'],
+  'Use visual filters on protected connections': ['受保护的连接请使用可视化筛选', '受保護的連線請使用視覺化篩選', '保護された接続では視覚フィルターを使ってください'],
+  'Unsaved cell edit was discarded while changing page.': ['翻页时已放弃未提交的单元格草稿。', '換頁時已捨棄未提交的儲存格草稿。', 'ページ移動により未確定のセル編集を破棄しました。'],
+  'Could not copy': ['无法复制', '無法複製', 'コピーできませんでした'],
+  'Resize row details': ['调整行详情抽屉宽度', '調整資料列詳情抽屜寬度', '行の詳細パネルの幅を調整'],
+  'Resize object details': ['调整对象详情抽屉宽度', '調整物件詳情抽屜寬度', 'オブジェクトの詳細パネルの幅を調整'],
+  'Format JSON': ['格式化 JSON', '格式化 JSON', 'JSON を整形'],
+  'Format JSON for {name}': ['格式化 {name} 的 JSON', '格式化 {name} 的 JSON', '{name} の JSON を整形'],
+  'Invalid JSON': ['JSON 格式无效', 'JSON 格式無效', 'JSON の形式が無効です'],
+  'Expand editor': ['放大编辑', '放大編輯', '拡大して編集'],
+  'Expand {name}': ['放大查看或编辑 {name}', '放大檢視或編輯 {name}', '{name} を拡大して表示・編集'],
+  'Table name is required': ['请输入表名', '請輸入資料表名稱', 'テーブル名を入力してください'],
+  'Column name is required': ['请输入列名', '請輸入欄位名稱', '列名を入力してください'],
+  'Duplicate column name': ['列名重复', '欄位名稱重複', '列名が重複しています'],
+  'Column already exists': ['该列已存在', '該欄位已存在', 'この列は既に存在します'],
+  'New column name must be different': ['新列名不能与原列名相同', '新欄位名稱不可與原欄位相同', '新しい列名は現在の列名と異なる必要があります'],
+  'Current: {details}': ['当前：{details}', '目前：{details}', '現在: {details}'],
+  'Truncated to 5,000 rows': ['已截断至 5,000 行', '已截斷至 5,000 列', '5,000 行に制限'],
+  'Open table data': ['打开表数据', '開啟資料表資料', 'テーブルデータを開く'],
+  'Copy SQL': ['复制 SQL', '複製 SQL', 'SQL をコピー'],
 };
 
 /** Messages owned by DBDock; driver and server details stay verbatim. */

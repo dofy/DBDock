@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Plus, X } from "lucide-react";
 import type { FilterCondition, FilterOperator, TableFilter } from "../api";
 import { t } from "../i18n";
+import { isImeKey, topLayer } from "../layers";
 
 const OPERATORS: [FilterOperator, string][] = [
   ["equals", "="], ["notEquals", "≠"], ["greater", ">"], ["less", "<"],
@@ -27,11 +28,21 @@ export function VisualFilter({ columns, applied, onApply, onClose }: {
   const blank = (): FilterCondition => ({ column: columns[0] ?? "", operator: "equals", value: "" });
   const [rows, setRows] = useState<FilterCondition[]>(applied?.conditions ?? [blank()]);
   const [matchAny, setMatchAny] = useState(applied?.matchAny ?? false);
+  useEffect(() => {
+    setRows(applied?.conditions.length ? applied.conditions : [{ column: columns[0] ?? "", operator: "equals", value: "" }]);
+    setMatchAny(applied?.matchAny ?? false);
+  }, [applied, columns]);
   const edit = (index: number, patch: Partial<FilterCondition>) =>
     setRows((current) => current.map((row, i) => i === index ? { ...row, ...patch } : row));
 
   return (
-    <form className="visual-filter" onSubmit={(e) => {
+    <form className="visual-filter" onKeyDown={(e) => {
+      if (e.key === "Escape" && !e.defaultPrevented && !isImeKey(e.nativeEvent) && !topLayer()) {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    }} onSubmit={(e) => {
       e.preventDefault();
       onApply(rows.length ? { matchAny, conditions: rows } : undefined);
     }}>
