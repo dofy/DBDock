@@ -1,0 +1,94 @@
+# DBDock changelog
+
+## 1.5.0 (Unreleased)
+
+> [!WARNING]
+> **Avoid editing MongoDB documents with field names starting with `$` in DBDock 1.5.0.** Opening and saving them again can drop sibling fields. For example, `{"x":{"$date":0,"s":1}}` may be read as a single date at `x`, losing `s`. This is a pre-existing issue and a high priority for 1.6.0.
+
+### SSH credentials
+
+- [#17](https://github.com/dofy/DBDock/pull/17) Switching SSH authentication methods could leave an inactive password or private key passphrase in Keychain. This affects at least v1.4.1. The earliest affected version is unknown. No disclosure has been confirmed. New submissions and reads now use only the current method.
+- Upgrading does not remove historical values. Re-save each affected connection with its SSH settings to clear inactive credentials for that connection. There is no startup scan or bulk cleanup. Ordinary saves with SSH disabled throughout do not clear old entries. Historical recovery copies are also left untouched.
+- [#18](https://github.com/dofy/DBDock/pull/18) The form now distinguishes an unchanged credential that can be reused from a new SSH password or an optional passphrase for an encrypted key.
+
+### Connections and query safety
+
+- [#7](https://github.com/dofy/DBDock/pull/7) **Connection exports exclude passwords and SSH passphrases by default.** Including credentials enables encryption. Blank or mismatched passphrases block encrypted export. Disabling encryption clears both fields. Exporting credentials in plain text requires separate confirmation before the save dialog. Bulk actions show hidden and production connections, and imports have a preview.
+- [#4](https://github.com/dofy/DBDock/pull/4) **Run again** uses the SQL and execution mode of the original result and repeats the applicable write checks. If the original range no longer matches, DBDock indicates that a previous snapshot is running and avoids highlighting unrelated SQL. Query tabs show activity, and errors can link to the affected statement.
+- [#8](https://github.com/dofy/DBDock/pull/8) The Redis CLI asks for confirmation before destructive commands such as `FLUSHDB` in every environment. `KEYS *` prompts in production and shows a warning elsewhere. DBDock refreshes database metadata after `SELECT` and guards against stale key details during switches. Redis gains a prefix tree and MongoDB gains a collapsible document tree, virtual scrolling and unsaved draft prompts.
+- [#9](https://github.com/dofy/DBDock/pull/9) Review pending changes by type and confirm before discarding them. Row Details remembers its open state. Its JSON formatter preserves number tokens and string escapes and refuses duplicate keys or invalid input without replacing the original. Schema edits retain drafts across operations.
+- [#15](https://github.com/dofy/DBDock/pull/15) The MongoDB editor preserves large integers, including those in nested objects and arrays, when you format a document, save it directly, or save it after formatting. Inserts and replacements send JSON text to the backend without first converting numbers to JavaScript floating point. Duplicate keys and invalid escapes are rejected before writing.
+- [#16](https://github.com/dofy/DBDock/pull/16) Move across cells and rows with Tab and Shift+Tab, to row ends with Home and End, or by page with Page Up and Page Down. Separate actions set NULL and empty strings. Long column names fit above the status bar. Counts respect singular and plural forms across the four languages. Redis clears missing keys and disables copying stale values. Late database updates no longer return focus to an unsent CLI draft after cancellation. Quit and console tests now wait for the relevant UI state.
+- [#19](https://github.com/dofy/DBDock/pull/19) MongoDB distinguishes loading, empty collections and failed requests. Index requests show progress, prevent repeated submissions and offer inline retry.
+
+### Workspace and settings
+
+- [#2](https://github.com/dofy/DBDock/pull/2) Light and dark themes share control styles and colors, with automated contrast checks for text, focus rings and selection indicators.
+- [#3](https://github.com/dofy/DBDock/pull/3) Editable grids render a window of rows above 250 rows. Row height stays at 28 px, and scrolling and editing avoid unnecessary redraws.
+- [#5](https://github.com/dofy/DBDock/pull/5) Navigate session tabs, dialogs and palettes by keyboard. Shortcuts respect the topmost menu or dialog and input method composition.
+- [#6](https://github.com/dofy/DBDock/pull/6) Stop SQL drafting and keep generated SQL when the editor changes. Chat supports fenced code, copying or opening SQL in another tab, and asks before switching references would clear the conversation.
+- [#10](https://github.com/dofy/DBDock/pull/10) Open AI settings directly, retry failed health checks or MCP loading, and pause and resume automatic scrolling in the debug console. Both About views share a fallback when the version is unavailable.
+- [#12](https://github.com/dofy/DBDock/pull/12) SQL and code editors share a CodeMirror theme for syntax, selections, completion menus and search. Pending suggestions close when focus leaves the SQL input.
+- [#13](https://github.com/dofy/DBDock/pull/13) The object inspector uses the full catalog even when the sidebar is filtered. It can open table data directly. Grids, query plans and filters use the shared workspace styles.
+- [#14](https://github.com/dofy/DBDock/pull/14) MongoDB and Redis show the connection, database and production warning in a shared layout with keyboard-adjustable splitters. Production also requires confirmation for Redis script and administration commands including `EVAL`, `EVALSHA`, `FCALL`, `ACL DELUSER` and `MODULE UNLOAD`.
+
+### Documentation
+
+- [#1](https://github.com/dofy/DBDock/pull/1) Documented the UI design, safety decisions and headless regression requirements for 1.5.
+
+### Five known issues tracked for 1.6.0
+
+1. **MongoDB field loss.** Follow the warning above for field names beginning with `$`.
+2. Importing a connection over the same ID while switching SSH authentication methods can leave an inactive per-field Keychain copy until the next edit and save involving SSH. DBDock filters it out when connecting.
+3. **Avoid editing MongoDB documents whose compound `_id` contains numeric field names.** Reading `{"b":1,"2":2,"1":3}` may reorder its keys to `1,2,b`, changing the filter. A match count other than one reports `document not found`. Tests show a change in BSON bytes and check the count guard. A single match does not establish that it is the intended document.
+4. MongoDB may incorrectly reject a save when NaN is nested inside a compound `_id`. This limitation does not apply to a top-level scalar NaN.
+5. MongoDB Shell shows the raw `$numberDouble` and `$numberLong` Extended JSON wrappers. Table and tree views simplify these values and the editor keeps their original representation. This is a display limitation.
+
+### 简体中文
+
+> [!WARNING]
+> **请避免在 DBDock 1.5.0 中编辑含有以 `$` 开头的字段名的 MongoDB 文档。** 打开后再次保存可能丢失同级字段。例如，读取 `{"x":{"$date":0,"s":1}}` 时，`x` 可能被当作单个日期，导致 `s` 丢失。这是既有问题，列为 1.6.0 高优先级修复项。
+
+#### SSH 凭据
+
+- [#17](https://github.com/dofy/DBDock/pull/17) 切换 SSH 认证方式后，已停用方式的密码或私钥口令可能留在钥匙串中。已知至少影响 v1.4.1，尚未确认更早的起始版本，也未证实有凭据泄露。现在提交和读取凭据时只使用当前认证方式对应的字段。
+- 升级不会自动删除历史值。请逐一重新保存受影响连接的 SSH 设置，清理仅针对当前连接停用的凭据。启动时不扫描，也不批量清理。若 SSH 一直关闭，普通保存不会清理历史值。历史恢复副本也不会被清理。
+- [#18](https://github.com/dofy/DBDock/pull/18) 连接表单会区分可沿用的原凭据和需要重新输入的 SSH 密码。私钥口令提示说明仅在密钥文件加密时填写。
+
+#### 连接与查询安全
+
+- [#7](https://github.com/dofy/DBDock/pull/7) **导出连接默认排除密码和 SSH 私钥口令。** 勾选包含凭据后默认启用加密，口令为空或两次输入不一致时无法加密导出。关闭加密会清空两次输入。明文导出凭据须在选择保存位置前单独确认。批量操作会显示隐藏项和生产连接数量，导入前可预览。
+- [#4](https://github.com/dofy/DBDock/pull/4) **重新运行**沿用原结果的 SQL 快照和执行模式，重新检查写入保护。若原位置的文本已改变，执行时会提示正在运行历史快照，避免高亮无关语句。查询标签显示运行状态，部分报错可跳转到对应位置。
+- [#8](https://github.com/dofy/DBDock/pull/8) Redis CLI 在所有环境执行 `FLUSHDB` 等破坏性命令前都需确认。`KEYS *` 在生产环境弹窗确认，其他环境显示警告。`SELECT` 后重新读取库信息，切库时防止旧键详情覆盖新结果。Redis 新增前缀树，MongoDB 支持文档树、虚拟滚动和未保存草稿提醒。
+- [#9](https://github.com/dofy/DBDock/pull/9) 待提交变更分项显示，放弃前需确认。行详情记住开合偏好，格式化 JSON 时保留数字原文和字符串转义，遇到重复键或无效输入会拒绝改写。切换结构编辑操作时保留草稿。
+- [#15](https://github.com/dofy/DBDock/pull/15) MongoDB 编辑器在格式化、直接保存和格式化后保存时均保留大整数的精度，包括嵌套对象和数组中的大整数。新增和替换文档时直接传递 JSON 文本，避免先转成 JavaScript 浮点数。重复键和非法转义会在写入前被拦截。
+- [#16](https://github.com/dofy/DBDock/pull/16) 网格支持 Tab 和 Shift+Tab 跨格、跨行，Home 和 End 到达行首行尾，Page Up 和 Page Down 按页移动。可分别设为 NULL 或空字符串。长列名不再挤压状态栏，四种语言的计数按单复数选用文案。Redis 键消失后清空旧值并禁用复制，取消操作后迟到的库信息不会把焦点带回未提交的 CLI 草稿。退出和控制台测试改为等待对应界面状态。
+- [#19](https://github.com/dofy/DBDock/pull/19) MongoDB 集合列表区分加载、空态和失败。读取索引时显示进度并阻止重复提交，失败后可在原处重试。
+
+#### 工作区与设置
+
+- [#2](https://github.com/dofy/DBDock/pull/2) 亮暗主题共用颜色和控件样式，自动检查文字、焦点环和选中标记的对比度。
+- [#3](https://github.com/dofy/DBDock/pull/3) 可编辑表超过 250 行后按可见范围渲染，行高保持 28 px，减少滚动和编辑时的重绘。
+- [#5](https://github.com/dofy/DBDock/pull/5) 会话标签、弹窗和面板支持键盘导航，快捷键优先处理顶层菜单、弹窗与输入法组字。
+- [#6](https://github.com/dofy/DBDock/pull/6) 可停止生成 SQL，编辑器内容变化时保留生成的草稿。聊天支持围栏代码块，可复制或在新标签打开 SQL，切换引用会清空对话时先确认。
+- [#10](https://github.com/dofy/DBDock/pull/10) 可直达 AI 设置、重试失败的健康检查或 MCP 加载、暂停和恢复调试控制台自动跟随。两个「关于」入口共用版本不可用提示。
+- [#12](https://github.com/dofy/DBDock/pull/12) SQL 与代码编辑器共用 CodeMirror 语法、选区、补全和搜索主题。单行 SQL 输入框失焦后取消待显示的补全。
+- [#13](https://github.com/dofy/DBDock/pull/13) 对象检视器可选择侧栏筛选范围之外的表并直接打开表数据。网格、执行计划与筛选器统一使用工作区样式。
+- [#14](https://github.com/dofy/DBDock/pull/14) MongoDB 与 Redis 共用连接、库和生产警示栏，支持键盘调整分隔条。生产环境执行 Redis 的 `EVAL`、`EVALSHA`、`FCALL`、`ACL DELUSER`、`MODULE UNLOAD` 也要确认。
+
+#### 文档
+
+- [#1](https://github.com/dofy/DBDock/pull/1) 记录 1.5 的界面设计、安全边界和无头回归要求。
+
+#### 五项已知问题，均由 1.6.0 跟踪
+
+1. **MongoDB 同级字段丢失。** 含有以 `$` 开头的字段名的文档请遵循上方警示。
+2. 导入时若覆盖同一 ID 的连接并切换 SSH 认证方式，已停用凭据的逐字段钥匙串副本可能留到下次编辑并保存该连接的 SSH 设置。连接时会过滤这些值。
+3. **请避免编辑 MongoDB 复合 `_id` 含数字形字段名的文档。** 读取 `{"b":1,"2":2,"1":3}` 后键顺序可能变为 `1,2,b`，查询过滤器也会改变。匹配数量不为 1 时会报 `document not found`。单测仅证实 BSON 字节变化和匹配数量检查，即使恰好匹配一条，也无法据此确定是原文档。
+4. MongoDB 复合 `_id` 内嵌套的 NaN 可能导致保存被误拒。顶层标量 NaN 不受这一限制。
+5. MongoDB Shell 结果仍显示 `$numberDouble` 和 `$numberLong` 的原始 Extended JSON 包装，表格和树视图简化显示，编辑器保留原文。此项仅影响显示。
+
+## 1.6.0 plans / 1.6.0 计划
+
+- PR-B2 grid multi-selection, column resizing and context menus, plus Redis value editing and key creation, are deferred to 1.6.0.
+- PR-B2 表格多选、列宽调整和上下文菜单，以及 Redis 值编辑和新建键，均延期至 1.6.0。
