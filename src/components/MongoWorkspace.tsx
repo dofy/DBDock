@@ -19,6 +19,7 @@ import { api, errText, type Doc, type SessionInfo } from "../api";
 import { useToast } from "./Toast";
 import { CodeEditor, vimExtension } from "./CodeEditor";
 import { Modal } from "./Modal";
+import { Menu } from "./Menu";
 import { ResultEmpty } from "./DataGrid";
 import { EnvBadge } from "./Home";
 import { useSettings } from "../settings";
@@ -53,6 +54,7 @@ import {
 } from "../mongoData";
 import {
   Braces,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -1824,10 +1826,14 @@ export function MongoWorkspace({ session, dark, connectionName, env, dirtyTabs, 
   const [tabs, setTabs] = useState<Tab[]>(() => [{ id: newId(), type: "shell" }]);
   const [active, setActive] = useState(() => tabs[0].id);
   const [dirtyMap, setDirtyMap] = useState<Record<string, DirtyTabState>>({});
+  const [tabOverflow, setTabOverflow] = useState({ left: false, right: false });
+  const [showAllTabs, setShowAllTabs] = useState(false);
   const bodyRef = useRef<HTMLDivElement>(null);
   const sidebarRef = useRef<HTMLElement>(null);
   const collListRef = useRef<HTMLUListElement>(null);
   const tabListRef = useRef<HTMLDivElement>(null);
+  const allTabsButtonRef = useRef<HTMLButtonElement>(null);
+  const activeMenuItemRef = useRef<HTMLButtonElement>(null);
 
   const sidebarSplit = useNosqlSplit({
     storageKey: NOSQL_SPLIT_KEYS.mongoSidebar,
@@ -2037,6 +2043,53 @@ export function MongoWorkspace({ session, dark, connectionName, env, dirtyTabs, 
     btns?.[next]?.focus();
   };
 
+  const updateTabOverflow = useCallback(() => {
+    const el = tabListRef.current;
+    if (!el) return;
+    const left = el.scrollLeft > 1;
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
+    setTabOverflow((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
+  }, []);
+
+  const scrollActiveTabIntoView = useCallback(() => {
+    const strip = tabListRef.current;
+    if (!strip) return;
+    const activeEl = strip.querySelector<HTMLElement>(".nosql-tab.on");
+    if (activeEl) {
+      const stripRect = strip.getBoundingClientRect();
+      const tabRect = activeEl.getBoundingClientRect();
+      if (stripRect.width > 0) {
+        if (tabRect.right > stripRect.right) {
+          strip.scrollLeft += Math.ceil(tabRect.right - stripRect.right);
+        } else if (tabRect.left < stripRect.left) {
+          strip.scrollLeft -= Math.ceil(stripRect.left - tabRect.left);
+        }
+      }
+    }
+    updateTabOverflow();
+  }, [updateTabOverflow]);
+
+  useLayoutEffect(() => {
+    scrollActiveTabIntoView();
+  }, [active, tabs, showTabNumbers, sidebarOpen, sidebarSplit.renderedSize, scrollActiveTabIntoView]);
+
+  useEffect(() => {
+    const el = tabListRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => scrollActiveTabIntoView());
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [scrollActiveTabIntoView]);
+
+  const showAllTabsTrigger = tabOverflow.left || tabOverflow.right || tabs.length > 2;
+  useEffect(() => {
+    if (showAllTabs && !showAllTabsTrigger) setShowAllTabs(false);
+  }, [showAllTabs, showAllTabsTrigger]);
+
+  useEffect(() => {
+    if (showAllTabs) activeMenuItemRef.current?.focus({ preventScroll: true });
+  }, [showAllTabs]);
+
   const isProd = env === "production";
   const displayConnectionName = connectionName?.trim() || "MongoDB";
 
@@ -2141,56 +2194,78 @@ export function MongoWorkspace({ session, dark, connectionName, env, dirtyTabs, 
             <span className="sql-context-database nosql-context-db" title={db}>{db}</span>
           </div>
           <div className="sql-tab-bar nosql-tab-bar">
-            <div ref={tabListRef} className="sql-tab-strip nosql-tab-strip" role="tablist" aria-label={t("Workspace tabs")}>
-              {tabs.map((tab, idx) => {
-                const label = tab.type === "coll" ? tab.coll : t("Shell");
-                const isActive = tab.id === active;
-                const isDirty = !!dirtyMap[tab.id];
-                return (
-                  <div key={tab.id} className={`tab sql-workspace-tab nosql-tab${isActive ? " on" : ""}${isDirty ? " is-dirty" : ""}`}>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={isActive}
-                      tabIndex={isActive ? 0 : -1}
-                      className="link sql-tab-select nosql-tab-btn"
-                      title={isDirty ? `${label} · ${t("Unsaved changes")}` : label}
-                      onClick={() => setActive(tab.id)}
-                      onKeyDown={(e) => onTabKeyDown(e, idx)}
-                    >
-                      {tab.type === "coll" ? (
-                        <Table2 size={14} aria-hidden="true" />
-                      ) : (
-                        <SquareTerminal size={14} aria-hidden="true" />
-                      )}
-                      <span className="sql-tab-name">{label}</span>
-                      {isDirty && (
-                        <span
-                          className="sql-tab-dirty nosql-dirty-dot"
-                          role="img"
-                          aria-label={t("Unsaved changes")}
-                          title={t("Unsaved changes")}
-                        />
-                      )}
-                      {showTabNumbers && idx < 9 && (
-                        <kbd className="tab-number nosql-tab-num" aria-hidden="true">
-                          {idx + 1}
-                        </kbd>
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      className="x"
-                      aria-label={tf("Close tab {name}", { name: label })}
-                      title={tf("Close tab {name}", { name: label })}
-                      onClick={() => void closeTab(tab.id)}
-                    >
-                      <X size={12} aria-hidden="true" />
-                    </button>
-                  </div>
-                );
-              })}
+            <div className={`sql-tab-strip-wrap nosql-tab-strip-wrap${tabOverflow.left ? " overflow-left" : ""}${tabOverflow.right ? " overflow-right" : ""}`}>
+              <div
+                ref={tabListRef}
+                className="sql-tab-strip nosql-tab-strip"
+                role="tablist"
+                aria-label={t("Workspace tabs")}
+                onScroll={updateTabOverflow}
+              >
+                {tabs.map((tab, idx) => {
+                  const label = tab.type === "coll" ? tab.coll : t("Shell");
+                  const isActive = tab.id === active;
+                  const isDirty = !!dirtyMap[tab.id];
+                  return (
+                    <div key={tab.id} className={`tab sql-workspace-tab nosql-tab${isActive ? " on" : ""}${isDirty ? " is-dirty" : ""}`}>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={isActive}
+                        tabIndex={isActive ? 0 : -1}
+                        className="link sql-tab-select nosql-tab-btn"
+                        title={isDirty ? `${label} · ${t("Unsaved changes")}` : label}
+                        onClick={() => setActive(tab.id)}
+                        onKeyDown={(e) => onTabKeyDown(e, idx)}
+                      >
+                        {tab.type === "coll" ? (
+                          <Table2 size={14} aria-hidden="true" />
+                        ) : (
+                          <SquareTerminal size={14} aria-hidden="true" />
+                        )}
+                        <span className="sql-tab-name">{label}</span>
+                        {isDirty && (
+                          <span
+                            className="sql-tab-dirty nosql-dirty-dot"
+                            role="img"
+                            aria-label={t("Unsaved changes")}
+                            title={t("Unsaved changes")}
+                          />
+                        )}
+                        {showTabNumbers && idx < 9 && (
+                          <kbd className="tab-number nosql-tab-num" aria-hidden="true">
+                            {idx + 1}
+                          </kbd>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        className="x"
+                        aria-label={tf("Close tab {name}", { name: label })}
+                        title={tf("Close tab {name}", { name: label })}
+                        onClick={() => void closeTab(tab.id)}
+                      >
+                        <X size={12} aria-hidden="true" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
+            {showAllTabsTrigger && (
+              <button
+                ref={allTabsButtonRef}
+                type="button"
+                className="tab-add sql-tab-all nosql-tab-all"
+                aria-label={t("All open tabs")}
+                title={t("All open tabs")}
+                aria-haspopup="menu"
+                aria-expanded={showAllTabs}
+                onClick={() => setShowAllTabs((prev) => !prev)}
+              >
+                <ChevronDown size={14} aria-hidden="true" />
+              </button>
+            )}
             <button
               type="button"
               className="tab-add nosql-tab-add"
@@ -2203,6 +2278,45 @@ export function MongoWorkspace({ session, dark, connectionName, env, dirtyTabs, 
               <SquareTerminal size={14} aria-hidden="true" />
               <span>{t("Shell")}</span>
             </button>
+            {showAllTabs && allTabsButtonRef.current && (
+              <Menu
+                anchor={allTabsButtonRef.current}
+                label={t("All open tabs")}
+                className="menu sql-tab-menu sql-tab-all-menu"
+                onClose={() => setShowAllTabs(false)}
+              >
+                {tabs.map((tab) => {
+                  const label = tab.type === "coll" ? tab.coll : t("Shell");
+                  const isCurrent = tab.id === active;
+                  const isDirty = !!dirtyMap[tab.id];
+                  return (
+                    <button
+                      key={tab.id}
+                      ref={isCurrent ? activeMenuItemRef : undefined}
+                      type="button"
+                      role="menuitem"
+                      aria-current={isCurrent ? "true" : undefined}
+                      className={`sql-tab-menu-item${isCurrent ? " on" : ""}`}
+                      onClick={() => {
+                        setShowAllTabs(false);
+                        setActive(tab.id);
+                      }}
+                    >
+                      {tab.type === "coll" ? (
+                        <Table2 size={14} aria-hidden="true" />
+                      ) : (
+                        <SquareTerminal size={14} aria-hidden="true" />
+                      )}
+                      <span className="sql-tab-menu-label">{label}</span>
+                      {isDirty && (
+                        <span className="sql-tab-dirty nosql-dirty-dot" role="img" aria-label={t("Unsaved changes")} />
+                      )}
+                      {isCurrent && <Check size={13} className="sql-tab-menu-check" aria-hidden="true" />}
+                    </button>
+                  );
+                })}
+              </Menu>
+            )}
           </div>
           <div className="tab-body">
             {tabs.map((tab) => (

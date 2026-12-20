@@ -4126,6 +4126,10 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 /* === Lane B PR-B9 === */
 .nosql-workspace {
   flex-direction: column;
+  overflow: hidden;
+}
+.nosql-workspace:focus {
+  outline: none;
 }
 .workspace-prod-rail {
   height: 2px;
@@ -4203,6 +4207,11 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
   background: var(--surface-1);
   border-bottom: 1px solid var(--border-default);
 }
+.nosql-tab-bar .nosql-tab-strip-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin-block: 0;
+}
 .nosql-tab-strip {
   flex: 1;
   margin-block: 0;
@@ -4210,6 +4219,17 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 }
 .nosql-tab-strip::-webkit-scrollbar {
   display: none;
+}
+.nosql-tab-bar > .nosql-tab-all {
+  flex: none;
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-secondary);
+}
+.nosql-tab-bar > .nosql-tab-all:enabled:hover {
+  background: var(--surface-2);
+  border-color: var(--border-default);
+  color: var(--text-primary);
 }
 .nosql-tab-bar .nosql-tab {
   max-width: 240px;
@@ -4389,6 +4409,7 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
   flex-direction: column;
   min-height: 0;
   min-width: 0;
+  overflow: hidden;
 }
 .redis-split-body > .key-pane {
   flex: 1;
@@ -4397,8 +4418,46 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 .redis-split-body > .console {
   flex: none;
   border-top: none;
-  min-height: 112px;
+  min-height: 120px;
+  overflow: hidden;
   background: var(--surface-1);
+}
+.redis-split-body > .console > .redis-console-head {
+  flex: 0 0 auto;
+}
+.redis-split-body > .console > .console-out {
+  flex: 1 1 0;
+  min-height: 0;
+  padding: 0 10px;
+  overflow-y: auto;
+}
+.redis-split-body > .console > .console-out > .redis-console-entry:first-child {
+  margin-top: 6px;
+}
+.redis-split-body > .console > .console-out > .redis-console-entry:last-child {
+  margin-bottom: 6px;
+}
+.redis-split-body > .console > .redis-cli-guard {
+  flex: 0 0 auto;
+  align-items: flex-start;
+  max-height: 48px;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+.redis-split-body > .console > .redis-cli-guard > svg {
+  flex: none;
+  margin-top: 2px;
+}
+.redis-split-body > .console > .redis-cli-guard > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.35;
+}
+.redis-split-body > .console > .console-in {
+  flex: 0 0 auto;
+  min-height: 32px;
+  box-sizing: border-box;
 }
 .nosql-workspace .statusbar {
   min-height: var(--status-height);
@@ -4406,3 +4465,4 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
   background: var(--surface-1);
   border-top: 1px solid var(--border-default);
 }
+/* === End Lane B PR-B9 === */

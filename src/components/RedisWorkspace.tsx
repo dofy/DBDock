@@ -82,6 +82,23 @@ const UNKNOWN_DB_VALUE = "__unknown__";
 type CliNoticeState = { kind: "wait-switch" | "db-unknown" | "stale-confirm" } | null;
 type FocusRecoverySource = "db-select" | "scan-retry" | "empty-retry" | null;
 
+function isFocusableVisible(el: HTMLElement | null): el is HTMLElement {
+  if (!el || !el.isConnected) return false;
+  if ("disabled" in el && (el as HTMLButtonElement | HTMLSelectElement | HTMLInputElement).disabled) return false;
+  if (el.closest('[hidden], [aria-hidden="true"]')) return false;
+  const rect = el.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+}
+
+function tryFocusFirst(candidates: Array<HTMLElement | null>): boolean {
+  for (const el of candidates) {
+    if (!isFocusableVisible(el)) continue;
+    el.focus({ preventScroll: true });
+    if (document.activeElement === el) return true;
+  }
+  return false;
+}
+
 interface ConsoleLine {
   db: number;
   cmd: string;
@@ -384,6 +401,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
   const dbSelectRef = useRef<HTMLSelectElement>(null);
   const scanRetryBtnRef = useRef<HTMLButtonElement>(null);
   const emptyRetryBtnRef = useRef<HTMLButtonElement>(null);
+  const sidebarToggleRef = useRef<HTMLButtonElement>(null);
   const cliInputRef = useRef<HTMLInputElement>(null);
   const focusRecoveryRef = useRef<FocusRecoverySource>(null);
   const pendingFocusIdRef = useRef<string | null>(null);
@@ -428,36 +446,49 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
   });
 
   useLayoutEffect(() => {
-    if (switchingDb || cmdExecuting) return;
     const source = focusRecoveryRef.current;
     if (!source) return;
-    focusRecoveryRef.current = null;
-    if (topLayer() || workspaceRef.current?.closest("[hidden]")) return;
-    if (document.activeElement && document.activeElement !== document.body) return;
-
-    const firstKeyBtn = () =>
-      keyListRef.current?.querySelector<HTMLElement>('button[tabindex="0"]') ?? null;
-    const enabledSelect = () =>
-      sidebarOpen && dbSelectRef.current && !dbSelectRef.current.disabled ? dbSelectRef.current : null;
-
-    let target: HTMLElement | null = null;
-    if (source === "db-select") {
-      target = enabledSelect() ?? cliInputRef.current;
-    } else if (source === "scan-retry") {
-      target =
-        (dbUnknown && scanRetryBtnRef.current && !scanRetryBtnRef.current.disabled ? scanRetryBtnRef.current : null) ??
-        enabledSelect() ??
-        firstKeyBtn() ??
-        cliInputRef.current;
-    } else if (source === "empty-retry") {
-      target =
-        (dbUnknown && emptyRetryBtnRef.current && !emptyRetryBtnRef.current.disabled ? emptyRetryBtnRef.current : null) ??
-        firstKeyBtn() ??
-        enabledSelect() ??
-        cliInputRef.current;
+    if (topLayer() || workspaceRef.current?.closest("[hidden]")) {
+      if (!switchingDb && !cmdExecuting) focusRecoveryRef.current = null;
+      return;
     }
-    target?.focus({ preventScroll: true });
-  }, [switchingDb, cmdExecuting, dbUnknown, sidebarOpen]);
+
+    const ae = document.activeElement;
+    if (switchingDb || cmdExecuting) {
+      // Hold focus on the neutral workspace container while the triggering control
+      // is disabled/unmounted, avoiding a BODY drop without auto-focusing the CLI.
+      if (!ae || ae === document.body) {
+        workspaceRef.current?.focus({ preventScroll: true });
+      }
+      return;
+    }
+
+    const canRecover = !ae || ae === document.body || ae === workspaceRef.current;
+    if (!canRecover) {
+      focusRecoveryRef.current = null;
+      return;
+    }
+
+    const visibleFirstKey = sidebarOpen
+      ? (keyListRef.current?.querySelector<HTMLElement>('button[tabindex="0"]') ?? null)
+      : null;
+    const visibleSelect = sidebarOpen ? dbSelectRef.current : null;
+    const visibleScanRetry = sidebarOpen && dbUnknown ? scanRetryBtnRef.current : null;
+    const visibleEmptyRetry = dbUnknown ? emptyRetryBtnRef.current : null;
+    const visibleCli = cliInputRef.current;
+    const visibleToggle = sidebarToggleRef.current;
+
+    const candidates: Array<HTMLElement | null> =
+      source === "db-select"
+        ? [visibleSelect, visibleFirstKey, visibleCli, visibleToggle]
+        : source === "scan-retry"
+          ? [visibleScanRetry, visibleSelect, visibleFirstKey, visibleCli, visibleToggle]
+          : [visibleEmptyRetry, visibleFirstKey, visibleSelect, visibleCli, visibleToggle];
+
+    if (tryFocusFirst(candidates)) {
+      focusRecoveryRef.current = null;
+    }
+  }, [switchingDb, cmdExecuting, dbUnknown, sidebarOpen, keys.length]);
 
   const cancelPendingFocus = useCallback(() => {
     pendingFocusIdRef.current = null;
@@ -661,6 +692,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
         kind: "danger",
         okLabel: t("Delete"),
         target: connectionName ? `${connectionName} · db${targetDb}` : `db${targetDb}`,
+        production: env === "production",
       }))
     ) {
       return;
@@ -891,6 +923,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
           kind: "danger",
           okLabel: t("Run command"),
           target,
+          production: isProd,
           preview: line,
         });
         if (!confirmed) return;
@@ -911,11 +944,11 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
       const warningNote =
         guard.action === "warn"
           ? guard.reason === "server-script"
-            ? tf('Warning: "{command}" ran a server-side script; review carefully before running on production.', {
+            ? tf('Risk notice: "{command}" runs a server-side script and may execute destructive operations.', {
                 command: guard.command ?? line,
               })
             : guard.reason === "admin-mutation"
-              ? tf('Warning: "{command}" modified server access or loaded modules.', {
+              ? tf('Risk notice: "{command}" is an administrative command and may change server access control or loaded modules.', {
                   command: guard.command ?? line,
                 })
               : tf('Warning: "{command}" scans the full keyspace and can block Redis on large datasets.', {
@@ -1049,7 +1082,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
                   command: liveGuard.command ?? cmd.trim(),
                 })
               : liveGuard.reason === "admin-mutation"
-                ? tf('Heads up: "{command}" modifies server access or loaded modules.', {
+                ? tf('Heads up: "{command}" may change server access control or loaded modules.', {
                     command: liveGuard.command ?? cmd.trim(),
                   })
                 : tf('Heads up: "{command}" can block Redis on large keyspaces. Prefer SCAN.', {
@@ -1070,6 +1103,8 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
   return (
     <div
       ref={workspaceRef}
+      tabIndex={-1}
+      aria-busy={switchingDb || cmdExecuting ? "true" : undefined}
       className={`workspace redis-workspace nosql-workspace${isProd ? " is-production" : ""}`}
       data-env={env || "none"}
     >
@@ -1328,6 +1363,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
         <section className="main redis-main">
           <div className={`sql-connection-context nosql-context-bar${isProd ? " production" : ""}`}>
             <button
+              ref={sidebarToggleRef}
               type="button"
               className="link sidebar-toggle"
               aria-expanded={sidebarOpen}

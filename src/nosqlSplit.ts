@@ -18,7 +18,7 @@ export const SHELL_EDITOR_MIN_HEIGHT = 96;
 export const SHELL_EDITOR_HARD_MAX_HEIGHT = 560;
 export const SHELL_MIN_RESULTS_HEIGHT = 110;
 
-export const REDIS_CONSOLE_MIN_HEIGHT = 112;
+export const REDIS_CONSOLE_MIN_HEIGHT = 120;
 export const REDIS_CONSOLE_HARD_MAX_HEIGHT = 520;
 export const REDIS_MIN_KEY_PANE_HEIGHT = 152;
 
@@ -198,23 +198,27 @@ export function useNosqlSplit({
       event.preventDefault();
       dragCleanupRef.current?.();
 
+      const activePointerId = event.pointerId;
       const startPos = axis === "x" ? event.clientX : event.clientY;
-      const liveMax = measureContainerAndMax();
-      setMax(liveMax);
+      const initialMax = measureContainerAndMax();
+      setMax(initialMax);
       const startSize = measurePane() ?? effectiveSize ?? fallbackSize;
-      let latest = clampSplitSize(startSize, min, liveMax);
+      let latest = clampSplitSize(startSize, min, initialMax);
       setResizing(true);
 
       try {
-        event.currentTarget.setPointerCapture(event.pointerId);
+        event.currentTarget.setPointerCapture(activePointerId);
       } catch {
         // Synthetic pointer events in headless tests may not support pointer capture.
       }
 
       const onMove = (moveEvent: PointerEvent) => {
+        if (moveEvent.pointerId !== activePointerId) return;
+        const liveMax = measureContainerAndMax();
         const pos = axis === "x" ? moveEvent.clientX : moveEvent.clientY;
         const delta = edge === "start" ? pos - startPos : startPos - pos;
         latest = clampSplitSize(startSize + delta, min, liveMax);
+        setMax(liveMax);
         setStoredSize(latest);
       };
 
@@ -225,10 +229,13 @@ export function useNosqlSplit({
         dragCleanupRef.current = null;
       };
 
-      const onEnd = () => {
+      const onEnd = (endEvent: PointerEvent) => {
+        if (endEvent.pointerId !== activePointerId) return;
         cleanup();
+        const liveMax = measureContainerAndMax();
+        const finalSize = clampSplitSize(latest, min, liveMax);
         setResizing(false);
-        commitSize(latest, liveMax);
+        commitSize(finalSize, liveMax);
       };
 
       dragCleanupRef.current = cleanup;

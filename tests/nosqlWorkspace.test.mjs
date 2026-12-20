@@ -434,12 +434,15 @@ test('PR-B9 nosqlSplit clamps sizes safely for 1280px and 760px viewports and pe
 
 test('PR-B9 styles.css section has zero hardcoded hex colors, balanced braces, and valid :root CSS variables', () => {
   const css = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8');
-  const marker = '/* === Lane B PR-B9 === */';
-  const idx = css.indexOf(marker);
-  assert.ok(idx !== -1, 'Missing /* === Lane B PR-B9 === */ section in src/styles.css');
-  const prB9Css = css.slice(idx);
+  const startMarker = '/* === Lane B PR-B9 === */';
+  const endMarker = '/* === End Lane B PR-B9 === */';
+  const startIdx = css.indexOf(startMarker);
+  assert.ok(startIdx !== -1, 'Missing /* === Lane B PR-B9 === */ section in src/styles.css');
+  const endIdx = css.indexOf(endMarker, startIdx);
+  assert.ok(endIdx !== -1, 'Missing /* === End Lane B PR-B9 === */ end marker in src/styles.css');
+  const prB9Css = css.slice(startIdx, endIdx + endMarker.length);
 
-  // Zero hardcoded hex colors in PR-B9 block
+  // Zero hardcoded hex colors strictly within PR-B9 block
   const hexMatches = prB9Css.match(/#[0-9a-fA-F]{3,8}\b/g);
   assert.equal(hexMatches, null, `Found hardcoded hex color(s) in PR-B9 CSS: ${JSON.stringify(hexMatches)}`);
 
@@ -468,12 +471,14 @@ test('PR-B9 styles.css section has zero hardcoded hex colors, balanced braces, a
   }
 });
 
-test('PR-B9 i18n keys exist in all 4 locales with zero duplicate keys across messages-extra.ts', () => {
+test('PR-B9 i18n keys exist in all 4 locales with strict placeholder multisets, zero duplicates, and non-past-tense risk notices', () => {
   const src = readFileSync(new URL('../src/messages-extra.ts', import.meta.url), 'utf8');
   const marker = '// Lane B PR-B9';
   const idx = src.indexOf(marker);
   assert.ok(idx !== -1, 'Missing // Lane B PR-B9 section in src/messages-extra.ts');
-  const section = src.slice(idx);
+  const endIdx = src.indexOf('});', idx);
+  assert.ok(endIdx !== -1, 'Missing closing }); for PR-B9 Object.assign block');
+  const section = src.slice(idx, endIdx);
   const keys = [...section.matchAll(/^\s*(?:'((?:\\'|[^'])+)'|"((?:\\"|[^"])+)")\s*:/gm)].map((m) =>
     (m[1] ?? m[2]).replace(/\\(['"])/g, '$1'),
   );
@@ -490,8 +495,28 @@ test('PR-B9 i18n keys exist in all 4 locales with zero duplicate keys across mes
     seen.add(k);
   }
 
+  const extractPlaceholders = (text) => [...text.matchAll(/\{[a-zA-Z0-9_]+\}/g)].map((m) => m[0]).sort();
+
   for (const key of keys) {
-    assert.ok(Array.isArray(extraMessages[key]) && extraMessages[key].length === 3, `Missing 3 translations for "${key}"`);
+    const translations = extraMessages[key];
+    assert.ok(Array.isArray(translations) && translations.length === 3, `Missing 3 translations for "${key}"`);
+    const expectedPlaceholders = extractPlaceholders(key);
+    for (const [ti, tr] of translations.entries()) {
+      assert.ok(typeof tr === 'string' && tr.trim().length > 0, `Empty translation[${ti}] for "${key}"`);
+      assert.deepEqual(
+        extractPlaceholders(tr),
+        expectedPlaceholders,
+        `Placeholder multiset mismatch in translation[${ti}] for "${key}": got "${tr}"`,
+      );
+    }
+    if (key.startsWith('Risk notice:')) {
+      for (const text of [key, ...translations]) {
+        assert.ok(
+          !/\bran\b|\bmodified\b|已执行|已修改|実行しました|変更しました/i.test(text),
+          `Risk notice must describe potential risk, not past-tense execution: "${text}"`,
+        );
+      }
+    }
     for (const locale of ['en', 'zh-CN', 'zh-TW', 'ja']) {
       updateSettings({ language: locale });
       const out = key.includes('{command}') ? tf(key, { command: 'EVAL' }) : t(key);
