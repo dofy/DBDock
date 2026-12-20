@@ -51,6 +51,7 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
   const [structure, setStructure] = useState<QueryResult | null>(null);
   const [structureLoading, setStructureLoading] = useState(true);
   const [structureReload, setStructureReload] = useState(0);
+  const [structureVersion, setStructureVersion] = useState(0);
   const [structureError, setStructureError] = useState<string | null>(null);
   const [error, setError] = useState<{ text: string; reconnectable?: boolean } | null>(null);
   const [loading, setLoading] = useState(true);
@@ -185,7 +186,10 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
     setStructureLoading(true);
     const read = cancellableBrowserRequest((requestId) => api.structure(sessionId, schema, table, requestId));
     read.promise.then((result) => {
-      if (current) setStructure(result);
+      if (current) {
+        setStructure(result);
+        setStructureVersion((v) => v + 1);
+      }
     }).catch((e) => {
       if (current) setStructureError(errText(e));
     }).finally(() => {
@@ -860,10 +864,21 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
 
       {operation === "schema" && <SchemaEditor sessionId={sessionId} schema={schema} table={table} columns={colNames}
         columnMeta={columnMeta}
+        structureVersion={structureVersion}
+        structureRefreshing={structureLoading}
+        structureRefreshError={structureError}
+        onRetryStructureRefresh={() => {
+          setStructureError(null);
+          setStructureLoading(true);
+          setStructureReload((n) => n + 1);
+        }}
         connectionName={connectionName} env={env} kind={kind} protection={protection} onBusy={setBusy}
         onClose={() => setOperation(undefined)}
         onApplied={(_appliedTable, options) => {
           if (!options?.keepOpen) setOperation(undefined);
+          // Mark refresh in flight synchronously so an open or reopened modal never observes a stale non-refreshing frame.
+          setStructureError(null);
+          setStructureLoading(true);
           setStructureReload((n) => n + 1);
           setMetadataReload((n) => n + 1);
           const changedQuery = page !== 0 || !!orderBy || !!filter || !!visualFilter;

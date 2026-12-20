@@ -201,7 +201,7 @@ export function validateSchemaForm(input: SchemaValidationInput): SchemaValidati
       duplicateIndexes.push(0);
     }
   } else {
-    if (!input.selectedColumn) {
+    if (!input.selectedColumn || !input.existingColumns.includes(input.selectedColumn)) {
       targetError = "Column name is required";
     }
     if (input.op === "rename") {

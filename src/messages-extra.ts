@@ -609,7 +609,6 @@ export const extraMessages: Record<string, readonly [string, string, string]> = 
   'New column name must be different': ['新列名不能与原列名相同', '新欄位名稱不可與原欄位相同', '新しい列名は現在の列名と異なる必要があります'],
   'Current: {details}': ['当前：{details}', '目前：{details}', '現在: {details}'],
   'Open table data': ['打开表数据', '開啟資料表資料', 'テーブルデータを開く'],
-  'Copy SQL': ['复制 SQL', '複製 SQL', 'SQL をコピー'],
   'Duplicate JSON key; kept original value': ['JSON 存在重复键，已保留原文', 'JSON 存在重複鍵，已保留原文', 'JSON に重複するキーがあるため元の値を保持しました'],
   'Keep current ({type})': ['保持当前类型（{type}）', '保持目前型別（{type}）', '現在の型を保持（{type}）'],
   'Keep current default': ['保持当前默认值', '保持目前預設值', '現在の既定値を保持'],
@@ -617,6 +616,8 @@ export const extraMessages: Record<string, readonly [string, string, string]> = 
   'Set new literal default': ['设置新字面量默认值', '設定新常值預設值', '新しいリテラル既定値を設定'],
   'New literal value': ['输入新的默认值', '輸入新的預設值', '新しい既定値を入力'],
   'Applied change. Remaining unsaved drafts were kept.': ['变更已应用，其余未保存草稿已保留。', '變更已套用，其餘未儲存草稿已保留。', '変更を適用しました。残りの未保存の下書きは保持されています。'],
+  'Refreshing structure…': ['正在刷新表结构…', '正在重新整理資料表結構…', 'テーブル構造を更新中…'],
+  'Unable to refresh table structure. Retry before previewing or applying more changes.': ['无法刷新表结构。请先重试刷新，再继续预览或应用其余变更。', '無法重新整理資料表結構。請先重試，再繼續預覽或套用其餘變更。', 'テーブル構造を更新できませんでした。残りの変更をプレビュー・適用する前に再試行してください。'],
 };
 
 /** Messages owned by DBDock; driver and server details stay verbatim. */

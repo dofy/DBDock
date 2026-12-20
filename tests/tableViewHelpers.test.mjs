@@ -1,5 +1,6 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { createServer } from "vite";
 
 const store = new Map();
@@ -267,6 +268,20 @@ test("validateSchemaForm aligns ASCII case folding with Rust backend and support
     defaultMode: "set",
   });
   assert.equal(setLiteralDefault.valid, true);
+
+  // Dropped or absent column must be rejected
+  const droppedCol = helpers.validateSchemaForm({
+    create: false,
+    kind: "postgres",
+    tableName: "orders",
+    op: "drop",
+    drafts: [],
+    existingColumns: ["id"],
+    selectedColumn: "price",
+    newName: "",
+  });
+  assert.equal(droppedCol.valid, false);
+  assert.equal(droppedCol.targetError, "Column name is required");
 });
 
 test("lossless JSON formatter preserves big integers, huge exponents, precision, escapes and rejects duplicate keys", () => {
@@ -349,7 +364,10 @@ test("all PR-B4 and reused PR-A3 i18n keys are translated across en, zh-CN, zh-T
     "Truncated to 5000 rows",
     "Open table data",
     "Copy SQL",
+    "Retry",
     "Applied change. Remaining unsaved drafts were kept.",
+    "Refreshing structure…",
+    "Unable to refresh table structure. Retry before previewing or applying more changes.",
   ];
   for (const language of ["en", "zh-CN", "zh-TW", "ja"]) {
     updateSettings({ language });
@@ -371,4 +389,20 @@ test("all PR-B4 and reused PR-A3 i18n keys are translated across en, zh-CN, zh-T
     assert.ok(t("Truncated to 5000 rows").startsWith("·") === false, `${language}: truncated text should not start with leading dot`);
   }
   updateSettings({ language: "en" });
+});
+
+test("extraMessages in src/messages-extra.ts contains no duplicate property keys", async () => {
+  const source = await readFile(new URL("../src/messages-extra.ts", import.meta.url), "utf8");
+  const start = source.indexOf("export const extraMessages");
+  const end = source.indexOf("export const backendMessages");
+  assert.ok(start >= 0 && end > start, "Could not locate extraMessages block");
+  const block = source.slice(start, end);
+  const seen = new Set();
+  const duplicates = [];
+  for (const match of block.matchAll(/^\s*(['"])((?:\\.|(?!\1).)*)\1\s*:/gm)) {
+    const key = match[2].replace(/\\(['"\\])/g, "$1");
+    if (seen.has(key)) duplicates.push(key);
+    seen.add(key);
+  }
+  assert.deepEqual(duplicates, [], `Duplicate keys in extraMessages: ${duplicates.join(", ")}`);
 });
