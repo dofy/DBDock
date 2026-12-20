@@ -125,6 +125,9 @@ for (const [fixture, name] of [
   ["prB8Polish.html?case=schema-retry-and-reopen", "keeps SchemaEditor keyboard Retry focus inside modal, blocks stale drafts on reopen, and verifies Rename/Drop confirmed flags"],
   ["prB8Polish.html?case=plan-filter-and-ai-settings", "verifies ExecutionPlanView and VisualFilter zero overflow in light/dark 760x480 and dual-entry Open AI settings focus"],
   ["prB8Polish.html?case=plan-raw-narrow-splitter", "keeps ExecutionPlanView Raw output readable (>= 3 lines + horizontal scroll) at 760x480 with splitter at 75% across locales"],
+  ["prB9Shell.html?case=shell-and-splitters", "renders Mongo/Redis context bar, PROD rail, Mongo tab overflow menu, Redis min-console clamping and splitters"],
+  ["prB9Shell.html?case=redis-guards-and-focus", "confirms all 5 Redis production script/admin commands with data-production styling and non-past-tense risk notices"],
+  ["prB9Shell.html?case=redis-focus-recovery", "recovers Redis focus cleanly across collapsed/expanded sidebar retries, fast/slow scans and live language changes"],
 ]) {
   test("WebKit " + name, { skip: !macOS }, async () => {
     const path = fixture.includes(".html") ? fixture : "workspaceLifecycle.html?case=" + fixture;

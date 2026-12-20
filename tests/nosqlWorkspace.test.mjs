@@ -1,10 +1,16 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
 
 const store = new Map();
-globalThis.localStorage = { getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, value) };
+globalThis.localStorage = {
+  getItem: key => store.get(key) ?? null,
+  setItem: (key, value) => store.set(key, value),
+  removeItem: key => store.delete(key),
+};
 globalThis.window = Object.assign(new EventTarget(), {
   matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
 });
@@ -48,6 +54,17 @@ const {
 } = await vite.ssrLoadModule('/src/mongoData.ts');
 
 const { fmtTtl } = await vite.ssrLoadModule('/src/api.ts');
+const {
+  clampSplitSize,
+  computeSplitMax,
+  readStoredSplitSize,
+  writeStoredSplitSize,
+  NOSQL_SPLIT_KEYS,
+  SIDEBAR_MIN_WIDTH,
+  SIDEBAR_HARD_MAX_WIDTH,
+  SIDEBAR_MIN_MAIN_WIDTH,
+  SIDEBAR_MAX_RATIO,
+} = await vite.ssrLoadModule('/src/nosqlSplit.ts');
 const { updateSettings } = await vite.ssrLoadModule('/src/settings.ts');
 const { t, tf } = await vite.ssrLoadModule('/src/i18n.ts');
 const { extraMessages } = await vite.ssrLoadModule('/src/messages-extra.ts');
@@ -346,4 +363,197 @@ test('All PR-B6 i18n keys exist without duplicates and translate cleanly across 
     }
   }
   updateSettings({ language: 'en' });
+});
+
+test('PR-B9 Redis CLI confirms EVAL/EVALSHA/FCALL/ACL DELUSER/MODULE UNLOAD in production and warns elsewhere', () => {
+  const scriptCases = [
+    ['EVAL "return 1" 0', 'EVAL'],
+    ['  eval   "return redis.call(\'FLUSHALL\')" 0', 'EVAL'],
+    ['"EvAlShA" deadbeef 0', 'EVALSHA'],
+    ["  'fcall'  my_func 0", 'FCALL'],
+  ];
+  const adminCases = [
+    ['ACL DELUSER alice', 'ACL DELUSER'],
+    ['  "acl"   deluser  bob ', 'ACL DELUSER'],
+    ["'MODULE'   UnLoAd  search", 'MODULE UNLOAD'],
+    ['  module\tunload  ReJSON', 'MODULE UNLOAD'],
+  ];
+
+  const nonProdEnvs = ['local', 'development', 'testing', 'staging', 'none', '', undefined];
+
+  for (const [cmd, expectedLabel] of scriptCases) {
+    const prod = classifyRedisCommand(cmd, 'production');
+    assert.equal(prod.action, 'confirm', `expected confirm in production for "${cmd}"`);
+    assert.equal(prod.reason, 'server-script');
+    assert.equal(prod.command, expectedLabel);
+
+    for (const env of nonProdEnvs) {
+      const res = classifyRedisCommand(cmd, env);
+      assert.equal(res.action, 'warn', `expected inline warn in env=${String(env)} for "${cmd}"`);
+      assert.equal(res.reason, 'server-script');
+      assert.equal(res.command, expectedLabel);
+    }
+  }
+
+  for (const [cmd, expectedLabel] of adminCases) {
+    const prod = classifyRedisCommand(cmd, 'production');
+    assert.equal(prod.action, 'confirm', `expected confirm in production for "${cmd}"`);
+    assert.equal(prod.reason, 'admin-mutation');
+    assert.equal(prod.command, expectedLabel);
+
+    for (const env of nonProdEnvs) {
+      const res = classifyRedisCommand(cmd, env);
+      assert.equal(res.action, 'warn', `expected inline warn in env=${String(env)} for "${cmd}"`);
+      assert.equal(res.reason, 'admin-mutation');
+      assert.equal(res.command, expectedLabel);
+    }
+  }
+
+  // Safe siblings stay allowed in all environments
+  for (const safeCmd of ['ACL LIST', 'ACL WHOAMI', 'MODULE LIST', 'EVAL_RO "return 1" 0', 'FCALL_RO fn 0']) {
+    for (const env of ['local', 'production']) {
+      assert.equal(classifyRedisCommand(safeCmd, env).action, 'allow', `expected allow for "${safeCmd}" in ${env}`);
+    }
+  }
+});
+
+test('PR-B9 nosqlSplit clamps sizes safely for 1280px and 760px viewports and persists cleanly', () => {
+  const max1280 = computeSplitMax(1280, SIDEBAR_MIN_WIDTH, SIDEBAR_MIN_MAIN_WIDTH, SIDEBAR_HARD_MAX_WIDTH, SIDEBAR_MAX_RATIO, 6);
+  const max760 = computeSplitMax(760, SIDEBAR_MIN_WIDTH, SIDEBAR_MIN_MAIN_WIDTH, SIDEBAR_HARD_MAX_WIDTH, SIDEBAR_MAX_RATIO, 6);
+  assert.equal(max1280, 480);
+  assert.equal(max760, 304);
+  assert.ok(760 - max760 - 6 >= SIDEBAR_MIN_MAIN_WIDTH, '760px max sidebar must preserve >=440px main width');
+
+  assert.equal(clampSplitSize(999, SIDEBAR_MIN_WIDTH, max760), max760);
+  assert.equal(clampSplitSize(50, SIDEBAR_MIN_WIDTH, max760), SIDEBAR_MIN_WIDTH);
+  assert.equal(clampSplitSize(Number.NaN, SIDEBAR_MIN_WIDTH, max760), SIDEBAR_MIN_WIDTH);
+
+  writeStoredSplitSize(NOSQL_SPLIT_KEYS.mongoSidebar, 290);
+  assert.equal(readStoredSplitSize(NOSQL_SPLIT_KEYS.mongoSidebar), 290);
+  writeStoredSplitSize(NOSQL_SPLIT_KEYS.mongoSidebar, null);
+  assert.equal(readStoredSplitSize(NOSQL_SPLIT_KEYS.mongoSidebar), null);
+});
+
+test('PR-B9 styles.css section has zero hardcoded hex colors, balanced braces, and valid :root CSS variables', () => {
+  const css = readFileSync(new URL('../src/styles.css', import.meta.url), 'utf8');
+  const startMarker = '/* === Lane B PR-B9 === */';
+  const endMarker = '/* === End Lane B PR-B9 === */';
+  const startIdx = css.indexOf(startMarker);
+  assert.ok(startIdx !== -1, 'Missing /* === Lane B PR-B9 === */ section in src/styles.css');
+  const endIdx = css.indexOf(endMarker, startIdx);
+  assert.ok(endIdx !== -1, 'Missing /* === End Lane B PR-B9 === */ end marker in src/styles.css');
+  const prB9Css = css.slice(startIdx, endIdx + endMarker.length);
+
+  // Zero hardcoded hex or rgb/hsl colors strictly within PR-B9 block
+  const hexMatches = prB9Css.match(/#[0-9a-fA-F]{3,8}\b/g);
+  assert.equal(hexMatches, null, `Found hardcoded hex color(s) in PR-B9 CSS: ${JSON.stringify(hexMatches)}`);
+  const funcColorMatches = prB9Css.match(/\b(?:rgb|rgba|hsl|hsla)\s*\(/gi);
+  assert.equal(funcColorMatches, null, `Found hardcoded rgb/hsl color(s) in PR-B9 CSS: ${JSON.stringify(funcColorMatches)}`);
+
+  // Balanced braces across full file and PR-B9 block
+  const countBraces = (text) => {
+    let depth = 0;
+    for (const ch of text) {
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        assert.ok(depth >= 0, 'Unbalanced closing brace in CSS');
+      }
+    }
+    assert.equal(depth, 0, `Unclosed CSS brace(s): depth=${depth}`);
+  };
+  countBraces(css);
+  countBraces(prB9Css);
+
+  // Every var(--...) referenced in PR-B9 must be defined in :root
+  const rootBlocks = [...css.matchAll(/:root(?:\[data-theme="dark"\])?\s*\{([\s\S]*?)\}/g)].map((m) => m[1]).join('\n');
+  const definedVars = new Set([...rootBlocks.matchAll(/(--[a-z0-9-]+)\s*:/gi)].map((m) => m[1]));
+  const usedVars = [...new Set([...prB9Css.matchAll(/var\(\s*(--[a-z0-9-]+)/gi)].map((m) => m[1]))];
+  assert.ok(usedVars.length > 0, 'Expected semantic CSS variables in PR-B9 block');
+  for (const v of usedVars) {
+    assert.ok(definedVars.has(v), `PR-B9 CSS references undefined :root variable: ${v}`);
+  }
+});
+
+test('PR-B9 i18n keys exist in all 4 locales with strict placeholder multisets, zero duplicates, and non-past-tense risk notices', () => {
+  const src = readFileSync(new URL('../src/messages-extra.ts', import.meta.url), 'utf8');
+  const marker = '// Lane B PR-B9';
+  const idx = src.indexOf(marker);
+  assert.ok(idx !== -1, 'Missing // Lane B PR-B9 section in src/messages-extra.ts');
+  const endIdx = src.indexOf('});', idx);
+  assert.ok(endIdx !== -1, 'Missing closing }); for PR-B9 Object.assign block');
+  const section = src.slice(idx, endIdx);
+  const keys = [...section.matchAll(/^\s*(?:'((?:\\'|[^'])+)'|"((?:\\"|[^"])+)")\s*:/gm)].map((m) =>
+    (m[1] ?? m[2]).replace(/\\(['"])/g, '$1'),
+  );
+  assert.ok(keys.length >= 10, `Expected >=10 PR-B9 i18n keys, found ${keys.length}`);
+
+  const extraBlock = src.slice(src.indexOf('export const extraMessages'), src.indexOf('export const backendMessages'));
+  const assignBlocks = [...src.matchAll(/Object\.assign\(extraMessages,\s*\{([\s\S]*?)\}\);/g)].map((m) => m[1]).join('\n');
+  const allKeys = [...`${extraBlock}\n${assignBlocks}`.matchAll(/^\s*(?:'((?:\\'|[^'])+)'|"((?:\\"|[^"])+)")\s*:/gm)].map((m) =>
+    (m[1] ?? m[2]).replace(/\\(['"])/g, '$1'),
+  );
+  const seen = new Set();
+  for (const k of allKeys) {
+    assert.ok(!seen.has(k), `Duplicate key in extraMessages: ${k}`);
+    seen.add(k);
+  }
+
+  const extractPlaceholders = (text) => [...text.matchAll(/\{[a-zA-Z0-9_]+\}/g)].map((m) => m[0]).sort();
+
+  for (const key of keys) {
+    const translations = extraMessages[key];
+    assert.ok(Array.isArray(translations) && translations.length === 3, `Missing 3 translations for "${key}"`);
+    const expectedPlaceholders = extractPlaceholders(key);
+    for (const [ti, tr] of translations.entries()) {
+      assert.ok(typeof tr === 'string' && tr.trim().length > 0, `Empty translation[${ti}] for "${key}"`);
+      assert.deepEqual(
+        extractPlaceholders(tr),
+        expectedPlaceholders,
+        `Placeholder multiset mismatch in translation[${ti}] for "${key}": got "${tr}"`,
+      );
+    }
+    if (key.startsWith('Risk notice:')) {
+      for (const text of [key, ...translations]) {
+        assert.ok(
+          !/\bran\b|\bmodified\b|已执行|已修改|実行しました|変更しました/i.test(text),
+          `Risk notice must describe potential risk, not past-tense execution: "${text}"`,
+        );
+      }
+    }
+    for (const locale of ['en', 'zh-CN', 'zh-TW', 'ja']) {
+      updateSettings({ language: locale });
+      const out = key.includes('{command}') ? tf(key, { command: 'EVAL' }) : t(key);
+      assert.ok(out.length > 0, `Empty translation for "${key}" in ${locale}`);
+      assert.ok(!/\{[a-z]+\}/.test(out), `Uninterpolated placeholder in "${out}" (${locale})`);
+    }
+  }
+  updateSettings({ language: 'en' });
+});
+
+test('PR-B9 + PR-B7 integration: zero legacy string CodeMirror themes remain anywhere under src/', () => {
+  const srcRoot = fileURLToPath(new URL('../src', import.meta.url));
+  const files = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir)) {
+      const full = join(dir, entry);
+      const st = statSync(full);
+      if (st.isDirectory()) walk(full);
+      else if (/\.(ts|tsx)$/.test(entry)) files.push(full);
+    }
+  };
+  walk(srcRoot);
+  assert.ok(files.length > 20, 'Expected to scan all src/ TS/TSX files');
+
+  const legacyThemePattern = /<CodeMirror\b[^>]*\btheme=\{(?:[^}]*["'](?:dark|light)["'][^}]*)\}|<CodeMirror\b[^>]*\btheme=["'](?:dark|light)["']/gs;
+  const offenders = [];
+  for (const file of files) {
+    const content = readFileSync(file, 'utf8');
+    if (legacyThemePattern.test(content)) offenders.push(file);
+  }
+  assert.deepEqual(offenders, [], `Found legacy string CodeMirror theme prop in: ${offenders.join(', ')}`);
+
+  // Confirm MongoWorkspace ShellView uses createEditorTheme(dark)
+  const mongoSrc = readFileSync(join(srcRoot, 'components/MongoWorkspace.tsx'), 'utf8');
+  assert.ok(mongoSrc.includes('createEditorTheme'), 'MongoWorkspace must import and use createEditorTheme');
 });

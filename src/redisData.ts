@@ -89,7 +89,7 @@ export function parseRedisCommandMeta(line: string): RedisCommandMeta {
 }
 
 export type RedisCommandAction = "allow" | "warn" | "confirm";
-export type RedisCommandReason = "destructive" | "full-scan";
+export type RedisCommandReason = "destructive" | "full-scan" | "server-script" | "admin-mutation";
 
 export interface RedisCommandGuard {
   action: RedisCommandAction;
@@ -112,15 +112,27 @@ const ALWAYS_CONFIRM_TWO_WORD: ReadonlyArray<readonly [string, string]> = [
   ["CLUSTER", "RESET"],
 ];
 
+const PROD_CONFIRM_SCRIPT = new Set([
+  "EVAL",
+  "EVALSHA",
+  "FCALL",
+]);
+
+const PROD_CONFIRM_ADMIN_TWO_WORD: ReadonlyArray<readonly [string, string]> = [
+  ["ACL", "DELUSER"],
+  ["MODULE", "UNLOAD"],
+];
+
 /**
- * Classify a Redis CLI command strictly per docs/ui-upgrade/spec.md §5:
+ * Classify a Redis CLI command strictly per docs/ui-upgrade/spec.md §5 and PR-B9:
  * - Destructive commands require confirmation in ALL environments:
  *   FLUSHALL, FLUSHDB, SHUTDOWN, CONFIG SET, CONFIG REWRITE,
  *   SCRIPT FLUSH, DEBUG, CLUSTER RESET, SWAPDB.
- * - Full-scan commands (KEYS with wildcard pattern such as `KEYS *`, and SMEMBERS)
- *   require confirmation ONLY in `production`, and show a gentle inline warning
- *   in non-production environments.
- * - Matching is case-insensitive and ignores leading/repeated whitespace.
+ * - Full-scan commands (KEYS with wildcard pattern such as `KEYS *`, and SMEMBERS),
+ *   server-side script commands (EVAL, EVALSHA, FCALL), and administrative mutations
+ *   (ACL DELUSER, MODULE UNLOAD) require confirmation ONLY in `production`, and show
+ *   a gentle non-blocking inline hint in non-production environments.
+ * - Matching is case-insensitive and ignores leading/repeated whitespace & shell quoting.
  */
 export function classifyRedisCommand(line: string, env?: string): RedisCommandGuard {
   const tokens = tokenizeRedisCommand(line);
@@ -160,6 +172,26 @@ export function classifyRedisCommand(line: string, env?: string): RedisCommandGu
       reason: "full-scan",
       command: "SMEMBERS",
     };
+  }
+
+  if (PROD_CONFIRM_SCRIPT.has(cmd)) {
+    return {
+      action: isProd ? "confirm" : "warn",
+      reason: "server-script",
+      command: cmd,
+    };
+  }
+
+  if (sub) {
+    for (const [first, second] of PROD_CONFIRM_ADMIN_TWO_WORD) {
+      if (cmd === first && sub === second) {
+        return {
+          action: isProd ? "confirm" : "warn",
+          reason: "admin-mutation",
+          command: `${first} ${second}`,
+        };
+      }
+    }
   }
 
   return { action: "allow" };

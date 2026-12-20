@@ -796,3 +796,17 @@ Object.assign(extraMessages, {
   "Code": ["代码", "程式碼", "コード"],
   "Elapsed {seconds}s": ["已用时 {seconds} 秒", "已耗時 {seconds} 秒", "経過 {seconds} 秒"],
 });
+
+// Lane B PR-B9
+Object.assign(extraMessages, {
+  "Resize collections sidebar": ["调整集合侧栏宽度", "調整集合側欄寬度", "コレクションサイドバーの幅を調整"],
+  "Resize MongoDB shell editor and results": ["调整 MongoDB Shell 编辑器和结果区的大小", "調整 MongoDB Shell 編輯器與結果區的大小", "MongoDB シェルのエディターと結果のサイズを調整"],
+  "Resize keys sidebar": ["调整键列表侧栏宽度", "調整鍵清單側欄寬度", "キー一覧サイドバーの幅を調整"],
+  "Resize key details and Redis console": ["调整键详情与 Redis 控制台的高度", "調整鍵詳情與 Redis 主控台的高度", "キー詳細と Redis コンソールの高さを調整"],
+  'Run server-side script command "{command}" on production Redis? Scripts can modify or delete data.': ['要在生产环境 Redis 上执行服务端脚本命令“{command}”吗？脚本可能修改或删除数据。', '要在正式環境 Redis 上執行伺服器端腳本命令「{command}」嗎？腳本可能會修改或刪除資料。', '本番環境の Redis でサーバー側スクリプトコマンド「{command}」を実行しますか？スクリプトはデータを変更または削除する可能性があります。'],
+  'Run administrative command "{command}" on production Redis? This can disrupt active clients or access control.': ['要在生产环境 Redis 上执行管理命令“{command}”吗？这可能影响在线客户端或访问权限。', '要在正式環境 Redis 上執行管理命令「{command}」嗎？這可能會影響連線中的用戶端或存取權限。', '本番環境の Redis で管理コマンド「{command}」を実行しますか？接続中のクライアントやアクセス制御に影響する場合があります。'],
+  'Heads up: "{command}" runs a server-side script that can modify data.': ['提示：“{command}”会执行服务端脚本，可能修改数据。', '提示：「{command}」會執行伺服器端腳本，可能會修改資料。', '注意: 「{command}」はデータを変更し得るサーバー側スクリプトを実行します。'],
+  'Risk notice: "{command}" runs a server-side script and may execute destructive operations.': ['风险提示：“{command}”属于服务端脚本命令，可能执行修改或删除数据的操作。', '風險提示：「{command}」屬於伺服器端腳本命令，可能執行修改或刪除資料的操作。', 'リスク注意: 「{command}」はサーバー側スクリプトを実行するコマンドで、破壊的な操作を行う可能性があります。'],
+  'Heads up: "{command}" may change server access control or loaded modules.': ['提示：“{command}”可能更改服务器访问权限或已加载模块。', '提示：「{command}」可能變更伺服器存取權限或已載入模組。', '注意: 「{command}」はサーバーのアクセス権限や読み込み済みモジュールを変更する可能性があります。'],
+  'Risk notice: "{command}" is an administrative command and may change server access control or loaded modules.': ['风险提示：“{command}”属于管理命令，可能更改服务器访问控制或已加载模块。', '風險提示：「{command}」屬於管理命令，可能變更伺服器存取控制或已載入模組。', 'リスク注意: 「{command}」は管理コマンドで、サーバーのアクセス制御や読み込み済みモジュールを変更する可能性があります。'],
+});
