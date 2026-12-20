@@ -280,10 +280,31 @@
       await nextFrame();
       assert(document.activeElement === inspectorTrigger, `Frame 2 focus after Esc was ${document.activeElement?.tagName}`);
 
-      // Negative control for triggerRef: open inspector while focus is on sidebar search input ->
-      // Esc MUST return focus to inspectorTrigger (NOT back to sidebarSearch) across 2 frames!
+      // Negative control for triggerRef (works even in 800x500 Runner where sidebar auto-hides <= 1050px):
+      // focus the ALWAYS-VISIBLE active table tab button -> open ObjectInspector -> verify tab button stays visible ->
+      // focus inside inspector -> Esc MUST return focus to inspectorTrigger (NOT the active tab button!) across 2 frames!
+      const activeTabBtn = document.querySelector(".sql-workspace-tab.on .sql-tab-select");
+      assert(activeTabBtn && activeTabBtn.getClientRects().length > 0, "Active tab button must be visible");
+      flushSync(() => activeTabBtn.focus());
+      assert(document.activeElement === activeTabBtn, "Could not focus always-visible active tab button");
+      flushSync(() => inspectorTrigger.click());
+      const tabOpenerInspector = await waitFor(() => document.querySelector(".object-inspector"), "Inspector did not open from active tab focus");
+      assert(activeTabBtn.getClientRects().length > 0 && !activeTabBtn.closest("[hidden]"), "Active tab button must remain visible while inspector is open");
+      const tabOpenerSelect = tabOpenerInspector.querySelector(".object-picker select");
+      flushSync(() => tabOpenerSelect.focus());
+      press(tabOpenerSelect, "Escape");
+      await waitFor(() => !document.querySelector(".object-inspector"), "Esc did not close inspector from active tab opener");
+      assert(
+        document.activeElement === inspectorTrigger,
+        `Immediate Esc focus from active tab opener was ${document.activeElement?.tagName} (${document.activeElement?.className}), expected inspectorTrigger`,
+      );
+      await nextFrame();
+      assert(document.activeElement === inspectorTrigger, `Frame 1 Esc focus from active tab opener was ${document.activeElement?.className || document.activeElement?.tagName}`);
+      await nextFrame();
+      assert(document.activeElement === inspectorTrigger, `Frame 2 Esc focus from active tab opener was ${document.activeElement?.className || document.activeElement?.tagName}`);
+
+      // Also verify search-input opener path
       flushSync(() => sidebarSearch.focus());
-      assert(document.activeElement === sidebarSearch, "Could not focus sidebar search input");
       flushSync(() => inspectorTrigger.click());
       const thirdInspector = await waitFor(() => document.querySelector(".object-inspector"), "Inspector did not open from search focus");
       const thirdSelect = thirdInspector.querySelector(".object-picker select");
@@ -401,35 +422,86 @@
       fillInput(searchInput, "twins");
       await waitFor(() => document.querySelectorAll(".sidebar .sql-object").length === 1, "Sidebar filter did not narrow to twins");
 
-      // Open ObjectInspector and pick "sales  archive" (double space) STRICTLY BY selectedIndex!
+      // Open ObjectInspector and inspect option.value vs option.label and rendered .object-path widths!
       flushSync(() => document.querySelector(".inspector-trigger").click());
       const inspector = await waitFor(() => document.querySelector(".object-inspector"), "ObjectInspector did not open");
       const picker = inspector.querySelector(".object-picker select");
       const optionValues = [...picker.options].map((o) => o.value);
+      const singleIdx = optionValues.indexOf("sales archive");
       const dblIdx = optionValues.indexOf("sales  archive");
       const leadIdx = optionValues.indexOf(" lead_tail ");
-      assert(dblIdx >= 0 && leadIdx >= 0, `Missing exact whitespace option values: ${JSON.stringify(optionValues)}`);
-      assert(
-        picker.options[dblIdx].textContent !== picker.options[optionValues.indexOf("sales archive")].textContent,
-        "Double-space option label must be visibly distinct from single-space label",
-      );
+      assert(singleIdx >= 0 && dblIdx >= 0 && leadIdx >= 0, `Missing exact whitespace option values: ${JSON.stringify(optionValues)}`);
+      // Check option.label (WebKit-visible dropdown label) preserves visible whitespace markers!
+      assert(picker.options[singleIdx].label === "sales archive", `Unexpected single-space option.label: ${JSON.stringify(picker.options[singleIdx].label)}`);
+      assert(picker.options[dblIdx].label === "sales␣␣archive", `Double-space option.label missing visible marker: ${JSON.stringify(picker.options[dblIdx].label)}`);
+      assert(picker.options[leadIdx].label === "␣lead_tail␣", `Leading/trailing option.label missing visible marker: ${JSON.stringify(picker.options[leadIdx].label)}`);
 
-      // Select double-space table by selectedIndex
+      const measurePathRangeWidth = (pathEl) => {
+        const range = document.createRange();
+        range.selectNodeContents(pathEl);
+        return range.getBoundingClientRect().width;
+      };
+
+      // Select single-space table first and measure its rendered .object-path width
+      picker.selectedIndex = singleIdx;
+      flushSync(() => picker.dispatchEvent(new Event("change", { bubbles: true })));
+      assert(picker.value === "sales archive", `Expected single-space select.value, got ${JSON.stringify(picker.value)}`);
+      await waitFor(() => inspector.querySelector(".object-path strong")?.textContent === "sales archive", "Single-space .object-path did not update");
+      const singlePathEl = inspector.querySelector(".object-path");
+      assert(getComputedStyle(singlePathEl).whiteSpace === "pre", `Expected .object-path white-space: pre, got ${getComputedStyle(singlePathEl).whiteSpace}`);
+      const singlePathWidth = measurePathRangeWidth(singlePathEl);
+
+      // Open single-space table tab so both single-space and double-space tabs will be open simultaneously
+      flushSync(() => inspector.querySelector('button[aria-label="Open table data"]').click());
+      await waitFor(() => document.querySelector('.sql-workspace-tab.on .sql-tab-select[aria-label="public.sales archive"]'), "Single-space tab did not open");
+      await waitFor(() => tableDataCalls.some((c) => c.schema === "public" && c.table === "sales archive"), "sql_table_data did not read single-space table");
+
+      // Select double-space table by selectedIndex -> assert rendered .object-path width > single-space width!
       picker.selectedIndex = dblIdx;
       flushSync(() => picker.dispatchEvent(new Event("change", { bubbles: true })));
       assert(picker.value === "sales  archive", `Expected raw double-space select.value, got ${JSON.stringify(picker.value)}`);
       await waitFor(() => structureCalls.some((c) => c.schema === "public" && c.table === "sales  archive"), "sql_structure did not receive raw double-space table name");
+      const dblPathEl = inspector.querySelector(".object-path");
+      assert(getComputedStyle(dblPathEl).whiteSpace === "pre", `Expected double-space .object-path white-space: pre, got ${getComputedStyle(dblPathEl).whiteSpace}`);
+      const dblPathWidth = measurePathRangeWidth(dblPathEl);
+      assert(
+        dblPathWidth > singlePathWidth + 2,
+        `Double-space .object-path rendered width (${dblPathWidth.toFixed(2)}px) was not wider than single-space (${singlePathWidth.toFixed(2)}px) — whitespace collapsed!`,
+      );
 
       flushSync(() => inspector.querySelector('button[aria-label="Open table data"]').click());
       await waitFor(() => document.querySelector('.sql-workspace-tab.on .sql-tab-select[aria-label="public.sales  archive"]'), "Active tab did not match exact double-space name");
       await waitFor(() => tableDataCalls.some((c) => c.schema === "public" && c.table === "sales  archive"), "sql_table_data did not receive exact double-space name");
-      assert(!tableDataCalls.some((c) => c.table === "sales archive"), `Wrong single-space table was read: ${JSON.stringify(tableDataCalls)}`);
 
-      // Select leading/trailing-space table by selectedIndex
+      // With BOTH single-space and double-space tabs already open, switching via ObjectInspector must activate each exact tab without duplicate reads!
+      const readsBeforeToggle = tableDataCalls.length;
+      picker.selectedIndex = singleIdx;
+      flushSync(() => picker.dispatchEvent(new Event("change", { bubbles: true })));
+      flushSync(() => inspector.querySelector('button[aria-label="Open table data"]').click());
+      await waitFor(() => document.querySelector('.sql-workspace-tab.on .sql-tab-select[aria-label="public.sales archive"]'), "Failed to re-activate open single-space tab");
+
+      picker.selectedIndex = dblIdx;
+      flushSync(() => picker.dispatchEvent(new Event("change", { bubbles: true })));
+      flushSync(() => inspector.querySelector('button[aria-label="Open table data"]').click());
+      await waitFor(() => document.querySelector('.sql-workspace-tab.on .sql-tab-select[aria-label="public.sales  archive"]'), "Failed to re-activate open double-space tab");
+      assert(tableDataCalls.length === readsBeforeToggle, `Re-activating already-open tabs triggered unexpected extra reads (${tableDataCalls.length} vs ${readsBeforeToggle})`);
+
+      // Select leading/trailing-space table by selectedIndex -> verify .object-path preserves leading/trailing spaces
       picker.selectedIndex = leadIdx;
       flushSync(() => picker.dispatchEvent(new Event("change", { bubbles: true })));
       assert(picker.value === " lead_tail ", `Expected raw leading/trailing-space select.value, got ${JSON.stringify(picker.value)}`);
       await waitFor(() => structureCalls.some((c) => c.schema === "public" && c.table === " lead_tail "), "sql_structure did not receive raw leading/trailing-space name");
+      const leadStrong = inspector.querySelector(".object-path strong");
+      assert(leadStrong && leadStrong.textContent === " lead_tail ", "Leading/trailing strong text mismatch");
+      const fullLeadWidth = measurePathRangeWidth(leadStrong);
+      const trimmedRange = document.createRange();
+      trimmedRange.setStart(leadStrong.firstChild, 1);
+      trimmedRange.setEnd(leadStrong.firstChild, leadStrong.firstChild.textContent.length - 1);
+      const trimmedLeadWidth = trimmedRange.getBoundingClientRect().width;
+      assert(
+        fullLeadWidth > trimmedLeadWidth + 4,
+        `Leading/trailing spaces collapsed in .object-path (full=${fullLeadWidth.toFixed(2)}px vs trimmed=${trimmedLeadWidth.toFixed(2)}px)`,
+      );
 
       flushSync(() => inspector.querySelector('button[aria-label="Open table data"]').click());
       await waitFor(() => document.querySelector('.sql-workspace-tab.on .sql-tab-select[aria-label="public. lead_tail "]'), "Active tab did not match leading/trailing-space name");

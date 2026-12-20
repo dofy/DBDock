@@ -3737,10 +3737,6 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 }
 
 /* QueryOutput, ResultChart & QueryView shell alignment */
-.query-tooltip-host {
-  z-index: var(--z-inline-pop);
-  font-size: var(--text-base);
-}
 .query-splitter {
   background: var(--surface-1);
   border-bottom-color: var(--border-default);
@@ -4091,7 +4087,8 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
   font-size: var(--text-md);
   color: var(--text-primary);
 }
-.object-path {
+.object-path,
+.object-path-row .object-path {
   font: var(--text-sm)/16px var(--font-mono);
   color: var(--text-secondary);
   white-space: pre;
@@ -4124,3 +4121,4 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 .table-tool .schema-current-meta {
   font: var(--text-xs)/1.4 var(--font-mono);
 }
+/* === End Lane B PR-B8 === */

@@ -72,8 +72,10 @@ test("src/styles.css PR-B1 DataGrid block and PR-B8 block obey strict token hygi
   assert.doesNotMatch(prB1Block, /font-size:\s*1[23]px\b/, "PR-B1 must use --text-base / --text-sm instead of literal 13px/12px");
 
   const prB8Start = stylesCss.indexOf("/* === Lane B PR-B8 === */");
-  assert.ok(prB8Start > prB5Start, "Missing /* === Lane B PR-B8 === */ block at end of src/styles.css");
-  const prB8Block = stylesCss.slice(prB8Start);
+  const prB8End = stylesCss.indexOf("/* === End Lane B PR-B8 === */");
+  assert.ok(prB8Start > prB5Start, "Missing /* === Lane B PR-B8 === */ block in src/styles.css");
+  assert.ok(prB8End > prB8Start, "Missing /* === End Lane B PR-B8 === */ closing marker in src/styles.css");
+  const prB8Block = stylesCss.slice(prB8Start, prB8End);
   assertCleanTokenBlock(prB8Block, rootTokens, "PR-B8 CSS block");
   assert.match(prB8Block, /\.cell-input[\s\S]*?border-radius:\s*0\s*;/);
   assert.match(prB8Block, /--grid-cell-selected-ring-inactive/);
@@ -85,6 +87,7 @@ test("src/styles.css PR-B1 DataGrid block and PR-B8 block obey strict token hygi
   assert.match(prB8Block, /\.plan-time-fill\.is-hot\s*\{[^}]*background:\s*var\(--grid-dirty-border\)\s*;/);
   assert.doesNotMatch(prB8Block, /\.plan-time-fill\.is-hot\s*\{[^}]*background:\s*var\(--warn\)\s*;/);
   assert.match(prB8Block, /\.plan-raw\s*\{[^}]*flex:\s*none\s*;/);
+  assert.match(prB8Block, /\.object-path-row\s+\.object-path\s*\{[^}]*white-space:\s*pre\s*;/);
 });
 
 function readThemeTokens(theme) {
