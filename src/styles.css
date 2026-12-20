@@ -252,7 +252,7 @@ button.danger { color: var(--danger-text); }
 button.danger:enabled:hover { background: color-mix(in srgb, var(--danger) 10%, var(--surface-0)); }
 button.danger-solid, button.feedback-danger-action { background: var(--danger-bg); color: var(--danger-fg); border-color: transparent; }
 button.danger-solid:enabled:hover, button.feedback-danger-action:enabled:hover { box-shadow: inset 0 0 0 2px rgb(0 0 0 / .15); }
-button.link { background: none; border: none; color: var(--accent); padding: 0 4px; min-height: var(--tool-size); box-shadow: none; }
+button.link { background: none; border: none; color: var(--accent); padding: 0 4px; box-shadow: none; }
 button.link:enabled:hover { text-decoration: underline; }
 button:where(.x, .caret, .pick, .top-tab, .chip, .env-opt, .palette-item), .menu button, .host-menu button { box-shadow: none; }
 button svg { flex-shrink: 0; }
@@ -419,7 +419,8 @@ fieldset.ssh.off { padding-bottom: 0; }
 .tab-body { flex: 1; min-height: 0; display: flex; }
 .tab-pane { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 
-.toolbar, .console-toolbar { --input-height: var(--tool-size); }
+.toolbar, .console-toolbar, .visual-filter { --input-height: var(--tool-size); }
+.visual-filter :is(input, select), .mongo-field input { padding-block: 3px; }
 .toolbar { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-bottom: 1px solid var(--line); flex-shrink: 0; min-width: 0; }
 .filter { display: flex; align-items: center; gap: 6px; flex: 1; max-width: 640px; min-width: 0; }
 .filter input { flex: 1; font-family: var(--mono); font-size: 12px; }
@@ -429,8 +430,8 @@ fieldset.ssh.off { padding-bottom: 0; }
 .tableview { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .statusbar { display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-top: 1px solid var(--line); background: var(--bg2); font-size: 12px; flex-shrink: 0; min-width: 0; }
 .statusbar button { padding: 0 8px; }
-.sql-workspace .statusbar :is(button, select, .table-page-size) { height: 24px; padding-block: 0; }
-.statusbar select { padding: 1px 30px 1px 4px; font-size: 12px; }
+.sql-workspace .statusbar :is(button, .table-page-size) { height: 24px; padding-block: 0; }
+.statusbar select { height: 24px; padding: 0 30px 0 4px; font-size: 12px; }
 .sql-line { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 
 /* grid */
@@ -533,7 +534,7 @@ pre.value { margin: 0; padding: 10px 12px; flex: 1; overflow: auto; font-family:
 .console-out pre { margin: 0 0 6px; white-space: pre-wrap; word-break: break-all; }
 .console-out pre.error { margin: 0 0 6px; padding: 0; background: none; }
 .prompt { color: var(--accent); }
-.console-in { border: none; border-top: 1px solid var(--line); border-radius: 0; font-family: var(--mono); font-size: 12px; padding: 8px 10px; background: var(--bg); }
+.console-in { height: auto; border: none; border-top: 1px solid var(--line); border-radius: 0; font-family: var(--mono); font-size: 12px; padding: 8px 10px; background: var(--bg); }
 .conn-group { margin-bottom: 14px; }
 .conn-group h3 { margin: 0 0 6px 2px; font-size: 12px; font-weight: 600; color: var(--muted); text-transform: none; }
 .home-pane > .status { margin: 0 0 12px; }
@@ -751,7 +752,6 @@ pre.value { margin: 0; padding: 10px 12px; flex: 1; overflow: auto; font-family:
 }
 .feedback-dialog[data-has-preview="true"] { width: min(600px, calc(100% - 32px)); }
 .feedback-dialog::backdrop { background: var(--backdrop); }
-:root[data-theme="dark"] .feedback-dialog::backdrop { background: rgb(0 0 0 / .57); }
 .feedback-dialog[open] { display: flex; flex-direction: column; }
 .feedback-dialog-body { display: flex; align-items: flex-start; gap: 14px; padding: 22px; min-height: 0; overflow: auto; }
 .feedback-dialog-content { flex: 1; min-width: 0; overflow-wrap: anywhere; }
@@ -1094,7 +1094,7 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 :hover::-webkit-scrollbar-thumb { background-color: color-mix(in srgb, var(--fg) 22%, transparent); }
 ::-webkit-scrollbar-thumb:hover { background-color: color-mix(in srgb, var(--fg) 38%, transparent); }
 
-.tab-number { flex: none; min-width: 16px; height: 16px; padding: 0 3px; display: inline-flex; align-items: center; justify-content: center; border-radius: 4px; background: var(--accent); color: var(--accent-fg); font: 600 10px/1 var(--ui); }
+.tab-number { flex: none; min-width: 16px; height: 16px; padding: 0 3px; border: none; display: inline-flex; align-items: center; justify-content: center; border-radius: 4px; background: var(--accent); color: var(--accent-fg); font: 600 10px/1 var(--ui); }
 
 /* Command palette uses the same surface and accent as the workspace. */
 .palette-backdrop { position: fixed; inset: 0; z-index: var(--z-palette); display: flex; justify-content: center; align-items: flex-start; padding: min(11vh, 88px) 16px 16px; background: var(--backdrop); }
@@ -1115,6 +1115,7 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 
 /* SQL workbench */
 .sql-workspace {
+  --control-shadow: none;
   font-variant-numeric: tabular-nums;
 }
 .sql-workspace .tab-pane { flex-direction: row; min-height: 0; }
@@ -1187,7 +1188,7 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 .sql-connection-context > svg, .sql-connection-context .env-badge { flex: none; }
 .sql-protection { display: inline-flex; align-items: center; flex: none; gap: 4px; font-size: 12px; }
 .sql-dialog-target { padding: 6px 9px; border-radius: 4px; background: var(--bg2); color: var(--fg); font-weight: 600; overflow-wrap: anywhere; }
-.sql-workspace .sidebar-toggle, .panel-heading button.link {
+.sql-workspace .sidebar-toggle, :where(.object-inspector, .sql-assist) .panel-heading button.link {
   color: inherit; width: var(--tool-size); height: var(--tool-size); flex: none;
 }
 .sql-workspace .sidebar-toggle:hover, .panel-heading button.link:hover { background: var(--bg3); }
@@ -1260,7 +1261,7 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 .panel-heading > svg, .object-picker > svg, .assist-check svg, .assist-receipt strong { color: var(--accent); }
 .object-inspector { width: clamp(264px, 22vw, 320px); }
 .object-picker { display: flex; align-items: center; gap: 4px; padding: 12px 16px 4px; }
-.object-picker select { font-size: 16px; }
+.object-picker select { height: auto; padding-block: 4px; font-size: 16px; }
 .object-scroll { overflow: auto; padding: 4px 16px 16px; overflow-wrap: anywhere; }
 .object-path { font: 12px/16px var(--mono); color: var(--muted); user-select: text; }
 .object-section { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 12px; }
@@ -1314,6 +1315,10 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 .assist-options textarea { margin-block: 4px; font: 12px var(--mono); }
 .assist-destinations { display: flex; gap: 4px; }
 .assist-destinations button { flex: 1 0 auto; appearance: none; height: 30px; padding: 0 4px; font-size: 12px; gap: 4px; }
+:is(.assist-destinations, .chat-actions) kbd {
+  min-width: 0; height: auto; padding: 1px 3px; color: inherit; background: transparent;
+  border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+}
 .database-chat .chat-scope { margin: 0; padding: 8px 12px 8px 16px; min-height: 38px; flex: none; }
 .chat-scope :is(span, code) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .chat-scope :is(svg, button) { flex: none; }
