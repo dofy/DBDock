@@ -1295,6 +1295,9 @@
     filter(status, "Succeeded");
     assert(row("generate_sql_draft") && !row("fixture_probe"), "Successful IPC request was not recorded");
     click(buttonWithText(log, "Clear log"));
+    const confirm = await waitFor(() => frame.contentDocument.querySelector("dialog[open]"), "No clear confirmation");
+    assert(frame.contentDocument.activeElement === buttonWithText(confirm, "Cancel"), "Clearing must default to cancel");
+    click(buttonWithText(confirm, "Clear log"));
     await waitFor(() => !log.querySelector(".console-entry"), "Cleared requests remained visible");
     changeMode(false);
     await waitFor(() => log.textContent.includes("Enable Debug Mode"), "Menu and console recording state did not sync");

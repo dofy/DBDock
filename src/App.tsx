@@ -5,7 +5,6 @@ import { Home } from "./components/Home";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { invoke } from "./invoke";
-import { isTauri } from "@tauri-apps/api/core";
 import { SqlWorkspace } from "./components/SqlWorkspace";
 import { RedisWorkspace } from "./components/RedisWorkspace";
 import { MongoWorkspace } from "./components/MongoWorkspace";
@@ -20,7 +19,7 @@ import { ArrowDownToLine, Database, Search } from "lucide-react";
 import { FeedbackDialogProvider } from "./components/FeedbackDialog";
 import { updateSettings, useDarkMode, useSettings } from "./settings";
 import { resolveLocale } from "./i18n";
-import { usePublishUpdates } from "./settingsWindow";
+import { useSettingsHost } from "./settingsWindow";
 import { SqlHistory } from "./sqlHistory";
 import { QuickNavigation } from "./components/QuickNavigation";
 import type { NavigationTarget } from "./navigation";
@@ -78,7 +77,6 @@ function Shell() {
     }, { target: "main" });
     return () => { mounted = false; void subscription.then(unlisten => unlisten()).catch(() => {}); };
   }, [finishDraft]);
-  const [showSettings, setShowSettings] = useState(false);
   const [showAbout, setShowAbout] = useState(false);
   const {
     showCommand, showQuick, openCommands, openQuick, closeCommands, closeQuick, runCommand,
@@ -92,7 +90,7 @@ function Shell() {
   const quit = useAppQuit(sessions);
   const appUpdate = useAppUpdate(settings.automaticallyCheckForUpdates, () => quit(true));
 
-  usePublishUpdates(appUpdate);
+  const { inline, openSettings, closeSettings } = useSettingsHost(appUpdate);
 
   const { dispatchMenu, heldTabModifier, homeAction, consumeHomeAction } = useAppMenu({
     sessions,
@@ -101,10 +99,7 @@ function Shell() {
     openQuick,
     openNewConnection,
     openNewConnectionFromUrl,
-    openSettings: () => {
-      if (isTauri()) void invoke("open_settings").catch(e => toast("error", String(e)));
-      else setShowSettings(true);
-    },
+    openSettings,
     openAbout: () => setShowAbout(true),
   });
 
@@ -173,7 +168,7 @@ function Shell() {
       {showCommand && <CommandPalette commands={commands} onClose={closeCommands} onRun={runCommand} />}
       {showQuick && <QuickNavigation connections={conns} catalog={catalog?.sessionId === active ? catalog : undefined} history={navigation}
         onClose={closeQuick} onNavigate={navigate} onFavorite={toggleFavoriteTarget} />}
-      {showSettings && <SettingsDialog onClose={() => setShowSettings(false)} />}
+      {inline !== null && <SettingsDialog aiRequest={inline} onClose={closeSettings} />}
       {showAbout && <AboutDialog onClose={() => setShowAbout(false)} />}
 
       {editing && (

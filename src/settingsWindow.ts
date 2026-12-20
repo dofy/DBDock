@@ -1,9 +1,13 @@
 import { useEffect, useRef, useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
+import { invoke } from "./invoke";
+import { t } from "./i18n";
+import { useToast } from "./components/Toast";
 import type { useAppUpdate } from "./useAppUpdate";
 
 type Updater = ReturnType<typeof useAppUpdate>;
 type UpdateState = Pick<Updater, "supported" | "label" | "busy" | "notice">;
-type UpdateMessage = "read" | "run" | UpdateState;
+type UpdateMessage = "read" | "run" | UpdateState | { section: "ai"; id: number } | { received: number };
 const channelName = "dbdock.settings.updater";
 
 // Storage events also reach separate WKWebViews on macOS versions without BroadcastChannel.
@@ -37,31 +41,76 @@ function updateChannel(receive: (message: UpdateMessage) => void) {
 }
 
 // The updater resource and the decision to restart belong to the main workspace.
-export function usePublishUpdates(updater: Updater) {
+export function useSettingsHost(updater: Updater) {
+  const toast = useToast();
+  const [inline, setInline] = useState<number | null>(null);
+  const sequence = useRef(0);
+  const pending = useRef<number | null>(null);
+  const opening = useRef<Promise<void> | null>(null);
   const latest = useRef(updater);
   latest.current = updater;
   const channel = useRef<ReturnType<typeof updateChannel> | null>(null);
+  function openSettings(ai = false) {
+    if (!isTauri()) {
+      setInline(ai ? ++sequence.current : 0);
+      return;
+    }
+    // Coalesce concurrent callers, including a request during an ordinary open.
+    if (ai) pending.current = ++sequence.current;
+    else if (!opening.current) pending.current = null;
+    if (opening.current) return;
+    opening.current = invoke<void>("open_settings").then(() => {
+      // A reused window may already be listening. A new one also asks on mount.
+      if (pending.current !== null) channel.current?.send({ section: "ai", id: pending.current });
+    }).catch(() => {
+      pending.current = null;
+      toast("error", t("Could not open settings."));
+    }).finally(() => { opening.current = null; });
+  }
   useEffect(() => {
+    const request = (event: Event) => {
+      if (!event.cancelable || event.defaultPrevented || (event as CustomEvent).detail?.section !== "ai") return;
+      event.preventDefault();
+      openSettings(true);
+    };
+    window.addEventListener("dbdock:open-settings-section", request);
     const port = updateChannel(message => {
       const { supported, label, busy, notice, run } = latest.current;
-      if (message === "read") port.send({ supported, label, busy, notice });
+      if (message === "read") {
+        port.send({ supported, label, busy, notice });
+        if (pending.current !== null) port.send({ section: "ai", id: pending.current });
+      }
+      if (message && typeof message === "object" && "received" in message && message.received === pending.current) pending.current = null;
       if (message === "run") void run();
     });
     channel.current = port;
-    return () => { channel.current = null; port.close(); };
+    return () => {
+      window.removeEventListener("dbdock:open-settings-section", request);
+      channel.current = null;
+      port.close();
+    };
   }, []);
   const { supported, label, busy, notice } = updater;
   useEffect(() => { channel.current?.send({ supported, label, busy, notice }); }, [supported, label, busy, notice]);
+  return { inline, openSettings, closeSettings: () => setInline(null) };
 }
 
 export function useWindowUpdates() {
+  const [aiRequest, setAiRequest] = useState(0);
   const [state, setState] = useState<UpdateState>();
   const channel = useRef<ReturnType<typeof updateChannel> | null>(null);
   useEffect(() => {
-    const port = updateChannel(message => { if (message && typeof message === "object" && typeof message.supported === "boolean") setState(message); });
+    const port = updateChannel(message => {
+      if (!message || typeof message !== "object") return;
+      if ("supported" in message && typeof message.supported === "boolean") setState(message);
+      if ("section" in message && message.section === "ai" && Number.isSafeInteger(message.id)) {
+        setAiRequest(message.id);
+        port.send({ received: message.id });
+      }
+    });
     channel.current = port;
     port.send("read");
     return () => { channel.current = null; port.close(); };
   }, []);
-  return { ...state, run: () => channel.current?.send("run") };
+  return { ...state, aiRequest, run: () => channel.current?.send("run") };
 }

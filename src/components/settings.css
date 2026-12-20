@@ -1,6 +1,6 @@
 .settings-window, .preferences { width: 100%; height: 100%; }
-.settings-backdrop .preferences { width: min(810px, calc(100% - 32px)); height: min(580px, calc(100% - 32px)); border: 1px solid var(--line); border-radius: 16px; }
-.preferences { display: grid; grid-template-columns: 169px minmax(0, 1fr); overflow: hidden; color: var(--fg); background: var(--bg); font: 14px/1.45 var(--ui); }
+.settings-backdrop .preferences { width: min(810px, calc(100% - 32px)); height: min(580px, calc(100% - 32px)); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow-modal); }
+.preferences { display: grid; grid-template-columns: 169px minmax(0, 1fr); overflow: hidden; color: var(--fg); background: var(--bg); font: var(--text-md)/1.45 var(--font-ui); }
 .preference-sidebar {
   --control-shadow: none;
   --selection-tint: 24%;
@@ -20,6 +20,7 @@
   overflow-y: auto;
 }
 .preference-sidebar button {
+  position: relative;
   justify-content: flex-start;
   height: 38px;
   gap: 10px;
@@ -33,13 +34,14 @@
 .preference-sidebar button span { overflow: hidden; text-overflow: ellipsis; }
 .preference-sidebar button:hover { background: color-mix(in srgb, var(--fg) 5%, transparent); }
 .preference-sidebar button[aria-current="page"] { background: color-mix(in srgb, var(--accent) var(--selection-tint), transparent); }
+.preference-sidebar button[aria-current="page"]::before { content: ""; position: absolute; left: 0; width: 3px; height: 20px; border-radius: var(--radius-pill); background: var(--sel-indicator); }
 .preference-sidebar button:focus-visible { outline-offset: -2px; }
 .preference-symbol, .preference-sidebar button svg { flex: none; color: var(--accent); }
 .preference-main { display: flex; min-height: 0; min-width: 0; flex-direction: column; }
 .preference-header { display: flex; align-items: center; gap: 12px; flex: none; min-height: 56px; margin: 0 24px; border-bottom: 1px solid var(--line); }
-.preference-header h1 { margin: 0; font-size: 22px; font-weight: 650; letter-spacing: -0.025em; }
+.preference-header h1 { margin: 0; font-size: var(--text-xl); font-weight: 650; letter-spacing: -0.025em; }
 .preference-history { display: flex; gap: 4px; }
-.preference-history button, .preference-close { width: 32px; height: 26px; padding: 0; background: var(--bg2); border: 0; box-shadow: none; }
+.preference-history button, .preference-close { width: 32px; height: var(--tool-size); padding: 0; background: var(--bg2); border: 0; box-shadow: none; }
 .preference-close { margin-left: auto; }
 .preference-content { min-height: 0; overflow: auto; padding: 20px 24px 32px; scrollbar-gutter: stable; }
 .preference-group { margin: 0 0 20px; }
@@ -52,14 +54,17 @@
 .preference-copy p, .preference-note, .preference-brand p, .preference-brand small { color: var(--muted); font-size: 12px; margin: 2px 0 0; }
 .preference-control { display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; max-width: 62%; }
 .preference-control select, .preference-control input:not([type=checkbox]) { max-width: 100%; min-width: 0; background-color: var(--bg); }
-.preference-control input[type=url] { width: 240px; }
+.preference-ai .preference-control:has(input) { width: min(62%, 264px); }
+.preference-ai .preference-control input { width: 100%; }
 .preference-control select { padding-right: 24px; }
+.preference-control .field-error { white-space: normal; overflow-wrap: anywhere; }
 .preferences .switch { --track-width: 36px; --track-height: 20px; display: inline-block; }
 .preference-ai { border: 0; margin: 0; padding: 0; min-width: 0; }
 .preference-actions { display: flex; gap: 8px; padding: 10px 0; justify-content: flex-end; }
+.preference-note [role=alert], .preference-note[role=alert] { color: var(--danger-text); }
 .preference-note { padding: 0 0 12px; overflow-wrap: anywhere; }
 .preference-brand { display: flex; align-items: center; gap: 16px; padding: 8px 0 24px; }
-.preference-brand h2 { margin: 0; font-size: 22px; }
+.preference-brand h2 { margin: 0; font-size: var(--text-xl); }
 .preferences .mcp-config { box-sizing: border-box; width: 100%; margin-bottom: 16px; resize: vertical; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); }
 .preference-themes { display: flex; gap: 16px; padding: 16px 0; }
 .preference-theme { position: relative; flex: 1; max-width: 144px; min-width: 0; text-align: center; cursor: pointer; }
@@ -73,8 +78,9 @@
 .sample-dark { background: #28282b; border-color: #54545a; }
 .sample-dark::before { background: #414146; }
 .sample-system { background: linear-gradient(110deg,#f5f5f7 50%,#28282b 50%); }
-.preference-theme input:checked + .theme-sample { outline: 2px solid var(--accent); outline-offset: 2px; }
-.preference-theme input:focus-visible + .theme-sample { outline: 3px solid var(--focus-ring); outline-offset: 3px; }
+.preference-theme input:checked + .theme-sample { border: 2px solid var(--accent); }
+.theme-sample svg { position: absolute; top: 4px; right: 4px; padding: 2px; width: 18px; height: 18px; border-radius: var(--radius-pill); background: var(--accent-fill); color: var(--accent-fg); stroke-width: 2; }
+.preference-theme input:focus-visible + .theme-sample { outline: 2px solid var(--focus-ring); outline-offset: 3px; }
 .preference-theme input:checked ~ span:last-child { font-weight: 600; }
 @media (max-width: 700px) {
   .preferences { grid-template-columns: 150px minmax(0, 1fr); }
