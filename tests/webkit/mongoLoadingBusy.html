@@ -385,21 +385,23 @@
     const label = `[${viewportTag}/round2]`;
     document.documentElement.dataset.theme = "light";
 
-    const longColls = Array.from({ length: 60 }, (_, i) => `coll_${String(i).padStart(2, "0")}`);
+    const longColls = Array.from({ length: 180 }, (_, i) => `orders_${String(i + 1).padStart(3, "0")}`);
     let collHandler = () => Promise.reject("");
     let idxHandler = () => Promise.resolve([{ v: 2, name: "_id_", key: { _id: 1 } }]);
     let idxCount = 0;
+    const findColls = [];
 
     window.__TAURI_INTERNALS__ = {
       transformCallback: () => 0,
       unregisterCallback: () => {},
-      invoke(command) {
+      invoke(command, args) {
         switch (command) {
           case "mongo_databases":
             return Promise.resolve(["appdb"]);
           case "mongo_collections":
             return collHandler();
           case "mongo_find":
+            findColls.push(args?.coll);
             return Promise.resolve({ docs: sampleDocs, hasMore: false, elapsedMs: 2 });
           case "mongo_count":
             return Promise.resolve(sampleDocs.length);
@@ -413,78 +415,155 @@
     };
 
     const root = createRoot(rootEl);
-    flushSync(() =>
-      root.render(
-        createElement(
-          FeedbackDialogProvider,
-          null,
+    const renderWorkspace = (sessionId = `mongo-round2-${viewportTag}`) =>
+      flushSync(() =>
+        root.render(
           createElement(
-            ToastProvider,
+            FeedbackDialogProvider,
             null,
-            createElement(MongoWorkspace, {
-              session: {
-                sessionId: `mongo-round2-${viewportTag}`,
-                kind: "mongodb",
-                serverVersion: "MongoDB 7.0",
-                defaultSchema: "appdb",
-                sqlProtection: "automatic",
-                canCancelQuery: false,
-              },
-              dark: false,
-              connectionName: "Round2 Test",
-              env: "local",
-            }),
+            createElement(
+              ToastProvider,
+              null,
+              createElement(MongoWorkspace, {
+                session: {
+                  sessionId,
+                  kind: "mongodb",
+                  serverVersion: "MongoDB 7.0",
+                  defaultSchema: "appdb",
+                  sqlProtection: "automatic",
+                  canCancelQuery: false,
+                },
+                dark: false,
+                connectionName: "Round2 Test",
+                env: "local",
+              }),
+            ),
           ),
         ),
-      ),
-    );
+      );
+
+    renderWorkspace();
 
     try {
-      // A1. Empty-string rejection on mongo_collections -> fallback message + inline Retry
+      // A1. Empty-string & whitespace rejection on mongo_collections across all 4 locales (no generic prefix)
       const list = await waitFor(() => document.querySelector("aside .nosql-list"), `${label} sidebar list`);
-      const emptyCollErr = await waitFor(
-        () => list.querySelector('.mongo-coll-error[role="alert"]'),
-        `${label} empty-string collection error`,
-      );
-      assert(
-        emptyCollErr.textContent.includes("Failed to load collections"),
-        `${label} expected fallback text for empty collection error, got: ${emptyCollErr.textContent}`,
-      );
-      const collRetryBtn = emptyCollErr.querySelector("button.mongo-inline-retry");
-      assert(collRetryBtn, `${label} missing Retry on empty-string collection error`);
+      const localeExpectations = [
+        ["en", "Failed to load collections", "Failed to load indexes", "Operation failed"],
+        ["zh-CN", "无法加载集合列表", "无法加载索引", "操作失败"],
+        ["zh-TW", "無法載入集合清單", "無法載入索引", "操作失敗"],
+        ["ja", "コレクション一覧を読み込めませんでした", "インデックスを読み込めませんでした", "操作に失敗"],
+      ];
+      for (const [lang, expectedCollErr, , forbiddenPrefix] of localeExpectations) {
+        const reloadBtnLocale = document.querySelector("aside .row > button:last-child");
+        await waitFor(() => !reloadBtnLocale.disabled, `${label} reload ready (${lang})`);
+        flushSync(() => updateSettings({ language: lang }));
+        collHandler = () => Promise.reject(lang === "zh-TW" ? "   " : "");
+        flushSync(() => reloadBtnLocale.click());
+        const emptyCollErr = await waitFor(
+          () => {
+            const el = list.querySelector('.mongo-coll-error[role="alert"]');
+            return el && el.textContent.includes(expectedCollErr) ? el : null;
+          },
+          `${label} empty-string collection error (${lang})`,
+        );
+        assert(
+          !emptyCollErr.textContent.includes(forbiddenPrefix),
+          `${label} (${lang}) empty collection error must not show generic prefix: ${emptyCollErr.textContent}`,
+        );
+        assert(emptyCollErr.querySelector("button.mongo-inline-retry"), `${label} (${lang}) missing Retry`);
+        dismissToasts();
+      }
+      flushSync(() => updateSettings({ language: "en" }));
 
-      // A2. Scroll long list to bottom, click Reload -> sticky loading progress bar stays visible in viewport
+      // A2. 180 collections scrolled to bottom -> Reload -> refresh banner OUTSIDE ul.nosql-list -> zero keyboard occlusion
+      const collRetryBtn = list.querySelector(".mongo-coll-error button.mongo-inline-retry");
       collHandler = () => Promise.resolve(longColls);
       flushSync(() => collRetryBtn.click());
-      await waitFor(() => list.querySelectorAll("button.nosql-list-btn").length === 60, `${label} 60 colls loaded`);
+      await waitFor(() => list.querySelectorAll("button.nosql-list-btn").length === 180, `${label} 180 colls loaded`);
       list.scrollTop = list.scrollHeight;
       await nextFrame();
-      assert(list.scrollTop > 100, `${label} expected scrolled list, got scrollTop=${list.scrollTop}`);
+      assert(list.scrollTop > 500, `${label} expected deeply scrolled 180-item list, got scrollTop=${list.scrollTop}`);
 
-      const stickyReloadGate = defer();
-      collHandler = () => stickyReloadGate.promise;
+      const refreshGate = defer();
+      collHandler = () => refreshGate.promise;
       const reloadBtn = document.querySelector("aside .row > button:last-child");
       flushSync(() => reloadBtn.click());
-      const stickyLoading = await waitFor(
-        () => list.querySelector(".mongo-coll-loading"),
-        `${label} sticky loading row when scrolled down`,
+      const refreshBanner = await waitFor(
+        () => document.querySelector('aside .mongo-coll-refresh-banner[role="status"][aria-busy="true"]'),
+        `${label} external refresh banner above ul.nosql-list`,
       );
       await nextFrame();
+      assert(!list.contains(refreshBanner), `${label} refresh banner must be OUTSIDE ul.nosql-list`);
+      assert(!list.querySelector(".mongo-coll-loading"), `${label} non-empty refresh must not render sticky li inside ul`);
+      assertVisible(refreshBanner.querySelector(".nosql-progress"), `${label} refresh banner progress track`);
+      const bannerRect = assertInViewport(refreshBanner, `${label} refresh banner`);
       const listRect = list.getBoundingClientRect();
-      const stickyRect = assertVisible(stickyLoading, `${label} sticky loading row`);
-      assertVisible(stickyLoading.querySelector(".nosql-progress"), `${label} sticky progress track`);
       assert(
-        stickyRect.top >= listRect.top - 1 && stickyRect.bottom <= listRect.bottom + 1,
-        `${label} sticky loading row must remain visible inside scrolled list (${stickyRect.top}..${stickyRect.bottom} vs ${listRect.top}..${listRect.bottom})`,
+        listRect.top >= bannerRect.bottom - 0.5,
+        `${label} ul.nosql-list top (${listRect.top}) must sit below refresh banner bottom (${bannerRect.bottom})`,
       );
-      stickyReloadGate.resolve(longColls);
-      await waitFor(() => !list.querySelector(".mongo-coll-loading"), `${label} sticky loading cleared`);
 
-      // Open coll_00
-      list.scrollTop = 0;
-      const firstColl = list.querySelector("button.nosql-list-btn");
-      flushSync(() => firstColl.click());
+      // Keyboard navigation from orders_180: 28x ArrowUp (hits orders_169 & orders_157), Home, 3x ArrowDown, End, 12x ArrowUp
+      const allCollBtns = [...list.querySelectorAll("button.nosql-list-btn")];
+      let curIdx = 179;
+      allCollBtns[curIdx].scrollIntoView({ block: "nearest" });
+      allCollBtns[curIdx].focus();
+      await nextFrame();
+
+      const assertFocusedRowVisibleAndHitTestable = (expectedIdx, stepName) => {
+        const expectedBtn = allCollBtns[expectedIdx];
+        assert(
+          document.activeElement === expectedBtn,
+          `${label} ${stepName}: expected focus on ${expectedBtn.title}, got ${document.activeElement?.textContent}`,
+        );
+        const lr = list.getBoundingClientRect();
+        const br = expectedBtn.getBoundingClientRect();
+        assert(
+          br.height > 0 && br.top >= lr.top - 0.5 && br.bottom <= lr.bottom + 0.5,
+          `${label} ${stepName}: ${expectedBtn.title} (${br.top.toFixed(1)}..${br.bottom.toFixed(1)}) clipped outside list (${lr.top.toFixed(1)}..${lr.bottom.toFixed(1)})`,
+        );
+        const cx = br.left + Math.min(br.width / 2, 60);
+        const cy = br.top + br.height / 2;
+        const hit = document.elementFromPoint(cx, cy);
+        assert(
+          hit && (hit === expectedBtn || expectedBtn.contains(hit)) && !refreshBanner.contains(hit),
+          `${label} ${stepName}: elementFromPoint hit ${hit?.outerHTML?.slice(0, 120)} instead of ${expectedBtn.title}`,
+        );
+      };
+
+      const sendCollKey = async (key, expectedIdx, stepName) => {
+        document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+        curIdx = expectedIdx;
+        await nextTick();
+        assertFocusedRowVisibleAndHitTestable(curIdx, stepName);
+      };
+
+      assertFocusedRowVisibleAndHitTestable(179, "initial orders_180");
+      for (let step = 1; step <= 28; step++) {
+        await sendCollKey("ArrowUp", 179 - step, `ArrowUp #${step} (${longColls[179 - step]})`);
+      }
+      await sendCollKey("Home", 0, "Home (orders_001)");
+      for (let step = 1; step <= 3; step++) {
+        await sendCollKey("ArrowDown", step, `ArrowDown #${step} (${longColls[step]})`);
+      }
+      await sendCollKey("End", 179, "End (orders_180)");
+      for (let step = 1; step <= 12; step++) {
+        await sendCollKey("ArrowUp", 179 - step, `ArrowUp after End #${step} (${longColls[179 - step]})`);
+      }
+
+      // Press Enter / activate focused collection (orders_168) -> verify mongo_find matches exact focused collection!
+      const targetCollName = allCollBtns[curIdx].title;
+      const findCountBefore = findColls.length;
+      activateByEnter(allCollBtns[curIdx]);
+      await waitFor(() => findColls.length > findCountBefore, `${label} mongo_find issued for focused collection`);
+      assert(
+        findColls.at(-1) === targetCollName,
+        `${label} expected mongo_find for ${targetCollName}, got ${findColls.at(-1)}`,
+      );
       await waitFor(() => document.querySelector('tr[data-doc-index="0"]'), `${label} doc row loaded`);
+
+      refreshGate.resolve(longColls);
+      await waitFor(() => !document.querySelector(".mongo-coll-refresh-banner"), `${label} refresh banner cleared`);
       dismissToasts();
 
       const idxBtn = document.querySelector(".mongo-actions button:nth-child(4)");
@@ -492,21 +571,28 @@
       const filterInput = document.querySelector(".mongo-toolbar input");
       assert(idxBtn && refreshBtn && filterInput, `${label} missing toolbar controls`);
 
-      // A3. Empty-string rejection on mongo_indexes -> fallback message + inline Retry
-      idxHandler = () => Promise.reject("");
-      flushSync(() => idxBtn.click());
-      const emptyIdxErr = await waitFor(
-        () => document.querySelector('.mongo-indexes-error[role="alert"]'),
-        `${label} empty-string index error`,
-      );
-      assert(
-        emptyIdxErr.textContent.includes("Failed to load indexes"),
-        `${label} expected fallback text for empty index error, got: ${emptyIdxErr.textContent}`,
-      );
-      dismissToasts();
+      // A3. Empty-string & whitespace rejection on mongo_indexes across all 4 locales (zero toast!)
+      for (const [lang, , expectedIdxErr, forbiddenPrefix] of localeExpectations) {
+        flushSync(() => updateSettings({ language: lang }));
+        idxHandler = () => Promise.reject(lang === "ja" ? "   " : "");
+        flushSync(() => idxBtn.click());
+        const emptyIdxErr = await waitFor(
+          () => {
+            const el = document.querySelector('.mongo-indexes-error[role="alert"]');
+            return el && el.textContent.includes(expectedIdxErr) ? el : null;
+          },
+          `${label} empty-string index error (${lang})`,
+        );
+        assert(
+          !emptyIdxErr.textContent.includes(forbiddenPrefix),
+          `${label} (${lang}) empty index error must not show generic prefix: ${emptyIdxErr.textContent}`,
+        );
+        assert(document.querySelectorAll(".toast").length === 0, `${label} (${lang}) mongo_indexes error must NOT spawn toast`);
+      }
+      flushSync(() => updateSettings({ language: "en" }));
 
-      // B. Codex Finding #1: 1600-char multi-word AND 1600-char spaceless errors keep docs, statusbar, Retry & X hit-testable
-      const longMultiWord = "index error segment ".repeat(80);
+      // B. Codex Round 2 & Round 3: 1600-char consecutive failures WITHOUT dismissing any toast -> Retry, X, and modal Close 100% hit-testable!
+      const longMultiWord = "index timeout error segment ".repeat(58);
       const longSpaceless = "X".repeat(1600);
       for (const [kind, errMsg] of [
         ["multi-word-1600", longMultiWord],
@@ -521,34 +607,58 @@
           },
           `${label} ${kind} error banner`,
         );
-        dismissToasts();
         await nextFrame();
 
-        // Doc row visible inside viewport
+        assert(document.querySelectorAll(".toast").length === 0, `${label} ${kind} must produce 0 toasts`);
         assertInViewport(document.querySelector('tr[data-doc-index="0"]'), `${label} ${kind} first doc row`);
-        // Status bar visible inside viewport
         assertInViewport(document.querySelector(".statusbar.mongo-statusbar"), `${label} ${kind} statusbar`);
-        // Retry & X buttons completely inside viewport AND hit-testable via elementFromPoint
         const retryBtn = errBanner.querySelector("button.mongo-inline-retry");
         const closeErrBtn = errBanner.querySelector("button.icon-btn");
         assertHitTestable(retryBtn, `${label} ${kind} Retry button`);
         assertHitTestable(closeErrBtn, `${label} ${kind} Dismiss button`);
       }
 
-      // Click Retry on the 1600-char spaceless error -> recovers and opens modal with _id_
-      const callsBeforeRetry = idxCount;
+      // Click Retry directly (zero toast dismissed!) -> consecutive 1600-char failure -> Retry & X still 100% hit-testable
+      const callsBeforeRepeatFail = idxCount;
+      const repeatFailErr = "timeout-consecutive-".repeat(80);
+      idxHandler = () => Promise.reject(new Error(repeatFailErr));
+      flushSync(() => document.querySelector(".mongo-indexes-error button.mongo-inline-retry").click());
+      const repeatErrBanner = await waitFor(
+        () => {
+          const el = document.querySelector('.mongo-indexes-error[role="alert"]');
+          return el && idxCount === callsBeforeRepeatFail + 1 && el.textContent.includes("timeout-consecutive-") ? el : null;
+        },
+        `${label} consecutive 1600-char failure after Retry`,
+      );
+      await nextFrame();
+      assert(document.querySelectorAll(".toast").length === 0, `${label} consecutive failure must produce 0 toasts`);
+      const secondRetryBtn = repeatErrBanner.querySelector("button.mongo-inline-retry");
+      const secondCloseErrBtn = repeatErrBanner.querySelector("button.icon-btn");
+      assertHitTestable(secondRetryBtn, `${label} consecutive failure Retry button`);
+      assertHitTestable(secondCloseErrBtn, `${label} consecutive failure Dismiss button`);
+
+      // Click Retry again -> immediately succeeds with _id_ -> modal footer Close is 100% hit-testable -> closes & restores focus to Indexes!
+      const callsBeforeRecovery = idxCount;
       idxHandler = () => Promise.resolve([{ v: 2, name: "_id_", key: { _id: 1 } }]);
-      const spacelessRetryBtn = document.querySelector(".mongo-indexes-error button.mongo-inline-retry");
-      flushSync(() => spacelessRetryBtn.click());
+      activateByEnter(secondRetryBtn);
       const recoveredPreview = await waitFor(
         () => document.querySelector(".modal .sql-preview"),
-        `${label} recovered modal after 1600-char error Retry`,
+        `${label} recovered modal after consecutive 1600-char Retry`,
       );
-      assert(idxCount === callsBeforeRetry + 1, `${label} Retry should invoke mongo_indexes once`);
+      await nextFrame();
+      assert(idxCount === callsBeforeRecovery + 1, `${label} Retry should invoke mongo_indexes once`);
       assert(recoveredPreview.textContent.includes("_id_"), `${label} expected _id_ in recovered modal`);
-      flushSync(() => document.querySelector(".modal-head .icon-btn").click());
+      const modalFooterClose = [...document.querySelectorAll(".modal-footer button")].find(
+        (b) => b.textContent.trim() === "Close",
+      );
+      assertHitTestable(modalFooterClose, `${label} modal footer Close button (zero toast occlusion)`);
+      flushSync(() => modalFooterClose.click());
       await waitFor(() => !document.querySelector(".modal"), `${label} recovered modal closed`);
-      dismissToasts();
+      await nextFrame();
+      assert(
+        document.activeElement === idxBtn,
+        `${label} closing recovered modal via footer Close must restore focus to Indexes button, got ${document.activeElement?.outerHTML?.slice(0, 100)}`,
+      );
 
       // C1. Codex Finding #2 Path A: Indexes Enter -> >=2 frames pending -> close via Esc, head X, footer Close, backdrop
       for (const closeMode of ["escape", "head-close", "footer-close", "backdrop"]) {

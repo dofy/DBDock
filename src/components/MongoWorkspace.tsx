@@ -1,4 +1,4 @@
-import { t, tf } from "../i18n";
+import { localizeError, t, tf } from "../i18n";
 import {
   useCallback,
   useEffect,
@@ -15,7 +15,7 @@ import { javascript } from "@codemirror/lang-javascript";
 import { EditorView, keymap } from "@codemirror/view";
 import { Prec, Transaction } from "@codemirror/state";
 import { useFeedbackDialog } from "./FeedbackDialog";
-import { api, errText, type Doc, type SessionInfo } from "../api";
+import { api, errorDiagnostic, errText, type Doc, type SessionInfo } from "../api";
 import { useToast } from "./Toast";
 import { CodeEditor, vimExtension } from "./CodeEditor";
 import { createEditorTheme } from "../editorTheme";
@@ -1425,11 +1425,11 @@ function CollectionView({
         indexesLoadingRef.current = false;
         indexesReturnFallbackRef.current = false;
         setIndexesLoading(false);
-        const msg = errText(e).trim() || t("Failed to load indexes");
+        const rawErr = errorDiagnostic(e).trim();
+        const msg = rawErr ? localizeError(rawErr) : t("Failed to load indexes");
         setIndexesError(msg);
-        toast("error", msg);
       });
-  }, [sessionId, db, coll, toast]);
+  }, [sessionId, db, coll]);
 
   const closeIndexes = useCallback(() => {
     indexesSeqRef.current++;
@@ -2111,7 +2111,8 @@ export function MongoWorkspace({ session, dark, connectionName, env, dirtyTabs, 
         })
         .catch((e) => {
           if (collSeqRef.current !== seqId) return;
-          const msg = errText(e).trim() || t("Failed to load collections");
+          const rawErr = errorDiagnostic(e).trim();
+          const msg = rawErr ? localizeError(rawErr) : t("Failed to load collections");
           setColls([]);
           setCollectionsLoaded(false);
           setCollectionsError(msg);
@@ -2249,7 +2250,11 @@ export function MongoWorkspace({ session, dark, connectionName, env, dirtyTabs, 
     if (next === null) return;
     e.preventDefault();
     const btns = collListRef.current?.querySelectorAll<HTMLButtonElement>("button.nosql-list-btn");
-    btns?.[next]?.focus();
+    const target = btns?.[next];
+    if (target) {
+      target.scrollIntoView({ block: "nearest" });
+      target.focus({ preventScroll: true });
+    }
   };
 
   const onTabKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
@@ -2371,15 +2376,26 @@ export function MongoWorkspace({ session, dark, connectionName, env, dirtyTabs, 
               )}
             </button>
           </div>
+          {collectionsLoading && colls.length > 0 && (
+            <div className="mongo-coll-refresh-banner" role="status" aria-live="polite" aria-busy="true">
+              <div className="nosql-progress" aria-hidden="true">
+                <div className="nosql-progress-bar" />
+              </div>
+              <span className="loading-status">
+                <span className="loading-spinner" aria-hidden="true" />
+                <span>{t("Loading collections…")}</span>
+              </span>
+            </div>
+          )}
           <ul
             ref={collListRef}
             className="list nosql-list"
             aria-label={t("Collections")}
             aria-busy={collectionsLoading || undefined}
           >
-            {collectionsLoading && (
+            {collectionsLoading && colls.length === 0 && (
               <li
-                className={`mongo-coll-loading${colls.length > 0 ? " mongo-coll-loading--refresh" : ""}`}
+                className="mongo-coll-loading"
                 role="status"
                 aria-live="polite"
                 aria-busy="true"

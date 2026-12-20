@@ -4562,30 +4562,41 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
   0% { transform: translateX(-100%); }
   100% { transform: translateX(250%); }
 }
-.nosql-list li.mongo-coll-loading {
-  position: sticky;
-  top: 0;
-  z-index: 2;
+.nosql-sidebar > .nosql-list {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+.mongo-coll-refresh-banner {
+  flex: 0 0 auto;
   display: flex;
   flex-direction: column;
   align-items: stretch;
   gap: var(--space-2);
   padding: var(--space-2);
+  border-bottom: 1px solid var(--border-subtle);
   background: var(--bg2);
+}
+.nosql-list li.mongo-coll-loading {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-2);
+  padding: var(--space-2);
   cursor: default;
   white-space: normal;
   overflow: visible;
 }
-.nosql-list li.mongo-coll-loading.mongo-coll-loading--refresh {
-  border-bottom: 1px solid var(--border-subtle);
-}
+.mongo-coll-refresh-banner .nosql-progress,
 .nosql-list li.mongo-coll-loading .nosql-progress {
   border-radius: var(--radius-pill);
 }
+.mongo-coll-refresh-banner .nosql-progress-bar,
 .nosql-list li.mongo-coll-loading .nosql-progress-bar,
 .mongo-indexes-progress .nosql-progress-bar {
   animation: mongo-busy-indeterminate 1.2s ease-in-out -0.6s infinite;
 }
+.mongo-coll-refresh-banner .loading-status,
 .nosql-list li.mongo-coll-loading .loading-status {
   font-size: var(--text-sm);
   color: var(--text-secondary);
