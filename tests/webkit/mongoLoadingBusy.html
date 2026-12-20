@@ -56,6 +56,44 @@
     assert(el, `Missing visible element: ${label}`);
     const rect = el.getBoundingClientRect();
     assert(rect.width > 0 && rect.height > 0, `Expected non-zero box for ${label}, got ${rect.width}x${rect.height}`);
+    return rect;
+  }
+
+  function assertInViewport(el, label) {
+    const rect = assertVisible(el, label);
+    assert(
+      rect.left >= -0.5 &&
+        rect.top >= -0.5 &&
+        rect.right <= window.innerWidth + 0.5 &&
+        rect.bottom <= window.innerHeight + 0.5,
+      `Expected ${label} inside [0, ${window.innerWidth}]x[0, ${window.innerHeight}], got (${rect.left.toFixed(1)}, ${rect.top.toFixed(1)}, ${rect.right.toFixed(1)}, ${rect.bottom.toFixed(1)})`,
+    );
+    return rect;
+  }
+
+  function assertHitTestable(el, label) {
+    const rect = assertInViewport(el, label);
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const hit = document.elementFromPoint(cx, cy);
+    assert(
+      hit && (hit === el || el.contains(hit)),
+      `Expected elementFromPoint(${cx.toFixed(1)}, ${cy.toFixed(1)}) to hit ${label}, got ${hit?.outerHTML?.slice(0, 120)}`,
+    );
+  }
+
+  function dismissToasts() {
+    for (const toast of document.querySelectorAll(".toast")) {
+      const closeBtn = toast.querySelector('button[aria-label="Dismiss"]') ?? toast.querySelector(".toast-actions button:last-child");
+      if (closeBtn) flushSync(() => closeBtn.click());
+    }
+  }
+
+  function activateByEnter(btn) {
+    btn.focus();
+    assert(document.activeElement === btn, `Expected focus on button before Enter: ${btn.textContent}`);
+    btn.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    flushSync(() => btn.click());
   }
 
   function setNativeValue(el, value) {
@@ -65,6 +103,9 @@
     el.dispatchEvent(new Event("input", { bubbles: true }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
   }
+
+  const params = new URLSearchParams(location.search);
+  const viewportTag = params.get("viewport") || `${window.innerWidth}x${window.innerHeight}`;
 
   updateSettings({ language: "en", vim: false });
   document.documentElement.dataset.theme = "light";
@@ -79,8 +120,8 @@
     { _id: { $oid: "507f1f77bcf86cd799430002" }, name: "Grace", active: false },
   ];
 
-  async function runScenario(motionMode) {
-    const label = `[${motionMode}]`;
+  async function runCoreScenario(motionMode) {
+    const label = `[${viewportTag}/${motionMode}]`;
     let reducedStyle = null;
     if (motionMode === "reduced-motion") {
       reducedStyle = document.createElement("style");
@@ -340,14 +381,274 @@
     }
   }
 
+  async function runRound2HardeningAndFocusScenario() {
+    const label = `[${viewportTag}/round2]`;
+    document.documentElement.dataset.theme = "light";
+
+    const longColls = Array.from({ length: 60 }, (_, i) => `coll_${String(i).padStart(2, "0")}`);
+    let collHandler = () => Promise.reject("");
+    let idxHandler = () => Promise.resolve([{ v: 2, name: "_id_", key: { _id: 1 } }]);
+    let idxCount = 0;
+
+    window.__TAURI_INTERNALS__ = {
+      transformCallback: () => 0,
+      unregisterCallback: () => {},
+      invoke(command) {
+        switch (command) {
+          case "mongo_databases":
+            return Promise.resolve(["appdb"]);
+          case "mongo_collections":
+            return collHandler();
+          case "mongo_find":
+            return Promise.resolve({ docs: sampleDocs, hasMore: false, elapsedMs: 2 });
+          case "mongo_count":
+            return Promise.resolve(sampleDocs.length);
+          case "mongo_indexes":
+            idxCount++;
+            return idxHandler();
+          default:
+            return Promise.resolve(null);
+        }
+      },
+    };
+
+    const root = createRoot(rootEl);
+    flushSync(() =>
+      root.render(
+        createElement(
+          FeedbackDialogProvider,
+          null,
+          createElement(
+            ToastProvider,
+            null,
+            createElement(MongoWorkspace, {
+              session: {
+                sessionId: `mongo-round2-${viewportTag}`,
+                kind: "mongodb",
+                serverVersion: "MongoDB 7.0",
+                defaultSchema: "appdb",
+                sqlProtection: "automatic",
+                canCancelQuery: false,
+              },
+              dark: false,
+              connectionName: "Round2 Test",
+              env: "local",
+            }),
+          ),
+        ),
+      ),
+    );
+
+    try {
+      // A1. Empty-string rejection on mongo_collections -> fallback message + inline Retry
+      const list = await waitFor(() => document.querySelector("aside .nosql-list"), `${label} sidebar list`);
+      const emptyCollErr = await waitFor(
+        () => list.querySelector('.mongo-coll-error[role="alert"]'),
+        `${label} empty-string collection error`,
+      );
+      assert(
+        emptyCollErr.textContent.includes("Failed to load collections"),
+        `${label} expected fallback text for empty collection error, got: ${emptyCollErr.textContent}`,
+      );
+      const collRetryBtn = emptyCollErr.querySelector("button.mongo-inline-retry");
+      assert(collRetryBtn, `${label} missing Retry on empty-string collection error`);
+
+      // A2. Scroll long list to bottom, click Reload -> sticky loading progress bar stays visible in viewport
+      collHandler = () => Promise.resolve(longColls);
+      flushSync(() => collRetryBtn.click());
+      await waitFor(() => list.querySelectorAll("button.nosql-list-btn").length === 60, `${label} 60 colls loaded`);
+      list.scrollTop = list.scrollHeight;
+      await nextFrame();
+      assert(list.scrollTop > 100, `${label} expected scrolled list, got scrollTop=${list.scrollTop}`);
+
+      const stickyReloadGate = defer();
+      collHandler = () => stickyReloadGate.promise;
+      const reloadBtn = document.querySelector("aside .row > button:last-child");
+      flushSync(() => reloadBtn.click());
+      const stickyLoading = await waitFor(
+        () => list.querySelector(".mongo-coll-loading"),
+        `${label} sticky loading row when scrolled down`,
+      );
+      await nextFrame();
+      const listRect = list.getBoundingClientRect();
+      const stickyRect = assertVisible(stickyLoading, `${label} sticky loading row`);
+      assertVisible(stickyLoading.querySelector(".nosql-progress"), `${label} sticky progress track`);
+      assert(
+        stickyRect.top >= listRect.top - 1 && stickyRect.bottom <= listRect.bottom + 1,
+        `${label} sticky loading row must remain visible inside scrolled list (${stickyRect.top}..${stickyRect.bottom} vs ${listRect.top}..${listRect.bottom})`,
+      );
+      stickyReloadGate.resolve(longColls);
+      await waitFor(() => !list.querySelector(".mongo-coll-loading"), `${label} sticky loading cleared`);
+
+      // Open coll_00
+      list.scrollTop = 0;
+      const firstColl = list.querySelector("button.nosql-list-btn");
+      flushSync(() => firstColl.click());
+      await waitFor(() => document.querySelector('tr[data-doc-index="0"]'), `${label} doc row loaded`);
+      dismissToasts();
+
+      const idxBtn = document.querySelector(".mongo-actions button:nth-child(4)");
+      const refreshBtn = document.querySelector(".mongo-actions button:nth-child(5)");
+      const filterInput = document.querySelector(".mongo-toolbar input");
+      assert(idxBtn && refreshBtn && filterInput, `${label} missing toolbar controls`);
+
+      // A3. Empty-string rejection on mongo_indexes -> fallback message + inline Retry
+      idxHandler = () => Promise.reject("");
+      flushSync(() => idxBtn.click());
+      const emptyIdxErr = await waitFor(
+        () => document.querySelector('.mongo-indexes-error[role="alert"]'),
+        `${label} empty-string index error`,
+      );
+      assert(
+        emptyIdxErr.textContent.includes("Failed to load indexes"),
+        `${label} expected fallback text for empty index error, got: ${emptyIdxErr.textContent}`,
+      );
+      dismissToasts();
+
+      // B. Codex Finding #1: 1600-char multi-word AND 1600-char spaceless errors keep docs, statusbar, Retry & X hit-testable
+      const longMultiWord = "index error segment ".repeat(80);
+      const longSpaceless = "X".repeat(1600);
+      for (const [kind, errMsg] of [
+        ["multi-word-1600", longMultiWord],
+        ["spaceless-1600", longSpaceless],
+      ]) {
+        idxHandler = () => Promise.reject(new Error(errMsg));
+        flushSync(() => idxBtn.click());
+        const errBanner = await waitFor(
+          () => {
+            const el = document.querySelector('.mongo-indexes-error[role="alert"]');
+            return el && el.textContent.includes(errMsg.slice(0, 20)) ? el : null;
+          },
+          `${label} ${kind} error banner`,
+        );
+        dismissToasts();
+        await nextFrame();
+
+        // Doc row visible inside viewport
+        assertInViewport(document.querySelector('tr[data-doc-index="0"]'), `${label} ${kind} first doc row`);
+        // Status bar visible inside viewport
+        assertInViewport(document.querySelector(".statusbar.mongo-statusbar"), `${label} ${kind} statusbar`);
+        // Retry & X buttons completely inside viewport AND hit-testable via elementFromPoint
+        const retryBtn = errBanner.querySelector("button.mongo-inline-retry");
+        const closeErrBtn = errBanner.querySelector("button.icon-btn");
+        assertHitTestable(retryBtn, `${label} ${kind} Retry button`);
+        assertHitTestable(closeErrBtn, `${label} ${kind} Dismiss button`);
+      }
+
+      // Click Retry on the 1600-char spaceless error -> recovers and opens modal with _id_
+      const callsBeforeRetry = idxCount;
+      idxHandler = () => Promise.resolve([{ v: 2, name: "_id_", key: { _id: 1 } }]);
+      const spacelessRetryBtn = document.querySelector(".mongo-indexes-error button.mongo-inline-retry");
+      flushSync(() => spacelessRetryBtn.click());
+      const recoveredPreview = await waitFor(
+        () => document.querySelector(".modal .sql-preview"),
+        `${label} recovered modal after 1600-char error Retry`,
+      );
+      assert(idxCount === callsBeforeRetry + 1, `${label} Retry should invoke mongo_indexes once`);
+      assert(recoveredPreview.textContent.includes("_id_"), `${label} expected _id_ in recovered modal`);
+      flushSync(() => document.querySelector(".modal-head .icon-btn").click());
+      await waitFor(() => !document.querySelector(".modal"), `${label} recovered modal closed`);
+      dismissToasts();
+
+      // C1. Codex Finding #2 Path A: Indexes Enter -> >=2 frames pending -> close via Esc, head X, footer Close, backdrop
+      for (const closeMode of ["escape", "head-close", "footer-close", "backdrop"]) {
+        const gate = defer();
+        idxHandler = () => gate.promise;
+        activateByEnter(idxBtn);
+        await waitFor(() => idxBtn.disabled === true, `${label} Path A (${closeMode}) button disabled`);
+        await nextFrame();
+        await nextFrame();
+        assert(
+          document.activeElement === document.body || !document.activeElement,
+          `${label} Path A (${closeMode}) expected focus on BODY while disabled, got ${document.activeElement?.tagName}`,
+        );
+
+        gate.resolve([{ v: 2, name: "_id_", key: { _id: 1 } }]);
+        await waitFor(() => document.querySelector(".modal .sql-preview"), `${label} Path A (${closeMode}) modal opened`);
+
+        if (closeMode === "escape") {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+        } else if (closeMode === "head-close") {
+          flushSync(() => document.querySelector(".modal-head .icon-btn").click());
+        } else if (closeMode === "footer-close") {
+          const footerClose = [...document.querySelectorAll(".modal-footer button")].find(
+            (b) => b.textContent.trim() === "Close",
+          );
+          flushSync(() => footerClose.click());
+        } else {
+          document.querySelector(".modal-backdrop").dispatchEvent(
+            new MouseEvent("mousedown", { bubbles: true, cancelable: true }),
+          );
+        }
+
+        await waitFor(() => !document.querySelector(".modal"), `${label} Path A (${closeMode}) modal closed`);
+        await nextFrame();
+        assert(
+          document.activeElement === idxBtn,
+          `${label} Path A (${closeMode}) expected focus restored to Indexes button, got ${document.activeElement?.outerHTML?.slice(0, 100)}`,
+        );
+        // Verify next Tab target is Refresh button (focusable and immediately follows Indexes)
+        assert(idxBtn.nextElementSibling === refreshBtn && !refreshBtn.disabled, `${label} Refresh follows Indexes`);
+      }
+
+      // C2. Codex Finding #2 Path B: Inline Retry Enter -> >=2 frames pending -> Esc close -> focus restores to Indexes
+      idxHandler = () => Promise.reject(new Error("transient index failure"));
+      flushSync(() => idxBtn.click());
+      const retryForPathB = await waitFor(
+        () => document.querySelector(".mongo-indexes-error button.mongo-inline-retry"),
+        `${label} Path B inline Retry button`,
+      );
+      dismissToasts();
+      const gateB = defer();
+      idxHandler = () => gateB.promise;
+      activateByEnter(retryForPathB);
+      await waitFor(() => idxBtn.disabled === true && !document.querySelector(".mongo-indexes-error"), `${label} Path B pending`);
+      await nextFrame();
+      await nextFrame();
+
+      gateB.resolve([{ v: 2, name: "_id_", key: { _id: 1 } }]);
+      await waitFor(() => document.querySelector(".modal .sql-preview"), `${label} Path B modal opened`);
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      await waitFor(() => !document.querySelector(".modal"), `${label} Path B modal closed`);
+      await nextFrame();
+      assert(
+        document.activeElement === idxBtn,
+        `${label} Path B expected focus restored to Indexes button, got ${document.activeElement?.outerHTML?.slice(0, 100)}`,
+      );
+
+      // C3. Codex Finding #2 Path C: Move focus to filter input while pending -> NOT stolen, returns to filter on Esc
+      const gateC = defer();
+      idxHandler = () => gateC.promise;
+      activateByEnter(idxBtn);
+      await waitFor(() => idxBtn.disabled === true, `${label} Path C pending`);
+      filterInput.focus();
+      await nextFrame();
+      await nextFrame();
+      assert(document.activeElement === filterInput, `${label} Path C focus must remain on filter while pending`);
+
+      gateC.resolve([{ v: 2, name: "_id_", key: { _id: 1 } }]);
+      await waitFor(() => document.querySelector(".modal .sql-preview"), `${label} Path C modal opened`);
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      await waitFor(() => !document.querySelector(".modal"), `${label} Path C modal closed`);
+      await nextFrame();
+      assert(
+        document.activeElement === filterInput,
+        `${label} Path C expected focus returned to filter input, got ${document.activeElement?.outerHTML?.slice(0, 100)}`,
+      );
+    } finally {
+      flushSync(() => root.unmount());
+    }
+  }
+
   async function run() {
-    await runScenario("normal-motion");
-    await runScenario("reduced-motion");
+    await runCoreScenario("normal-motion");
+    await runCoreScenario("reduced-motion");
+    await runRound2HardeningAndFocusScenario();
     window.webkit.messageHandlers.result.postMessage("ok");
   }
 
   run().catch((err) => {
-    window.webkit.messageHandlers.result.postMessage(String(err?.stack || err));
+    window.webkit.messageHandlers.result.postMessage(`${err?.message || err}\n${err?.stack || ""}`);
   });
 </script>
 </body>

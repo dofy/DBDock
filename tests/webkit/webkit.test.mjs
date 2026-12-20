@@ -136,7 +136,8 @@ for (const [fixture, name, opts] of [
   ["dataGridKeyboard.html", "supports DataGrid editing Tab/Shift+Tab, Home/End/PageUp/PageDown navigation, IME guard and NULL vs empty string round-trip"],
   ["dataGridLayoutAndMatrix.html?viewport=1280x800", "keeps DataGrid cell-detail inside 1280x800 bounds and verifies 1000x40 8-path keyboard matrix with 100% hit-testing", { width: 1280, height: 800 }],
   ["dataGridLayoutAndMatrix.html?viewport=760x480", "keeps DataGrid cell-detail inside 760x480 bounds and verifies 1000x40 8-path keyboard matrix with 100% hit-testing", { width: 760, height: 480 }],
-  ["mongoLoadingBusy.html", "separates MongoDB collections loading/error/empty states and guards Indexes busy state in normal and reduced motion"],
+  ["mongoLoadingBusy.html?viewport=1280x800", "separates MongoDB collections loading/error/empty states, guards Indexes busy/focus/long-error at 1280x800", { width: 1280, height: 800 }],
+  ["mongoLoadingBusy.html?viewport=760x480", "separates MongoDB collections loading/error/empty states, guards Indexes busy/focus/long-error at 760x480", { width: 760, height: 480 }],
 ]) {
   test("WebKit " + name, { skip: !macOS }, async () => {
     const path = fixture.includes(".html") ? fixture : "workspaceLifecycle.html?case=" + fixture;

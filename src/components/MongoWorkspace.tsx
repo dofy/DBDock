@@ -21,6 +21,7 @@ import { CodeEditor, vimExtension } from "./CodeEditor";
 import { createEditorTheme } from "../editorTheme";
 import { Modal } from "./Modal";
 import { Menu } from "./Menu";
+import { topLayer } from "../layers";
 import { ResultEmpty } from "./DataGrid";
 import { EnvBadge } from "./Home";
 import { useSettings } from "../settings";
@@ -1258,10 +1259,13 @@ function CollectionView({
   const [indexesLoading, setIndexesLoading] = useState(false);
   const [indexesError, setIndexesError] = useState<string | null>(null);
   const viewRef = useRef<HTMLDivElement>(null);
+  const indexesBtnRef = useRef<HTMLButtonElement | null>(null);
   const loadSeqRef = useRef(0);
   const editorSeqRef = useRef(0);
   const indexesSeqRef = useRef(0);
   const indexesLoadingRef = useRef(false);
+  const indexesReturnFallbackRef = useRef(false);
+  const prevIndexesRef = useRef<Doc[] | null>(null);
   const mutatingRef = useRef(false);
   const editorDirtyRef = useRef<DirtyTabState | null>(null);
   editorDirtyRef.current = editorDirtyState;
@@ -1355,19 +1359,57 @@ function CollectionView({
   useEffect(() => {
     indexesSeqRef.current++;
     indexesLoadingRef.current = false;
+    indexesReturnFallbackRef.current = false;
     setIndexesLoading(false);
     setIndexesError(null);
     setIndexes(null);
     return () => {
       indexesSeqRef.current++;
       indexesLoadingRef.current = false;
+      indexesReturnFallbackRef.current = false;
     };
   }, [sessionId, db, coll]);
+
+  useLayoutEffect(() => {
+    const wasOpen = prevIndexesRef.current !== null;
+    prevIndexesRef.current = indexes;
+    if (!wasOpen || indexes !== null || !indexesReturnFallbackRef.current) return;
+    indexesReturnFallbackRef.current = false;
+
+    const restoreIndexesFocus = (): "kept" | "restored" | "skip" => {
+      const view = viewRef.current;
+      const btn = indexesBtnRef.current;
+      if (!view || !view.isConnected || view.closest("[hidden]")) return "skip";
+      const viewRect = view.getBoundingClientRect();
+      if (viewRect.width <= 0 || viewRect.height <= 0) return "skip";
+      if (topLayer()) return "skip";
+      const active = document.activeElement;
+      const lost =
+        !active ||
+        active === document.body ||
+        active === document.documentElement ||
+        !active.isConnected;
+      if (!lost) return "kept";
+      if (!btn || !btn.isConnected || btn.disabled || btn.closest("[hidden]")) return "skip";
+      const btnRect = btn.getBoundingClientRect();
+      if (btnRect.width <= 0 || btnRect.height <= 0) return "skip";
+      btn.focus({ preventScroll: true });
+      return "restored";
+    };
+
+    const result = restoreIndexesFocus();
+    if (result === "kept") return;
+    const raf = requestAnimationFrame(() => {
+      restoreIndexesFocus();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [indexes]);
 
   const loadIndexes = useCallback(() => {
     if (indexesLoadingRef.current) return;
     const seqId = ++indexesSeqRef.current;
     indexesLoadingRef.current = true;
+    indexesReturnFallbackRef.current = true;
     setIndexesLoading(true);
     setIndexesError(null);
     api
@@ -1381,8 +1423,9 @@ function CollectionView({
       .catch((e) => {
         if (indexesSeqRef.current !== seqId) return;
         indexesLoadingRef.current = false;
+        indexesReturnFallbackRef.current = false;
         setIndexesLoading(false);
-        const msg = errText(e);
+        const msg = errText(e).trim() || t("Failed to load indexes");
         setIndexesError(msg);
         toast("error", msg);
       });
@@ -1584,6 +1627,7 @@ function CollectionView({
             {t("Delete")}
           </button>
           <button
+            ref={indexesBtnRef}
             type="button"
             disabled={indexesLoading}
             aria-busy={indexesLoading || undefined}
@@ -1618,7 +1662,7 @@ function CollectionView({
           <span>{t("Loading indexes…")}</span>
         </div>
       )}
-      {!indexesLoading && indexesError && (
+      {!indexesLoading && indexesError !== null && (
         <div className="mongo-indexes-error" role="alert">
           <span className="mongo-indexes-error-text">{indexesError}</span>
           <span className="mongo-indexes-error-actions">
@@ -2067,7 +2111,7 @@ export function MongoWorkspace({ session, dark, connectionName, env, dirtyTabs, 
         })
         .catch((e) => {
           if (collSeqRef.current !== seqId) return;
-          const msg = errText(e);
+          const msg = errText(e).trim() || t("Failed to load collections");
           setColls([]);
           setCollectionsLoaded(false);
           setCollectionsError(msg);
@@ -2334,7 +2378,12 @@ export function MongoWorkspace({ session, dark, connectionName, env, dirtyTabs, 
             aria-busy={collectionsLoading || undefined}
           >
             {collectionsLoading && (
-              <li className="mongo-coll-loading" role="status" aria-live="polite" aria-busy="true">
+              <li
+                className={`mongo-coll-loading${colls.length > 0 ? " mongo-coll-loading--refresh" : ""}`}
+                role="status"
+                aria-live="polite"
+                aria-busy="true"
+              >
                 <div className="nosql-progress" aria-hidden="true">
                   <div className="nosql-progress-bar" />
                 </div>
@@ -2344,7 +2393,7 @@ export function MongoWorkspace({ session, dark, connectionName, env, dirtyTabs, 
                 </span>
               </li>
             )}
-            {!collectionsLoading && collectionsError && (
+            {!collectionsLoading && collectionsError !== null && (
               <li className="mongo-coll-error" role="alert">
                 <span className="mongo-coll-error-text">{collectionsError}</span>
                 <button
@@ -2356,7 +2405,7 @@ export function MongoWorkspace({ session, dark, connectionName, env, dirtyTabs, 
                 </button>
               </li>
             )}
-            {!collectionsError &&
+            {collectionsError === null &&
               shown.map((c, idx) => {
                 const on = tabs.some((item) => item.id === active && item.type === "coll" && item.coll === c);
                 return (
@@ -2375,10 +2424,10 @@ export function MongoWorkspace({ session, dark, connectionName, env, dirtyTabs, 
                   </li>
                 );
               })}
-            {!collectionsLoading && !collectionsError && collectionsLoaded && colls.length === 0 && (
+            {!collectionsLoading && collectionsError === null && collectionsLoaded && colls.length === 0 && (
               <li className="muted nosql-empty-li">{t("No collections")}</li>
             )}
-            {!collectionsLoading && !collectionsError && collectionsLoaded && colls.length > 0 && shown.length === 0 && (
+            {!collectionsLoading && collectionsError === null && collectionsLoaded && colls.length > 0 && shown.length === 0 && (
               <li className="muted nosql-empty-li">{t("No matching collections")}</li>
             )}
           </ul>
