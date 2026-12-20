@@ -3506,3 +3506,76 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
   color: var(--warn-text);
   font-size: var(--text-xs);
 }
+
+/* === Lane B PR-B7 === */
+.editor {
+  position: relative;
+}
+:is(.editor, .code-editor) > .vim-badge {
+  line-height: 1.2;
+  opacity: 1;
+}
+:is(.editor, .code-editor):has(.cm-panels-bottom) > .vim-badge {
+  top: 3px;
+  bottom: auto;
+}
+.sql-workspace .editor .cm-editor {
+  font-size: var(--text-base);
+  background-color: var(--editor-bg);
+  color: var(--text-primary);
+}
+.sql-workspace .editor .cm-scroller {
+  line-height: 1.6;
+}
+.code-editor .cm-editor {
+  font-size: var(--text-base);
+}
+.sql-workspace .editor .cm-gutters {
+  background-color: var(--editor-gutter-bg);
+  color: var(--text-secondary);
+  border: none;
+  border-right: 1px solid var(--border-subtle);
+}
+.sql-workspace .editor .cm-editor:not(.cm-focused) :is(.cm-activeLineGutter, .cm-activeLine) {
+  background-color: transparent;
+}
+.sql-workspace .editor .cm-editor.cm-focused :is(.cm-activeLineGutter, .cm-activeLine) {
+  background-color: var(--editor-active-line);
+}
+.sql-workspace .editor .cm-focused {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+.editor .cm-sql-statement-line,
+.editor .cm-sql-statement-part {
+  --statement-tint: var(--editor-statement-tint);
+  background-image: linear-gradient(var(--editor-statement-tint), var(--editor-statement-tint));
+}
+.query-tooltip-host {
+  z-index: var(--z-menu);
+  font-size: var(--text-base);
+}
+.sql-input {
+  border-color: var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--editor-bg);
+}
+.sql-input:hover {
+  border-color: var(--border-strong);
+}
+.sql-input:focus-within,
+.sql-input:has(.cm-editor.cm-focused) {
+  border-color: var(--focus-ring);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+.sql-input .cm-editor {
+  font-size: var(--text-sm);
+}
+.sql-input .cm-editor.cm-focused {
+  outline: none;
+}
+.sql-input .cm-scroller {
+  line-height: 1.45;
+}
+/* === End Lane B PR-B7 === */

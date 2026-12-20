@@ -6,13 +6,12 @@ import { isImeKey, topLayer } from "../layers";
 import { selectedOrCurrentStatement } from "../sqlStatement";
 import { executingStatement, sqlStatementHighlight } from "../sqlStatementHighlight";
 import { tabFocusEscapeExtension } from "../editorFocus";
+import { createEditorTheme } from "../editorTheme";
 import { parseSqlErrorLocation, resolveDocumentErrorLocation } from "../sqlErrorLocation";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import CodeMirror, { type ReactCodeMirrorRef } from "@uiw/react-codemirror";
 import { EditorView, keymap, tooltips } from "@codemirror/view";
 import { getCM, Vim } from "@replit/codemirror-vim";
-import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
-import { tags } from "@lezer/highlight";
 import { EditorSelection, Prec } from "@codemirror/state";
 import { api, errorDiagnostic, errText, type ExecutionPlan, type Kind, type PlanMode, type QueryResult, type SqlProtection } from "../api";
 import type { CompletionCatalog } from "../sqlCompletionCatalog";
@@ -30,23 +29,6 @@ import { SqlAssistant, type AssistProps } from "./AiSupport";
 import { useToast } from "./Toast";
 
 import { type EditorQueue, QueueCancelled, type QueryJob } from "../editorQueue";
-
-// Keep CodeMirror's light/dark behavior for selections, gutters and popovers
-// while using the workspace palette for SQL tokens.
-function sqlTheme(dark: boolean) {
-  return [
-    EditorView.theme({}, { dark }),
-    syntaxHighlighting(HighlightStyle.define([
-      { tag: tags.keyword, color: "var(--sql-keyword)", fontWeight: "600" },
-      { tag: tags.string, color: "var(--sql-string)" },
-      { tag: [tags.number, tags.bool], color: "var(--num)" },
-      { tag: [tags.comment, tags.null], color: "var(--muted)" },
-      { tag: [tags.standard(tags.name), tags.typeName], color: "var(--focus-ring)" },
-    ])),
-  ];
-}
-const lightSqlTheme = sqlTheme(false);
-const darkSqlTheme = sqlTheme(true);
 
 interface Props {
   queue: EditorQueue;
@@ -686,14 +668,15 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
   return (<>
     {editor && assistant && <SqlAssistant {...assistant} editor={editor} />}
     <div className="query" ref={queryPane} style={{ gridTemplateRows: `minmax(0, ${share}fr) auto auto minmax(0, ${100 - share}fr)` }}>
-      <div className="editor" id={editorId}>
+      <div className={`editor${vimOn ? " vim-on" : ""}`} id={editorId}>
         <CodeMirror ref={ref} onCreateEditor={setEditor} value={value} onChange={onChange} onUpdate={(update) => {
           if (update.selectionSet || update.docChanged) setHasSelection(!update.state.selection.main.empty);
           if (update.docChanged) {
             docRevRef.current += 1;
             if (activeExecutionRef.current) setDocRev(docRevRef.current);
           }
-        }} extensions={extensions} theme={dark ? darkSqlTheme : lightSqlTheme} height="100%" indentWithTab={false} basicSetup={{ foldGutter: false }} />
+        }} extensions={extensions} theme={createEditorTheme(dark)} height="100%" indentWithTab={false} basicSetup={{ foldGutter: false }} />
+        {vimOn && <span className="vim-badge">VIM</span>}
       </div>
       <div className="query-tooltip-host" ref={setTooltipHost} />
       <div className="toolbar query-toolbar" ref={toolbar}>
@@ -768,7 +751,6 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
           <button onClick={() => void loadFile()} title={t("Load SQL from file")} aria-label={t("Load SQL from file")}><FileUp size={14} /></button>
           <button ref={historyButton} type="button" title={t("Query history")} aria-label={t("Query history")} onClick={() => setShowHistory(true)}><History size={14} /></button>
         </div>
-        {vimOn && <span className="vim-badge static">VIM</span>}
         {protection !== "browseOnly" && <span className={`muted query-hint${running || queued ? " is-active" : ""}`} title={uncancellableReason ?? (queued ? queuedDisplay : running ? runningPrefix : runScope)}>
           {queued ? queuedDisplay : running ? <>{runningPrefix} <LiveElapsedText active={running && !queued} /></> : runScope}
         </span>}

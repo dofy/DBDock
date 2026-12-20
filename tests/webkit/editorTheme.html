@@ -1,0 +1,858 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>PR-B7 shared CodeMirror semantic theme regression</title>
+  <style>
+    html, body, #root { width: 100%; height: 100%; margin: 0; }
+    .harness { display: grid; grid-template-rows: 260px auto 140px; gap: 8px; height: 100%; padding: 8px; box-sizing: border-box; background: var(--surface-0); }
+    .harness-query { display: flex; min-height: 0; border: 1px solid var(--border-default); border-radius: var(--radius-sm); overflow: hidden; }
+    .harness-query .sql-workspace { flex: 1; display: flex; min-width: 0; min-height: 0; }
+    .harness-inline { display: flex; align-items: center; gap: 8px; }
+    .harness-code { min-height: 0; border: 1px solid var(--border-default); border-radius: var(--radius-sm); overflow: hidden; }
+    .narrow-stage { width: 760px; height: 480px; display: flex; flex-direction: column; background: var(--surface-0); overflow: hidden; }
+    .narrow-chrome { flex: none; height: 114px; background: var(--surface-1); border-bottom: 1px solid var(--border-default); }
+    .narrow-body { flex: 1; display: flex; min-height: 0; }
+    .narrow-body .sql-workspace { flex: 1; display: flex; min-width: 0; min-height: 0; }
+    .narrow-body .narrow-main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+    .narrow-body .narrow-ai-stub { flex: none; width: 320px; border-left: 1px solid var(--border-default); background: var(--surface-1); }
+    .table-mock { padding: 12px; display: flex; flex-direction: column; gap: 10px; background: var(--surface-0); height: 100%; box-sizing: border-box; }
+    .table-mock-bar { display: flex; align-items: center; gap: 8px; }
+    .table-mock-grid { flex: 1; border: 1px solid var(--border-default); padding: 8px; display: flex; flex-direction: column; gap: 8px; }
+    .table-mock-modal { position: fixed; inset: 0; z-index: var(--z-modal); background: var(--backdrop); display: grid; place-items: center; }
+    .table-mock-modal-box { background: var(--surface-elevated); padding: 16px; border: 1px solid var(--border-default); border-radius: var(--radius-md); }
+  </style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+  window.addEventListener("error", e => {
+    window.webkit?.messageHandlers?.result?.postMessage("PAGE ERROR: " + (e.error?.stack || e.message));
+  });
+  window.addEventListener("unhandledrejection", e => {
+    window.webkit?.messageHandlers?.result?.postMessage("UNHANDLED REJECTION: " + (e.reason?.stack || e.reason));
+  });
+  // Windowless WKWebView has no macOS key window, so document.hasFocus() returns
+  // false; stub it in this test fixture so CodeMirror exercises focused states.
+  document.hasFocus = () => true;
+</script>
+<script type="module">
+  import { createElement, useState } from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import { closeCompletion, completionStatus, startCompletion } from "@codemirror/autocomplete";
+  import { EditorSelection } from "@codemirror/state";
+  import { EditorView } from "@codemirror/view";
+  import { getCM, Vim } from "@replit/codemirror-vim";
+  import { QueryView } from "../../src/components/QueryView";
+  import { SqlInput } from "../../src/components/SqlInput";
+  import { CodeEditor, hasActiveVimWriteHandler } from "../../src/components/CodeEditor";
+  import { ToastProvider } from "../../src/components/Toast";
+  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { EditorQueue } from "../../src/editorQueue";
+  import { createCompletionCatalog } from "../../src/sqlCompletionCatalog";
+  import { updateSettings } from "../../src/settings";
+  import "../../src/styles.css";
+
+  const testCase = new URLSearchParams(location.search).get("case") || "core";
+
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+  let stage = "init";
+  const nextTick = () => new Promise(resolve => {
+    const ch = new MessageChannel();
+    ch.port1.onmessage = () => resolve();
+    ch.port2.postMessage(null);
+  });
+  const waitFor = async (check, message, timeoutMs = 4000) => {
+    const deadline = performance.now() + timeoutMs;
+    let tries = 0;
+    while (performance.now() < deadline) {
+      const result = check();
+      if (result) return result;
+      // Use one instant micro/task yield for synchronous DOM updates, then yield
+      // via timer so WebKit never starves CodeMirror's activateOnTypingDelay timer.
+      if (tries++ < 2) await nextTick();
+      else await sleep(15);
+    }
+    throw new Error(`[${stage}] ${message}`);
+  };
+  const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+  function parseRgba(cssColor) {
+    const rgb = cssColor.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+    if (rgb) {
+      return [Number(rgb[1]), Number(rgb[2]), Number(rgb[3]), rgb[4] === undefined ? 1 : Number(rgb[4])];
+    }
+    const srgb = cssColor.match(/color\(\s*srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+))?\s*\)/i);
+    if (srgb) {
+      return [
+        Number(srgb[1]) * 255,
+        Number(srgb[2]) * 255,
+        Number(srgb[3]) * 255,
+        srgb[4] === undefined ? 1 : Number(srgb[4]),
+      ];
+    }
+    throw new Error(`Unsupported computed color: ${cssColor}`);
+  }
+  // Source-over compositing in sRGB float, then round to 8-bit display sRGB.
+  function compositeStack(layers) {
+    let cur = [0, 0, 0];
+    for (const cssColor of layers) {
+      const [r, g, b, a] = parseRgba(cssColor);
+      cur = [r * a + cur[0] * (1 - a), g * a + cur[1] * (1 - a), b * a + cur[2] * (1 - a)];
+    }
+    return cur.map(v => Math.round(v));
+  }
+  function luminance([r, g, b]) {
+    const [rl, gl, bl] = [r, g, b].map(v => {
+      const c = v / 255;
+      return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * rl + 0.7152 * gl + 0.0722 * bl;
+  }
+  function contrastOver(fgCss, bgLayers) {
+    const bg = compositeStack(Array.isArray(bgLayers) ? bgLayers : [bgLayers]);
+    const fg = compositeStack([`rgb(${bg[0]}, ${bg[1]}, ${bg[2]})`, fgCss]);
+    const a = luminance(fg), b = luminance(bg);
+    return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+  }
+  function effectiveOpacity(el) {
+    let opacity = 1;
+    for (let cur = el; cur && cur !== document.documentElement; cur = cur.parentElement) {
+      opacity *= Number(getComputedStyle(cur).opacity);
+    }
+    return opacity;
+  }
+  function badgeContrastOver(badgeEl, editorBgCss) {
+    const st = getComputedStyle(badgeEl);
+    const layerOpacity = effectiveOpacity(badgeEl);
+    const [br, bg, bb, ba] = parseRgba(st.backgroundColor);
+    const [fr, fg, fb, fa] = parseRgba(st.color);
+    const base = compositeStack([editorBgCss]);
+    const effBg = compositeStack([`rgb(${base[0]}, ${base[1]}, ${base[2]})`, `rgba(${br}, ${bg}, ${bb}, ${ba * layerOpacity})`]);
+    const inLayerFg = compositeStack([`rgb(${br}, ${bg}, ${bb})`, `rgba(${fr}, ${fg}, ${fb}, ${fa})`]);
+    const effFg = compositeStack([`rgb(${base[0]}, ${base[1]}, ${base[2]})`, `rgba(${inLayerFg[0]}, ${inLayerFg[1]}, ${inLayerFg[2]}, ${layerOpacity})`]);
+    const a = luminance(effFg), b = luminance(effBg);
+    return { ratio: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05), opacity: layerOpacity };
+  }
+  function resolveTokenColor(tokenName) {
+    const probe = document.createElement("div");
+    probe.style.color = `var(${tokenName})`;
+    probe.style.display = "none";
+    document.body.appendChild(probe);
+    const value = getComputedStyle(probe).color;
+    probe.remove();
+    return value;
+  }
+  function sameRgb(a, b, tolerance = 1) {
+    const pa = parseRgba(a).map(Math.round), pb = parseRgba(b).map(Math.round);
+    return Math.abs(pa[0] - pb[0]) <= tolerance
+      && Math.abs(pa[1] - pb[1]) <= tolerance
+      && Math.abs(pa[2] - pb[2]) <= tolerance;
+  }
+  function rectsOverlap(a, b) {
+    return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+  }
+  function makeCatalog() {
+    return createCompletionCatalog(
+      async () => ({
+        users: [
+          { name: "id", dataType: "integer", nullable: false },
+          { name: "email", dataType: "text", nullable: false },
+          { name: "status", dataType: "text", nullable: false },
+          { name: "score", dataType: "integer", nullable: true },
+          { name: "deleted_at", dataType: "timestamptz", nullable: true },
+          { name: "verified", dataType: "boolean", nullable: false },
+        ],
+        orders: [
+          { name: "id", dataType: "integer", nullable: false },
+          { name: "user_id", dataType: "integer", nullable: false },
+          { name: "total", dataType: "numeric", nullable: false },
+        ],
+      }),
+      async () => ({ schemas: ["public"], searchPath: ["public"] }),
+      async () => [],
+    );
+  }
+
+  const SAMPLE_SQL = [
+    "-- Fetch active accounts with fallback",
+    "SELECT id, COALESCE(email, 'unknown') AS contact, CAST(score AS INTEGER)",
+    "FROM users",
+    "WHERE (status = 'active' AND score >= 42 AND deleted_at IS NULL AND verified = TRUE)",
+    "ORDER BY id DESC;",
+    "",
+    "SELECT COUNT(*) AS total_orders FROM orders;",
+  ].join("\n");
+
+  const SAMPLE_JSON = '{\n  "host": "db.internal",\n  "port": 5432,\n  "tls": true\n}';
+
+  async function runCore() {
+    updateSettings({ language: "en", vim: false, sqlEditorShare: 62 });
+    const queue = new EditorQueue();
+    const completionCatalog = makeCatalog();
+    const root = createRoot(document.querySelector("#root"));
+    let setThemeDark;
+    let setShowCode;
+
+    function Harness() {
+      const [dark, setDark] = useState(false);
+      const [sql, setSql] = useState(SAMPLE_SQL);
+      const [where, setWhere] = useState("us");
+      const [jsonDoc, setJsonDoc] = useState(SAMPLE_JSON);
+      const [showCode, setShow] = useState(true);
+      setThemeDark = (next) => {
+        document.documentElement.dataset.theme = next ? "dark" : "";
+        setDark(next);
+      };
+      setShowCode = setShow;
+      return createElement(ToastProvider, null,
+        createElement(FeedbackDialogProvider, null,
+          createElement("div", { className: "harness" },
+            createElement("div", { className: "harness-query" },
+              createElement("div", { className: "sql-workspace" },
+                createElement(QueryView, {
+                  queue,
+                  onBusy() {},
+                  sessionId: "sess-b7",
+                  canCancelQuery: true,
+                  protection: "none",
+                  connectionName: "local-pg",
+                  database: "app",
+                  env: "local",
+                  kind: "postgres",
+                  history: [],
+                  visible: true,
+                  focusRequest: 0,
+                  assistant: null,
+                  onExecuted() {},
+                  value: sql,
+                  onChange: setSql,
+                  completionCatalog,
+                  completionRevision: 1,
+                  onCompletionChanged() {},
+                  dark,
+                }),
+              ),
+            ),
+            createElement("div", { className: "harness-inline" },
+              createElement("button", { id: "outside-btn", type: "button" }, "Outside"),
+              createElement(SqlInput, {
+                kind: "postgres",
+                table: "users",
+                columns: ["user_id", "username", "email"],
+                value: where,
+                onChange: setWhere,
+                onSubmit() {},
+                dark,
+              }),
+            ),
+            showCode && createElement("div", { className: "harness-code" },
+              createElement(CodeEditor, {
+                value: jsonDoc,
+                onChange: setJsonDoc,
+                language: "json",
+                onSave() {},
+                dark,
+                ariaLabel: "JSON document",
+              }),
+            ),
+          ),
+        ),
+      );
+    }
+
+    flushSync(() => root.render(createElement(Harness)));
+
+    const queryEditorEl = await waitFor(() => document.querySelector(".harness-query .cm-editor"), "QueryView editor did not mount");
+    const queryView = EditorView.findFromDOM(queryEditorEl);
+    const sqlInputEl = await waitFor(() => document.querySelector(".sql-input .cm-editor"), "SqlInput did not mount");
+    const sqlInputView = EditorView.findFromDOM(sqlInputEl);
+    const codeEditorEl = await waitFor(() => document.querySelector(".code-editor .cm-editor"), "CodeEditor did not mount");
+    const codeView = EditorView.findFromDOM(codeEditorEl);
+    const outsideBtn = document.querySelector("#outside-btn");
+
+    const focusView = (view) => {
+      view.contentDOM.focus();
+      view.focus();
+      if (!view.dom.classList.contains("cm-focused")) {
+        view.contentDOM.dispatchEvent(new FocusEvent("focus"));
+      }
+    };
+    const blurView = (view) => {
+      outsideBtn.focus();
+      if (view.dom.classList.contains("cm-focused")) {
+        view.contentDOM.dispatchEvent(new FocusEvent("blur"));
+      }
+    };
+    const findTokenSpan = (container, text) =>
+      [...container.querySelectorAll(".cm-line span")].find(el => el.textContent.trim() === text);
+
+    async function verifyTheme(mode) {
+      const dark = mode === "dark";
+      stage = `${mode}:theme-switch`;
+      flushSync(() => setThemeDark(dark));
+      await waitFor(
+        () => queryView.state.facet(EditorView.darkTheme) === dark
+          && sqlInputView.state.facet(EditorView.darkTheme) === dark
+          && codeView.state.facet(EditorView.darkTheme) === dark,
+        `${mode}: editors did not switch darkTheme facet to ${dark}`,
+      );
+
+      const expectedEditorBg = resolveTokenColor("--editor-bg");
+      const expectedFg = resolveTokenColor("--text-primary");
+      const expectedGutterBg = resolveTokenColor("--editor-gutter-bg");
+      const expectedSecondary = resolveTokenColor("--text-secondary");
+      const expectedPopoverBg = resolveTokenColor("--surface-elevated");
+      const expectedSel = resolveTokenColor("--sel");
+      const expectedAccent = resolveTokenColor("--accent");
+      const expectedFocusRing = resolveTokenColor("--focus-ring");
+      const expectedSelectionBg = resolveTokenColor("--editor-selection");
+      const expectedActiveLine = resolveTokenColor("--editor-active-line");
+      const expectedStatementTint = resolveTokenColor("--editor-statement-tint");
+      const expectedSurface2 = resolveTokenColor("--surface-2");
+
+      // 1. Editor chrome & typography
+      const edStyle = getComputedStyle(queryEditorEl);
+      assert(sameRgb(edStyle.backgroundColor, expectedEditorBg), `${mode}: QueryView bg mismatch`);
+      assert(sameRgb(edStyle.color, expectedFg), `${mode}: QueryView fg mismatch`);
+      assert(edStyle.fontSize === "13px", `${mode}: QueryView font-size expected 13px, got ${edStyle.fontSize}`);
+      assert(getComputedStyle(codeEditorEl).fontSize === "13px", `${mode}: CodeEditor font-size expected 13px`);
+      assert(getComputedStyle(sqlInputEl).fontSize === "12px", `${mode}: SqlInput font-size expected 12px`);
+      assert(contrastOver(edStyle.color, expectedEditorBg) >= 4.5, `${mode}: editor text contrast below 4.5`);
+      assert(contrastOver(expectedFocusRing, expectedEditorBg) >= 3.0, `${mode}: focus ring contrast below 3.0`);
+
+      // 2. Gutters
+      const gutter = queryEditorEl.querySelector(".cm-gutters");
+      assert(gutter, `${mode}: QueryView gutter missing`);
+      assert(sameRgb(getComputedStyle(gutter).backgroundColor, expectedGutterBg), `${mode}: gutter bg mismatch`);
+      assert(sameRgb(getComputedStyle(gutter).color, expectedSecondary), `${mode}: gutter fg mismatch`);
+      assert(!sqlInputEl.querySelector(".cm-gutters"), `${mode}: SqlInput should not render line-number gutters`);
+
+      // 3. Active line only paints when editor is focused
+      stage = `${mode}:active-line`;
+      blurView(queryView);
+      await waitFor(
+        () => {
+          const el = queryEditorEl.querySelector(".cm-activeLine");
+          return el && parseRgba(getComputedStyle(el).backgroundColor)[3] === 0 ? el : null;
+        },
+        `${mode}: unfocused active line should be transparent`,
+      );
+      focusView(queryView);
+      await waitFor(
+        () => {
+          const el = queryEditorEl.querySelector(".cm-activeLine");
+          return el && parseRgba(getComputedStyle(el).backgroundColor)[3] > 0 ? el : null;
+        },
+        `${mode}: focused active line should paint --editor-active-line`,
+      );
+
+      // 4. Statement highlight consumes --editor-statement-tint
+      const docStr = queryView.state.doc.toString();
+      const selectPos = docStr.indexOf("SELECT id");
+      queryView.dispatch({ selection: EditorSelection.cursor(selectPos + 2) });
+      const stmtEl = await waitFor(() => queryEditorEl.querySelector(".cm-sql-statement-line, .cm-sql-statement-part"), `${mode}: SQL statement highlight missing`);
+      assert(getComputedStyle(stmtEl).backgroundImage !== "none", `${mode}: SQL statement highlight missing background-image`);
+      const baselineStmtCount = queryEditorEl.querySelectorAll(".cm-sql-statement-line, .cm-sql-statement-part").length;
+
+      // 5. SQL syntax tokens & live 8-bit sRGB contrast
+      const syntaxPairs = [
+        ["SELECT", "--syntax-keyword"],
+        ["'active'", "--syntax-string"],
+        ["42", "--syntax-number"],
+        ["-- Fetch active accounts with fallback", "--syntax-comment"],
+        ["INTEGER", "--syntax-type"],
+        ["NULL", "--syntax-null"],
+        [">=", "--syntax-operator"],
+      ];
+      for (const [sample, token] of syntaxPairs) {
+        const span = await waitFor(() => findTokenSpan(queryEditorEl, sample), `${mode}: missing syntax span for ${sample}`);
+        const actual = getComputedStyle(span).color;
+        assert(sameRgb(actual, resolveTokenColor(token)), `${mode}: ${sample} color mismatch`);
+        assert(contrastOver(actual, expectedEditorBg) >= 4.5, `${mode}: ${sample} contrast < 4.5`);
+      }
+
+      // 6. P1 #1: Selected glyph foreground contrast over composite stack
+      // (--editor-bg -> --editor-selection -> --editor-active-line -> --editor-statement-tint)
+      stage = `${mode}:selection-contrast`;
+      const focusedCompositeBg = [expectedEditorBg, expectedSelectionBg, expectedActiveLine, expectedStatementTint];
+      const unfocusedCompositeBg = [expectedEditorBg, expectedSurface2, expectedStatementTint];
+
+      for (const snippet of [">=", "TRUE", "INTEGER", "-- Fetch active accounts with fallback"]) {
+        const idx = docStr.indexOf(snippet);
+        assert(idx >= 0, `${mode}: snippet ${snippet} missing`);
+        queryView.dispatch({ selection: EditorSelection.range(idx, idx + snippet.length) });
+        const selGlyphs = await waitFor(() => {
+          const nodes = [...queryEditorEl.querySelectorAll(".cm-selection-text")];
+          return nodes.length ? nodes : null;
+        }, `${mode}: .cm-selection-text did not render for ${snippet}`);
+        for (const el of selGlyphs) {
+          const fg = getComputedStyle(el.firstElementChild ?? el).color;
+          const ratio = contrastOver(fg, focusedCompositeBg);
+          assert(ratio >= 4.5, `${mode}: selected ${snippet} composite contrast ${ratio.toFixed(2)} < 4.5 (fg=${fg})`);
+        }
+      }
+
+      // Multi-line selection + statement start/end boundary + PR-B3 highlight range invariance
+      const stmtEnd = docStr.indexOf("ORDER BY id DESC;") + "ORDER BY id DESC;".length;
+      queryView.dispatch({ selection: EditorSelection.range(selectPos, stmtEnd) });
+      const multiSel = await waitFor(() => {
+        const nodes = [...queryEditorEl.querySelectorAll(".cm-selection-text")];
+        return nodes.length >= 2 ? nodes : null;
+      }, `${mode}: multi-line .cm-selection-text missing`);
+      for (const el of multiSel) {
+        const leaf = el.querySelector("span") ?? el;
+        const ratio = contrastOver(getComputedStyle(leaf).color, focusedCompositeBg);
+        assert(ratio >= 4.5, `${mode}: multi-line selected contrast ${ratio.toFixed(2)} < 4.5`);
+      }
+      const afterStmtCount = queryEditorEl.querySelectorAll(".cm-sql-statement-line, .cm-sql-statement-part").length;
+      assert(afterStmtCount === baselineStmtCount, `${mode}: PR-B3 statement highlight count drifted (${baselineStmtCount} -> ${afterStmtCount})`);
+
+      // Blurred (unfocused) selection contrast
+      blurView(queryView);
+      await waitFor(() => !queryEditorEl.classList.contains("cm-focused"), `${mode}: editor did not blur`);
+      for (const el of queryEditorEl.querySelectorAll(".cm-selection-text")) {
+        const leaf = el.querySelector("span") ?? el;
+        const ratio = contrastOver(getComputedStyle(leaf).color, unfocusedCompositeBg);
+        assert(ratio >= 4.5, `${mode}: unfocused selected contrast ${ratio.toFixed(2)} < 4.5`);
+      }
+      focusView(queryView);
+
+      // 7. Bracket matching
+      const parenIdx = docStr.indexOf("(status");
+      queryView.dispatch({ selection: EditorSelection.cursor(parenIdx) });
+      const matchingBracket = await waitFor(() => queryEditorEl.querySelector(".cm-matchingBracket"), `${mode}: matching bracket did not highlight`);
+      assert(parseRgba(getComputedStyle(matchingBracket).backgroundColor)[3] > 0, `${mode}: matching bracket background transparent`);
+
+      // 8. JSON syntax in CodeEditor
+      const jsonKey = await waitFor(() => findTokenSpan(codeEditorEl, '"host"'), `${mode}: JSON key span missing`);
+      assert(sameRgb(getComputedStyle(jsonKey).color, resolveTokenColor("--syntax-keyword")), `${mode}: JSON key mismatch`);
+
+      // 9. Autocomplete popover on QueryView
+      stage = `${mode}:autocomplete`;
+      const fromPos = docStr.indexOf("users") + 2;
+      queryView.dispatch({ selection: EditorSelection.cursor(fromPos) });
+      startCompletion(queryView);
+      const tooltip = await waitFor(() => document.querySelector(".query-tooltip-host .cm-tooltip-autocomplete"), `${mode}: QueryView autocomplete did not open`);
+      const selectedItem = await waitFor(() => tooltip.querySelector("li[aria-selected]"), `${mode}: autocomplete selected item missing`);
+      assert(sameRgb(getComputedStyle(tooltip).backgroundColor, expectedPopoverBg), `${mode}: autocomplete popover bg mismatch`);
+      assert(sameRgb(getComputedStyle(selectedItem).backgroundColor, expectedSel), `${mode}: autocomplete selected item bg mismatch`);
+      assert(sameRgb(getComputedStyle(selectedItem).borderLeftColor, expectedAccent), `${mode}: autocomplete left indicator mismatch`);
+      closeCompletion(queryView);
+
+      // 10. Search match contrast inside comment line
+      stage = `${mode}:search-match-comment`;
+      focusView(queryView);
+      queryView.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "f", code: "KeyF", metaKey: true, bubbles: true, cancelable: true }));
+      const searchInput = await waitFor(() => queryEditorEl.querySelector('.cm-panel.cm-search input[name="search"]'), `${mode}: search input missing`);
+      searchInput.value = "fallback";
+      searchInput.dispatchEvent(new Event("change", { bubbles: true }));
+      const matchEl = await waitFor(() => queryEditorEl.querySelector(".cm-searchMatch"), `${mode}: search match in comment missing`);
+      const matchBg = getComputedStyle(matchEl).backgroundColor;
+      const matchFg = getComputedStyle(matchEl.firstElementChild ?? matchEl).color;
+      assert(contrastOver(matchFg, [expectedEditorBg, matchBg]) >= 4.5, `${mode}: search match in comment contrast < 4.5`);
+      queryEditorEl.querySelector('.cm-panel.cm-search button[name="close"]').click();
+      await waitFor(() => !queryEditorEl.querySelector(".cm-panel.cm-search"), `${mode}: search panel did not close`);
+    }
+
+    await verifyTheme("light");
+    await verifyTheme("dark");
+
+    // 11. PR-B3 Esc+Tab + P2 #4 Vim badge alignment inside editor + zero overlap with search & Vim Ex panel
+    stage = "vim-badge-and-regressions";
+    focusView(queryView);
+    queryView.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+    const escapedTab = new KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true, cancelable: true });
+    queryView.contentDOM.dispatchEvent(escapedTab);
+    assert(!escapedTab.defaultPrevented, "QueryView PR-B3 Esc+Tab focus escape regressed");
+
+    flushSync(() => updateSettings({ vim: true }));
+    const queryEditorBox = document.querySelector(".harness-query .editor");
+    const queryBadge = await waitFor(() => queryEditorBox.querySelector(":scope > .vim-badge"), "QueryView .vim-badge must live inside .editor");
+    assert(!document.querySelector(".query-toolbar .vim-badge"), "QueryView .vim-badge should not live in .query-toolbar");
+    const codeBox = document.querySelector(".code-editor");
+    const codeBadge = await waitFor(() => codeBox.querySelector(":scope > .vim-badge"), "CodeEditor .vim-badge missing");
+
+    const qEdRect = queryEditorBox.getBoundingClientRect();
+    const qBadgeRect = queryBadge.getBoundingClientRect();
+    const cEdRect = codeBox.getBoundingClientRect();
+    const cBadgeRect = codeBadge.getBoundingClientRect();
+    assert(Math.abs((qEdRect.right - qBadgeRect.right) - (cEdRect.right - cBadgeRect.right)) <= 1, "QueryView and CodeEditor Vim badge right offsets differ");
+    assert(Math.abs((qEdRect.bottom - qBadgeRect.bottom) - (cEdRect.bottom - cBadgeRect.bottom)) <= 1, "QueryView and CodeEditor Vim badge bottom offsets differ");
+
+    // Verify layer-opacity-aware 8-bit sRGB contrast >= 4.5 for both Vim badges in Light and Dark
+    for (const [mode, darkFlag] of [["light", false], ["dark", true]]) {
+      flushSync(() => setThemeDark(darkFlag));
+      await waitFor(() => queryView.state.facet(EditorView.darkTheme) === darkFlag, `${mode}: theme switch for Vim badge contrast failed`);
+      const edBg = resolveTokenColor("--editor-bg");
+      for (const [label, badgeEl] of [["QueryView", queryBadge], ["CodeEditor", codeBadge]]) {
+        const { ratio, opacity } = badgeContrastOver(badgeEl, edBg);
+        assert(opacity === 1, `${mode} ${label} .vim-badge opacity expected 1, got ${opacity}`);
+        assert(ratio >= 4.5, `${mode} ${label} .vim-badge effective contrast ${ratio.toFixed(2)} < 4.5`);
+      }
+    }
+
+    // Open both search panel AND Vim Ex panel simultaneously and assert zero overlap with .vim-badge
+    focusView(queryView);
+    queryView.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "f", code: "KeyF", metaKey: true, bubbles: true, cancelable: true }));
+    const searchPanel = await waitFor(() => queryEditorEl.querySelector(".cm-panel.cm-search"), "Search panel did not open in Vim mode");
+    const cm = getCM(queryView);
+    assert(cm, "Vim CM instance missing on QueryView");
+    Vim.handleKey(cm, ":", "user");
+    const vimPanel = await waitFor(() => queryEditorEl.querySelector(".cm-vim-panel"), "Vim Ex panel did not open");
+    const bottomPanels = queryEditorEl.querySelector(".cm-panels-bottom");
+    const badgeWithPanels = queryBadge.getBoundingClientRect();
+    assert(!rectsOverlap(badgeWithPanels, bottomPanels.getBoundingClientRect()), "Vim badge overlapped .cm-panels-bottom");
+    assert(!rectsOverlap(badgeWithPanels, searchPanel.getBoundingClientRect()), "Vim badge overlapped .cm-panel.cm-search");
+    assert(!rectsOverlap(badgeWithPanels, vimPanel.getBoundingClientRect()), "Vim badge overlapped .cm-vim-panel");
+
+    // Vim fat cursor & writeHandler cleanup
+    const vimCodeEl = await waitFor(() => document.querySelector(".code-editor.vim-on .cm-editor"), "Vim CodeEditor did not mount");
+    const vimView = EditorView.findFromDOM(vimCodeEl);
+    focusView(vimView);
+    if (!hasActiveVimWriteHandler()) vimView.contentDOM.dispatchEvent(new FocusEvent("focus"));
+    assert(hasActiveVimWriteHandler(), "Vim writeHandler did not register");
+    const fatCursor = await waitFor(() => vimCodeEl.querySelector(".cm-fat-cursor"), "Vim fat cursor did not render");
+    await waitFor(
+      () => sameRgb(getComputedStyle(fatCursor).backgroundColor, resolveTokenColor("--accent")),
+      "Vim fat cursor should use --accent",
+    );
+    assert(sameRgb(getComputedStyle(fatCursor).color, resolveTokenColor("--accent-fg")), "Vim fat cursor text should use --accent-fg");
+    flushSync(() => setShowCode(false));
+    assert(!hasActiveVimWriteHandler(), "Unmounting Vim CodeEditor leaked writeHandler");
+  }
+
+  async function runSqlInputPending() {
+    stage = "sql-input-setup";
+    updateSettings({ language: "en", vim: false });
+    const root = createRoot(document.querySelector("#root"));
+    let controls;
+
+    function TableHarness() {
+      const [where, setWhere] = useState("");
+      const [submitted, setSubmitted] = useState(0);
+      const [tabHidden, setTabHidden] = useState(false);
+      const [modalOpen, setModalOpen] = useState(false);
+      const [visualMode, setVisualMode] = useState(false);
+      controls = {
+        getWhere: () => where,
+        getSubmitted: () => submitted,
+        setWhere,
+        setTabHidden,
+        setModalOpen,
+        setVisualMode,
+      };
+      return createElement("div", { className: "table-mock" },
+        createElement("button", { id: "query-tab-btn", type: "button" }, "Query tab"),
+        createElement("div", { id: "table-pane", hidden: tabHidden, className: "table-mock" },
+          createElement("div", { className: "table-mock-bar" },
+            !visualMode
+              ? createElement(SqlInput, {
+                  kind: "postgres",
+                  table: "users",
+                  columns: ["user_agent", "user_date", "email"],
+                  value: where,
+                  onChange: setWhere,
+                  onSubmit: () => setSubmitted(s => s + 1),
+                  dark: false,
+                })
+              : createElement("div", { id: "visual-filter" }, "VisualFilter"),
+            createElement("button", { id: "grid-sort-btn", className: "link grid-sort", type: "button" }, "user_agent"),
+          ),
+          createElement("div", { className: "table-mock-grid" },
+            createElement("div", { id: "grid-cell" }, "row-1-cell"),
+          ),
+        ),
+        modalOpen && createElement("div", { className: "table-mock-modal", role: "dialog", "aria-modal": "true" },
+          createElement("div", { className: "table-mock-modal-box" },
+            createElement("button", { id: "modal-ok-btn", type: "button" }, "OK"),
+          ),
+        ),
+      );
+    }
+
+    flushSync(() => root.render(createElement(TableHarness)));
+    const getSqlView = () => EditorView.findFromDOM(document.querySelector(".sql-input .cm-editor"));
+    const focusSql = (view) => {
+      view.contentDOM.focus();
+      view.focus();
+      if (!view.dom.classList.contains("cm-focused")) {
+        view.contentDOM.dispatchEvent(new FocusEvent("focus"));
+      }
+    };
+    const typeUs = (view) => {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: "us" },
+        selection: EditorSelection.cursor(2),
+        userEvent: "input.type",
+      });
+    };
+
+    // 1. Type "us" -> immediately Tab away during pending window -> wait 500ms -> zero tooltip, draft unchanged
+    stage = "pending-tab-blur";
+    let view = await waitFor(getSqlView, "SqlInput did not mount");
+    focusSql(view);
+    typeUs(view);
+    assert(completionStatus(view.state) === "pending", `Expected pending status after typing, got ${completionStatus(view.state)}`);
+    const sortBtn = document.querySelector("#grid-sort-btn");
+    const tabEv = new KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true, cancelable: true });
+    view.contentDOM.dispatchEvent(tabEv);
+    assert(!tabEv.defaultPrevented, "Pending SqlInput trapped Tab");
+    sortBtn.focus();
+    view.dom.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: sortBtn }));
+    view.contentDOM.dispatchEvent(new FocusEvent("blur", { relatedTarget: sortBtn }));
+    assert(completionStatus(view.state) === null, "Pending completion was not cancelled synchronously on blur/focusout");
+    await sleep(500);
+    assert(document.querySelectorAll(".cm-tooltip-autocomplete").length === 0, "Late completion tooltip appeared after Tab blur");
+    assert(view.state.doc.toString() === "us" && controls.getWhere() === "us", "Draft mutated after Tab blur");
+    const rect = view.dom.getBoundingClientRect();
+    const hitBelow = document.elementFromPoint(rect.left + 20, rect.bottom + 18);
+    assert(!hitBelow?.closest?.(".cm-tooltip-autocomplete"), "elementFromPoint below SqlInput hit a completion tooltip");
+
+    const resetWhere = async () => {
+      const cur = getSqlView();
+      if (cur && cur.state.doc.length > 0) {
+        cur.dispatch({ changes: { from: 0, to: cur.state.doc.length, insert: "" } });
+      }
+      flushSync(() => controls.setWhere(""));
+      await waitFor(() => getSqlView().state.doc.toString() === "", "Where did not reset");
+    };
+
+    // 2. Type "us" -> switch tab (hide pane) during pending window -> return -> zero tooltip
+    stage = "pending-tab-switch";
+    await resetWhere();
+    view = getSqlView();
+    focusSql(view);
+    typeUs(view);
+    assert(completionStatus(view.state) === "pending", "Expected pending before tab switch");
+    const queryTabBtn = document.querySelector("#query-tab-btn");
+    flushSync(() => controls.setTabHidden(true));
+    queryTabBtn.focus();
+    await sleep(220);
+    flushSync(() => controls.setTabHidden(false));
+    await sleep(120);
+    assert(document.querySelectorAll(".cm-tooltip-autocomplete").length === 0, "Tooltip survived hidden tab round-trip");
+    assert(getSqlView().state.doc.toString() === "us", "Draft mutated across tab switch");
+
+    // 3. Type "us" -> open Modal during pending window -> zero tooltip
+    stage = "pending-modal";
+    await resetWhere();
+    view = getSqlView();
+    focusSql(view);
+    typeUs(view);
+    flushSync(() => controls.setModalOpen(true));
+    document.querySelector("#modal-ok-btn").focus();
+    await sleep(220);
+    assert(document.querySelectorAll(".cm-tooltip-autocomplete").length === 0, "Tooltip appeared behind/over Modal");
+    flushSync(() => controls.setModalOpen(false));
+
+    // 4. Type "us" -> switch to VisualFilter (unmount SqlInput) during pending window -> zero tooltip
+    stage = "pending-unmount";
+    await resetWhere();
+    view = getSqlView();
+    focusSql(view);
+    typeUs(view);
+    flushSync(() => controls.setVisualMode(true));
+    await sleep(220);
+    assert(document.querySelectorAll(".cm-tooltip-autocomplete").length === 0, "Tooltip leaked after SqlInput unmount");
+    flushSync(() => { controls.setVisualMode(false); controls.setWhere(""); });
+    view = await waitFor(getSqlView, "SqlInput did not remount");
+
+    // 5a. Normal completion -> legitimate mouse click on second option (user_date) accepts it without submit
+    stage = "normal-mouse-click";
+    focusSql(view);
+    typeUs(view);
+    const items = await waitFor(() => {
+      const list = [...document.querySelectorAll(".cm-tooltip-autocomplete li")];
+      return list.length >= 2 ? list : null;
+    }, "Completion menu did not open for mouse click");
+    const targetItem = items.find(li => li.textContent.includes("user_date"));
+    assert(targetItem, "user_date candidate missing");
+    targetItem.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
+    targetItem.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+    targetItem.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true }));
+    targetItem.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+    await waitFor(() => view.state.doc.toString() === "user_date", `Mouse click did not apply user_date (got ${view.state.doc.toString()})`);
+    assert(controls.getSubmitted() === 0, "Mouse completion click unexpectedly submitted filter");
+
+    // 5b. Normal completion -> ArrowDown + Tab accepts user_date
+    stage = "normal-tab-accept";
+    await resetWhere();
+    focusSql(view);
+    typeUs(view);
+    await waitFor(() => document.querySelectorAll(".cm-tooltip-autocomplete li").length >= 2, "Completion menu did not open for Tab accept");
+    await sleep(100);
+    view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", code: "ArrowDown", bubbles: true, cancelable: true }));
+    const acceptTab = new KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true, cancelable: true });
+    view.contentDOM.dispatchEvent(acceptTab);
+    assert(acceptTab.defaultPrevented, "Open completion did not accept Tab");
+    await waitFor(() => view.state.doc.toString() === "user_date", `Tab did not accept user_date (got ${view.state.doc.toString()})`);
+
+    // 6. pointercancel on tooltip resets pointerDownInTooltip so subsequent pending Tab cancels cleanly
+    stage = "pointercancel-then-pending-tab";
+    await resetWhere();
+    focusSql(view);
+    typeUs(view);
+    const cancelMenu = await waitFor(() => document.querySelector(".cm-tooltip-autocomplete"), "Completion menu did not open for pointercancel test");
+    cancelMenu.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
+    cancelMenu.dispatchEvent(new PointerEvent("pointercancel", { bubbles: true, cancelable: true }));
+    view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+    await waitFor(() => document.querySelectorAll(".cm-tooltip-autocomplete").length === 0, "Esc did not close completion after pointercancel");
+    await resetWhere();
+    focusSql(view);
+    typeUs(view);
+    assert(completionStatus(view.state) === "pending", "Expected pending status after pointercancel reset");
+    const postCancelTab = new KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true, cancelable: true });
+    view.contentDOM.dispatchEvent(postCancelTab);
+    assert(!postCancelTab.defaultPrevented, "Pending SqlInput trapped Tab after pointercancel");
+    sortBtn.focus();
+    view.dom.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: sortBtn }));
+    view.contentDOM.dispatchEvent(new FocusEvent("blur", { relatedTarget: sortBtn }));
+    assert(completionStatus(view.state) === null, "Pending completion was not cancelled after pointercancel + Tab");
+    await sleep(480);
+    assert(document.querySelectorAll(".cm-tooltip-autocomplete").length === 0, "Late completion appeared after pointercancel + Tab");
+    assert(view.state.doc.toString() === "us" && controls.getWhere() === "us", "Draft mutated after pointercancel + Tab");
+  }
+
+  async function runNarrowSearch() {
+    stage = "narrow-setup";
+    const queue = new EditorQueue();
+    const completionCatalog = makeCatalog();
+    const root = createRoot(document.querySelector("#root"));
+    let setConfig;
+
+    function NarrowHarness() {
+      const [cfg, setCfg] = useState({ dark: false, sidebar: true });
+      const [sql, setSql] = useState(SAMPLE_SQL);
+      setConfig = (next) => {
+        document.documentElement.dataset.theme = next.dark ? "dark" : "";
+        setCfg(next);
+      };
+      return createElement(ToastProvider, null,
+        createElement(FeedbackDialogProvider, null,
+          createElement("div", { className: "narrow-stage" },
+            createElement("div", { className: "narrow-chrome" }, "Top tabs + Context + SQL tabs"),
+            createElement("div", { className: "narrow-body" },
+              createElement("div", { className: "sql-workspace" },
+                createElement("div", { className: "narrow-main" },
+                  createElement(QueryView, {
+                    queue,
+                    onBusy() {},
+                    sessionId: "sess-narrow",
+                    canCancelQuery: true,
+                    protection: "none",
+                    connectionName: "local-pg",
+                    database: "app",
+                    env: "local",
+                    kind: "postgres",
+                    history: [],
+                    visible: true,
+                    focusRequest: 0,
+                    assistant: null,
+                    onExecuted() {},
+                    value: sql,
+                    onChange: setSql,
+                    completionCatalog,
+                    completionRevision: 1,
+                    onCompletionChanged() {},
+                    dark: cfg.dark,
+                  }),
+                ),
+                cfg.sidebar && createElement("aside", { className: "narrow-ai-stub" }, "AI Assist"),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    flushSync(() => root.render(createElement(NarrowHarness)));
+
+    const configs = [
+      { lang: "en", dark: false, sidebar: true },
+      { lang: "ja", dark: true, sidebar: true },
+      { lang: "en", dark: false, sidebar: false },
+    ];
+    const shares = [25, 29, 38, 62];
+
+    for (const cfg of configs) {
+      flushSync(() => {
+        updateSettings({ language: cfg.lang, vim: false });
+        setConfig({ dark: cfg.dark, sidebar: cfg.sidebar });
+      });
+      for (const share of shares) {
+        stage = `narrow:${cfg.lang}:${cfg.dark ? "dark" : "light"}:side=${cfg.sidebar}:share=${share}`;
+        flushSync(() => updateSettings({ sqlEditorShare: share }));
+        await nextTick();
+        const editorBox = document.querySelector(".narrow-main .editor");
+        const editorEl = editorBox.querySelector(".cm-editor");
+        const view = EditorView.findFromDOM(editorEl);
+        view.contentDOM.focus();
+        view.focus();
+        if (!editorEl.classList.contains("cm-focused")) {
+          view.contentDOM.dispatchEvent(new FocusEvent("focus"));
+        }
+        if (!editorEl.querySelector(".cm-panel.cm-search")) {
+          view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "f", code: "KeyF", metaKey: true, bubbles: true, cancelable: true }));
+        }
+        const panel = await waitFor(() => editorEl.querySelector(".cm-panel.cm-search"), "Search panel did not open");
+        const panelsWrap = editorEl.querySelector(".cm-panels-bottom");
+        const scroller = editorEl.querySelector(".cm-scroller");
+        const edRect = editorBox.getBoundingClientRect();
+        const panelsRect = panelsWrap.getBoundingClientRect();
+        const scrollerRect = scroller.getBoundingClientRect();
+
+        if (cfg.sidebar) {
+          assert(Math.abs(edRect.width - 440) <= 2, `Expected 440px editor width with sidebar, got ${edRect.width}`);
+        }
+        assert(panelsRect.bottom <= edRect.bottom + 1, `Search panels overflowed editor bottom (${panelsRect.bottom} > ${edRect.bottom})`);
+        assert(scrollerRect.height >= 20, `Editor visible SQL height too small (${scrollerRect.height}px)`);
+        assert(panel.scrollWidth <= panel.clientWidth + 1, `Search panel overflowed horizontally`);
+
+        const buttons = [
+          'button[name="next"]',
+          'button[name="prev"]',
+          'button[name="select"]',
+          'button[name="replace"]',
+          'button[name="replaceAll"]',
+          'button[name="close"]',
+        ];
+        for (const selector of buttons) {
+          const btn = panel.querySelector(selector);
+          assert(btn, `Missing search control ${selector}`);
+          if (panelsWrap.scrollHeight > panelsWrap.clientHeight + 1) {
+            btn.scrollIntoView({ block: "nearest" });
+            await nextTick();
+          }
+          const r = btn.getBoundingClientRect();
+          assert(r.width > 0 && r.height > 0, `[${stage}] Control ${selector} has zero size`);
+          assert(
+            r.top >= panelsRect.top - 1 && r.bottom <= edRect.bottom + 1,
+            `[${stage}] Control ${selector} clipped outside editor (r=${r.top.toFixed(1)}..${r.bottom.toFixed(1)}, ed=${edRect.top.toFixed(1)}..${edRect.bottom.toFixed(1)}, panels=${panelsRect.top.toFixed(1)}..${panelsRect.bottom.toFixed(1)}, scroll=${panelsWrap.scrollTop}/${panelsWrap.scrollHeight}/${panelsWrap.clientHeight}, scroller=${scrollerRect.height.toFixed(1)})`,
+          );
+          const cx = r.left + r.width / 2;
+          const cy = r.top + r.height / 2;
+          const hit = document.elementFromPoint(cx, cy);
+          assert(hit && (hit === btn || btn.contains(hit)), `Control ${selector} center hit ${hit?.tagName}.${hit?.className} instead of button`);
+        }
+
+        panel.querySelector('button[name="close"]').click();
+        await waitFor(() => !editorEl.querySelector(".cm-panel.cm-search"), "Search panel did not close");
+      }
+    }
+  }
+
+  try {
+    if (testCase === "sql-input-pending") await runSqlInputPending();
+    else if (testCase === "narrow-search") await runNarrowSearch();
+    else await runCore();
+    window.webkit.messageHandlers.result.postMessage("ok");
+  } catch (error) {
+    window.webkit.messageHandlers.result.postMessage(String(error) + "\n" + String(error?.stack ?? ""));
+  }
+</script>
+</body>
+</html>

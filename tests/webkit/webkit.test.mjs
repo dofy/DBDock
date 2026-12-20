@@ -117,6 +117,9 @@ for (const [fixture, name] of [
   ["nosqlWorkspace.html?case=virtual-table", "keeps Mongo table End, sticky header visibility and table/tree tabIndex=0 accurate"],
   ["nosqlWorkspace.html?case=virtual-json-redis", "keeps tall JSON first bottom scroll and JSON/Redis visible tabIndex=0 accurate without focus steal"],
   ["nosqlWorkspace.html?case=narrow-layout", "keeps MongoDB toolbar actions and Redis key names within 760x480 across EN, JA, ZH-CN and ZH-TW"],
+  ["editorTheme.html?case=core", "PR-B7 core: semantic syntax, composite selection contrast, popovers, Vim badge alignment, and PR-B3 regressions"],
+  ["editorTheme.html?case=sql-input-pending", "PR-B7 P1: SqlInput cancels pending/active completion on blur, tab switch, modal, and unmount while preserving click/Tab"],
+  ["editorTheme.html?case=narrow-search", "PR-B7 P2: compact scrollable search panel preserves visible SQL and hit-tested buttons at 760x480 440px width across 25/29/38/62% splits"],
 ]) {
   test("WebKit " + name, { skip: !macOS }, async () => {
     const path = fixture.includes(".html") ? fixture : "workspaceLifecycle.html?case=" + fixture;
