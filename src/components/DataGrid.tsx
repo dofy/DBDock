@@ -594,7 +594,7 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
   // Follow changes from the row panel, but let the user scroll the virtual
   // grid away from the selection without snapping back on every render.
   const controlledCell = selection?.current;
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (controlledCell) revealCell.current = true;
   }, [controlledCell, hideCellDetails]);
 
@@ -617,7 +617,9 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
     }
   }, [activeEdit]);
 
-  useEffect(() => {
+  // Reveal the whole cell before CellEditor focuses and selects its text.
+  // In WebKit a short selection can leave most of a wide cell offscreen.
+  useLayoutEffect(() => {
     if (revealCell.current) {
       if (windowed && hasSel && sel && (sel.r < firstRow || sel.r >= endRow || !selectedCell.current) && viewport.current) {
         const vp = viewport.current;

@@ -484,6 +484,17 @@
       press(document.activeElement, "Enter");
       ed = await waitFor(() => document.querySelector('.cell-input[aria-label="id"]'), `${cfg.key}: [80,0] editor opened`);
       assert(document.activeElement === ed, `${cfg.key}: [80,0] editor not focused`);
+      // Capture the two clipped edges synchronously, before select() can scroll
+      // the short value into view and before a later grid scroll can mask it.
+      let atFocus;
+      tbody.addEventListener("focusin", ({ target }) => {
+        atFocus = {
+          target,
+          cell: target.closest("td")?.getBoundingClientRect(),
+          top: document.querySelector("table.grid thead th.rownum").getBoundingClientRect().bottom,
+          right: scroll.getBoundingClientRect().left + scroll.clientWidth,
+        };
+      }, { once: true });
       press(document.activeElement, "Tab", { shiftKey: true });
       ed = await waitFor(
         () => {
@@ -494,6 +505,15 @@
       );
       await nextFrame();
       assertSelectedVisible(`${cfg.key} sticky-th Shift+Tab [80,0]->[79,39]`, true);
+      assert(atFocus?.target === ed && atFocus.cell, `${cfg.key}: missing [79,39] editor at focus`);
+      assert(
+        atFocus.cell.right <= atFocus.right + 1 && atFocus.cell.top >= atFocus.top - 1,
+        `${cfg.key}: [79,39] at focus: right ${atFocus.cell.right} (max ${atFocus.right}), top ${atFocus.cell.top} (min ${atFocus.top})`,
+      );
+      assert(
+        ed.value === "R80C39" && ed.selectionStart === 0 && ed.selectionEnd === ed.value.length,
+        `${cfg.key}: Shift+Tab must select the full [79,39] value`,
+      );
       assert(!document.querySelector(".pending-bar"), `${cfg.key}: untouched Shift+Tab created unexpected pending edit`);
       press(document.activeElement, "Escape");
       await waitFor(() => !document.querySelector(".cell-input"), `${cfg.key}: Escape closed [79,39]`);
