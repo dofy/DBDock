@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use futures::TryStreamExt;
-use mongodb::bson::{doc, oid::ObjectId, Bson, DateTime, Decimal128, Document, JavaScriptCodeWithScope, RawDocument, Timestamp};
+use mongodb::bson::{doc, oid::ObjectId, Bson, DateTime, Decimal128, Document, JavaScriptCodeWithScope, RawBsonRef, RawDocument, RawDocumentBuf, Timestamp};
 use mongodb::options::{ClientOptions, FindOptions};
 use mongodb::Client;
 use serde::{Deserialize, Serialize};
@@ -143,7 +143,38 @@ pub fn to_json(d: Document) -> Value {
 // The serde Document visitor can return a scalar as soon as it sees e.g. "$date",
 // even in BSON. Decode by wire type before exposing the document to the editor.
 fn editor_json(raw: &RawDocument) -> Result<Value> {
-    Ok(to_json(Document::try_from(raw)?))
+    raw_json(RawBsonRef::Document(raw), 0)
+}
+
+// Bound nesting before materializing any container, including arrays and JS scopes.
+fn raw_json(value: RawBsonRef<'_>, depth: usize) -> Result<Value> {
+    if depth > MAX_JSON_DEPTH {
+        bail!("BSON nesting depth exceeds {MAX_JSON_DEPTH}");
+    }
+    match value {
+        RawBsonRef::Document(doc) => {
+            let mut map = serde_json::Map::new();
+            for field in doc {
+                let (key, value) = field?;
+                map.insert(key.to_owned(), raw_json(value, depth + 1)?);
+            }
+            Ok(Value::Object(map))
+        }
+        RawBsonRef::Array(array) => {
+            let mut items = Vec::new();
+            for item in array {
+                items.push(raw_json(item?, depth + 1)?);
+            }
+            Ok(Value::Array(items))
+        }
+        RawBsonRef::JavaScriptCodeWithScope(js) => {
+            let mut map = serde_json::Map::new();
+            map.insert("$code".into(), Value::String(js.code.to_owned()));
+            map.insert("$scope".into(), raw_json(RawBsonRef::Document(js.scope), depth + 1)?);
+            Ok(Value::Object(map))
+        }
+        scalar => Ok(bson_to_js_safe_json(Bson::try_from(scalar)?)),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -457,11 +488,14 @@ fn maybe_convert_extjson(mut doc: Document) -> Result<Bson> {
                 }
                 "$date" => {
                     return match val {
-                        Bson::Document(body) if body.len() > 1 => Ok(Bson::Document(doc)),
-                        Bson::Document(body) => {
+                        Bson::Document(body) if body.len() == 1 && body.contains_key("$numberLong") => {
                             let ms = body.get_str("$numberLong").context("document: invalid $date")?;
                             Ok(Bson::DateTime(DateTime::from_millis(ms.parse().context("document: invalid $date")?)))
                         }
+                        Bson::Document(body) if body.len() == 1 && (
+                            body.contains_key("$numberInt") || body.contains_key("$numberDecimal") || body.contains_key("$numberDouble")
+                        ) => bail!("document: invalid $date"),
+                        Bson::Document(_) => Ok(Bson::Document(doc)),
                         Bson::Int32(ms) => Ok(Bson::DateTime(DateTime::from_millis(i64::from(*ms)))),
                         Bson::Int64(ms) => Ok(Bson::DateTime(DateTime::from_millis(*ms))),
                         Bson::String(iso) => DateTime::parse_rfc3339_str(iso)
@@ -483,7 +517,15 @@ fn maybe_convert_extjson(mut doc: Document) -> Result<Bson> {
                     return Ok(Bson::JavaScriptCode(s.to_string()));
                 }
                 "$binary" | "$regularExpression" | "$dbPointer" => {
-                    if val.as_document().is_some_and(|body| body.len() == 2)
+                    // Reject unrelated subtrees before serializing a wrapper candidate.
+                    if let Bson::Document(body) = val
+                        && body.len() == 2
+                        && match key.as_str() {
+                            "$binary" => body.get_str("base64").is_ok() && body.get_str("subType").is_ok(),
+                            "$regularExpression" => body.get_str("pattern").is_ok() && body.get_str("options").is_ok(),
+                            _ => body.get_str("$ref").is_ok() && body.get_document("$id")
+                                .is_ok_and(|id| id.len() == 1 && id.get_str("$oid").is_ok()),
+                        }
                         && let Some(wrapper) = compound_wrapper(serde_json::to_value(&doc)?)
                     {
                         return Ok(wrapper);
@@ -556,9 +598,11 @@ impl<'a> LosslessJsonParser<'a> {
         if self.pos != self.bytes.len() {
             bail!("invalid JSON syntax: trailing characters");
         }
+        let was_object = matches!(val, Bson::Document(_));
         convert_extjson(&mut val)?;
         match val {
             Bson::Document(doc) => Ok(doc),
+            _ if was_object => bail!("document must be a JSON object. Put the Extended JSON value inside a field."),
             _ => bail!("document must be a JSON object"),
         }
     }
@@ -816,27 +860,51 @@ fn opt_doc(v: Option<Value>, what: &str) -> Result<Option<Document>> {
     }
 }
 
-fn id_filter(id: Value) -> Result<Document> {
-    let id = Bson::try_from(id).context("bad _id")?;
-    Ok(doc! { "_id": id })
+fn parse_id_value(id: Value) -> Result<Bson> {
+    // Parse in field position so scalars and wrappers follow the editor's rules.
+    let mut doc = parse_lossless_mongo_doc(&format!(r#"{{"_id":{id}}}"#)).context("bad _id")?;
+    doc.remove("_id").context("bad _id")
+}
+
+fn needs_explicit_eq(id: &Bson) -> bool {
+    matches!(id, Bson::RegularExpression(_))
+        || id.as_document().is_some_and(|d| d.keys().any(|key| key.starts_with('$')))
+}
+
+fn id_filter(id: Bson) -> Document {
+    if needs_explicit_eq(&id) {
+        doc! { "_id": { "$eq": id } }
+    } else {
+        doc! { "_id": id }
+    }
+}
+
+fn delete_filter(ids: Vec<Value>) -> Result<Document> {
+    let ids = ids.into_iter().map(parse_id_value).collect::<Result<Vec<_>>>()?;
+    // $in rejects operator-shaped documents and treats regexes as patterns.
+    if ids.iter().any(needs_explicit_eq) {
+        Ok(doc! { "$or": ids.into_iter().map(id_filter).collect::<Vec<_>>() })
+    } else {
+        Ok(doc! { "_id": { "$in": ids } })
+    }
 }
 
 fn prepare_replacement(id: Value, input: MongoDocInput) -> Result<(Document, Document)> {
     let mut d = parse_mongo_doc_input(input)?;
-    let filter = id_filter(id)?;
-    if let (Some(new), Some(expected)) = (d.remove("_id"), filter.get("_id")) {
-        if !same_bson_id(&new, expected) {
+    let expected = parse_id_value(id)?;
+    if let Some(new) = d.remove("_id") {
+        if !same_bson_id(&new, &expected) {
             bail!("_id cannot be changed; insert a new document instead")
         }
     }
     // replace_one rejects a leading '$' as an update modifier. Keep the matched
     // _id first in this case so the user fields can stay in their original order.
     if d.keys().next().is_some_and(|key| key.starts_with('$')) {
-        let mut replacement = filter.clone();
+        let mut replacement = doc! { "_id": expected.clone() };
         replacement.extend(d);
         d = replacement;
     }
-    Ok((filter, d))
+    Ok((id_filter(expected), d))
 }
 
 fn ensure_replace_matched_one(matched_count: u64) -> Result<()> {
@@ -990,8 +1058,8 @@ impl MongoConn {
     }
 
     pub async fn delete(&self, db: &str, coll: &str, ids: Vec<Value>) -> Result<u64> {
-        let ids: Vec<Bson> = ids.into_iter().map(Bson::try_from).collect::<Result<_, _>>().context("bad _id")?;
-        let r = self.client.database(db).collection::<Document>(coll).delete_many(doc! { "_id": { "$in": ids } }).await?;
+        let filter = delete_filter(ids)?;
+        let r = self.client.database(db).collection::<Document>(coll).delete_many(filter).await?;
         Ok(r.deleted_count)
     }
 
@@ -1004,9 +1072,16 @@ impl MongoConn {
         Ok(out)
     }
 
-    async fn collect(cur: mongodb::Cursor<Document>) -> Result<Vec<Value>> {
-        let docs: Vec<Document> = cur.try_collect().await?;
-        Ok(docs.into_iter().take(MAX_DOCS as usize).map(to_json).collect())
+    async fn collect(
+        mut cur: impl futures::Stream<Item = mongodb::error::Result<RawDocumentBuf>> + Unpin,
+        limit: usize,
+    ) -> Result<Vec<Value>> {
+        let mut docs = Vec::new();
+        while docs.len() < limit {
+            let Some(raw) = cur.try_next().await? else { break };
+            docs.push(editor_json(&raw)?);
+        }
+        Ok(docs)
     }
 
     /// A subset of mongo-shell syntax: `show dbs|collections`, `use x`,
@@ -1080,11 +1155,12 @@ impl MongoConn {
                     }
                 }
                 let cur = c.find(arg_doc(&a, 0, "filter")?).with_options(opts).await?;
-                done("docs", Self::collect(cur).await?, None, None)
+                done("docs", Self::collect(cur.with_type(), MAX_DOCS as usize).await?, None, None)
             }
             "findOne" => {
-                let d = c.find_one(arg_doc(&a, 0, "filter")?).await?;
-                done("docs", d.into_iter().map(to_json).collect(), None, None)
+                // Same single-batch limit as the driver's find_one, but keep the raw bytes.
+                let cur = c.find(arg_doc(&a, 0, "filter")?).limit(-1).await?;
+                done("docs", Self::collect(cur.with_type(), 1).await?, None, None)
             }
             "aggregate" => {
                 let pipeline: Vec<Document> = match a.first() {
@@ -1092,7 +1168,7 @@ impl MongoConn {
                     _ => bail!("aggregate expects an array of stages"),
                 };
                 let cur = c.aggregate(pipeline).await?;
-                done("docs", Self::collect(cur).await?, None, None)
+                done("docs", Self::collect(cur.with_type(), MAX_DOCS as usize).await?, None, None)
             }
             "countDocuments" | "count" => done("value", vec![], Some(serde_json::json!(c.count_documents(arg_doc(&a, 0, "filter")?).await?)), None),
             "estimatedDocumentCount" => done("value", vec![], Some(serde_json::json!(c.estimated_document_count().await?)), None),
@@ -1347,10 +1423,144 @@ mod tests {
                 { "$binary": "???", "$type": "00" },
                 { "$timestamp": { "i": 1, "t": 2.0 } },
                 { "$timestamp": { "i": 1, "t": 2_i64 } },
+                { "$minKey": 1, "s": 1 }, { "$maxKey": 1, "s": 1 },
+                { "$symbol": "a", "s": 1 }, { "$undefined": true, "s": 1 },
+                { "$uuid": "00112233-4455-6677-8899-aabbccddeeff", "s": 1 },
+                { "$numberInt": "7", "s": 1 }, { "$numberDecimal": "1.00", "s": 1 },
+                { "$code": "f", "s": 1 },
             ],
             "real": [DateTime::from_millis(-1), DateTime::MAX, Timestamp { time: u32::MAX, increment: 1 }],
             "js": JavaScriptCodeWithScope { code: "f".into(), scope: doc! { "$date": 0, "s": 1 } },
         });
+    }
+
+    #[test]
+    fn non_wrapper_date_documents_survive_unedited_save() {
+        assert_editor_round_trip(doc! { "_id": 9, "x": { "$date": { "a": 1 } } });
+        assert_editor_round_trip(doc! { "_id": 9, "x": { "$date": {} } });
+        assert_editor_round_trip(doc! { "_id": { "x": { "$date": { "a": 1 } } }, "x": { "$date": { "$custom": 1 } } });
+        for invalid in [
+            r#"{"x":{"$date":{"$numberLong":0}}}"#,
+            r#"{"x":{"$date":{"$numberInt":"0"}}}"#,
+            r#"{"x":{"$date":{"$numberDouble":"0.0"}}}"#,
+            r#"{"x":{"$date":{"$numberDecimal":"0"}}}"#,
+        ] {
+            assert!(parse_lossless_mongo_doc(invalid).unwrap_err().to_string().contains("invalid $date"));
+        }
+        let err = parse_lossless_mongo_doc(r#"{"$oid":"507f1f77bcf86cd799439011"}"#).unwrap_err();
+        assert!(err.to_string().contains("inside a field"));
+    }
+
+    #[test]
+    fn replacement_and_delete_preserve_literal_ids() {
+        use mongodb::bson::{to_raw_document_buf, to_vec};
+        for id in [
+            Bson::Document(doc! { "x": { "$date": 0, "s": 1 } }),
+            Bson::Document(doc! { "x": { "s": 1, "$oid": "0123456789abcdef01234567" } }),
+            Bson::Document(doc! { "x": { "$date": { "$numberLong": "0", "s": 1 } } }),
+            Bson::Document(doc! { "x": { "$timestamp": { "t": 2, "i": 1, "extra": true } } }),
+            Bson::Document(doc! { "x": { "$code": "f", "$scope": {}, "s": 1 } }),
+            Bson::Document(doc! { "x": JavaScriptCodeWithScope { code: "f".into(), scope: doc! { "$date": 0, "s": 1 } } }),
+            Bson::String("A".into()), Bson::Int32(7), Bson::Int64(42), Bson::Double(-0.0),
+            Bson::ObjectId(ObjectId::parse_str("0123456789abcdef01234567").unwrap()),
+            Bson::DateTime(DateTime::from_millis(0)),
+            Bson::Timestamp(Timestamp { time: 2, increment: 1 }),
+        ] {
+            let wire = to_raw_document_buf(&doc! { "_id": &id, "note": "A" }).unwrap();
+            let editor = editor_json(&wire).unwrap();
+            let key = editor["_id"].clone();
+            let (filter, replacement) = prepare_replacement(key.clone(), editor.to_string().into()).unwrap();
+            assert_eq!(replacement, doc! { "note": "A" });
+            assert_eq!(to_vec(&filter).unwrap(), to_vec(&doc! { "_id": &id }).unwrap());
+            let delete = delete_filter(vec![key]).unwrap();
+            assert_eq!(to_vec(&delete).unwrap(), to_vec(&doc! { "_id": { "$in": [id] } }).unwrap());
+        }
+    }
+
+    #[test]
+    fn operator_shaped_ids_are_values_not_predicates() {
+        for id in [
+            doc! { "$date": 0, "s": 1 }, doc! { "s": 1, "$date": 0 },
+            doc! { "$date": { "a": 1 } }, doc! { "$oid": "0123456789abcdef01234567", "s": 1 },
+            doc! { "$timestamp": { "t": 2, "i": 1 }, "s": 1 },
+            doc! { "$code": "f", "$scope": {}, "s": 1 },
+            doc! { "$ne": 7 }, doc! { "$eq": 7 }, doc! { "$in": [1, 2] },
+            doc! { "$regex": ".*", "$options": "i", "s": 1 },
+        ] {
+            let editor = editor_json(&mongodb::bson::to_raw_document_buf(&doc! { "_id": &id, "$date": 0, "s": 1 }).unwrap()).unwrap();
+            let key = editor["_id"].clone();
+            let (filter, replacement) = prepare_replacement(key.clone(), editor.to_string().into()).unwrap();
+            let expected = doc! { "_id": { "$eq": &id } };
+            assert_eq!(mongodb::bson::to_vec(&filter).unwrap(), mongodb::bson::to_vec(&expected).unwrap());
+            assert_eq!(replacement.get_document("_id").unwrap(), &id);
+            assert_eq!(delete_filter(vec![key.clone(), 7.into()]).unwrap(), doc! { "$or": [expected, { "_id": 7 }] });
+            let err = prepare_replacement(key, r#"{"_id":7,"note":"B"}"#.to_string().into()).unwrap_err();
+            assert!(err.to_string().contains("_id cannot be changed"));
+        }
+        let bad = serde_json::json!({ "$oid": "oops" });
+        assert!(prepare_replacement(bad.clone(), serde_json::json!({ "note": "A" }).into()).is_err());
+        assert!(delete_filter(vec![7.into(), bad]).is_err());
+        assert_eq!(delete_filter(vec![]).unwrap(), doc! { "_id": { "$in": [] } });
+    }
+
+    #[test]
+    fn legacy_regex_id_uses_literal_equality() {
+        let regex = mongodb::bson::Regex { pattern: "a".into(), options: "i".into() };
+        let key = serde_json::json!({ "$regex": "a", "$options": "i" });
+        let nested = serde_json::json!({ "x": key });
+        let (filter, _) = prepare_replacement(nested.clone(), serde_json::json!({ "_id": nested }).into()).unwrap();
+        assert_eq!(filter, doc! { "_id": { "x": &regex } });
+        assert_eq!(delete_filter(vec![nested]).unwrap(), doc! { "_id": { "$in": [{ "x": &regex }] } });
+        assert_eq!(delete_filter(vec![key]).unwrap(), doc! { "$or": [{ "_id": { "$eq": regex } }] });
+    }
+
+    #[tokio::test]
+    async fn shell_raw_results_preserve_fields_limits_and_errors() {
+        use futures::stream;
+        use mongodb::bson::{from_slice, to_vec};
+        let rows = [
+            doc! { "_id": 7, "x": { "$date": 0, "s": 1 }, "items": [[{ "s": 2, "$date": 0 }]] },
+            doc! { "_id": 8, "$date": 0, "s": 1 },
+        ];
+        // Exercise the cursor's RawDocumentBuf deserializer, not just an in-memory Document.
+        let raw = |d: &Document| from_slice::<RawDocumentBuf>(&to_vec(d).unwrap()).unwrap();
+        let batch = || stream::iter(rows.iter().map(|d| Ok(raw(d))));
+        let all = MongoConn::collect(batch(), MAX_DOCS as usize).await.unwrap();
+        assert_eq!(serde_json::to_string(&all).unwrap(),
+            r#"[{"_id":7,"x":{"$date":0,"s":1},"items":[[{"s":2,"$date":0}]]},{"_id":8,"$date":0,"s":1}]"#);
+        assert_eq!(MongoConn::collect(batch(), 1).await.unwrap(), all[..1]);
+        assert!(MongoConn::collect(stream::empty(), 1).await.unwrap().is_empty());
+        let capped = stream::iter((0..).map(|i| {
+            assert!(i < MAX_DOCS, "polled past the result limit");
+            Ok(raw(&rows[1]))
+        }));
+        assert_eq!(MongoConn::collect(capped, MAX_DOCS as usize).await.unwrap().len(), MAX_DOCS as usize);
+        let failure = mongodb::error::Error::custom("cursor failed");
+        let err = MongoConn::collect(stream::iter([Ok(raw(&rows[0])), Err(failure)]), 2).await.unwrap_err();
+        assert!(err.is::<mongodb::error::Error>());
+        let bad = RawDocumentBuf::from_bytes(vec![8, 0, 0, 0, 10, 255, 0, 0]).unwrap();
+        assert!(MongoConn::collect(stream::iter([Ok(bad)]), 1).await.is_err());
+    }
+
+    #[test]
+    fn raw_bson_rejects_invalid_data_and_bounds_depth_before_conversion() {
+        let read = |bytes: &[u8]| -> Result<Value> { editor_json(RawDocument::from_bytes(bytes)?) };
+        assert!(read(&[8, 0, 0, 0, 10, b'x', 0]).is_err()); // truncated
+        assert!(read(&[8, 0, 0, 0, 16, b'x', 0, 0]).is_err()); // missing Int32
+        assert!(read(&[14, 0, 0, 0, 2, b'x', 0, 2, 0, 0, 0, 255, 0, 0]).is_err()); // invalid UTF-8
+        // Build nested wire bytes iteratively so the fixture itself never recurses.
+        let mut bytes = vec![8, 0, 0, 0, 10, b'0', 0, 0];
+        for depth in 2..=MAX_JSON_DEPTH + 1 {
+            let mut outer = ((bytes.len() + 8) as i32).to_le_bytes().to_vec();
+            outer.extend([if depth % 2 == 0 { 4 } else { 3 }, b'0', 0]);
+            outer.extend(bytes);
+            outer.push(0);
+            bytes = outer;
+            if depth == MAX_JSON_DEPTH {
+                assert!(read(&bytes).is_ok());
+            }
+        }
+        assert!(read(&bytes).unwrap_err().to_string().contains("nesting depth"));
     }
 
     #[test]
@@ -1642,7 +1852,7 @@ mod tests {
             let wire_id = bson_to_js_safe_json(id_bson.clone());
             let doc_wire = to_json(doc! { "_id": id_bson.clone(), "note": "B" });
             let parsed_doc = parse_lossless_mongo_doc(&serde_json::to_string(&doc_wire).unwrap()).unwrap();
-            let filter = id_filter(wire_id).unwrap();
+            let filter = id_filter(parse_id_value(wire_id).unwrap());
             assert!(
                 same_bson_id(parsed_doc.get("_id").unwrap(), filter.get("_id").unwrap()),
                 "id_filter/same_bson_id failed for {id_bson:?}"
@@ -1700,7 +1910,7 @@ mod tests {
         // After round-tripping through JS object property order, integer-like keys ("1", "2")
         // are enumerated before non-integer keys ("b"), producing {"1": 3, "2": 2, "b": 1}.
         let js_reordered_id: Value = serde_json::from_str(r#"{"1":3,"2":2,"b":1}"#).unwrap();
-        let reordered_filter = id_filter(js_reordered_id).unwrap();
+        let reordered_filter = id_filter(parse_id_value(js_reordered_id).unwrap());
         let reordered_id = reordered_filter.get_document("_id").unwrap();
         let reordered_keys: Vec<&str> = reordered_id.keys().map(String::as_str).collect();
         assert_eq!(reordered_keys, vec!["1", "2", "b"]);

@@ -826,6 +826,7 @@ Object.assign(backendMessages, {
   'document: $numberDouble overflows IEEE-754 double': ['$numberDouble 数值超出 IEEE-754 双精度范围', '$numberDouble 數值超出 IEEE-754 雙精度範圍', '$numberDouble の数値が IEEE-754 倍精度の範囲を超えています'],
   'document: $numberDouble underflows non-zero value to zero': ['$numberDouble 非零数值下溢为 0', '$numberDouble 非零數值下溢為 0', '$numberDouble の非ゼロ数値が 0 にアンダーフローしました'],
   'document must be a JSON object': ['文档必须是 JSON 对象', '文件必須是 JSON 物件', 'ドキュメントは JSON オブジェクトにしてください'],
+  'document must be a JSON object. Put the Extended JSON value inside a field.': ['请把扩展 JSON 值放在文档字段中，不能直接用它作为整份文档。', '請把擴充 JSON 值放在文件欄位中，不能直接用它作為整份文件。', '拡張 JSON の値はドキュメント全体ではなく、フィールドの値として指定してください。'],
 });
 
 // Release 1.5.0 singular/plural templates

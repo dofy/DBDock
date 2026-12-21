@@ -58,6 +58,7 @@
   rootEl.style.flexDirection = "column";
 
   const commands = [];
+  let replaceError;
   const sampleDocs = [
     {
       _id: { $oid: "507f1f77bcf86cd799430000" },
@@ -75,6 +76,7 @@
       _id: 7,
       x: { $date: 0, s: 1 },
       items: [[{ s: 2, $date: 0 }]],
+      other: [{ $date: {} }, { $date: { a: 1 } }],
       at: { $date: "1970-01-01T00:00:00Z" },
       long: { $numberLong: "9007199254740993" },
       dbl: { $numberDouble: "-0.0" },
@@ -96,6 +98,7 @@
         case "mongo_count":
           return Promise.resolve(sampleDocs.length);
         case "mongo_replace":
+          if (replaceError) return Promise.reject(replaceError);
           return Promise.resolve();
         case "mongo_insert":
           return Promise.resolve({ $oid: "507f1f77bcf86cd799439999" });
@@ -377,6 +380,19 @@
     await waitFor(() => !document.querySelector('.modal[role="dialog"]'), "unedited save closed");
     const saved = commands.filter((c) => c.command === "mongo_replace").at(-1).args;
     assert(writeCount() === before + 1 && saved.id === 7 && saved.doc === expected, "Unedited IPC payload changed");
+
+    // A localized summary and driver details must fit alongside the unchanged draft.
+    updateSettings({ language: "zh-CN", vim: false });
+    const failed = await openEditRow(2);
+    const draft = '{"_id":7,"$date":0,"s":1}';
+    setEditorText(failed, draft);
+    replaceError = 'Kind: An error occurred when trying to execute a write operation: WriteError(WriteError { code: 52, code_name: Some("DollarPrefixedFieldName"), message: "The dollar ($) prefixed field \'$date\' in \'$date\' is not valid for storage.", details: None }), labels: {}, source: None, server response: None';
+    flushSync(() => failed.querySelector(".modal-footer .primary").click());
+    const alert = await waitFor(() => failed.querySelector('[role="alert"]'), "write error");
+    const body = failed.querySelector(".modal-body").getBoundingClientRect();
+    assert(alert.textContent.includes("操作失败") && alert.textContent.includes(replaceError), "Missing rejection details");
+    assert(alert.getBoundingClientRect().bottom <= body.bottom && alert.scrollHeight <= alert.clientHeight, "Reason clipped");
+    assert(getEditorText(failed) === draft && !failed.querySelector(".modal-footer .primary").disabled, "Draft or retry lost");
 
     window.webkit.messageHandlers.result.postMessage("ok");
   }
