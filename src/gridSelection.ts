@@ -565,6 +565,13 @@ const EXPORT_RESERVED_CHARS = /[/\\<>:"|?*]+/g;
 const EXPORT_REDUNDANT_EXT = /\.(?:csv|json)$/i;
 const EXPORT_BASE_MAX_CHARS = 64;
 
+export interface SelectionExportOptions {
+  /** Optional row filter predicate (e.g. to omit staged-for-deletion rows). */
+  includeRow?: (rowIndex: number) => boolean;
+  /** Optional exclusive upper bound on row indices for standalone callers. */
+  rowCount?: number;
+}
+
 /**
  * Extracts selected columns and rows in visual ascending order for single cell,
  * rectangular range, and non-contiguous multi-row selections.
@@ -576,12 +583,21 @@ export function extractSelectionResult(
   state: GridSelectionState,
   columns: readonly string[],
   valueAt: (r: number, c: number) => Cell | undefined,
+  options?: SelectionExportOptions,
 ): Pick<QueryResult, "columns" | "rows"> {
   const colCount = columns.length;
   if (state.kind === "none" || colCount <= 0) {
     return { columns: [], rows: [] };
   }
-  const rowIndexes = getSelectedRowsAscending(state).filter((r) => Number.isInteger(r) && r >= 0);
+  const rowCount = options?.rowCount;
+  const includeRow = options?.includeRow;
+  const rowIndexes = getSelectedRowsAscending(state).filter(
+    (r) =>
+      Number.isInteger(r) &&
+      r >= 0 &&
+      (rowCount === undefined || r < rowCount) &&
+      (!includeRow || includeRow(r)),
+  );
   if (!rowIndexes.length) {
     return { columns: [], rows: [] };
   }
@@ -642,8 +658,9 @@ export function serializeSelectionExport(
   columns: readonly string[],
   valueAt: (r: number, c: number) => Cell | undefined,
   format: ExportFormat,
+  options?: SelectionExportOptions,
 ): string {
-  const extracted = extractSelectionResult(state, columns, valueAt);
+  const extracted = extractSelectionResult(state, columns, valueAt, options);
   if (!extracted.columns.length || !extracted.rows.length) return "";
   return serializeResult(extracted, format);
 }

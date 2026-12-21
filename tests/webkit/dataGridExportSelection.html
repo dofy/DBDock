@@ -494,6 +494,123 @@
     assert(!writeCalls.at(-1).contents.includes("MUTATED_AFTER_OPEN"), "Post-dialog mutation leaked into export!");
     await waitFor(() => toastTexts().some((m) => m === "Exported 2×3 cells as CSV"), "Missing pre-dialog summary toast");
 
+    // 6b. Staged-for-deletion rows: excluded from mixed CSV/JSON exports (with accurate toast counts) & disabled when deleted-only
+    saveHandler = (opts) => Promise.resolve(`/tmp/${opts?.defaultPath ?? "out.csv"}`);
+    writeHandler = () => Promise.resolve(null);
+
+    // Edit inserted row 4 name cell to "InsertedEve" so we can positively assert inserted row inclusion
+    flushSync(() => cellAt(4, 1).dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    const insEditor = await waitFor(() => document.querySelector(".cell-input"), "Inserted row editor did not open");
+    nativeSetter.call(insEditor, "InsertedEve");
+    flushSync(() => insEditor.dispatchEvent(new Event("input", { bubbles: true })));
+    press(insEditor, "Enter");
+    await waitFor(() => !document.querySelector(".cell-input"), "Inserted row editor did not commit");
+
+    // Stage row 1 (which already has pending edit 'Bob, "Edited"') and row 3 (Dan) for deletion
+    const delRowBtn = document.querySelector('button[aria-label="Delete or restore the selected row"]');
+    clickCell(cellAt(1, 1));
+    flushSync(() => delRowBtn.click());
+    await waitFor(() => document.querySelector('tbody tr[aria-rowindex="3"]')?.classList.contains("row-deleted"), "Row 1 was not staged for deletion");
+    clickCell(cellAt(3, 1));
+    flushSync(() => delRowBtn.click());
+    await waitFor(() => document.querySelector('tbody tr[aria-rowindex="5"]')?.classList.contains("row-deleted"), "Row 3 was not staged for deletion");
+
+    // 6b-1. Mixed multi-row selection: row 4 (inserted) + row 1 (edited then deleted) + row 2 (live)
+    clickCell(rowNumAt(4));
+    clickCell(rowNumAt(1), multiRowMod);
+    clickCell(rowNumAt(2), multiRowMod);
+    await waitFor(() => document.querySelector(".table-selection-summary")?.textContent?.includes("3 rows selected"), "Mixed 3-row selection summary missing");
+    const mixedFooterBtn = document.querySelector(".grid-export-sel-btn");
+    assert(mixedFooterBtn && !mixedFooterBtn.disabled, "Footer Export selection button must stay enabled for mixed live+inserted+deleted selection");
+
+    // Mixed CSV export via context menu: excludes row 1 ('Bob, "Edited"'), keeps row 2 (Cara) & row 4 (InsertedEve) in visual order
+    const writesBeforeMixedCsv = writeCalls.length;
+    rightClick(cellAt(2, 1));
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Context menu did not open for mixed CSV");
+    assert(!menuItemByLabel("Export selection as CSV…").disabled, "CSV menu item must stay enabled for mixed selection");
+    flushSync(() => menuItemByLabel("Export selection as CSV…").click());
+    await waitFor(() => writeCalls.length === writesBeforeMixedCsv + 1, "Mixed CSV export did not write");
+    const mixedCsv = writeCalls.at(-1).contents;
+    assert(!mixedCsv.includes("Bob") && !mixedCsv.includes("Edited"), `Deleted row leaked into mixed CSV:\n${mixedCsv}`);
+    assert(
+      mixedCsv === [
+        '"id","name","formula","note","amount"',
+        '"3","Cara","\'@cmd","line1\nline2","100"',
+        ',"InsertedEve",,,',
+      ].join("\r\n") + "\r\n",
+      `Unexpected mixed CSV payload:\n${JSON.stringify(mixedCsv)}`,
+    );
+    await waitFor(() => toastTexts().at(-1) === "Exported 2 rows as CSV", `Expected exported-row toast "Exported 2 rows as CSV", got: ${JSON.stringify(toastTexts())}`);
+
+    // Mixed JSON export via footer dropdown: excludes row 1, keeps row 2 & row 4, toast reports 2 rows
+    const writesBeforeMixedJson = writeCalls.length;
+    flushSync(() => mixedFooterBtn.click());
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Footer dropdown did not open for mixed JSON");
+    flushSync(() => menuItemByLabel("Export selection as JSON…").click());
+    await waitFor(() => writeCalls.length === writesBeforeMixedJson + 1, "Mixed JSON export did not write");
+    const mixedJson = JSON.parse(writeCalls.at(-1).contents);
+    assert(
+      JSON.stringify(mixedJson) === JSON.stringify({
+        columns: ["id", "name", "formula", "note", "amount"],
+        rows: [
+          [3, "Cara", "@cmd", "line1\nline2", 100],
+          [null, "InsertedEve", null, null, null],
+        ],
+      }),
+      `Unexpected mixed JSON payload: ${writeCalls.at(-1).contents}`,
+    );
+    await waitFor(() => toastTexts().at(-1) === "Exported 2 rows as JSON", `Expected exported-row toast "Exported 2 rows as JSON", got: ${JSON.stringify(toastTexts())}`);
+
+    // Mixed rectangular range (1,1)..(2,2): row 1 is deleted, row 2 is live -> exports 1×2 cells
+    clickCell(cellAt(1, 1));
+    clickCell(cellAt(2, 2), { shiftKey: true });
+    const writesBeforeMixedRange = writeCalls.length;
+    rightClick(cellAt(2, 1));
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Context menu did not open for mixed range");
+    flushSync(() => menuItemByLabel("Export selection as CSV…").click());
+    await waitFor(() => writeCalls.length === writesBeforeMixedRange + 1, "Mixed range CSV export did not write");
+    assert(
+      writeCalls.at(-1).contents === '"name","formula"\r\n"Cara","\'@cmd"\r\n',
+      `Unexpected mixed range CSV: ${JSON.stringify(writeCalls.at(-1).contents)}`,
+    );
+    await waitFor(() => toastTexts().at(-1) === "Exported 1×2 cells as CSV", `Expected "Exported 1×2 cells as CSV", got: ${JSON.stringify(toastTexts())}`);
+
+    // 6b-2. Deleted-only selection (multi-row & single-row & range): both context-menu export items and footer button disabled, 0 save() calls
+    const savesBeforeDeletedOnly = saveCalls.length;
+    clickCell(rowNumAt(1));
+    clickCell(rowNumAt(3), multiRowMod);
+    await waitFor(() => document.querySelector(".table-selection-summary")?.textContent?.includes("2 rows selected"), "Deleted-only 2-row summary missing");
+    const deletedOnlyFooterBtn = document.querySelector(".grid-export-sel-btn");
+    assert(deletedOnlyFooterBtn && deletedOnlyFooterBtn.disabled === true, "Footer Export selection button must be disabled when all selected rows are staged for deletion");
+    flushSync(() => deletedOnlyFooterBtn.click());
+    rightClick(cellAt(1, 1));
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Context menu did not open on deleted-only multi-row selection");
+    assert(menuItemByLabel("Export selection as CSV…").disabled === true, "CSV context-menu item must be disabled on deleted-only selection");
+    assert(menuItemByLabel("Export selection as JSON…").disabled === true, "JSON context-menu item must be disabled on deleted-only selection");
+    press(document.activeElement, "Escape");
+    await waitFor(() => !document.querySelector(".grid-context-menu"), "Context menu did not close after deleted-only check");
+
+    // Single deleted row cell selection -> context-menu export items disabled
+    clickCell(cellAt(1, 1));
+    rightClick(cellAt(1, 1));
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Context menu did not open on single deleted cell");
+    assert(menuItemByLabel("Export selection as CSV…").disabled === true, "CSV item must be disabled on single deleted cell");
+    assert(menuItemByLabel("Export selection as JSON…").disabled === true, "JSON item must be disabled on single deleted cell");
+    press(document.activeElement, "Escape");
+    await waitFor(() => !document.querySelector(".grid-context-menu"), "Context menu did not close after single deleted cell check");
+    assert(saveCalls.length === savesBeforeDeletedOnly, `Deleted-only selection must make 0 save() calls, got ${saveCalls.length - savesBeforeDeletedOnly}`);
+
+    // Inserted-only selection (r >= baseRows) remains enabled in both footer and context menu
+    clickCell(rowNumAt(4));
+    const insertedFooterBtn = await waitFor(() => document.querySelector(".grid-export-sel-btn"), "Footer button missing for inserted row");
+    assert(!insertedFooterBtn.disabled, "Footer Export selection button must remain enabled for inserted row");
+    rightClick(cellAt(4, 1));
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Context menu did not open on inserted row");
+    assert(!menuItemByLabel("Export selection as CSV…").disabled, "CSV item must remain enabled for inserted row");
+    assert(!menuItemByLabel("Export selection as JSON…").disabled, "JSON item must remain enabled for inserted row");
+    press(document.activeElement, "Escape");
+    await waitFor(() => !document.querySelector(".grid-context-menu"), "Context menu did not close after inserted row check");
+
     // 7. Standalone DataGrid: duplicate & __proto__ columns JSON + sanitizeExportFileName + GridRow React.memo isolation + unmount mid-dialog + empty rows guard
     let pendingSpyCalls = 0;
     const protoResult = {
@@ -515,6 +632,8 @@
     let gridExportCtrl = null;
     let unmountGridNow = null;
     let switchToEmpty = null;
+    const exportingEvents = [];
+    const standaloneDeleted = new Set();
 
     function StandaloneHarness() {
       const [mounted, setMounted] = useState(true);
@@ -529,12 +648,13 @@
           if (r >= 2) pendingSpyCalls += 1;
           return undefined;
         },
-        rowState: () => undefined,
+        rowState: (r) => (standaloneDeleted.has(r) ? "deleted" : undefined),
         onChange: noop,
       };
       const exportCfg = {
         fileNameBase: "../evil/tbl\0:*.csv",
         controllerRef: ctrlRef,
+        onExportingChange: (active) => exportingEvents.push(active),
       };
       gridExportCtrl = ctrlRef;
       return createElement(
@@ -561,14 +681,23 @@
     clickCell(cellAt(0, 0));
     clickCell(cellAt(1, 6), { shiftKey: true });
 
-    // Measure GridRow React.memo isolation during exportingSelection false -> true -> false!
+    // Measure GridRow React.memo isolation during exportingSelection false -> true -> false
+    // AND directly exercise exportingSelectionRef re-entrancy guard via gridExportCtrl.current.exportSelection("json") while save() is pending!
     let resolveMemoSave = null;
     saveHandler = () => new Promise((resolve) => { resolveMemoSave = resolve; });
+    const savesBeforeProto = saveCalls.length;
     const writesBeforeProto = writeCalls.length;
     const spyBeforeExport = pendingSpyCalls;
 
     void gridExportCtrl.current.exportSelection("json");
     await waitFor(() => resolveMemoSave !== null, "Proto save dialog not opened");
+    assert(saveCalls.length === savesBeforeProto + 1, "Expected 1 save call after starting proto export");
+
+    // Direct programmatic re-entrancy while save() is pending must be a strict no-op
+    await gridExportCtrl.current.exportSelection("json");
+    assert(saveCalls.length === savesBeforeProto + 1, `Direct re-entrant exportSelection("json") invoked save() a second time (${saveCalls.length - savesBeforeProto} calls)`);
+    assert(writeCalls.length === writesBeforeProto, "Direct re-entrant exportSelection must not write while dialog is pending");
+
     resolveMemoSave("/tmp/proto.json");
     await waitFor(() => writeCalls.length === writesBeforeProto + 1, "Proto JSON write did not complete");
     await nextTick();
@@ -592,6 +721,14 @@
     );
     assert(Object.getPrototypeOf({}) === Object.prototype && ({}).constructor === Object, "Object.prototype was polluted!");
 
+    // Programmatic deleted-only guard: calling controllerRef when all selected rows are staged-deleted makes 0 save() calls
+    standaloneDeleted.add(0);
+    standaloneDeleted.add(1);
+    const savesBeforeProgDeleted = saveCalls.length;
+    await gridExportCtrl.current.exportSelection("csv");
+    assert(saveCalls.length === savesBeforeProgDeleted, "Programmatic exportSelection on deleted-only selection must not open save dialog");
+    standaloneDeleted.clear();
+
     // Empty rows guard: 0 save calls when rows are empty
     flushSync(() => switchToEmpty());
     await waitFor(() => document.querySelectorAll("tbody tr").length === 0, "Empty grid did not mount");
@@ -599,21 +736,31 @@
     await gridExportCtrl.current.exportSelection("csv");
     assert(saveCalls.length === savesBeforeEmpty, "Empty grid must not open save dialog");
 
-    // Unmount mid-dialog safety
+    // Unmount mid-dialog safety: onExportingChange(false) fires immediately on unmount and no late write occurs
     flushSync(() => root.render(createElement(StandaloneHarness, { key: "unmount-test" })));
     await waitFor(() => document.querySelectorAll("tbody tr").length === 12, "Standalone grid remount failed");
     clickCell(cellAt(0, 0));
+    exportingEvents.length = 0;
     let resolveUnmountSave = null;
     saveHandler = () => new Promise((resolve) => { resolveUnmountSave = resolve; });
     const writesBeforeUnmount = writeCalls.length;
     const exportPromise = gridExportCtrl.current.exportSelection("csv");
     await waitFor(() => resolveUnmountSave !== null, "Unmount test save not invoked");
+    assert(JSON.stringify(exportingEvents) === JSON.stringify([true]), `Expected [true] before unmount, got ${JSON.stringify(exportingEvents)}`);
     flushSync(() => unmountGridNow());
     await waitFor(() => document.getElementById("unmounted-marker"), "Grid did not unmount");
+    assert(
+      JSON.stringify(exportingEvents) === JSON.stringify([true, false]),
+      `Expected onExportingChange(false) on mid-dialog unmount, got ${JSON.stringify(exportingEvents)}`,
+    );
     resolveUnmountSave("/tmp/late-after-unmount.csv");
     await exportPromise;
     await nextTick();
     assert(writeCalls.length === writesBeforeUnmount, "Unmounted grid must not execute late write_sql_file");
+    assert(
+      JSON.stringify(exportingEvents) === JSON.stringify([true, false]),
+      `Unexpected extra onExportingChange events after late resolve: ${JSON.stringify(exportingEvents)}`,
+    );
 
     // 8. QueryView (SqlWorkspace SQL query result DataGrid): context menu + footer dropdown + Chart switch cleanup
     saveHandler = (opts) => Promise.resolve(`/tmp/${opts.defaultPath}`);

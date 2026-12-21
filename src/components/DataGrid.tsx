@@ -2,7 +2,7 @@ import { t, tf, tfPlural } from "../i18n";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import { api, errText, type Cell, type QueryResult } from "../api";
-import type { ExportFormat } from "../sqlResultExport";
+import { serializeResult, type ExportFormat } from "../sqlResultExport";
 import { isImeKey } from "../layers";
 import { useSettings } from "../settings";
 import { useToast } from "./Toast";
@@ -31,6 +31,7 @@ import {
 import {
   EMPTY_SELECTION,
   extendRangeSelection,
+  extractSelectionResult,
   getRowSelectionSlice,
   getSelectedCells,
   getSelectionFocus,
@@ -44,7 +45,6 @@ import {
   selectionsEqual,
   selectSingleCell,
   selectWholeRow,
-  serializeSelectionExport,
   serializeSelectionToCsv,
   serializeSelectionToJson,
   serializeSelectionToTsv,
@@ -1328,18 +1328,46 @@ export function DataGrid({
   const runExportSelection = useCallback(
     async (format: ExportFormat) => {
       const cfg = exportSelectionRef.current;
-      if (!cfg || cfg.disabled || exportingSelectionRef.current) return;
+      if (!mountedRef.current || !cfg || cfg.disabled || exportingSelectionRef.current) return;
       const currentSel = effectiveSelRef.current;
       const currentCols = columnsRef.current;
       const currentRowCount = rowCountRef.current;
       if (!currentCols.length || !currentRowCount) return;
 
-      // Snapshot and serialize synchronously before awaiting the native save dialog so
-      // later dataset refreshes, table switches, or selection mutations cannot corrupt the file.
+      // Capture an immutable snapshot synchronously before awaiting the native save dialog so
+      // later dataset refreshes, table switches, or selection mutations cannot corrupt the file,
+      // while deferring serialization until after a valid save path is confirmed.
       const summary = summarizeSelection(currentSel, currentCols.length);
       if (summary.cellCount === 0) return;
-      const payload = serializeSelectionExport(currentSel, currentCols, valueAtRef.current, format);
-      if (!payload) return;
+      const currentEditing = editingRef.current;
+      const includeRow = currentEditing
+        ? (r: number) => currentEditing.rowState(r) !== "deleted"
+        : undefined;
+      const snapshot = extractSelectionResult(currentSel, currentCols, valueAtRef.current, {
+        includeRow,
+        rowCount: currentRowCount,
+      });
+      if (!snapshot.columns.length || !snapshot.rows.length) return;
+
+      const exportedRowCount = snapshot.rows.length;
+      const exportedColCount = snapshot.columns.length;
+      const exportedCellCount = exportedRowCount * exportedColCount;
+      const exportedSummary: GridSelectionSummary = {
+        ...summary,
+        mode:
+          summary.mode === "rows"
+            ? "rows"
+            : exportedCellCount <= 1
+              ? "cell"
+              : "range",
+        rowCount: exportedRowCount,
+        colCount: exportedColCount,
+        cellCount: exportedCellCount,
+        selectedRows: summary.selectedRows.filter(
+          (r) => r >= 0 && r < currentRowCount && (!includeRow || includeRow(r)),
+        ),
+      };
+
       const defaultPath = sanitizeExportFileName(cfg.fileNameBase, format);
       const ext: ExportFormat = format === "json" ? "json" : "csv";
       const filterName = ext === "json" ? "JSON" : "CSV";
@@ -1352,10 +1380,11 @@ export function DataGrid({
           defaultPath,
           filters: [{ name: filterName, extensions: [ext] }],
         });
-        if (!path || !mountedRef.current) return;
+        if (typeof path !== "string" || !path || !mountedRef.current) return;
+        const payload = serializeResult(snapshot, ext);
         await api.writeSqlFile(path, payload);
         if (!mountedRef.current) return;
-        toast("ok", formatExportSelectionToast(summary, ext));
+        toast("ok", formatExportSelectionToast(exportedSummary, ext));
       } catch (e) {
         if (!mountedRef.current) return;
         const detail = errText(e).trim();
@@ -1498,11 +1527,16 @@ export function DataGrid({
       },
     ];
 
+    const hasExportableRow = summary.selectedRows.some(
+      (r) => r >= 0 && r < result.rows.length && (!editing || editing.rowState(r) !== "deleted"),
+    );
+
     const exportDisabled =
       !exportSelection ||
       !!exportSelection.disabled ||
       exportingSelection ||
       summary.cellCount === 0 ||
+      !hasExportableRow ||
       !result.rows.length ||
       !columns.length;
 

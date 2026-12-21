@@ -639,6 +639,9 @@ export function TableView({ sessionId, connectionId, database, kind, schema, tab
   const handleFooterExportSelection = useCallback((format: "csv" | "json") => {
     void exportSelectionRef.current?.exportSelection(format);
   }, []);
+  const allSelectedRowsDeleted =
+    selectionSummary.selectedRows.length > 0 &&
+    selectionSummary.selectedRows.every((r) => r < baseRows && deleted.has(r));
   const addRow = () => {
     const id = nextInsertId.current++;
     setInserted((rows) => [...rows, { id, cells: columns.map(() => undefined) }]);
@@ -953,7 +956,7 @@ export function TableView({ sessionId, connectionId, database, kind, schema, tab
                   </>}
             </span>
             <SelectionExportButton
-              disabled={loading || busy || !display?.rows.length}
+              disabled={loading || busy || !display?.rows.length || allSelectedRowsDeleted}
               exporting={exportingSelection}
               onExport={handleFooterExportSelection}
             />

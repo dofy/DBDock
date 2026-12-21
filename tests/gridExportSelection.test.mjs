@@ -175,6 +175,152 @@ test("empty selection guards return empty result and empty serialized string", (
   assert.equal(sel.serializeSelectionExport(emptyRowsState, columns, valueAt, "json"), "");
 });
 
+test("extractSelectionResult and serializeSelectionExport honor includeRow predicate for live, inserted, and staged-deleted rows", () => {
+  const columns = ["id", "name", "note"];
+  const rows = [
+    [1, "Alice", "live-0"],
+    [2, "Bob", "orig-1"],
+    [3, "Cara", "live-2"],
+    [undefined, "Eve", undefined], // staged inserted row
+  ];
+  const dirty = new Map([["1:2", "discarded-edit-on-deleted"]]);
+  const deletedRows = new Set([1]);
+  const includeRow = (r) => !deletedRows.has(r);
+  const valueAt = (r, c) => (dirty.has(`${r}:${c}`) ? dirty.get(`${r}:${c}`) : rows[r][c]);
+
+  // Rectangular range covering live (0, 2) + deleted (1) + inserted (3)
+  const rect = sel.extendRangeSelection(sel.selectSingleCell(0, 0, 4, 3), 3, 2, 4, 3, false);
+  const extractedRect = sel.extractSelectionResult(rect, columns, valueAt, { includeRow, rowCount: 4 });
+  assert.deepEqual(extractedRect, {
+    columns: ["id", "name", "note"],
+    rows: [
+      [1, "Alice", "live-0"],
+      [3, "Cara", "live-2"],
+      [null, "Eve", null],
+    ],
+  });
+  const csv = sel.serializeSelectionExport(rect, columns, valueAt, "csv", { includeRow, rowCount: 4 });
+  assert.equal(csv, serializeResult(extractedRect, "csv"));
+  assert.ok(!csv.includes("Bob") && !csv.includes("discarded-edit-on-deleted"));
+  const json = sel.serializeSelectionExport(rect, columns, valueAt, "json", { includeRow, rowCount: 4 });
+  assert.equal(json, serializeResult(extractedRect, "json"));
+
+  // Non-contiguous multi-row selection in reverse click order: inserted (3), deleted (1), live (0)
+  let multi = sel.selectWholeRow(3, 4, 3);
+  multi = sel.toggleRowSelection(multi, 1, 0, 4, 3);
+  multi = sel.toggleRowSelection(multi, 0, 0, 4, 3);
+  assert.deepEqual(sel.extractSelectionResult(multi, columns, valueAt, { includeRow, rowCount: 4 }), {
+    columns: ["id", "name", "note"],
+    rows: [
+      [1, "Alice", "live-0"],
+      [null, "Eve", null],
+    ],
+  });
+
+  // Deleted-only selection -> empty result and empty serialized output
+  const deletedOnly = sel.selectWholeRow(1, 4, 3);
+  assert.deepEqual(sel.extractSelectionResult(deletedOnly, columns, valueAt, { includeRow, rowCount: 4 }), {
+    columns: [],
+    rows: [],
+  });
+  assert.equal(sel.serializeSelectionExport(deletedOnly, columns, valueAt, "csv", { includeRow, rowCount: 4 }), "");
+  assert.equal(sel.serializeSelectionExport(deletedOnly, columns, valueAt, "json", { includeRow, rowCount: 4 }), "");
+});
+
+test("extractSelectionResult and serializeSelectionExport enforce rowCount upper bound for standalone callers", () => {
+  const columns = ["id", "name"];
+  const rows = [
+    [1, "Alice"],
+    [2, "Bob"],
+    [3, "Cara"],
+  ];
+  const accessedRows = [];
+  const valueAt = (r, c) => {
+    accessedRows.push(r);
+    return rows[r]?.[c];
+  };
+
+  // Unclamped rectangular range extending past rowCount=3
+  const outOfBoundsRange = {
+    kind: "range",
+    anchor: { r: 1, c: 0 },
+    focus: { r: 5, c: 1 },
+    fullRows: false,
+  };
+  const extractedRange = sel.extractSelectionResult(outOfBoundsRange, columns, valueAt, { rowCount: 3 });
+  assert.deepEqual(extractedRange, {
+    columns: ["id", "name"],
+    rows: [
+      [2, "Bob"],
+      [3, "Cara"],
+    ],
+  });
+  assert.ok(accessedRows.every((r) => r >= 0 && r < 3), `Out-of-bounds row read: ${JSON.stringify(accessedRows)}`);
+
+  // Unclamped multi-row set with negative and >= rowCount indices
+  accessedRows.length = 0;
+  const outOfBoundsRows = {
+    kind: "rows",
+    rows: new Set([-1, 0, 2, 3, 99]),
+    anchor: { r: 0, c: 0 },
+    focus: { r: 2, c: 0 },
+  };
+  assert.deepEqual(sel.extractSelectionResult(outOfBoundsRows, columns, valueAt, { rowCount: 3 }), {
+    columns: ["id", "name"],
+    rows: [
+      [1, "Alice"],
+      [3, "Cara"],
+    ],
+  });
+  assert.ok(accessedRows.every((r) => r >= 0 && r < 3), `Out-of-bounds row read: ${JSON.stringify(accessedRows)}`);
+
+  // rowCount=0 yields empty output
+  assert.deepEqual(sel.extractSelectionResult(outOfBoundsRows, columns, valueAt, { rowCount: 0 }), {
+    columns: [],
+    rows: [],
+  });
+  assert.equal(sel.serializeSelectionExport(outOfBoundsRows, columns, valueAt, "csv", { rowCount: 0 }), "");
+});
+
+test("DataGrid runExportSelection snapshots before save() and defers serializeResult until after path & mounted guards", async () => {
+  // 1. Extracted snapshot is decoupled from subsequent source array / dirty-map mutations
+  const columns = ["id", "name"];
+  const rows = [
+    [1, "Alice"],
+    [2, "Bob"],
+  ];
+  const dirty = new Map([["0:1", "Alice-before"]]);
+  const valueAt = (r, c) => (dirty.has(`${r}:${c}`) ? dirty.get(`${r}:${c}`) : rows[r][c]);
+  const range = sel.extendRangeSelection(sel.selectSingleCell(0, 0, 2, 2), 1, 1, 2, 2, false);
+  const snapshot = sel.extractSelectionResult(range, columns, valueAt, { rowCount: rows.length });
+  dirty.set("0:1", "MUTATED");
+  rows[1][1] = "MUTATED_ROW";
+  assert.equal(
+    serializeResult(snapshot, "csv"),
+    '"id","name"\r\n"1","Alice-before"\r\n"2","Bob"\r\n',
+  );
+
+  // 2. Static ordering contract in DataGrid.tsx: snapshot before await save(), serializeResult only after path+mounted guard
+  const dataGridSrc = await readFile(new URL("../src/components/DataGrid.tsx", import.meta.url), "utf8");
+  const fnStart = dataGridSrc.indexOf("const runExportSelection = useCallback(");
+  const fnEnd = dataGridSrc.indexOf("useLayoutEffect(() => {\n    const ref = exportSelection?.controllerRef;");
+  assert.ok(fnStart > 0 && fnEnd > fnStart, "Could not locate runExportSelection in DataGrid.tsx");
+  const fnBody = dataGridSrc.slice(fnStart, fnEnd);
+
+  const extractIdx = fnBody.indexOf("extractSelectionResult(");
+  const saveIdx = fnBody.indexOf("await save(");
+  const pathGuardIdx = fnBody.indexOf('if (typeof path !== "string" || !path || !mountedRef.current) return;');
+  const serializeIdx = fnBody.indexOf("serializeResult(snapshot");
+  const writeIdx = fnBody.indexOf("await api.writeSqlFile(");
+
+  assert.ok(extractIdx > 0, "Missing extractSelectionResult() in runExportSelection");
+  assert.ok(saveIdx > extractIdx, "extractSelectionResult() must execute synchronously before await save()");
+  assert.ok(pathGuardIdx > saveIdx, "Path & mounted guard must execute immediately after await save()");
+  assert.ok(serializeIdx > pathGuardIdx, "serializeResult() must be deferred until after path & mounted guard");
+  assert.ok(writeIdx > serializeIdx, "api.writeSqlFile() must run after serializeResult()");
+  assert.equal(fnBody.indexOf("serializeSelectionExport("), -1, "runExportSelection must not eagerly call serializeSelectionExport() before save()");
+});
+
 test("clampMenuPosition supports upward placement above footer trigger and clamps inside 1280x800 and 760x480", () => {
   // Footer button at top=770 -> y=766, menuHeight=68 -> flips upward to top=698
   assert.deepEqual(clampMenuPosition(320, 766, 220, 68, 1280, 800, 8, "above"), { left: 320, top: 698 });
