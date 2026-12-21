@@ -51,6 +51,10 @@ test("clampColumnWidth clamps to [56, 960], rounds, and rejects invalid inputs",
   assert.equal(colWidths.clampColumnWidth(undefined), null);
 });
 
+function nullProtoObj(entries) {
+  return Object.assign(Object.create(null), entries);
+}
+
 test("column width persistence isolates tables, clamps on read, ignores removed columns and defaults added columns", () => {
   store.clear();
   const scopeA = colWidths.buildTableColumnWidthScope("conn-1", "app", "public", "users");
@@ -63,13 +67,13 @@ test("column width persistence isolates tables, clamps on read, ignores removed 
   colWidths.writeTableColumnWidths(scopeB, { id: 120, total: 420 });
 
   // Isolation across tables
-  assert.deepEqual(colWidths.readTableColumnWidths(scopeA), { id: 80, name: 280, old_col: 190 });
-  assert.deepEqual(colWidths.readTableColumnWidths(scopeB), { id: 120, total: 420 });
+  assert.deepEqual(colWidths.readTableColumnWidths(scopeA), nullProtoObj({ id: 80, name: 280, old_col: 190 }));
+  assert.deepEqual(colWidths.readTableColumnWidths(scopeB), nullProtoObj({ id: 120, total: 420 }));
 
   // Filtering against current schema drops removed columns and omits newly added columns (auto width)
   assert.deepEqual(
     colWidths.readTableColumnWidths(scopeA, ["id", "name", "new_col"]),
-    { id: 80, name: 280 },
+    nullProtoObj({ id: 80, name: 280 }),
   );
 
   // Clamping out-of-bounds persisted values on read
@@ -79,18 +83,18 @@ test("column width persistence isolates tables, clamps on read, ignores removed 
       v: 1,
       order: [scopeA],
       tables: {
-        [scopeA]: { id: 12, name: 5000, bad: -5, nan: "abc", __proto__: 300 },
+        [scopeA]: { id: 12, name: 5000, bad: -5, nan: "abc" },
       },
     }),
   );
-  assert.deepEqual(colWidths.readTableColumnWidths(scopeA), { id: 56, name: 960 });
+  assert.deepEqual(colWidths.readTableColumnWidths(scopeA), nullProtoObj({ id: 56, name: 960 }));
 
   // Clearing all widths for a table removes its entry
   colWidths.writeTableColumnWidths(scopeA, {});
-  assert.deepEqual(colWidths.readTableColumnWidths(scopeA), {});
+  assert.deepEqual(colWidths.readTableColumnWidths(scopeA), nullProtoObj({}));
 });
 
-test("column width persistence enforces LRU cap of 100 tables and survives corrupt JSON / storage errors", () => {
+test("column width persistence enforces LRU cap of 100 tables and survives corrupt JSON / oversized / storage errors", () => {
   store.clear();
   for (let i = 0; i < 100; i++) {
     const scope = colWidths.buildTableColumnWidthScope("c", "db", "s", `t_${i}`);
@@ -104,26 +108,27 @@ test("column width persistence enforces LRU cap of 100 tables and survives corru
   colWidths.writeTableColumnWidths(oldestScope, { id: 222 });
   colWidths.writeTableColumnWidths(extraScope, { id: 333 });
 
-  assert.deepEqual(colWidths.readTableColumnWidths(oldestScope), { id: 222 });
-  assert.deepEqual(colWidths.readTableColumnWidths(secondScope), {});
-  assert.deepEqual(colWidths.readTableColumnWidths(extraScope), { id: 333 });
+  assert.deepEqual(colWidths.readTableColumnWidths(oldestScope), nullProtoObj({ id: 222 }));
+  assert.deepEqual(colWidths.readTableColumnWidths(secondScope), nullProtoObj({}));
+  assert.deepEqual(colWidths.readTableColumnWidths(extraScope), nullProtoObj({ id: 333 }));
 
   const parsed = JSON.parse(store.get(colWidths.GRID_COL_STORAGE_KEY));
   assert.equal(parsed.order.length, 100);
   assert.equal(Object.keys(parsed.tables).length, 100);
 
-  // Corrupt JSON and hostile shapes never throw
-  for (const raw of ["{bad json", "null", "[]", '{"v":2,"tables":{}}', '{"v":1,"tables":"oops"}']) {
+  // Corrupt JSON, oversized raw payload, and hostile shapes never throw
+  const oversized = "x".repeat(colWidths.GRID_COL_MAX_STORAGE_CHARS + 1);
+  for (const raw of ["{bad json", "null", "[]", '{"v":2,"tables":{}}', '{"v":1,"tables":"oops"}', oversized]) {
     store.set(colWidths.GRID_COL_STORAGE_KEY, raw);
-    assert.deepEqual(colWidths.readTableColumnWidths(oldestScope), {});
+    assert.deepEqual(colWidths.readTableColumnWidths(oldestScope), nullProtoObj({}));
   }
   // Writing after corrupt JSON cleanly recovers
   colWidths.writeTableColumnWidths(oldestScope, { id: 140 });
-  assert.deepEqual(colWidths.readTableColumnWidths(oldestScope), { id: 140 });
+  assert.deepEqual(colWidths.readTableColumnWidths(oldestScope), nullProtoObj({ id: 140 }));
 
   // Restricted localStorage exceptions are swallowed safely
   throwOnGet = true;
-  assert.deepEqual(colWidths.readTableColumnWidths(oldestScope), {});
+  assert.deepEqual(colWidths.readTableColumnWidths(oldestScope), nullProtoObj({}));
   throwOnGet = false;
   throwOnSet = true;
   assert.doesNotThrow(() => colWidths.writeTableColumnWidths(oldestScope, { id: 180 }));
@@ -257,10 +262,16 @@ test("formatFilterByValueSql handles NULL, quotes, numbers, booleans and SQL dia
   assert.equal(tv.formatFilterByValueSql("active", true, "postgres"), '"active" = TRUE');
   assert.equal(tv.formatFilterByValueSql("active", false, "sqlite"), '"active" = FALSE');
 
-  // Dialect backslash / NUL escaping matches backend SqlPool::quote_lit
+  // Dialect backslash / NUL / non-finite number escaping matches backend SqlPool::quote_lit
   assert.equal(tv.formatFilterByValueSql("path", "C:\\tmp\\a'b", "postgres"), `"path" = E'C:\\\\tmp\\\\a''b'`);
   assert.equal(tv.formatFilterByValueSql("path", "a\\b", "mysql"), "`path` = CONVERT(X'615c62' USING utf8mb4)");
+  assert.equal(tv.formatFilterByValueSql("raw", "a\0b", "mysql"), "`raw` = CONVERT(X'610062' USING utf8mb4)");
+  assert.equal(tv.formatFilterByValueSql("path", "a\\'b", "mysql"), "`path` = CONVERT(X'615c2762' USING utf8mb4)");
   assert.equal(tv.formatFilterByValueSql("raw", "a\0b", "sqlite"), `"raw" = CAST(X'610062' AS TEXT)`);
+  assert.equal(tv.formatFilterByValueSql("raw", "a\0b", "d1"), `"raw" = CAST(X'610062' AS TEXT)`);
+  assert.equal(tv.formatFilterByValueSql("metric", Number.NaN, "postgres"), `"metric" = 'NaN'`);
+  assert.equal(tv.formatFilterByValueSql("metric", Number.POSITIVE_INFINITY, "postgres"), `"metric" = 'Infinity'`);
+  assert.equal(tv.formatFilterByValueSql("metric", Number.NEGATIVE_INFINITY, "mysql"), "`metric` = '-Infinity'");
 
   // Visual filter builder for protected connections
   assert.deepEqual(tv.buildVisualFilterByValue("note", null), {
@@ -307,6 +318,43 @@ test("clampMenuPosition keeps context menu inside viewport at 1280x800 and 760x4
   assert.deepEqual(clampMenuPosition(700, 440, 220, 290, 760, 480, 8), { left: 532, top: 182 });
   assert.deepEqual(clampMenuPosition(-20, -10, 220, 290, 760, 480, 8), { left: 8, top: 8 });
   assert.deepEqual(clampMenuPosition(120, 140, 220, 290, 1280, 800, 8), { left: 120, top: 140 });
+});
+
+test("column width persistence supports prototype-named columns without polluting Object.prototype", () => {
+  store.clear();
+  const protoCols = ["constructor", "toString", "__proto__", "prototype", "valueOf"];
+  const scope = colWidths.buildTableColumnWidthScope("c", "db", "public", "proto_tbl");
+  const input = Object.assign(Object.create(null), {
+    constructor: 140,
+    toString: 180,
+    __proto__: 220,
+    prototype: 260,
+    valueOf: 300,
+  });
+  colWidths.writeTableColumnWidths(scope, input);
+  const loaded = colWidths.readTableColumnWidths(scope, protoCols);
+  assert.equal(Object.getPrototypeOf(loaded), null);
+  for (const col of protoCols) {
+    assert.equal(loaded[col], input[col], `Expected persisted width for prototype-named column ${col}`);
+  }
+  assert.equal(({}).constructor, Object);
+  assert.equal(Object.prototype.hasOwnProperty.call(Object.prototype, "polluted"), false);
+  assert.equal(typeof ({}).toString, "function");
+});
+
+test("serializeSelectionToJson preserves prototype-named columns including __proto__ with string and null values", () => {
+  const columns = ["id", "toString", "constructor", "__proto__"];
+  const rows = [
+    [1, "str-val", "ctor-val", "proto-str"],
+    [2, "str-2", "ctor-2", null],
+  ];
+  const all = sel.extendRangeSelection(sel.selectSingleCell(0, 0, 2, 4), 1, 3, 2, 4, false);
+  const json = sel.serializeSelectionToJson(all, columns, (r, c) => rows[r][c]);
+  assert.match(json, /"__proto__":\s*"proto-str"/, `Expected string __proto__ key in JSON, got:\n${json}`);
+  assert.match(json, /"__proto__":\s*null/, `Expected null __proto__ key in JSON, got:\n${json}`);
+  assert.match(json, /"toString":\s*"str-val"/);
+  assert.match(json, /"constructor":\s*"ctor-val"/);
+  assert.equal(Object.getPrototypeOf({}), Object.prototype);
 });
 
 test("PR-B3 CSS block in src/styles.css obeys strict token hygiene and Designer spec", async () => {

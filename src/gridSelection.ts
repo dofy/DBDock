@@ -550,7 +550,7 @@ export function serializeSelectionToJson(
   }
 
   const records = rowIndexes.map((r) => {
-    const obj: Record<string, Cell> = {};
+    const obj = Object.create(null) as Record<string, Cell>;
     for (let c = startCol; c <= endCol; c++) {
       obj[columns[c]] = normalizeJsonCellValue(valueAt(r, c));
     }

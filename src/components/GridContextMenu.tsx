@@ -126,7 +126,7 @@ export function GridContextMenu({ x, y, label, groups, scrollContainerRef, onClo
       }
     };
 
-    const onMouseDown = (event: MouseEvent) => {
+    const onOutside = (event: Event) => {
       if (topLayer() !== menu || !(event.target instanceof Node)) return;
       if (!menu.contains(event.target)) {
         closeRef.current(false);
@@ -134,25 +134,55 @@ export function GridContextMenu({ x, y, label, groups, scrollContainerRef, onClo
     };
 
     const scrollContainer = scrollContainerRef?.current ?? null;
-    const onScroll = () => closeRef.current(false);
+    const initialScrollTop = scrollContainer?.scrollTop ?? 0;
+    const initialScrollLeft = scrollContainer?.scrollLeft ?? 0;
+    const initialWindowX = window.scrollX;
+    const initialWindowY = window.scrollY;
+    const onScroll = () => {
+      const containerMoved =
+        !!scrollContainer &&
+        (Math.abs(scrollContainer.scrollTop - initialScrollTop) > 0.5 ||
+          Math.abs(scrollContainer.scrollLeft - initialScrollLeft) > 0.5);
+      const windowMoved =
+        Math.abs(window.scrollX - initialWindowX) > 0.5 ||
+        Math.abs(window.scrollY - initialWindowY) > 0.5;
+      if (containerMoved || windowMoved) {
+        closeRef.current(false);
+      }
+    };
 
     const onResize = () => closeRef.current(false);
+    const onBlur = () => closeRef.current(false);
     const onDismiss = () => closeRef.current(false);
+
+    const tabPane = menu.closest(".tab-pane");
+    let tabObserver: MutationObserver | null = null;
+    if (tabPane && typeof MutationObserver !== "undefined") {
+      tabObserver = new MutationObserver(() => {
+        if (tabPane.hasAttribute("hidden")) closeRef.current(false);
+      });
+      tabObserver.observe(tabPane, { attributes: true, attributeFilter: ["hidden"] });
+    }
 
     menu.addEventListener("dbdock:dismiss-menu", onDismiss);
     window.addEventListener("keydown", onKeyDown, true);
-    document.addEventListener("mousedown", onMouseDown, true);
+    document.addEventListener("mousedown", onOutside, true);
+    document.addEventListener("click", onOutside, true);
     scrollContainer?.addEventListener("scroll", onScroll);
     window.addEventListener("scroll", onScroll);
     window.addEventListener("resize", onResize);
+    window.addEventListener("blur", onBlur);
 
     return () => {
+      tabObserver?.disconnect();
       menu.removeEventListener("dbdock:dismiss-menu", onDismiss);
       window.removeEventListener("keydown", onKeyDown, true);
-      document.removeEventListener("mousedown", onMouseDown, true);
+      document.removeEventListener("mousedown", onOutside, true);
+      document.removeEventListener("click", onOutside, true);
       scrollContainer?.removeEventListener("scroll", onScroll);
       window.removeEventListener("scroll", onScroll);
       window.removeEventListener("resize", onResize);
+      window.removeEventListener("blur", onBlur);
     };
   }, [x, y, scrollContainerRef]);
 

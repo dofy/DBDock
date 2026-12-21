@@ -8,6 +8,7 @@ import { Braces, ChevronDown, ChevronUp, CircleSlash, Copy, Filter, Table2, Tras
 import emptyResultsArt from "../assets/empty-results.webp";
 import {
   clampColumnWidth,
+  emptyColumnWidths,
   GRID_COL_LARGE_STEP,
   GRID_COL_MAX_WIDTH,
   GRID_COL_MIN_WIDTH,
@@ -70,6 +71,8 @@ export interface GridEditing {
   onChange: (row: number, col: number, value: Cell | undefined) => void;
   /** Optional staged delete handler for one or more selected rows (used by the grid context menu). */
   onDeleteRows?: (rows: readonly number[]) => void;
+  /** Optional per-row delete guard (defaults to `rowState(r) !== "deleted"` when omitted). */
+  canDeleteRow?: (row: number) => boolean;
 }
 
 export interface GridContextMenuContext {
@@ -187,6 +190,25 @@ function show(v: Cell | undefined): string {
 function stickyHeaderRect(vp: HTMLDivElement): DOMRect | null {
   const th = vp.querySelector("thead th.rownum") ?? vp.querySelector("thead th");
   return th ? th.getBoundingClientRect() : null;
+}
+
+function isCellVisibleInViewport(vp: HTMLDivElement, cell: HTMLTableCellElement): boolean {
+  const vpRect = vp.getBoundingClientRect();
+  const cellRect = cell.getBoundingClientRect();
+  if (vpRect.width <= 0 || vpRect.height <= 0 || cellRect.width <= 0 || cellRect.height <= 0) return false;
+  const thRect = stickyHeaderRect(vp);
+  const visibleTop = thRect && thRect.height > 0 ? Math.max(vpRect.top, thRect.bottom) : vpRect.top;
+  const visibleBottom = vpRect.top + vp.clientHeight;
+  const rownumEl = cell.parentElement?.querySelector("td.rownum") ?? vp.querySelector("thead th.rownum");
+  const rownumRect = rownumEl?.getBoundingClientRect();
+  const visibleLeft = rownumRect && rownumRect.width > 0 ? Math.max(vpRect.left, rownumRect.right) : vpRect.left;
+  const visibleRight = vpRect.left + vp.clientWidth;
+  return (
+    cellRect.top >= visibleTop - 1 &&
+    cellRect.bottom <= visibleBottom + 1 &&
+    cellRect.left >= visibleLeft - 1 &&
+    cellRect.right <= visibleRight + 1
+  );
 }
 
 function revealCellInViewport(vp: HTMLDivElement, cell: HTMLTableCellElement): boolean {
@@ -469,19 +491,22 @@ export function DataGrid({
     [columnWidthKey],
   );
   const [colWidths, setColWidths] = useState<Record<string, number>>(() =>
-    columnWidthKey ? readTableColumnWidths(columnWidthKey, columns) : {},
+    columnWidthKey ? readTableColumnWidths(columnWidthKey, columns) : emptyColumnWidths(),
   );
   const colWidthsRef = useRef(colWidths);
   colWidthsRef.current = colWidths;
   const [measuredColWidths, setMeasuredColWidths] = useState<Record<number, number>>({});
   const [resizingCol, setResizingCol] = useState<number | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [keyboardMenuTick, setKeyboardMenuTick] = useState(0);
+  const pendingKeyboardMenuRef = useRef<Selection | null>(null);
   const tableRef = useRef<HTMLTableElement>(null);
   const headerCellRefs = useRef<(HTMLTableCellElement | null)[]>([]);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   const suppressSortClickRef = useRef(false);
   const suppressClickCleanupRef = useRef<(() => void) | null>(null);
   const prevColumnWidthKeyRef = useRef(columnWidthKey);
+  const prevColumnsSigRef = useRef(columnsSig);
   const rawSel = selection ? selection.current : localSelection;
   const rawSelRef = useRef(rawSel);
   rawSelRef.current = rawSel;
@@ -656,18 +681,22 @@ export function DataGrid({
   // Sync persisted column widths when table scope or column schema changes.
   useLayoutEffect(() => {
     const scopeChanged = prevColumnWidthKeyRef.current !== columnWidthKey;
-    if (scopeChanged) {
+    const colsChanged = prevColumnsSigRef.current !== columnsSig;
+    if (scopeChanged || colsChanged) {
       prevColumnWidthKeyRef.current = columnWidthKey;
+      prevColumnsSigRef.current = columnsSig;
       resizeCleanupRef.current?.();
       resizeCleanupRef.current = null;
     }
+    headerCellRefs.current.length = columns.length;
     if (columnWidthKey) {
       const next = readTableColumnWidths(columnWidthKey, columns);
       colWidthsRef.current = next;
       setColWidths(next);
     } else if (scopeChanged) {
-      colWidthsRef.current = {};
-      setColWidths({});
+      const empty = emptyColumnWidths();
+      colWidthsRef.current = empty;
+      setColWidths(empty);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [columnWidthKey, columnsSig]);
@@ -697,10 +726,14 @@ export function DataGrid({
     activeEditorRef.current = null;
     editCellRef.current = null;
     restoreFocus.current = false;
+    pendingKeyboardMenuRef.current = null;
+    resizeCleanupRef.current?.();
+    resizeCleanupRef.current = null;
     setContextMenu(null);
     if (!columnWidthKey) {
-      colWidthsRef.current = {};
-      setColWidths({});
+      const empty = emptyColumnWidths();
+      colWidthsRef.current = empty;
+      setColWidths(empty);
     }
     scrollThrottle.current?.cancel();
     const el = viewport.current;
@@ -800,13 +833,14 @@ export function DataGrid({
       const current = colWidthsRef.current;
       let next: Record<string, number>;
       if (nextWidth === null) {
-        if (!(key in current)) return;
-        next = { ...current };
+        if (!Object.prototype.hasOwnProperty.call(current, key)) return;
+        next = Object.assign(emptyColumnWidths(), current);
         delete next[key];
       } else {
         const clamped = clampColumnWidth(nextWidth);
-        if (clamped === null || current[key] === clamped) return;
-        next = { ...current, [key]: clamped };
+        if (clamped === null || (Object.prototype.hasOwnProperty.call(current, key) && current[key] === clamped)) return;
+        next = Object.assign(emptyColumnWidths(), current);
+        next[key] = clamped;
       }
       colWidthsRef.current = next;
       setColWidths(next);
@@ -820,8 +854,7 @@ export function DataGrid({
   const measureCurrentColumnWidth = useCallback(
     (colIndex: number, colName: string): number => {
       const key = columnKeyAt(colIndex, colName);
-      const stored = colWidthsRef.current[key];
-      if (stored !== undefined) return stored;
+      if (Object.prototype.hasOwnProperty.call(colWidthsRef.current, key)) return colWidthsRef.current[key];
       const domWidth = headerCellRefs.current[colIndex]?.getBoundingClientRect().width;
       const clamped = clampColumnWidth(domWidth);
       return clamped ?? 120;
@@ -889,6 +922,7 @@ export function DataGrid({
         window.removeEventListener("mousemove", onMouseMove);
         window.removeEventListener("mouseup", onMouseUp);
         window.removeEventListener("pointercancel", onCancel);
+        window.removeEventListener("blur", onCancel);
         resizeCleanupRef.current = null;
         setResizingCol((cur) => (cur === colIndex ? null : cur));
         if (commit && latestWidth !== startWidth) {
@@ -914,10 +948,12 @@ export function DataGrid({
       window.addEventListener("mousemove", onMouseMove);
       window.addEventListener("mouseup", onMouseUp);
       window.addEventListener("pointercancel", onCancel);
+      window.addEventListener("blur", onCancel);
       resizeCleanupRef.current = () => {
         window.removeEventListener("mousemove", onMouseMove);
         window.removeEventListener("mouseup", onMouseUp);
         window.removeEventListener("pointercancel", onCancel);
+        window.removeEventListener("blur", onCancel);
         ended = true;
         restoreCssVar();
         setResizingCol((cur) => (cur === colIndex ? null : cur));
@@ -930,7 +966,7 @@ export function DataGrid({
 
   const handleResizeKeyDown = useCallback(
     (colIndex: number, colName: string, event: ReactKeyboardEvent<HTMLDivElement>) => {
-      if (isImeKey(event.nativeEvent)) return;
+      if (isImeKey(event.nativeEvent) || event.metaKey || event.ctrlKey || event.altKey) return;
       if (event.key === "ArrowRight") {
         event.preventDefault();
         event.stopPropagation();
@@ -952,6 +988,7 @@ export function DataGrid({
     (r: number, c: number, e: ReactMouseEvent<HTMLTableCellElement>) => {
       e.preventDefault();
       e.stopPropagation();
+      pendingKeyboardMenuRef.current = null;
       const totalRows = rowCountRef.current;
       const totalCols = colCountRef.current;
       if (r < 0 || r >= totalRows || c < 0 || c >= totalCols) return;
@@ -975,6 +1012,7 @@ export function DataGrid({
   );
 
   const handleCellClick = useCallback((r: number, c: number, e: ReactMouseEvent<HTMLTableCellElement>) => {
+    pendingKeyboardMenuRef.current = null;
     focusGridBodyFromPointer();
     clearNativeSelection();
     const totalRows = rowCountRef.current;
@@ -993,6 +1031,7 @@ export function DataGrid({
   }, [focusGridBodyFromPointer, applySelection]);
 
   const handleRowNumClick = useCallback((r: number, e: ReactMouseEvent<HTMLTableCellElement>) => {
+    pendingKeyboardMenuRef.current = null;
     focusGridBodyFromPointer();
     clearNativeSelection();
     const totalRows = rowCountRef.current;
@@ -1159,6 +1198,52 @@ export function DataGrid({
     }
   }, [activeEdit, sel, hasSel, firstRow, endRow, windowed, hideCellDetails, measure]);
 
+  useLayoutEffect(() => {
+    const pendingTarget = pendingKeyboardMenuRef.current;
+    if (!pendingTarget || !hasSel || !sel) return;
+    if (sel.r !== pendingTarget.r || sel.c !== pendingTarget.c) return;
+    const vp = viewport.current;
+    if (windowed && vp && (sel.r < firstRow || sel.r >= endRow || !selectedCell.current)) {
+      const thRect = stickyHeaderRect(vp);
+      const headerHeight = thRect && thRect.height > 0 ? thRect.height : GRID_ROW_HEIGHT;
+      const visibleBodyHeight = Math.max(GRID_ROW_HEIGHT, vp.clientHeight - headerHeight);
+      const rowTop = sel.r * GRID_ROW_HEIGHT;
+      const rowBottom = rowTop + GRID_ROW_HEIGHT;
+      if (vp.clientHeight <= 0 || rowTop < vp.scrollTop) {
+        vp.scrollTop = rowTop;
+      } else if (rowBottom > vp.scrollTop + visibleBodyHeight) {
+        vp.scrollTop = Math.max(0, rowBottom - visibleBodyHeight);
+      }
+      measure(vp, false);
+      return;
+    }
+    const cellEl =
+      selectedCell.current ??
+      gridBody.current?.querySelector<HTMLTableCellElement>(
+        `tr[aria-rowindex="${pendingTarget.r + 2}"] td:nth-child(${pendingTarget.c + 2})`,
+      );
+    if (vp && cellEl && revealCell.current) {
+      revealCell.current = false;
+      const scrolledY = revealCellInViewport(vp, cellEl);
+      if (windowed && scrolledY) {
+        measure(vp, false);
+        return;
+      }
+    }
+    pendingKeyboardMenuRef.current = null;
+    const cellRect = cellEl?.getBoundingClientRect();
+    const vpRect = vp?.getBoundingClientRect();
+    const x =
+      cellRect && cellRect.width > 0
+        ? Math.round(cellRect.left + Math.min(cellRect.width * 0.5, 24))
+        : Math.round((vpRect?.left ?? 16) + 48);
+    const y =
+      cellRect && cellRect.height > 0
+        ? Math.round(cellRect.bottom + 2)
+        : Math.round((vpRect?.top ?? 16) + 36);
+    setContextMenu({ x, y, cell: pendingTarget });
+  }, [sel, hasSel, firstRow, endRow, windowed, keyboardMenuTick, measure]);
+
   const valueAt = (r: number, c: number): Cell | undefined => {
     const p = editing?.pending(r, c);
     if (p !== undefined) return p;
@@ -1169,8 +1254,8 @@ export function DataGrid({
   const tableStyle = useMemo<CSSProperties | undefined>(() => {
     const entries: [string, string][] = [];
     for (let i = 0; i < columns.length; i++) {
-      const w = colWidths[columnKeyAt(i, columns[i])];
-      if (w !== undefined) entries.push([`--dg-col-${i}`, `${w}px`]);
+      const colKey = columnKeyAt(i, columns[i]);
+      if (Object.prototype.hasOwnProperty.call(colWidths, colKey)) entries.push([`--dg-col-${i}`, `${colWidths[colKey]}px`]);
     }
     return entries.length ? (Object.fromEntries(entries) as CSSProperties) : undefined;
   }, [columns, colWidths, columnKeyAt]);
@@ -1250,7 +1335,7 @@ export function DataGrid({
       : [];
     const deletableRows =
       editing && editing.onDeleteRows
-        ? selectedRows.filter((r) => editing.rowState(r) !== "deleted")
+        ? selectedRows.filter((r) => (editing.canDeleteRow ? editing.canDeleteRow(r) : editing.rowState(r) !== "deleted"))
         : [];
     const filterCol = columns[cell.c];
     const filterVal = valueAt(cell.r, cell.c);
@@ -1406,7 +1491,9 @@ export function DataGrid({
             <tr>
               <th className="rownum">#</th>
               {columns.map((c, i) => {
-                const widthValue = colWidths[columnKeyAt(i, c)] ?? measuredColWidths[i] ?? 120;
+                const colKey = columnKeyAt(i, c);
+                const rawWidth = Object.prototype.hasOwnProperty.call(colWidths, colKey) ? colWidths[colKey] : (measuredColWidths[i] ?? 120);
+                const widthValue = clampColumnWidth(rawWidth) ?? GRID_COL_MIN_WIDTH;
                 return (
                   <th
                     key={i}
@@ -1494,24 +1581,27 @@ export function DataGrid({
                 e.preventDefault();
                 e.stopPropagation();
                 const target = hasSel && sel ? sel : { r: 0, c: 0 };
-                if (!hasSel || !sel) {
-                  applySelection(selectSingleCell(target.r, target.c, result.rows.length, columns.length));
-                }
                 const cellEl =
-                  selectedCell.current ??
-                  gridBody.current?.querySelector<HTMLTableCellElement>(
-                    `tr[aria-rowindex="${target.r + 2}"] td:nth-child(${target.c + 2})`,
-                  );
-                const cellRect = cellEl?.getBoundingClientRect();
-                const vpRect = viewport.current?.getBoundingClientRect();
-                const x =
-                  cellRect && cellRect.width > 0
-                    ? Math.round(cellRect.left + Math.min(cellRect.width * 0.5, 24))
-                    : Math.round((vpRect?.left ?? 16) + 48);
-                const y =
-                  cellRect && cellRect.height > 0
-                    ? Math.round(cellRect.bottom + 2)
-                    : Math.round((vpRect?.top ?? 16) + 36);
+                  hasSel && sel
+                    ? (selectedCell.current ??
+                      gridBody.current?.querySelector<HTMLTableCellElement>(
+                        `tr[aria-rowindex="${target.r + 2}"] td:nth-child(${target.c + 2})`,
+                      ))
+                    : null;
+                const vp = viewport.current;
+                if (!hasSel || !sel || !cellEl || (vp && !isCellVisibleInViewport(vp, cellEl))) {
+                  pendingKeyboardMenuRef.current = target;
+                  revealCell.current = true;
+                  if (!hasSel || !sel) {
+                    applySelection(selectSingleCell(target.r, target.c, result.rows.length, columns.length));
+                  } else {
+                    setKeyboardMenuTick((n) => n + 1);
+                  }
+                  return;
+                }
+                const cellRect = cellEl.getBoundingClientRect();
+                const x = Math.round(cellRect.left + Math.min(cellRect.width * 0.5, 24));
+                const y = Math.round(cellRect.bottom + 2);
                 setContextMenu({ x, y, cell: target });
                 return;
               }

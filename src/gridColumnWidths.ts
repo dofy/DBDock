@@ -4,6 +4,7 @@ export const GRID_COL_STEP = 16;
 export const GRID_COL_LARGE_STEP = 48;
 export const GRID_COL_STORAGE_KEY = "dbdock.grid.colWidths.v1";
 export const GRID_COL_MAX_TABLES = 100;
+export const GRID_COL_MAX_STORAGE_CHARS = 512_000;
 
 interface StoredColumnWidthsPayload {
   v: 1;
@@ -11,10 +12,12 @@ interface StoredColumnWidthsPayload {
   tables: Record<string, Record<string, number>>;
 }
 
-const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+export function emptyColumnWidths(): Record<string, number> {
+  return Object.create(null) as Record<string, number>;
+}
 
-function isSafeKey(key: string): boolean {
-  return key.length > 0 && !FORBIDDEN_KEYS.has(key);
+function emptyTablesMap(): Record<string, Record<string, number>> {
+  return Object.create(null) as Record<string, Record<string, number>>;
 }
 
 export function clampColumnWidth(
@@ -37,32 +40,41 @@ export function buildTableColumnWidthScope(
 }
 
 function emptyPayload(): StoredColumnWidthsPayload {
-  return { v: 1, order: [], tables: Object.create(null) as Record<string, Record<string, number>> };
+  return { v: 1, order: [], tables: emptyTablesMap() };
 }
 
-function parsePayload(raw: string | null): StoredColumnWidthsPayload {
-  if (!raw) return emptyPayload();
+function parseRawTables(raw: string | null): { rawOrder: unknown[]; rawTables: Record<string, unknown> } | null {
+  if (!raw || raw.length > GRID_COL_MAX_STORAGE_CHARS) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return emptyPayload();
+    return null;
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return emptyPayload();
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const obj = parsed as Record<string, unknown>;
-  if (obj.v !== 1) return emptyPayload();
+  if (obj.v !== 1) return null;
   const rawTables = obj.tables;
-  if (!rawTables || typeof rawTables !== "object" || Array.isArray(rawTables)) return emptyPayload();
+  if (!rawTables || typeof rawTables !== "object" || Array.isArray(rawTables)) return null;
+  return {
+    rawOrder: Array.isArray(obj.order) ? obj.order : [],
+    rawTables: rawTables as Record<string, unknown>,
+  };
+}
 
-  const tables = Object.create(null) as Record<string, Record<string, number>>;
+function parsePayload(raw: string | null): StoredColumnWidthsPayload {
+  const parsed = parseRawTables(raw);
+  if (!parsed) return emptyPayload();
+  const { rawOrder, rawTables } = parsed;
+
+  const tables = emptyTablesMap();
   const seenInOrder = new Set<string>();
   const order: string[] = [];
 
-  const rawOrder = Array.isArray(obj.order) ? obj.order : [];
   for (const item of rawOrder) {
-    if (typeof item !== "string" || !isSafeKey(item) || seenInOrder.has(item)) continue;
+    if (typeof item !== "string" || item.length === 0 || seenInOrder.has(item)) continue;
     if (!Object.prototype.hasOwnProperty.call(rawTables, item)) continue;
-    const entry = sanitizeWidthRecord((rawTables as Record<string, unknown>)[item]);
+    const entry = sanitizeWidthRecord(rawTables[item]);
     if (Object.keys(entry).length > 0) {
       tables[item] = entry;
       order.push(item);
@@ -71,9 +83,9 @@ function parsePayload(raw: string | null): StoredColumnWidthsPayload {
   }
 
   // Recover any valid table entries missing from `order`.
-  for (const scope of Object.keys(rawTables as Record<string, unknown>)) {
-    if (!isSafeKey(scope) || seenInOrder.has(scope)) continue;
-    const entry = sanitizeWidthRecord((rawTables as Record<string, unknown>)[scope]);
+  for (const scope of Object.keys(rawTables)) {
+    if (scope.length === 0 || seenInOrder.has(scope)) continue;
+    const entry = sanitizeWidthRecord(rawTables[scope]);
     if (Object.keys(entry).length > 0) {
       tables[scope] = entry;
       order.push(scope);
@@ -88,11 +100,11 @@ function sanitizeWidthRecord(
   input: unknown,
   validSet?: ReadonlySet<string>,
 ): Record<string, number> {
-  const out: Record<string, number> = {};
+  const out = emptyColumnWidths();
   if (!input || typeof input !== "object" || Array.isArray(input)) return out;
   const record = input as Record<string, unknown>;
   for (const key of Object.keys(record)) {
-    if (!isSafeKey(key)) continue;
+    if (key.length === 0) continue;
     if (validSet && !validSet.has(key)) continue;
     const clamped = clampColumnWidth(record[key]);
     if (clamped !== null) out[key] = clamped;
@@ -123,11 +135,13 @@ export function readTableColumnWidths(
   validColumns?: readonly string[],
   storageKey = GRID_COL_STORAGE_KEY,
 ): Record<string, number> {
-  if (!scope || !isSafeKey(scope)) return {};
-  const payload = parsePayload(readRawStorage(storageKey));
-  if (!Object.prototype.hasOwnProperty.call(payload.tables, scope)) return {};
+  if (!scope) return emptyColumnWidths();
+  const parsed = parseRawTables(readRawStorage(storageKey));
+  if (!parsed || !Object.prototype.hasOwnProperty.call(parsed.rawTables, scope)) {
+    return emptyColumnWidths();
+  }
   const validSet = validColumns ? new Set(validColumns) : undefined;
-  return sanitizeWidthRecord(payload.tables[scope], validSet);
+  return sanitizeWidthRecord(parsed.rawTables[scope], validSet);
 }
 
 export function writeTableColumnWidths(
@@ -136,7 +150,7 @@ export function writeTableColumnWidths(
   maxTables = GRID_COL_MAX_TABLES,
   storageKey = GRID_COL_STORAGE_KEY,
 ): void {
-  if (!scope || !isSafeKey(scope)) return;
+  if (!scope) return;
   const cap = Math.max(1, Math.trunc(maxTables));
   const payload = parsePayload(readRawStorage(storageKey));
   const sanitized = sanitizeWidthRecord(widths);
@@ -155,7 +169,7 @@ export function writeTableColumnWidths(
   }
 
   const keepSet = new Set(nextOrder);
-  const compactTables: Record<string, Record<string, number>> = {};
+  const compactTables = emptyTablesMap();
   for (const key of nextOrder) {
     if (keepSet.has(key) && Object.prototype.hasOwnProperty.call(payload.tables, key)) {
       compactTables[key] = payload.tables[key];

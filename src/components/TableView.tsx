@@ -290,6 +290,10 @@ export function TableView({ sessionId, connectionId, database, kind, schema, tab
     (c: number) => canEdit(c) && (colNullable.get(columns[c]) ?? true),
     [canEdit, colNullable, columns],
   );
+  const canDeleteRow = useCallback(
+    (r: number) => !loading && !busy && !deleted.has(r),
+    [loading, busy, deleted],
+  );
   const onDeleteRows = useCallback(
     (rows: readonly number[]) => {
       if (!editable || busy || loading || !rows.length) return;
@@ -354,8 +358,8 @@ export function TableView({ sessionId, connectionId, database, kind, schema, tab
     [baseRows, data],
   );
   const editing = useMemo<GridEditing | undefined>(
-    () => (editable ? { canEdit, canSetNull, pending, pendingRow, rowKey, rowState, onChange: onEditChange, onDeleteRows } : undefined),
-    [editable, canEdit, canSetNull, pending, pendingRow, rowKey, rowState, onEditChange, onDeleteRows],
+    () => (editable ? { canEdit, canSetNull, canDeleteRow, pending, pendingRow, rowKey, rowState, onChange: onEditChange, onDeleteRows } : undefined),
+    [editable, canEdit, canSetNull, canDeleteRow, pending, pendingRow, rowKey, rowState, onEditChange, onDeleteRows],
   );
   const gridSelection = useMemo(
     () => ({ current: rowSelected, onChange: setSel }),
