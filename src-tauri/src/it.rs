@@ -209,6 +209,12 @@ async fn d1() {
 #[ignore = "requires a throwaway MongoDB server; set DBDOCK_IT=1"]
 async fn mongo() {
     assert!(std::env::var("DBDOCK_IT").is_ok(), "set DBDOCK_IT=1");
+    // A disposable local mongod needs neither the legacy shared fixtures nor SSH.
+    if let Some(port) = std::env::var_os("DBDOCK_IT_MONGO_PORT") {
+        let port = port.to_str().unwrap().parse::<u16>().expect("invalid disposable mongod port");
+        assert_ne!(port, 0);
+        return mongo_dollar_fields(port).await;
+    }
     let mut c = cfg(Kind::Mongodb, "127.0.0.1", 17017, "root", "shop");
     c.options = "authSource=admin".into();
     let (sess, v, db) = open_session(&c, pw("mongo p@ss")).await.expect("mongo connect");
@@ -259,6 +265,52 @@ async fn mongo() {
     println!("uri mongo: {v} db={db}");
     let e = open_session(&c, pw("wrong")).await.err().unwrap();
     println!("bad pw: {}", err(e));
+}
+
+async fn mongo_dollar_fields(port: u16) {
+    use mongodb::bson::{doc, to_raw_document_buf, RawDocumentBuf};
+    use serde_json::json;
+
+    let db = format!("dbdock_it_{}", uuid::Uuid::new_v4().simple());
+    let mut c = cfg(Kind::Mongodb, "127.0.0.1", port, "", &db);
+    c.options = "directConnection=true".into();
+    let (sess, _, _) = open_session(&c, Secrets::default()).await.unwrap();
+    let Conn::Mongo(m) = &sess.conn else { panic!() };
+    let client = mongodb::Client::with_uri_str(format!("mongodb://127.0.0.1:{port}/?directConnection=true")).await.unwrap();
+    let records = client.database(&db).collection::<RawDocumentBuf>("records");
+    let originals = [
+        doc! { "_id": 7, "x": { "$date": 0, "s": 1 }, "items": [[{ "s": 2, "$date": 0 }]] },
+        doc! { "_id": 8, "$date": 0, "s": 1 },
+        doc! { "_id": 9, "x": { "$date": { "a": 1 } }, "y": { "$date": {} } },
+    ];
+    for original in &originals {
+        let text = crate::mongo_db::to_json(original.clone()).to_string();
+        m.insert(&db, "records", text).await.unwrap();
+    }
+    let page = m.find(&db, "records", None, Some(json!({"_id":1})), None, 0, 10).await.unwrap();
+    assert_eq!(page.docs.len(), originals.len());
+    for (original, row) in originals.iter().zip(&page.docs) {
+        let id = original.get_i32("_id").unwrap();
+        assert_eq!(row, &crate::mongo_db::to_json(original.clone()));
+        m.replace(&db, "records", json!(id), row.to_string()).await.unwrap();
+        let one = m.shell(&db, &format!("db.records.findOne({{_id:{id}}})")).await.unwrap();
+        assert_eq!(one.docs, [row.clone()]);
+    }
+    for line in ["db.records.find().sort({_id:1})", "db.records.aggregate([{$sort:{_id:1}}])"] {
+        assert_eq!(m.shell(&db, line).await.unwrap().docs, page.docs);
+    }
+    assert!(m.shell(&db, "db.records.findOne({_id:0})").await.unwrap().docs.is_empty());
+
+    // Interpreting this absent literal ID as an operator would target a different row.
+    let absent = json!({"$ne":7});
+    let err = m.replace(&db, "records", absent.clone(), json!({"note":"wrong target"})).await.unwrap_err();
+    assert!(err.to_string().contains("document not found"));
+    assert_eq!(m.delete(&db, "records", vec![absent]).await.unwrap(), 0);
+    for original in &originals {
+        let raw = records.find_one(doc! { "_id": original.get_i32("_id").unwrap() }).await.unwrap().unwrap();
+        assert_eq!(raw, to_raw_document_buf(original).unwrap());
+    }
+    client.database(&db).drop().await.unwrap();
 }
 
 #[tokio::test]

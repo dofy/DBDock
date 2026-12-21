@@ -1180,6 +1180,7 @@ function DocEditor({
     <Modal
       title={isNew ? t("Insert document") : t("Edit document")}
       className="wide"
+      bodyClassName={error ? "mongo-editor-error" : ""}
       busy={isBusy}
       dirty={isDirty}
       onClose={onClose}
