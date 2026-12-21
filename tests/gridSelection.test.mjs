@@ -526,4 +526,58 @@ test("shouldPreserveFullRows keeps full-row selection on vertical Shift moves an
   // Normal cell range stays cell range on vertical Shift moves
   const cellRange = sel.selectSingleCell(1, 2, 10, 5);
   assert.equal(sel.shouldPreserveFullRows(cellRange, true), false);
+
+  // Non-first column Cmd/Ctrl+Click -> Shift+ArrowDown/Up & Shift+PageDown/PageUp preserve anchor.c & focus.c
+  const baseCell = sel.selectSingleCell(0, 2, 10, 5);
+  const cmdRow1 = sel.toggleRowSelection(baseCell, 1, 2, 10, 5);
+  assert.deepEqual(sel.getSelectionFocus(cmdRow1), { r: 1, c: 2 });
+
+  const downFull = sel.extendRangeSelection(cmdRow1, 2, 2, 10, 5, sel.shouldPreserveFullRows(cmdRow1, true));
+  assert.equal(downFull.kind === "range" && downFull.fullRows, true);
+  assert.deepEqual(downFull.anchor, { r: 1, c: 2 });
+  assert.deepEqual(downFull.focus, { r: 2, c: 2 });
+  assert.deepEqual(sel.summarizeSelection(downFull, 5), {
+    mode: "rows",
+    rowCount: 2,
+    colCount: 5,
+    cellCount: 10,
+    selectedRows: [1, 2],
+    colRange: { start: 0, end: 4 },
+  });
+  assert.equal(sel.getRowSelectionSlice(downFull, 2, 5).selectedCol, 2);
+
+  // Shift+PageDown / Shift+PageUp keep fullRows and column 2
+  const pageDownFull = sel.extendRangeSelection(downFull, 7, 2, 10, 5, sel.shouldPreserveFullRows(downFull, true));
+  assert.equal(pageDownFull.kind === "range" && pageDownFull.fullRows, true);
+  assert.deepEqual(pageDownFull.anchor, { r: 1, c: 2 });
+  assert.deepEqual(pageDownFull.focus, { r: 7, c: 2 });
+  const pageUpFull = sel.extendRangeSelection(pageDownFull, 0, 2, 10, 5, sel.shouldPreserveFullRows(pageDownFull, true));
+  assert.equal(pageUpFull.kind === "range" && pageUpFull.fullRows, true);
+  assert.deepEqual(pageUpFull.focus, { r: 0, c: 2 });
+
+  // Shift+ArrowLeft from downFull switches to fullRows: false with exact cols 1..2 (4 cells, NO col 0)
+  const leftRect = sel.extendRangeSelection(downFull, 2, 1, 10, 5, sel.shouldPreserveFullRows(downFull, false));
+  assert.equal(leftRect.kind === "range" && leftRect.fullRows, false);
+  assert.deepEqual(sel.getSelectionRange(leftRect, 5), { minR: 1, maxR: 2, minC: 1, maxC: 2 });
+  assert.deepEqual(sel.summarizeSelection(leftRect, 5), {
+    mode: "range",
+    rowCount: 2,
+    colCount: 2,
+    cellCount: 4,
+    selectedRows: [1, 2],
+    colRange: { start: 1, end: 2 },
+  });
+
+  // Shift+ArrowRight from downFull switches to fullRows: false with exact cols 2..3 (4 cells)
+  const rightRect = sel.extendRangeSelection(downFull, 2, 3, 10, 5, sel.shouldPreserveFullRows(downFull, false));
+  assert.equal(rightRect.kind === "range" && rightRect.fullRows, false);
+  assert.deepEqual(sel.getSelectionRange(rightRect, 5), { minR: 1, maxR: 2, minC: 2, maxC: 3 });
+  assert.deepEqual(sel.summarizeSelection(rightRect, 5).colRange, { start: 2, end: 3 });
+
+  // Explicit # row-number click and Shift+Click # still pass col 0
+  const rowNumClick = sel.selectWholeRow(3, 10, 5);
+  assert.deepEqual(sel.getSelectionFocus(rowNumClick), { r: 3, c: 0 });
+  const rowNumShift = sel.extendRangeSelection(downFull, 4, 0, 10, 5, true);
+  assert.deepEqual(sel.getSelectionFocus(rowNumShift), { r: 4, c: 0 });
+  assert.deepEqual(sel.summarizeSelection(rowNumShift, 5).colRange, { start: 0, end: 4 });
 });

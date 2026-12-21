@@ -551,6 +551,83 @@
     );
     assertCopyKeyPair('2\t"beta\ttab"\n3\tgamma', "fullRows -> Shift+ArrowRight cell range");
 
+    // -------------------------------------------------------------------------
+    // 6b. Round 3 P2: Non-first column (col 2 "note") Cmd+Click -> Shift+ArrowDown / Shift+PageDown/Up
+    //     keeps focus in col 2 (NOT col 0), Enter edits col 2, and Shift+ArrowLeft/Right selects exact cols
+    // -------------------------------------------------------------------------
+    await nativeClick(cellAt(0, 2));
+    await waitFor(() => selectedCoords()?.r === 0 && selectedCoords()?.c === 2, "Round 3 click (0,2) failed");
+    await nativeClick(cellAt(1, 2), { meta: true });
+    await waitFor(
+      () => document.querySelectorAll("tbody tr.row-selected").length === 2 && selectedCoords()?.r === 1 && selectedCoords()?.c === 2,
+      "Round 3 Cmd+Click (1,2) failed",
+    );
+
+    // Shift+ArrowDown keeps fullRows (rows 1..2) AND preserves focus at (2,2)
+    press(document.activeElement, "ArrowDown", { shiftKey: true });
+    await waitFor(
+      () => document.querySelectorAll("tbody tr.row-selected").length === 2 && selectedCoords()?.r === 2 && selectedCoords()?.c === 2,
+      "Round 3 Shift+ArrowDown did not preserve focus column 2 on fullRows",
+    );
+    assert(document.querySelector(".table-selection-summary")?.textContent?.trim() === "2 rows selected", "Round 3 expected '2 rows selected'");
+    assertCopyKeyPair(
+      ['2\t"beta\ttab"\t\t"line1\nline2"\tfalse', '3\tgamma\t\t"mix\t""q""\r\nend"\ttrue'].join("\n"),
+      "Round 3 non-first-col fullRows Shift+ArrowDown",
+    );
+
+    // Shift+PageDown and Shift+PageUp preserve fullRows AND keep focus in column 2
+    press(document.activeElement, "PageDown", { shiftKey: true });
+    await waitFor(
+      () => document.querySelectorAll("tbody tr.row-selected").length === 4 && selectedCoords()?.r === 4 && selectedCoords()?.c === 2,
+      "Round 3 Shift+PageDown did not keep fullRows and focus column 2",
+    );
+    press(document.activeElement, "PageUp", { shiftKey: true });
+    await waitFor(
+      () => document.querySelectorAll("tbody tr.row-selected").length === 2 && selectedCoords()?.r === 0 && selectedCoords()?.c === 2,
+      "Round 3 Shift+PageUp did not keep fullRows and focus column 2",
+    );
+
+    // Return to rows 1..2 at focus (2,2), press Enter -> must open col 2 ("note"), NOT col 0 ("id")
+    press(document.activeElement, "ArrowDown", { shiftKey: true });
+    press(document.activeElement, "ArrowDown", { shiftKey: true });
+    await waitFor(
+      () => document.querySelectorAll("tbody tr.row-selected").length === 2 && selectedCoords()?.r === 2 && selectedCoords()?.c === 2,
+      "Round 3 return to (2,2) failed",
+    );
+    press(document.activeElement, "Enter");
+    const r3Input = await waitFor(() => document.querySelector("textarea.cell-input"), "Round 3 Enter did not open inline editor");
+    assert(r3Input.getAttribute("aria-label") === "note", `Round 3 Enter edited wrong column: "${r3Input.getAttribute("aria-label")}" (expected "note")`);
+    press(r3Input, "Escape");
+    await waitFor(() => !document.querySelector("textarea.cell-input"), "Round 3 Escape did not close inline editor");
+
+    // Parallel branch A: (0,2) -> Cmd+Click (1,2) -> Shift+ArrowDown -> Shift+ArrowLeft selects ONLY cols 1..2 (4 cells, zero col 0)
+    await nativeClick(cellAt(0, 2));
+    await nativeClick(cellAt(1, 2), { meta: true });
+    press(document.activeElement, "ArrowDown", { shiftKey: true });
+    await waitFor(() => selectedCoords()?.r === 2 && selectedCoords()?.c === 2, "Round 3 branch A setup failed");
+    press(document.activeElement, "ArrowLeft", { shiftKey: true });
+    await waitFor(
+      () => document.querySelectorAll("tbody tr.row-selected").length === 0 && document.querySelectorAll("tbody td.in-range:not(.rownum)").length === 4,
+      "Round 3 Shift+ArrowLeft did not select exact 2x2 cols 1..2 (4 cells)",
+    );
+    assert(selectedCoords()?.r === 2 && selectedCoords()?.c === 1, "Round 3 Shift+ArrowLeft focus should be (2,1)");
+    assert(!cellAt(1, 0).classList.contains("in-range") && !cellAt(2, 0).classList.contains("in-range"), "Round 3 Shift+ArrowLeft erroneously included col 0");
+    assertCopyKeyPair('"beta\ttab"\t\ngamma\t', "Round 3 Shift+ArrowLeft cols 1..2");
+
+    // Parallel branch B: (0,2) -> Cmd+Click (1,2) -> Shift+ArrowDown -> Shift+ArrowRight selects ONLY cols 2..3 (4 cells, zero col 0)
+    await nativeClick(cellAt(0, 2));
+    await nativeClick(cellAt(1, 2), { meta: true });
+    press(document.activeElement, "ArrowDown", { shiftKey: true });
+    await waitFor(() => selectedCoords()?.r === 2 && selectedCoords()?.c === 2, "Round 3 branch B setup failed");
+    press(document.activeElement, "ArrowRight", { shiftKey: true });
+    await waitFor(
+      () => document.querySelectorAll("tbody tr.row-selected").length === 0 && document.querySelectorAll("tbody td.in-range:not(.rownum)").length === 4,
+      "Round 3 Shift+ArrowRight did not select exact 2x2 cols 2..3 (4 cells)",
+    );
+    assert(selectedCoords()?.r === 2 && selectedCoords()?.c === 3, "Round 3 Shift+ArrowRight focus should be (2,3)");
+    assert(!cellAt(1, 0).classList.contains("in-range") && !cellAt(2, 0).classList.contains("in-range"), "Round 3 Shift+ArrowRight erroneously included col 0");
+    assertCopyKeyPair('\t"line1\nline2"\n\t"mix\t""q""\r\nend"', "Round 3 Shift+ArrowRight cols 2..3");
+
     // =========================================================================
     // 7. Round 2 P1 Path A: +Row A (idx 5) -> click (1,0) -> Shift+Click (5,0) -> delete row A -> +Row B (idx 5)
     //    must NOT resurrect stale 5-cell range; Cmd+C & Ctrl+C must copy only "DEFAULT"

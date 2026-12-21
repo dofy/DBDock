@@ -88,7 +88,9 @@ export function extendRangeSelection(
   fullRows = false,
 ): GridSelectionState {
   if (rowCount <= 0 || colCount <= 0) return EMPTY_SELECTION;
-  const target = clampCoord({ r, c: fullRows ? 0 : c }, rowCount, colCount);
+  // Decouple whole-row coverage (fullRows) from anchor/focus column coordinates so vertical
+  // Shift navigation keeps focus in the active column, while # row-number clicks explicitly pass c = 0.
+  const target = clampCoord({ r, c }, rowCount, colCount);
   const clamped = clampSelection(current, rowCount, colCount);
   const anchor = clamped.kind === "none" ? target : clamped.anchor;
   return {
