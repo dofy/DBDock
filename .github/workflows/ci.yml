@@ -14,11 +14,12 @@ jobs:
   gate:
     name: Authoritative gate for PR 25 head 5a0568a8 via PR 26
     if: >-
-      github.event_name == 'workflow_dispatch' && github.run_number == '7' && github.run_attempt == '1' &&
+      github.event_name == 'workflow_dispatch' && github.run_number == '8' && github.run_attempt == '1' &&
       github.repository == 'dofy/DBDock' && github.repository_id == '1459820581' &&
       github.ref == 'refs/heads/dofy/dbdock-pr-ci' && github.actor == 'dofy' &&
       github.actor_id == '344197' && github.triggering_actor == 'dofy'
     runs-on: macos-latest
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,7 +31,7 @@ jobs:
           test "$GITHUB_RUN_ATTEMPT" = 1
           git fetch --no-tags --depth=2 https://github.com/dofy/DBDock.git refs/pull/26/head
           test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P FETCH_HEAD)" = 30f597ef3bbb3f14e7b3e99b51120524eb2ebb29
+          test "$(git show -s --format=%P FETCH_HEAD)" = e34b20bfadfadb676cb64a14f8d8989147d682d4
           test "$(git diff --name-only FETCH_HEAD^ FETCH_HEAD)" = .github/workflows/ci.yml
           git log -1 --format='workflow=%H parent=%P' FETCH_HEAD
           git log -1 --format='HEAD=%H tree=%T'
@@ -89,6 +90,7 @@ jobs:
           test -z "$(git status --porcelain)"
 
       - name: Run 6 targeted WebKit cases 5 times each serially
+        timeout-minutes: 15
         shell: bash
         run: |
           set -euo pipefail
@@ -108,7 +110,7 @@ jobs:
               log="$RUNNER_TEMP/webkit-$index-$i.log"
               echo "=== GROUP $((index + 1))/6 TRIAL $i/5: $name ==="
               set +e
-              node --test --test-name-pattern "$pattern" tests/webkit/webkit.test.mjs 2>&1 | tee "$log"
+              node --test --test-timeout=120000 --test-name-pattern "$pattern" tests/webkit/webkit.test.mjs 2>&1 | tee "$log"
               rc=${PIPESTATUS[0]}
               set -e
               echo "TRIAL_EXIT group=$((index + 1)) trial=$i exit=$rc name=$name"
@@ -128,6 +130,7 @@ jobs:
           test -z "$(git status --porcelain)"
 
       - name: Build and verify the full default suite
+        timeout-minutes: 40
         shell: bash
         run: |
           set -euo pipefail
