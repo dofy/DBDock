@@ -27,21 +27,37 @@ import { useAppUpdate } from "./useAppUpdate";
 import { useConnectionProfiles } from "./useConnectionProfiles";
 import { pendingConnectionTabId, useConnectionSessions } from "./useConnectionSessions";
 
-const loadSqlWorkspace = () =>
-  import("./components/SqlWorkspace").then((module) => ({ default: module.SqlWorkspace }));
-const loadRedisWorkspace = () =>
-  import("./components/RedisWorkspace").then((module) => ({ default: module.RedisWorkspace }));
-const loadMongoWorkspace = () =>
-  import("./components/MongoWorkspace").then((module) => ({ default: module.MongoWorkspace }));
+function createLazyLoader<T>(load: () => Promise<T>) {
+  let pending: Promise<T> | null = null;
+  return () => {
+    if (!pending) {
+      pending = load().catch((error) => {
+        pending = null;
+        throw error;
+      });
+    }
+    return pending;
+  };
+}
+
+const loadSqlWorkspace = createLazyLoader(() =>
+  import("./components/SqlWorkspace").then((module) => ({ default: module.SqlWorkspace })),
+);
+const loadRedisWorkspace = createLazyLoader(() =>
+  import("./components/RedisWorkspace").then((module) => ({ default: module.RedisWorkspace })),
+);
+const loadMongoWorkspace = createLazyLoader(() =>
+  import("./components/MongoWorkspace").then((module) => ({ default: module.MongoWorkspace })),
+);
 
 const SqlWorkspace = lazy(loadSqlWorkspace);
 const RedisWorkspace = lazy(loadRedisWorkspace);
 const MongoWorkspace = lazy(loadMongoWorkspace);
 
 function preloadWorkspace(kind: string) {
-  if (kind === "redis") void loadRedisWorkspace();
-  else if (kind === "mongodb") void loadMongoWorkspace();
-  else void loadSqlWorkspace();
+  if (kind === "redis") void loadRedisWorkspace().catch(() => {});
+  else if (kind === "mongodb") void loadMongoWorkspace().catch(() => {});
+  else void loadSqlWorkspace().catch(() => {});
 }
 
 function Shell() {
@@ -63,11 +79,12 @@ function Shell() {
   const sessions = useConnectionSessions();
   const {
     opened, active, connecting, navigationRequest, dirtyTabs,
-    connect, cancelPending,
+    connect: openSession, cancelPending,
   } = sessions;
-  useEffect(() => {
-    for (const { conn } of connecting) preloadWorkspace(conn.kind);
-  }, [connecting]);
+  const connect = useCallback((...args: Parameters<typeof openSession>) => {
+    preloadWorkspace(args[0].kind);
+    return openSession(...args);
+  }, [openSession]);
   const connectRef = useRef(connect);
   connectRef.current = connect;
   type IncomingDraft = { id: string; connectionId: string; sql: string };
