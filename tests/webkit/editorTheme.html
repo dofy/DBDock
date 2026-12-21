@@ -508,12 +508,22 @@
     assert(!rectsOverlap(badgeWithPanels, bottomPanels.getBoundingClientRect()), "Vim badge overlapped .cm-panels-bottom");
     assert(!rectsOverlap(badgeWithPanels, searchPanel.getBoundingClientRect()), "Vim badge overlapped .cm-panel.cm-search");
     assert(!rectsOverlap(badgeWithPanels, vimPanel.getBoundingClientRect()), "Vim badge overlapped .cm-vim-panel");
+    const exInput = vimPanel.querySelector("input");
+    assert(exInput, "Vim Ex input missing");
+    exInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+    await waitFor(() => !queryEditorEl.querySelector(".cm-vim-panel"), "Escape did not close the Vim Ex panel");
 
     // Vim fat cursor & writeHandler cleanup
     const vimCodeEl = await waitFor(() => document.querySelector(".code-editor.vim-on .cm-editor"), "Vim CodeEditor did not mount");
     const vimView = EditorView.findFromDOM(vimCodeEl);
     focusView(vimView);
     if (!hasActiveVimWriteHandler()) vimView.contentDOM.dispatchEvent(new FocusEvent("focus"));
+    const vimFocused = () => vimView.dom.contains(document.activeElement) && vimView.dom.classList.contains("cm-focused");
+    await waitFor(vimFocused, "Vim CodeEditor did not receive focus");
+    for (let frame = 1; frame <= 2; frame++) {
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      assert(vimFocused(), `Vim CodeEditor lost focus at frame ${frame}`);
+    }
     assert(hasActiveVimWriteHandler(), "Vim writeHandler did not register");
     const fatCursor = await waitFor(() => vimCodeEl.querySelector(".cm-fat-cursor"), "Vim fat cursor did not render");
     await waitFor(
