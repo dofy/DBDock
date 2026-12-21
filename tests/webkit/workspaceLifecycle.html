@@ -342,7 +342,7 @@
       let timer = 0;
       let hop = 0;
       const ch = new MessageChannel();
-      const done = () => { observer.disconnect(); clearTimeout(timer); ch.port1.onmessage = null; };
+      const done = () => { observer.disconnect(); clearTimeout(timer); ch.port1.onmessage = null; ch.port1.close(); ch.port2.close(); };
       const check = () => {
         hop = 0;
         const value = find();
@@ -351,7 +351,7 @@
         return false;
       };
       ch.port1.onmessage = () => {
-        if (hop === 1) { hop = 2; ch.port2.postMessage(0); return; }
+        if (hop < 4) { hop++; ch.port2.postMessage(0); return; }
         check();
       };
       const observer = new MutationObserver(() => {

@@ -31,7 +31,7 @@
       let timer = 0;
       let hop = 0;
       const ch = new MessageChannel();
-      const done = () => { observer.disconnect(); clearTimeout(timer); ch.port1.onmessage = null; };
+      const done = () => { observer.disconnect(); clearTimeout(timer); ch.port1.onmessage = null; ch.port1.close(); ch.port2.close(); };
       const check = () => {
         hop = 0;
         const value = read();
@@ -57,7 +57,12 @@
   function flushMacrotask() {
     return new Promise((resolve) => {
       const ch = new MessageChannel();
-      ch.port1.onmessage = () => resolve();
+      ch.port1.onmessage = () => {
+        ch.port1.onmessage = null;
+        ch.port1.close();
+        ch.port2.close();
+        resolve();
+      };
       ch.port2.postMessage(0);
     });
   }
@@ -481,12 +486,65 @@
     slotHost.remove();
     assert(!slotClosed, "Unexpected close");
 
+    // --- P1 Edge Case 1: Retrying Slot B sharing the same entry must NOT unmount/remount healthy Slot A ---
+    const sharedHost = document.createElement("div");
+    document.body.append(sharedHost);
+    let slotAMounts = 0;
+    let slotBShouldThrow = true;
+    const SharedComp = ({ label }) => {
+      if (label === "B" && slotBShouldThrow) throw new Error("Slot B transient failure");
+      return h("div", {
+        className: "shared-slot-" + label,
+        ref: (el) => { if (el && label === "A") slotAMounts++; },
+      }, "Mounted " + label);
+    };
+    const sharedEntry = createRetryableLazy("SharedSlotEntry", () => Promise.resolve({ default: SharedComp }));
+    const sharedRoot = createRoot(sharedHost);
+    flushSync(() => sharedRoot.render(
+      h("div", null,
+        h(LazySlot, {
+          entry: sharedEntry,
+          componentProps: { label: "A" },
+          title: "Slot A error",
+          description: "desc",
+          retryLabel: "Retry",
+        }),
+        h(LazySlot, {
+          entry: sharedEntry,
+          componentProps: { label: "B" },
+          title: "Slot B error",
+          description: "desc",
+          retryLabel: "Retry",
+        }),
+      ),
+    ));
+    const slotANodeBefore = await waitFor(() => sharedHost.querySelector(".shared-slot-A"), "Healthy Slot A did not mount");
+    const slotBAlert = await waitFor(() => sharedHost.querySelector('[role="alert"]'), "Failing Slot B boundary did not appear");
+    const mountsBefore = slotAMounts;
+    slotBShouldThrow = false;
+    slotBAlert.querySelector("button.primary").click();
+    await waitFor(() => sharedHost.querySelector(".shared-slot-B"), "Slot B did not recover after retry");
+    const slotANodeAfter = sharedHost.querySelector(".shared-slot-A");
+    assert(slotANodeAfter === slotANodeBefore && slotAMounts === mountsBefore, "Retrying Slot B unmounted or remounted healthy sibling Slot A");
+    sharedRoot.unmount();
+    sharedHost.remove();
+
     // --- P2 MCP draft expiry (mcp_draft_pending returns false) -> nack, no draft tab opened ---
     hookImpl = null;
     mcpDraftPendingHandler = ({ id }) => id !== "draft-expired";
     callbacks.get(mcpListenerId)({ event: "mcp-draft", id: mcpListenerId, payload: { id: "draft-expired", connectionId: "c-sql", sql: "SELECT 2" } });
     await waitFor(() => ipc("finish_mcp_draft").some(c => c.args.id === "draft-expired" && c.args.opened === false), "Expired MCP draft was not negatively acknowledged");
     assert(!document.querySelector('.sql-tab-select[aria-label="MCP draft"]'), "Expired MCP draft unexpectedly opened a tab");
+
+    // --- P2 Edge Case 2: Valid cold-start MCP draft resolves on immediate microtask (isSessionOpen sync check) ---
+    const tabs = () => [...document.querySelectorAll(".topbar .top-tab")];
+    const closeSqlBtn = tabs().find(tab => tab.textContent.includes("PG Lazy")).parentElement.querySelector("button.x");
+    closeSqlBtn.click();
+    await waitFor(() => !document.querySelector(".sql-workspace"), "Could not close SQL tab before valid cold-start MCP draft test");
+    mcpDraftPendingHandler = () => true;
+    callbacks.get(mcpListenerId)({ event: "mcp-draft", id: mcpListenerId, payload: { id: "draft-cold-ok", connectionId: "c-sql", sql: "SELECT 'cold ok';" } });
+    await waitFor(() => ipc("finish_mcp_draft").some(c => c.args.id === "draft-cold-ok" && c.args.opened === true), "Valid cold-start MCP draft was falsely nacked or never acknowledged");
+    await waitFor(() => document.querySelector('.sql-tab-select[aria-label="MCP draft"]'), "Valid cold-start MCP draft tab did not open");
 
     delete window.__dbdockLazyHook;
   }

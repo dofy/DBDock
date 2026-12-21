@@ -15,8 +15,8 @@ type LazyTestHook = (name: string, load: () => Promise<unknown>) => Promise<unkn
 export interface RetryableLazy<P> {
   load: () => Promise<LazyModule<P>>;
   preload: () => void;
-  getComponent: () => LazyExoticComponent<ComponentType<P>>;
-  retry: () => LazyExoticComponent<ComponentType<P>>;
+  createComponent: () => LazyExoticComponent<ComponentType<P>>;
+  resetFailed: () => void;
 }
 
 export function createRetryableLazy<P>(
@@ -24,6 +24,7 @@ export function createRetryableLazy<P>(
   importer: () => Promise<LazyModule<P>>,
 ): RetryableLazy<P> {
   let pending: Promise<LazyModule<P>> | null = null;
+  let resolved = false;
 
   const invokeImport = (): Promise<LazyModule<P>> => {
     if (import.meta.env.DEV) {
@@ -35,28 +36,30 @@ export function createRetryableLazy<P>(
 
   const load = (): Promise<LazyModule<P>> => {
     if (!pending) {
-      pending = invokeImport().catch((error) => {
-        pending = null;
-        throw error;
-      });
+      pending = invokeImport().then(
+        (mod) => {
+          resolved = true;
+          return mod;
+        },
+        (error) => {
+          if (!resolved) pending = null;
+          throw error;
+        },
+      );
     }
     return pending;
   };
-
-  let Current = lazy(load);
 
   return {
     load,
     preload() {
       void load().catch(() => {});
     },
-    getComponent() {
-      return Current;
+    createComponent() {
+      return lazy(load);
     },
-    retry() {
-      pending = null;
-      Current = lazy(load);
-      return Current;
+    resetFailed() {
+      if (!resolved) pending = null;
     },
   };
 }
@@ -144,12 +147,26 @@ export function LazySlot<P extends object>({
   onClose,
   onError,
 }: LazySlotProps<P>) {
-  const [attempt, setAttempt] = useState(0);
+  const [slot, setSlot] = useState(() => ({
+    entry,
+    Component: entry.createComponent(),
+    attempt: 0,
+  }));
+  const active = slot.entry === entry
+    ? slot
+    : { entry, Component: entry.createComponent(), attempt: 0 };
+  if (slot.entry !== entry) setSlot(active);
+
   const handleRetry = useCallback(() => {
-    entry.retry();
-    setAttempt((value) => value + 1);
+    entry.resetFailed();
+    setSlot((prev) => ({
+      entry,
+      Component: entry.createComponent(),
+      attempt: prev.attempt + 1,
+    }));
   }, [entry]);
-  const LazyComponent = entry.getComponent();
+
+  const LazyComponent = active.Component;
 
   return (
     <LazyErrorBoundary
@@ -163,7 +180,7 @@ export function LazySlot<P extends object>({
       onError={onError}
     >
       <Suspense fallback={fallback}>
-        <LazyComponent key={attempt} {...componentProps} />
+        <LazyComponent key={active.attempt} {...componentProps} />
       </Suspense>
     </LazyErrorBoundary>
   );

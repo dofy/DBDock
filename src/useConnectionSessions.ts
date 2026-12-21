@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { api, errText, type ConnectionConfig, type ConnectionStage, type Kind, type SessionInfo } from "./api";
 import { useFeedbackDialog } from "./components/FeedbackDialog";
 import { useToast } from "./components/Toast";
@@ -46,6 +46,8 @@ export function useConnectionSessions(loadWorkspace?: (kind: Kind) => Promise<un
   const [navigationRequest, setNavigationRequest] = useState<{ sessionId: string; target: ObjectTarget }>();
   const dirtyTabs = useRef(new Map<string, Map<string, "dirty" | "busy" | "query">>());
   const closingSessions = useRef(new Set<string>());
+  const openSessionIdsRef = useRef(new Set<string>());
+  const isSessionOpen = useCallback((sessionId: string) => openSessionIdsRef.current.has(sessionId), []);
 
   const cancelPending = (key: string) => {
     const attempt = connectingIds.current.get(key);
@@ -121,6 +123,7 @@ export function useConnectionSessions(loadWorkspace?: (kind: Kind) => Promise<un
       }
       const actual = sessionDatabase(conn.kind, database ?? conn.database, session.defaultSchema);
       const alternate = !!database && database !== sessionDatabase(conn.kind, conn.database, "");
+      openSessionIdsRef.current.add(session.sessionId);
       setOpened((items) => [...items, { conn, session, database: actual, destination: key, alternate }]);
       attempt.drafts.splice(0).forEach(resolve => resolve(session.sessionId));
       if (attempt.target) setNavigationRequest({ sessionId: session.sessionId, target: attempt.target });
@@ -157,6 +160,7 @@ export function useConnectionSessions(loadWorkspace?: (kind: Kind) => Promise<un
         if (!(await ask(question, { title: t("Close connection"), kind: tabs?.size ? "warning" : "question", okLabel: t("Close connection") }))) return;
       } else if (tabs?.size && !(await ask(t("Discard uncommitted changes in this connection?"), { title: t("Discard changes"), kind: "warning", okLabel: t("Discard") }))) return;
       dirtyTabs.current.delete(sessionId);
+      openSessionIdsRef.current.delete(sessionId);
       void api.disconnect(sessionId);
       setOpened((o) => o.filter((x) => x.session.sessionId !== sessionId));
       setActive((current) => current === sessionId ? null : current);
@@ -167,6 +171,7 @@ export function useConnectionSessions(loadWorkspace?: (kind: Kind) => Promise<un
 
   const forceClose = (sessionId: string) => {
     dirtyTabs.current.delete(sessionId);
+    openSessionIdsRef.current.delete(sessionId);
     void api.disconnect(sessionId).catch(() => {});
     setOpened((o) => o.filter((x) => x.session.sessionId !== sessionId));
     setActive((current) => current === sessionId ? null : current);
@@ -180,6 +185,6 @@ export function useConnectionSessions(loadWorkspace?: (kind: Kind) => Promise<un
 
   return {
     opened, active, setActive, connecting, navigationRequest, dirtyTabs,
-    connect, cancelPending, close, forceClose, closeActive,
+    connect, cancelPending, close, forceClose, closeActive, isSessionOpen,
   };
 }

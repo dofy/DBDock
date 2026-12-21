@@ -47,11 +47,7 @@ function workspaceEntryFor(kind: Kind) {
 }
 
 function loadWorkspace(kind: Kind) {
-  const entry = workspaceEntryFor(kind);
-  return entry.load().catch((error) => {
-    entry.retry();
-    throw error;
-  });
+  return workspaceEntryFor(kind).load();
 }
 
 function Shell() {
@@ -73,12 +69,10 @@ function Shell() {
   const sessions = useConnectionSessions(loadWorkspace);
   const {
     opened, active, connecting, navigationRequest, dirtyTabs,
-    connect, cancelPending, forceClose,
+    connect, cancelPending, forceClose, isSessionOpen,
   } = sessions;
   const connectRef = useRef(connect);
   connectRef.current = connect;
-  const openedRef = useRef(opened);
-  openedRef.current = opened;
   type IncomingDraft = { id: string; connectionId: string; sql: string };
   const [drafts, setDrafts] = useState<(IncomingDraft & { sid: string })[]>([]);
   const draftsRef = useRef(drafts);
@@ -115,15 +109,14 @@ function Shell() {
         await connectRef.current(conn, undefined, sid => {
           if (!sid || !mounted) { finishDraft(payload.id, false); return; }
           void invoke<boolean>("mcp_draft_pending", { id: payload.id, connectionId: conn.id }).then(pending => {
-            const stillOpen = openedRef.current.some(item => item.session.sessionId === sid);
-            if (mounted && pending && stillOpen) setDrafts(items => [...items, { ...payload, sid }]);
+            if (mounted && pending && isSessionOpen(sid)) setDrafts(items => [...items, { ...payload, sid }]);
             else finishDraft(payload.id, false);
           }).catch(() => finishDraft(payload.id, false));
         });
       } catch { finishDraft(payload.id, false); }
     }, { target: "main" });
     return () => { mounted = false; void subscription.then(unlisten => unlisten()).catch(() => {}); };
-  }, [finishDraft]);
+  }, [finishDraft, isSessionOpen]);
   const [showAbout, setShowAbout] = useState(false);
   const {
     showCommand, showQuick, openCommands, openQuick, closeCommands, closeQuick, runCommand,

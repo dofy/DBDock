@@ -27,7 +27,7 @@
       let timer = 0;
       let hop = 0;
       const ch = new MessageChannel();
-      const done = () => { observer.disconnect(); clearTimeout(timer); ch.port1.onmessage = null; };
+      const done = () => { observer.disconnect(); clearTimeout(timer); ch.port1.onmessage = null; ch.port1.close(); ch.port2.close(); };
       const check = () => {
         hop = 0;
         const value = read();
