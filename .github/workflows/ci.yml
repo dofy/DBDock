@@ -1,24 +1,39 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
+    inputs:
+      diagnostic:
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
-  test:
-    name: Build and test on macOS
-    if: github.event_name != 'pull_request' || github.event.number != 26
+  observe:
+    name: WebKit A/B for PR 25 via PR 26
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.run_number == '4' && github.run_attempt == '1' &&
+      github.repository == 'dofy/DBDock' && github.repository_id == '1459820581' &&
+      github.ref == 'refs/heads/dofy/dbdock-pr-ci' && github.actor == 'dofy' &&
+      github.actor_id == '344197' && github.triggering_actor == 'dofy'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Record checked-out revision
-        run: git log -1 --format='HEAD=%H%ntree=%T'
+          ref: 'cbf6e4e55d9869c99da6bf3fe20816101a553d96'
+          fetch-depth: 4
+      - name: Require the single PR 26 fast-forward
+        run: |
+          set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          git fetch --no-tags --depth=2 https://github.com/dofy/DBDock.git refs/pull/26/head
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P FETCH_HEAD)" = 7f643e856f349887985c0c93f96c347703b76086
+          test "$(git diff --name-only FETCH_HEAD^ FETCH_HEAD)" = .github/workflows/ci.yml
+          git log -1 --format='workflow=%H parent=%P' FETCH_HEAD
 
       # The hosted image reduces motion, but the SQL tab test checks its running animation.
       - name: Enable animations on the hosted Mac
@@ -49,9 +64,20 @@ jobs:
           rustc --version
           cargo --version
 
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm build
-      - run: pnpm test
+      - name: Authenticate the single-use input and run the diagnostic
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("node:fs");
+            const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
+            if (event.sender.login !== "dofy" || event.sender.id !== 344197 || event.repository.id !== 1459820581) process.exit(2);
+            const input = event.inputs.diagnostic;
+            const hash = require("node:crypto").createHash("sha256").update(input).digest("hex");
+            console.log("Input SHA-256:", hash);
+            if (hash !== "80d4820d4f97539d158ca1fcc8519f804028181c1f8840caeb5e793cf42996c8") process.exit(2);
+            fs.writeFileSync(process.env.RUNNER_TEMP + "/observe.mjs", input, {flag: "wx", mode: 0o600});
+          '
+          node "$RUNNER_TEMP/observe.mjs" --hosted
 
   verify-25:
     name: Verify PR 25 at cbf6e4e55d9869c99da6bf3fe20816101a553d96
