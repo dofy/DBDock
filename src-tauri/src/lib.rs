@@ -87,9 +87,15 @@ fn migrate_legacy_data(dir: &std::path::Path) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = tauri::Builder::default();
+    // Use the same startup decision for the UI and direct updater IPC, including download_and_install.
+    let updates = commands::app::AppUpdatePolicy::current();
+    let builder = tauri::Builder::default().manage(updates);
     #[cfg(target_os = "macos")]
-    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    let builder = if updates == commands::app::AppUpdatePolicy::Supported {
+        builder.plugin(tauri_plugin_updater::Builder::new().build())
+    } else {
+        builder
+    };
     builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -139,7 +145,7 @@ pub fn run() {
             commands::app::open_help,
             commands::app::open_github,
             commands::app::set_menu_language,
-            commands::app::supports_app_updates,
+            commands::app::app_update_policy,
             commands::app::confirm_quit,
             commands::ssh::ssh_hosts_list,
             commands::ssh::ssh_host_save,

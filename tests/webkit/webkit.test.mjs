@@ -79,6 +79,7 @@ for (const [fixture, name, opts] of [
   ["group-ime", "keeps the IME confirmation Enter out of group rename"],
   ["quit-guard", "confirms quitting with open work and blocks it during commits"],
   ["app-update", "can disable automatic checks and still manually check, install and restart"],
+  ["app-update-local", "protects local signatures and explains manual updates in all four languages"],
   ["external-drafts", "applies AI assistance to the current query and keeps MCP drafts separate"],
   ["assist-chat", "grounds follow-up chat in the original tab without modifying or executing SQL"],
   ["assist-closed-loop", "supports AI draft stop, conflict draft preservation, chat markdown code blocks, smart scroll and reference confirmation"],

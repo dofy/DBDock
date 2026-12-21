@@ -27,17 +27,51 @@ pub(crate) fn open_help(app: tauri::AppHandle, section: Option<String>) -> CmdRe
     menu::open_help(&app, section.as_deref()).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-pub(crate) fn supports_app_updates() -> bool {
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64", not(debug_assertions))) {
-        return false;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum AppUpdatePolicy {
+    Unsupported,
+    Local,
+    Supported,
+}
+
+impl AppUpdatePolicy {
+    pub(crate) fn current() -> Self {
+        if !cfg!(all(
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(debug_assertions)
+        )) {
+            return Self::Unsupported;
+        }
+        std::env::current_exe()
+            .as_deref()
+            .map_or(Self::Unsupported, Self::for_executable)
     }
-    std::env::current_exe().ok().is_some_and(|path| {
-        path.ancestors().nth(3).is_some_and(|bundle| {
-            bundle.extension().is_some_and(|extension| extension == "app")
-                && bundle.join("Contents/Info.plist").is_file()
-        })
-    })
+
+    fn for_executable(path: &std::path::Path) -> Self {
+        let Some(bundle) = path.ancestors().nth(3) else {
+            return Self::Unsupported;
+        };
+        let file = bundle.join("Contents/Info.plist");
+        if bundle.extension() != Some(std::ffi::OsStr::new("app")) || !file.is_file() {
+            return Self::Unsupported;
+        }
+        let Ok(plist::Value::Dictionary(info)) = plist::Value::from_file(file) else {
+            return Self::Unsupported;
+        };
+        // Only install-local.sh adds this key. An unreadable or unknown marker must never enable installation.
+        match info.get("DBDockLocalSigningIdentity") {
+            None => Self::Supported,
+            Some(value) if value.as_string() == Some("DBDock Local Development") => Self::Local,
+            Some(_) => Self::Unsupported,
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) fn app_update_policy(policy: tauri::State<'_, AppUpdatePolicy>) -> AppUpdatePolicy {
+    *policy
 }
 
 #[tauri::command]
@@ -59,4 +93,36 @@ pub(crate) fn set_menu_language(app: tauri::AppHandle, language: String) -> CmdR
 #[tauri::command]
 pub(crate) fn open_github() {
     menu::open_github();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AppUpdatePolicy::{self, Local, Supported, Unsupported};
+    use std::fs;
+
+    #[test]
+    fn update_policy_follows_the_running_bundle() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let contents = dir.join("DBDock.app/Contents");
+        fs::create_dir_all(contents.join("MacOS")).unwrap();
+        let file = contents.join("Info.plist");
+        let exe = contents.join("MacOS/dbdock");
+        let policy = || AppUpdatePolicy::for_executable(&exe);
+        assert_eq!(policy(), Unsupported);
+        fs::write(&file, "invalid").unwrap();
+        assert_eq!(policy(), Unsupported);
+
+        let mut info = plist::Dictionary::new();
+        info.insert("CFBundleIdentifier".into(), "xyz.phpz.app.dbdock".into());
+        plist::to_file_xml(&file, &info).unwrap();
+        assert_eq!(policy(), Supported);
+        let key = "DBDockLocalSigningIdentity";
+        info.insert(key.into(), "DBDock Local Development".into());
+        plist::to_file_binary(&file, &info).unwrap();
+        assert_eq!(policy(), Local);
+        info.insert(key.into(), false.into());
+        plist::to_file_xml(&file, &info).unwrap();
+        assert_eq!(policy(), Unsupported);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

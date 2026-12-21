@@ -137,7 +137,10 @@ export function SettingsDialog({ onClose, aiRequest }: { onClose?: () => void; a
         </header>
         <main className="preference-content" ref={content} aria-label={title}>
           {page === "general" && <>
-            {updates.supported && <PreferenceGroup title={t("Updates")}>
+            {updates.policy === "local" && updates.label && <PreferenceGroup title={t("Updates")}>
+              <PreferenceRow icon={RefreshCw} title={updates.label} detail={updates.notice} />
+            </PreferenceGroup>}
+            {updates.policy === "supported" && <PreferenceGroup title={t("Updates")}>
               <PreferenceRow htmlFor={`${id}-updates`} icon={RefreshCw} title={t("Check for updates automatically")} detail={t("Notify me when a new version is available.")}>
                 <button type="button" disabled={updates.busy} onClick={updates.run}>{updates.label}</button>
                 {toggle(`${id}-updates`, t("Check for updates automatically"), settings.automaticallyCheckForUpdates, automaticallyCheckForUpdates => updateSettings({ automaticallyCheckForUpdates }))}

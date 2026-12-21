@@ -68,6 +68,8 @@ cd "$project_root"
 # Apple-issued certificate).
 env -u APPLE_SIGNING_IDENTITY pnpm tauri build --bundles app
 
+# Seal the update policy into this bundle only, before signing it.
+/usr/bin/plutil -insert DBDockLocalSigningIdentity -string "$signing_identity" "$built_app/Contents/Info.plist"
 codesign --force --deep --sign "$signing_identity" --identifier "$bundle_id" "$built_app"
 codesign --verify --deep --strict --verbose=2 "$built_app"
 

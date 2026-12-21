@@ -16,6 +16,11 @@ identities in `~/Library/Mobile Documents/com~apple~CloudDocs/codesign-backup/`,
 be restored there before the next run on a new machine. The script also touches the bundle
 and re-registers it so the Dock picks up icon changes.
 
+The installer marks the built app's `Info.plist` before signing. In-app updates are
+disabled for these builds to preserve the local signature. To update, pull the latest
+source and run `pnpm install:local` again. Older builds without the marker need one
+local rebuild to gain this protection.
+
 App icon: `branding/dbdock-icon.svg` (regenerate with `pnpm tauri icon branding/dbdock-icon.svg`).
 
 ## Develop

@@ -89,7 +89,7 @@
     list_groups: () => [], list_connections: () => [], set_menu_language: () => {},
     "plugin:event|listen": () => 1, "plugin:event|unlisten": () => {},
     "plugin:app|version": () => { throw Error("private fixture"); },
-    "plugin:window|set_title": () => {}, supports_app_updates: () => false,
+    "plugin:window|set_title": () => {}, app_update_policy: () => "unsupported",
     has_ai_key: () => false, debug_log_enabled: () => false,
   };
   window.__TAURI_INTERNALS__ = {

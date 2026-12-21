@@ -6,7 +6,7 @@ import { useToast } from "./components/Toast";
 import type { useAppUpdate } from "./useAppUpdate";
 
 type Updater = ReturnType<typeof useAppUpdate>;
-type UpdateState = Pick<Updater, "supported" | "label" | "busy" | "notice">;
+type UpdateState = Pick<Updater, "policy" | "label" | "busy" | "notice">;
 type UpdateMessage = "read" | "run" | UpdateState | { section: "ai"; id: number } | { received: number };
 const channelName = "dbdock.settings.updater";
 
@@ -75,9 +75,9 @@ export function useSettingsHost(updater: Updater) {
     };
     window.addEventListener("dbdock:open-settings-section", request);
     const port = updateChannel(message => {
-      const { supported, label, busy, notice, run } = latest.current;
+      const { policy, label, busy, notice, run } = latest.current;
       if (message === "read") {
-        port.send({ supported, label, busy, notice });
+        port.send({ policy, label, busy, notice });
         if (pending.current !== null) port.send({ section: "ai", id: pending.current });
       }
       if (message && typeof message === "object" && "received" in message && message.received === pending.current) pending.current = null;
@@ -90,8 +90,8 @@ export function useSettingsHost(updater: Updater) {
       port.close();
     };
   }, []);
-  const { supported, label, busy, notice } = updater;
-  useEffect(() => { channel.current?.send({ supported, label, busy, notice }); }, [supported, label, busy, notice]);
+  const { policy, label, busy, notice } = updater;
+  useEffect(() => { channel.current?.send({ policy, label, busy, notice }); }, [policy, label, busy, notice]);
   return { inline, openSettings, closeSettings: () => setInline(null) };
 }
 
@@ -102,7 +102,7 @@ export function useWindowUpdates() {
   useEffect(() => {
     const port = updateChannel(message => {
       if (!message || typeof message !== "object") return;
-      if ("supported" in message && typeof message.supported === "boolean") setState(message);
+      if ("policy" in message && ["unsupported", "local", "supported"].includes(message.policy)) setState(message);
       if ("section" in message && message.section === "ai" && Number.isSafeInteger(message.id)) {
         setAiRequest(message.id);
         port.send({ received: message.id });

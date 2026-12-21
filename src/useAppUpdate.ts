@@ -3,15 +3,24 @@ import { isTauri } from "@tauri-apps/api/core";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useToast } from "./components/Toast";
-import { t, tf } from "./i18n";
-import { savedSettings } from "./settings";
+import { resolveLocale, t, tf } from "./i18n";
+import { getSettings, savedSettings } from "./settings";
 
 const STARTUP_DELAY = 10_000;
 const CHECK_INTERVAL = 24 * 60 * 60 * 1000;
 
+type UpdatePolicy = "unsupported" | "local" | "supported";
+const localUpdate = {
+  en: { label: "Local development build", notice: "To keep the local signature, update DBDock with pnpm install:local." },
+  "zh-CN": { label: "本地开发版", notice: "为保留本地签名，请运行 pnpm install:local 更新 DBDock。" },
+  "zh-TW": { label: "本機開發版", notice: "為保留本機簽章，請執行 pnpm install:local 更新 DBDock。" },
+  ja: { label: "ローカル開発版", notice: "ローカル署名を維持するには、pnpm install:local を実行して DBDock を更新してください。" },
+};
+
 export function useAppUpdate(automatic: boolean, restart: () => Promise<void>) {
   const toast = useToast();
-  const [supported, setSupported] = useState(false);
+  const [policy, setPolicy] = useState<UpdatePolicy>("unsupported");
+  const supported = policy === "supported";
   const [available, setAvailable] = useState<Update | null>(null);
   const [installed, setInstalled] = useState(false);
   const [status, setStatus] = useState<"checking" | "installing" | null>(null);
@@ -25,14 +34,14 @@ export function useAppUpdate(automatic: boolean, restart: () => Promise<void>) {
   useEffect(() => {
     if (!isTauri()) return;
     let active = true;
-    void invoke<boolean>("supports_app_updates").then((value) => {
-      if (active) setSupported(value);
+    void invoke<UpdatePolicy>("app_update_policy").then((value) => {
+      if (active) setPolicy(value);
     }).catch(() => {});
     return () => { active = false; };
   }, []);
 
   const checkForUpdates = useCallback(async (manual: boolean) => {
-    if (busy.current) return;
+    if (!supported || busy.current) return;
     if (!manual && !savedSettings().automaticallyCheckForUpdates) return;
     busy.current = true;
     setStatus("checking");
@@ -55,7 +64,7 @@ export function useAppUpdate(automatic: boolean, restart: () => Promise<void>) {
       busy.current = false;
       setStatus(null);
     }
-  }, [report]);
+  }, [supported, report]);
 
   useEffect(() => {
     if (!supported || !automatic || available || installed) return;
@@ -67,6 +76,12 @@ export function useAppUpdate(automatic: boolean, restart: () => Promise<void>) {
       window.clearInterval(daily);
     };
   }, [supported, automatic, available, installed, checkForUpdates]);
+
+  if (policy === "local") {
+    const { label, notice } = localUpdate[resolveLocale(getSettings().language)];
+    const explain = () => toast("info", notice);
+    return { policy, label, notice, pending: false, busy: false, run: explain, checkManually: explain };
+  }
 
   const checkManually = () => {
     if (!supported || busy.current) return;
@@ -108,6 +123,6 @@ export function useAppUpdate(automatic: boolean, restart: () => Promise<void>) {
     : available ? tf("Install {version}", { version: available.version })
     : t("Check for Updates");
 
-  return { supported, notice, pending: !!available || installed, busy: status !== null, label, run,
+  return { policy, notice, pending: !!available || installed, busy: status !== null, label, run,
     checkManually: supported && status === null ? checkManually : undefined };
 }
