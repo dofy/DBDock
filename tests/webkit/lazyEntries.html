@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Lazy window and workspace entry points</title></head>
+<body><div id="root"></div>
+<script type="module">
+  import { createElement as h } from "react";
+  import { createRoot } from "react-dom/client";
+  import { flushSync } from "react-dom";
+  import App from "../../src/App";
+
+  const scenario = new URLSearchParams(location.search).get("case") || "workspaces";
+  const assert = (ok, reason) => { if (!ok) throw Error(reason); };
+  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+  async function waitFor(read, reason) {
+    const deadline = performance.now() + 7000;
+    do {
+      const value = read();
+      if (value) return value;
+      await delay(15);
+    } while (performance.now() < deadline);
+    throw Error(reason);
+  }
+
+  const conns = [
+    {
+      id: "c-sql", name: "PG Lazy", kind: "postgres", host: "127.0.0.1", port: 5432, user: "postgres",
+      database: "app", file: "", redisDb: 0, cfAccountId: "", options: "", color: "#6b8afd", env: "local",
+      group: "", ssh: { enabled: false, host: "", port: 22, user: "", auth: "key", keyPath: "" },
+    },
+    {
+      id: "c-redis", name: "Redis Lazy", kind: "redis", host: "127.0.0.1", port: 6379, user: "",
+      database: "", file: "", redisDb: 0, cfAccountId: "", options: "", color: "#ef4444", env: "local",
+      group: "", ssh: { enabled: false, host: "", port: 22, user: "", auth: "key", keyPath: "" },
+    },
+    {
+      id: "c-mongo", name: "Mongo Lazy", kind: "mongodb", host: "127.0.0.1", port: 27017, user: "",
+      database: "shop", file: "", redisDb: 0, cfAccountId: "", options: "", color: "#22c55e", env: "local",
+      group: "", ssh: { enabled: false, host: "", port: 22, user: "", auth: "key", keyPath: "" },
+    },
+  ];
+
+  const handlers = {
+    list_groups: () => [],
+    list_connections: () => conns,
+    set_menu_language: () => {},
+    "plugin:event|listen": () => 1,
+    "plugin:event|unlisten": () => {},
+    "plugin:app|version": () => "1.5.1",
+    "plugin:window|set_title": () => {},
+    "plugin:window|set_focus": () => {},
+    supports_app_updates: () => false,
+    has_ai_key: () => false,
+    mcp_client_configurations: () => [],
+    debug_log_enabled: () => false,
+    debug_log_read: () => ({ enabled: false, entries: [] }),
+    begin_connect: () => {},
+    cancel_connect: () => {},
+    begin_browser_request: () => {},
+    cancel_browser_request: () => {},
+    connect: ({ id }) => {
+      const conn = conns.find(item => item.id === id);
+      assert(conn, "Unknown connection: " + id);
+      return {
+        sessionId: "sess-" + conn.kind,
+        kind: conn.kind,
+        serverVersion: conn.kind === "postgres" ? "PostgreSQL 16" : conn.kind === "redis" ? "7.2" : "7.0",
+        defaultSchema: conn.kind === "postgres" ? "public" : conn.database,
+        sqlProtection: "automatic",
+        canCancelQuery: true,
+      };
+    },
+    disconnect: () => {},
+    sql_databases: () => ["app"],
+    sql_schemas: () => ["public"],
+    sql_tables: () => [{ name: "users", kind: "table" }],
+    sql_completion_session: () => ({ searchPath: ["public"], schemas: ["public"] }),
+    sql_columns: () => ({ users: [{ name: "id", dataType: "integer", nullable: false }] }),
+    redis_scan: () => ({ cursor: 0, keys: [{ key: "session:1", id: "session:1", type: "string", ttl: -1 }] }),
+    redis_select: () => ({ db: 0, dbsize: 1 }),
+    mongo_databases: () => ["shop"],
+    mongo_collections: () => ["orders"],
+    mongo_find: () => ({ docs: [{ _id: "1", total: 42 }], hasMore: false, elapsedMs: 1 }),
+    mongo_count: () => 1,
+  };
+
+  const unexpected = [];
+  window.isTauri = true;
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+  window.__TAURI_INTERNALS__ = {
+    metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+    transformCallback: () => 1,
+    async invoke(command, args) {
+      if (!(command in handlers)) {
+        unexpected.push(command);
+        throw Error("Unexpected IPC: " + command);
+      }
+      return handlers[command](args);
+    },
+  };
+
+  function hasGlobalTokens(win, doc) {
+    const style = win.getComputedStyle(doc.documentElement);
+    return style.getPropertyValue("--bg").trim().length > 0 && style.getPropertyValue("--accent").trim().length > 0;
+  }
+
+  function mountWindow(label) {
+    const frame = document.createElement("iframe");
+    frame.style.cssText = "width:760px;height:480px;border:0;position:fixed;inset:0";
+    frame.srcdoc =
+      '<!doctype html><div id="root"></div>' +
+      `<script>window.isTauri=true;window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener(){}};window.__TAURI_INTERNALS__={...parent.__TAURI_INTERNALS__,metadata:{currentWindow:{label:${JSON.stringify(label)}},currentWebview:{label:${JSON.stringify(label)}}}};<\/script>` +
+      '<script type="module" src="/src/main.tsx"><\/script>';
+    document.body.append(frame);
+    return frame;
+  }
+
+  async function testWindows() {
+    const mainFrame = mountWindow("main");
+    const settingsFrame = mountWindow("settings");
+    const debugFrame = mountWindow("debug-console");
+
+    await Promise.all([
+      waitFor(() => mainFrame.contentDocument?.querySelectorAll(".card").length === 3, "Lazy main window did not load Home"),
+      waitFor(() => settingsFrame.contentDocument?.querySelector(".preferences"), "Lazy settings window did not render"),
+      waitFor(() => debugFrame.contentDocument?.querySelector(".debug-console"), "Lazy debug-console window did not render"),
+    ]);
+
+    assert(hasGlobalTokens(mainFrame.contentWindow, mainFrame.contentDocument), "Global CSS tokens missing in main window");
+    assert(hasGlobalTokens(settingsFrame.contentWindow, settingsFrame.contentDocument), "Global CSS tokens missing in settings window");
+    assert(hasGlobalTokens(debugFrame.contentWindow, debugFrame.contentDocument), "Global CSS tokens missing in debug-console window");
+
+    mainFrame.remove();
+    settingsFrame.remove();
+    debugFrame.remove();
+  }
+
+  async function testWorkspaces() {
+    const root = createRoot(document.querySelector("#root"));
+    flushSync(() => root.render(h(App)));
+
+    await waitFor(() => document.querySelectorAll(".card").length === 3, "Home connections did not load");
+    assert(hasGlobalTokens(window, document), "Global CSS tokens missing in App");
+
+    const openConn = async (name, selector) => {
+      const card = [...document.querySelectorAll(".card")].find(el => el.textContent.includes(name));
+      assert(card, "Missing connection card: " + name);
+      card.querySelector(".card-connect").click();
+      const ws = await waitFor(() => document.querySelector(selector), `Lazy workspace ${selector} did not render`);
+      assert(!ws.closest(".session").hidden, `Workspace ${selector} should be visible after connect`);
+      return ws;
+    };
+
+    const goHome = () => {
+      const homeTab = document.querySelector(".topbar .top-tab.home");
+      assert(homeTab, "Missing Home tab");
+      homeTab.click();
+    };
+
+    const sqlEl = await openConn("PG Lazy", ".sql-workspace");
+    goHome();
+    await waitFor(() => sqlEl.closest(".session").hidden, "SQL workspace should hide when returning Home");
+
+    const redisEl = await openConn("Redis Lazy", ".redis-workspace");
+    assert(sqlEl.isConnected, "Opening Redis workspace must not unmount SQL workspace");
+    goHome();
+    await waitFor(() => redisEl.closest(".session").hidden, "Redis workspace should hide when returning Home");
+
+    const mongoEl = await openConn("Mongo Lazy", ".mongo-workspace");
+    assert(sqlEl.isConnected && redisEl.isConnected, "Opening Mongo workspace must preserve SQL and Redis workspaces");
+
+    const tabs = () => [...document.querySelectorAll(".topbar .top-tab")];
+    tabs().find(tab => tab.textContent.includes("PG Lazy")).click();
+    await waitFor(() => !sqlEl.closest(".session").hidden && mongoEl.closest(".session").hidden, "Failed to switch back to SQL workspace");
+
+    tabs().find(tab => tab.textContent.includes("Redis Lazy")).click();
+    await waitFor(() => !redisEl.closest(".session").hidden && sqlEl.closest(".session").hidden, "Failed to switch back to Redis workspace");
+
+    tabs().find(tab => tab.textContent.includes("Mongo Lazy")).click();
+    await waitFor(() => !mongoEl.closest(".session").hidden && redisEl.closest(".session").hidden, "Failed to switch back to Mongo workspace");
+  }
+
+  (scenario === "windows" ? testWindows() : testWorkspaces()).then(() => {
+    assert(unexpected.length === 0, "Unexpected IPC calls: " + unexpected.join(", "));
+    window.webkit.messageHandlers.result.postMessage("ok");
+  }, (error) => {
+    const extra = unexpected.length ? `\nUnexpected IPC: ${unexpected.join(", ")}` : "";
+    const msg = (error?.message ? `${error.message}\n${error.stack || ""}` : String(error?.stack || error)) + extra;
+    window.webkit.messageHandlers.result.postMessage(msg);
+  });
+</script>
+</body>
+</html>

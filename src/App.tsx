@@ -1,13 +1,10 @@
 import { t, tf } from "./i18n";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { ConnectionForm } from "./components/ConnectionForm";
 import { Home } from "./components/Home";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import { invoke } from "./invoke";
-import { SqlWorkspace } from "./components/SqlWorkspace";
-import { RedisWorkspace } from "./components/RedisWorkspace";
-import { MongoWorkspace } from "./components/MongoWorkspace";
 import { SessionTabs, sessionPanel } from "./components/SessionTabs";
 import { ToastProvider, useToast } from "./components/Toast";
 import { SettingsDialog } from "./components/SettingsDialog";
@@ -30,6 +27,23 @@ import { useAppUpdate } from "./useAppUpdate";
 import { useConnectionProfiles } from "./useConnectionProfiles";
 import { pendingConnectionTabId, useConnectionSessions } from "./useConnectionSessions";
 
+const loadSqlWorkspace = () =>
+  import("./components/SqlWorkspace").then((module) => ({ default: module.SqlWorkspace }));
+const loadRedisWorkspace = () =>
+  import("./components/RedisWorkspace").then((module) => ({ default: module.RedisWorkspace }));
+const loadMongoWorkspace = () =>
+  import("./components/MongoWorkspace").then((module) => ({ default: module.MongoWorkspace }));
+
+const SqlWorkspace = lazy(loadSqlWorkspace);
+const RedisWorkspace = lazy(loadRedisWorkspace);
+const MongoWorkspace = lazy(loadMongoWorkspace);
+
+function preloadWorkspace(kind: string) {
+  if (kind === "redis") void loadRedisWorkspace();
+  else if (kind === "mongodb") void loadMongoWorkspace();
+  else void loadSqlWorkspace();
+}
+
 function Shell() {
   const dark = useDarkMode();
   const settings = useSettings();
@@ -51,6 +65,9 @@ function Shell() {
     opened, active, connecting, navigationRequest, dirtyTabs,
     connect, cancelPending,
   } = sessions;
+  useEffect(() => {
+    for (const { conn } of connecting) preloadWorkspace(conn.kind);
+  }, [connecting]);
   const connectRef = useRef(connect);
   connectRef.current = connect;
   type IncomingDraft = { id: string; connectionId: string; sql: string };
@@ -152,16 +169,18 @@ function Shell() {
           showTabNumbers: active === session.sessionId && heldTabModifier === "cmd",
         };
         return <div key={session.sessionId} {...sessionPanel(session.sessionId)} className="session" hidden={active !== session.sessionId}>
-          {session.kind === "redis" ? (
-            <RedisWorkspace {...workspace} />
-          ) : session.kind === "mongodb" ? (
-            <MongoWorkspace {...workspace} dark={dark} />
-          ) : (
-            <SqlWorkspace draft={drafts.find(item => item.sid === session.sessionId)} onDraftOpened={finishDraft} {...workspace} connectionId={conn.id} database={database} history={sqlHistory}
-              visible={active === session.sessionId} showQuick={showQuick && active === session.sessionId} onCatalog={setCatalog}
-              navigationRequest={navigationRequest?.sessionId === session.sessionId ? navigationRequest : undefined}
-              onNavigate={navigate} onVisit={recordVisit} dark={dark} />
-          )}
+          <Suspense fallback={null}>
+            {session.kind === "redis" ? (
+              <RedisWorkspace {...workspace} />
+            ) : session.kind === "mongodb" ? (
+              <MongoWorkspace {...workspace} dark={dark} />
+            ) : (
+              <SqlWorkspace draft={drafts.find(item => item.sid === session.sessionId)} onDraftOpened={finishDraft} {...workspace} connectionId={conn.id} database={database} history={sqlHistory}
+                visible={active === session.sessionId} showQuick={showQuick && active === session.sessionId} onCatalog={setCatalog}
+                navigationRequest={navigationRequest?.sessionId === session.sessionId ? navigationRequest : undefined}
+                onNavigate={navigate} onVisit={recordVisit} dark={dark} />
+            )}
+          </Suspense>
         </div>;
       })}
 
