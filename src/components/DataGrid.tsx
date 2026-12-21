@@ -673,7 +673,18 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
         role="region"
         aria-label={t("Data grid")}
       >
-        <table className={windowed ? "grid data-grid grid-windowed" : "grid data-grid"} aria-rowcount={result.rows.length + 1}>
+        <table
+          className={windowed ? "grid data-grid grid-windowed" : "grid data-grid"}
+          aria-rowcount={result.rows.length + 1}
+          onMouseDown={(e) => {
+            if (e.button !== 0) return;
+            const target = e.target instanceof Element ? e.target : null;
+            if (target?.closest(".cell-input, input, textarea")) return;
+            if (e.shiftKey) e.preventDefault();
+            const docSel = window.getSelection();
+            if (docSel && !docSel.isCollapsed) docSel.removeAllRanges();
+          }}
+        >
           <thead>
             <tr>
               <th className="rownum">#</th>

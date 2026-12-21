@@ -25,6 +25,53 @@ final class MarkedTextInput: NSObject, WKScriptMessageHandlerWithReply {
     }
 }
 
+final class MouseInput: NSObject, WKScriptMessageHandlerWithReply {
+    private var nextEventNumber = 1
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
+                               replyHandler: @escaping (Any?, String?) -> Void) {
+        guard let web = message.webView, let args = message.body as? [String: Any],
+              let action = args["action"] as? String,
+              let x = (args["x"] as? NSNumber)?.doubleValue,
+              let y = (args["y"] as? NSNumber)?.doubleValue else {
+            replyHandler(nil, "Invalid mouse input arguments"); return
+        }
+        let shift = (args["shift"] as? Bool) ?? false
+        let clickCount = (args["clickCount"] as? NSNumber)?.intValue ?? 1
+        let pt = NSPoint(x: x, y: web.bounds.height - y)
+        let flags: NSEvent.ModifierFlags = shift ? [.shift] : []
+        let eventType: NSEvent.EventType
+        switch action {
+        case "down": eventType = .leftMouseDown
+        case "drag": eventType = .leftMouseDragged
+        case "up": eventType = .leftMouseUp
+        default:
+            replyHandler(nil, "Unknown mouse action: \(action)"); return
+        }
+        let eventNum = nextEventNumber
+        if action == "up" { nextEventNumber += 1 }
+        guard let ev = NSEvent.mouseEvent(
+            with: eventType,
+            location: pt,
+            modifierFlags: flags,
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: eventNum,
+            clickCount: clickCount,
+            pressure: action == "up" ? 0 : 1
+        ) else {
+            replyHandler(nil, "Failed to construct NSEvent"); return
+        }
+        switch eventType {
+        case .leftMouseDown: web.mouseDown(with: ev)
+        case .leftMouseDragged: web.mouseDragged(with: ev)
+        case .leftMouseUp: web.mouseUp(with: ev)
+        default: break
+        }
+        replyHandler(true, nil)
+    }
+}
+
 let app = NSApplication.shared
 // Tests may focus DOM elements, but must never activate an app or key window.
 guard app.activationPolicy() == .prohibited || app.setActivationPolicy(.prohibited) else {
@@ -47,6 +94,9 @@ configuration.userContentController.addUserScript(WKUserScript(source: """
 configuration.userContentController.add(ResultReceiver(), name: "result")
 if CommandLine.arguments[1].hasSuffix("/vimInput.html") || CommandLine.arguments[1].hasSuffix("?case=group-ime") {
     configuration.userContentController.addScriptMessageHandler(MarkedTextInput(), contentWorld: .page, name: "ime")
+}
+if CommandLine.arguments[1].hasSuffix("/dataGridShiftSelect.html") {
+    configuration.userContentController.addScriptMessageHandler(MouseInput(), contentWorld: .page, name: "mouse")
 }
 var width: Double = 800
 var height: Double = 500

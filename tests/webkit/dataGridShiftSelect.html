@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>DataGrid Shift-Click and drag WebKit selection guard</title></head>
+<body style="margin:0;">
+<div id="root"></div>
+<script type="module">
+  import { createElement, useState } from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import CodeMirror from "@uiw/react-codemirror";
+  import { sql as sqlLang } from "@codemirror/lang-sql";
+  import { EditorView } from "@codemirror/view";
+  import { createEditorTheme } from "../../src/editorTheme";
+  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { TableView } from "../../src/components/TableView";
+  import { ToastProvider } from "../../src/components/Toast";
+  import { updateSettings, useSettings } from "../../src/settings";
+  import "../../src/styles.css";
+
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+
+  function nextTick() {
+    return new Promise((resolve) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => resolve();
+      ch.port2.postMessage(null);
+    });
+  }
+
+  function nextFrame() {
+    return new Promise((resolve) => requestAnimationFrame(resolve));
+  }
+
+  async function waitFor(check, message, tries = 120) {
+    for (let i = 0; i < tries; i++) {
+      const value = check();
+      if (value) return value;
+      await nextTick();
+    }
+    for (let i = 0; i < 16; i++) {
+      const value = check();
+      if (value) return value;
+      await nextFrame();
+    }
+    throw new Error(message);
+  }
+
+  async function nativeMouse(action, x, y, opts = {}) {
+    await window.webkit.messageHandlers.mouse.postMessage({
+      action,
+      x,
+      y,
+      shift: !!opts.shift,
+      clickCount: opts.clickCount ?? 1,
+    });
+  }
+
+  async function nativeClick(el, opts = {}) {
+    const rect = el.getBoundingClientRect();
+    const x = opts.x ?? rect.left + Math.min(20, rect.width / 2);
+    const y = opts.y ?? rect.top + rect.height / 2;
+    await nativeMouse("down", x, y, opts);
+    await nativeMouse("up", x, y, opts);
+    await nextTick();
+  }
+
+  async function nativeDrag(startEl, endEl, opts = {}) {
+    const a = startEl.getBoundingClientRect();
+    const b = endEl.getBoundingClientRect();
+    const sx = opts.sx ?? a.left + Math.min(12, a.width / 4);
+    const sy = opts.sy ?? a.top + a.height / 2;
+    const ex = opts.ex ?? b.left + Math.min(b.width - 8, b.width * 0.75);
+    const ey = opts.ey ?? b.top + b.height / 2;
+    const mx = (sx + ex) / 2;
+    const my = (sy + ey) / 2;
+    await nativeMouse("down", sx, sy, opts);
+    await nativeMouse("drag", mx, my, opts);
+    await nativeMouse("drag", ex, ey, opts);
+    await nativeMouse("up", ex, ey, opts);
+    await nextTick();
+  }
+
+  function selectedCoords() {
+    const cells = [...document.querySelectorAll("tbody td.sel")];
+    if (!cells.length) return null;
+    assert(cells.length === 1, `Expected single selected cell, found ${cells.length}`);
+    const cell = cells[0];
+    const tr = cell.closest("tr");
+    const r = Number(tr.getAttribute("aria-rowindex")) - 2;
+    const c = [...tr.querySelectorAll("td")].indexOf(cell) - 1;
+    return { r, c, cell, tr };
+  }
+
+  function cellAt(rowIndex, colIndex) {
+    // colIndex = -1 returns td.rownum, colIndex >= 0 returns data column cell
+    const tr = document.querySelector(`tbody tr[aria-rowindex="${rowIndex + 2}"]`);
+    assert(tr, `Missing row ${rowIndex}`);
+    const td = tr.querySelectorAll("td")[colIndex + 1];
+    assert(td, `Missing cell (${rowIndex}, ${colIndex})`);
+    return td;
+  }
+
+  function assertNoNativeSelection(label) {
+    const sel = window.getSelection();
+    const text = sel ? sel.toString() : "";
+    assert(text === "", `${label}: expected empty native selection, got ${JSON.stringify(text)}`);
+    assert(!sel || sel.isCollapsed || sel.rangeCount === 0, `${label}: expected collapsed selection`);
+  }
+
+  function press(target, key, opts = {}) {
+    const ev = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...opts });
+    flushSync(() => target.dispatchEvent(ev));
+    return ev;
+  }
+
+  try {
+    updateSettings({ language: "en", theme: "light" });
+    document.documentElement.dataset.theme = "light";
+
+    const copied = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText(text) {
+          copied.push(String(text));
+          return Promise.resolve();
+        },
+      },
+    });
+
+    const columns = ["createdAt", "updatedAt", "ipAddress", "userAgent", "userId"];
+    const rows = [
+      ["2026-12-14T03:36:22.793Z", "2026-12-14T03:36:22.793Z", "178.173.230.11", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", "izCtjpmZRkucJjTaDj2Muf8PmGolQUPK"],
+      ["2026-12-14T03:07:53.004Z", "2026-12-14T03:07:53.004Z", "178.173.230.11", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", "izCtjpmZRkucJjTaDj2Muf8PmGolQUPK"],
+      ["2026-12-13T21:54:03.733Z", "2026-12-13T21:54:03.733Z", "103.160.180.50", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", "izCtjpmZRkucJjTaDj2Muf8PmGolQUPK"],
+      ["2026-12-13T20:16:20.533Z", "2026-12-13T20:16:20.533Z", "103.160.180.44", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", "izCtjpmZRkucJjTaDj2Muf8PmGolQUPK"],
+      ["2026-12-13T18:04:11.120Z", "2026-12-13T18:04:11.120Z", "10.0.0.42", "Safari/605.1.15", "user-row-5-identifier"],
+    ];
+
+    window.__TAURI_INTERNALS__ = {
+      invoke(cmd) {
+        if (cmd === "sql_structure") {
+          return Promise.resolve({
+            columns: ["name", "type", "key"],
+            rows: [
+              ["createdAt", "text", "PRI"],
+              ["updatedAt", "text", ""],
+              ["ipAddress", "text", ""],
+              ["userAgent", "text", ""],
+              ["userId", "text", ""],
+            ],
+            elapsedMs: 1,
+          });
+        }
+        if (cmd === "sql_table_data") {
+          return Promise.resolve({
+            result: { columns, rows, elapsedMs: 1 },
+            sql: 'SELECT * FROM "session" ORDER BY "updatedAt" DESC LIMIT 100 OFFSET 0',
+            hasMore: false,
+            rowVersions: rows.map((_, i) => `v-${i}`),
+          });
+        }
+        if (cmd === "sql_table_count") return Promise.resolve(String(rows.length));
+        return Promise.resolve(null);
+      },
+      transformCallback() { return 0; },
+    };
+
+    function Host() {
+      useSettings();
+      const [sql, setSql] = useState('SELECT "createdAt", "ipAddress" FROM "session" LIMIT 10;');
+      return createElement(
+        "div",
+        {
+          className: "sql-workspace",
+          style: { width: "100vw", height: "100vh", display: "flex", flexDirection: "column", overflow: "hidden" },
+        },
+        createElement(
+          "div",
+          { style: { flex: "1 1 0", minHeight: 0, display: "flex", flexDirection: "column" } },
+          createElement(
+            FeedbackDialogProvider,
+            null,
+            createElement(
+              ToastProvider,
+              null,
+              createElement(TableView, {
+                sessionId: "shift-select-test",
+                kind: "postgres",
+                schema: "public",
+                table: "session",
+                isView: false,
+                sidePanelOpen: false,
+                onRowToggle() {},
+                protection: "automatic",
+                connectionName: "fixture",
+                env: "local",
+                dark: false,
+                onSchemaChanged() {},
+                onReconnected() {},
+                onDirtyChange() {},
+              }),
+            ),
+          ),
+        ),
+        createElement(
+          "div",
+          { className: "editor", style: { height: "80px", flexShrink: 0 } },
+          createElement(CodeMirror, {
+            value: sql,
+            onChange: setSql,
+            extensions: [sqlLang()],
+            theme: createEditorTheme(false),
+            height: "100%",
+          }),
+        ),
+      );
+    }
+
+    const root = createRoot(document.querySelector("#root"));
+    flushSync(() => root.render(createElement(Host)));
+
+    await waitFor(() => document.querySelector("table.grid.data-grid tbody td"), "DataGrid rows did not load");
+    await nextFrame();
+
+    const table = document.querySelector("table.grid.data-grid");
+    const tbody = table.querySelector("tbody");
+    const headerTh = table.querySelector("thead th:nth-child(3)");
+    const cellA = cellAt(0, 1);
+    const cellB = cellAt(2, 3);
+    const rowNum4 = cellAt(4, -1);
+
+    // Verify WebKit computed user-select on grid table, headers, and cells
+    for (const [label, el] of [
+      ["table.grid.data-grid", table],
+      ["th", headerTh],
+      ["td", cellA],
+      ["td.rownum", rowNum4],
+    ]) {
+      const style = getComputedStyle(el);
+      assert(
+        style.webkitUserSelect === "none",
+        `Expected ${label} -webkit-user-select: none, got "${style.webkitUserSelect}"`,
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Click cell A (0,1), then Shift-Click cell B (2,3) & Shift-Click # (4,-1)
+    // -------------------------------------------------------------------------
+    await nativeClick(cellA);
+    await waitFor(() => selectedCoords()?.r === 0 && selectedCoords()?.c === 1, "Initial click did not select (0, 1)");
+    assert(document.activeElement === tbody, "Initial click did not focus tbody");
+    assertNoNativeSelection("after initial click");
+
+    await nativeClick(cellB, { shift: true });
+    await waitFor(() => selectedCoords()?.r === 2 && selectedCoords()?.c === 3, "Shift-Click did not move selection to (2, 3)");
+    assert(document.activeElement === tbody, "Shift-Click did not keep focus on tbody");
+    assertNoNativeSelection("after Shift-Click across rows and columns");
+
+    await nativeClick(rowNum4, { shift: true });
+    await waitFor(() => selectedCoords()?.r === 4 && selectedCoords()?.c === 0, "Shift-Click on # did not select (4, 0)");
+    assert(document.activeElement === tbody, "Shift-Click on # did not focus tbody");
+    assertNoNativeSelection("after Shift-Click on # rownum column");
+
+    // -------------------------------------------------------------------------
+    // 2. Select text in .cell-detail pre, then Shift-Click a grid cell
+    // -------------------------------------------------------------------------
+    const detailPre = await waitFor(() => document.querySelector(".cell-detail pre"), "Missing .cell-detail pre");
+    assert(
+      getComputedStyle(detailPre).webkitUserSelect === "text",
+      `Expected .cell-detail pre -webkit-user-select: text, got "${getComputedStyle(detailPre).webkitUserSelect}"`,
+    );
+
+    // Native mouse drag inside .cell-detail pre must actually select text
+    await nativeDrag(detailPre, detailPre, {
+      sx: detailPre.getBoundingClientRect().left + 8,
+      ex: detailPre.getBoundingClientRect().left + 120,
+    });
+    const detailSelected = window.getSelection()?.toString() ?? "";
+    assert(detailSelected.length > 0, `Expected native drag in .cell-detail pre to select text, got "${detailSelected}"`);
+
+    // Now Shift-Click a grid cell (1, 2): must clear stale selection and NOT extend into grid
+    const cell12 = cellAt(1, 2);
+    await nativeClick(cell12, { shift: true });
+    await waitFor(() => selectedCoords()?.r === 1 && selectedCoords()?.c === 2, "Cross-region Shift-Click did not select (1, 2)");
+    assert(document.activeElement === tbody, "Cross-region Shift-Click did not focus tbody");
+    assertNoNativeSelection("after Shift-Click following .cell-detail pre selection");
+
+    // -------------------------------------------------------------------------
+    // 3. Mouse drag across multiple rows and columns in the grid
+    // -------------------------------------------------------------------------
+    await nativeDrag(cellAt(0, 0), cellAt(3, 4));
+    assertNoNativeSelection("after mouse drag across data cells");
+
+    await nativeDrag(cellAt(0, -1), cellAt(3, 2));
+    assertNoNativeSelection("after mouse drag starting from # rownum column");
+
+    // -------------------------------------------------------------------------
+    // 4. Cmd+C / Ctrl+C copy after normal click and after Shift-Click
+    // -------------------------------------------------------------------------
+    await nativeClick(cellAt(0, 2));
+    await waitFor(() => selectedCoords()?.r === 0 && selectedCoords()?.c === 2, "Click (0, 2) failed");
+    press(tbody, "c", { metaKey: true });
+    assert(copied.at(-1) === "178.173.230.11", `Cmd+C after click copied "${copied.at(-1)}" instead of "178.173.230.11"`);
+
+    await nativeClick(cellAt(2, 2), { shift: true });
+    await waitFor(() => selectedCoords()?.r === 2 && selectedCoords()?.c === 2, "Shift-Click (2, 2) failed");
+    assertNoNativeSelection("after Shift-Click before copy");
+    press(tbody, "c", { metaKey: true });
+    assert(copied.at(-1) === "103.160.180.50", `Cmd+C after Shift-Click copied "${copied.at(-1)}" instead of "103.160.180.50"`);
+    press(tbody, "c", { ctrlKey: true });
+    assert(copied.at(-1) === "103.160.180.50", `Ctrl+C after Shift-Click copied "${copied.at(-1)}" instead of "103.160.180.50"`);
+
+    // -------------------------------------------------------------------------
+    // 5a. Double-click & Enter open inline .cell-input editor with text selection
+    // -------------------------------------------------------------------------
+    flushSync(() => cellAt(2, 2).dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    const cellInput = await waitFor(() => document.querySelector("textarea.cell-input"), "Inline .cell-input did not open on dblclick");
+    assert(document.activeElement === cellInput, "Inline .cell-input not focused");
+    assert(
+      getComputedStyle(cellInput).webkitUserSelect === "text",
+      `Expected .cell-input -webkit-user-select: text, got "${getComputedStyle(cellInput).webkitUserSelect}"`,
+    );
+    cellInput.setSelectionRange(0, 7);
+    assert(
+      cellInput.value.slice(cellInput.selectionStart, cellInput.selectionEnd) === "103.160",
+      "Expected text selection inside .cell-input",
+    );
+    // Shift-mousedown inside .cell-input must NOT be prevented by DataGrid's table handler
+    const inputShiftDown = new MouseEvent("mousedown", { button: 0, shiftKey: true, bubbles: true, cancelable: true });
+    cellInput.dispatchEvent(inputShiftDown);
+    assert(!inputShiftDown.defaultPrevented, "Shift-mousedown inside .cell-input must not call preventDefault()");
+    press(cellInput, "Escape");
+    await waitFor(() => !document.querySelector("textarea.cell-input"), "Escape did not close .cell-input");
+
+    // -------------------------------------------------------------------------
+    // 5b. RowDetails drawer keeps labels & textareas selectable
+    // -------------------------------------------------------------------------
+    const rowDetailsBtn = document.querySelector(".row-details-toggle");
+    assert(rowDetailsBtn, "RowDetails toggle button missing");
+    flushSync(() => rowDetailsBtn.click());
+    const rowDetails = await waitFor(() => document.querySelector(".row-details"), "RowDetails drawer did not open");
+    const rowLabel = rowDetails.querySelector(".row-field-head label");
+    const rowTextarea = rowDetails.querySelector(".row-field textarea");
+    assert(rowLabel && rowTextarea, "RowDetails field label/textarea missing");
+    assert(
+      getComputedStyle(rowLabel).webkitUserSelect !== "none",
+      `Expected RowDetails label selectable, got "${getComputedStyle(rowLabel).webkitUserSelect}"`,
+    );
+    rowTextarea.focus();
+    rowTextarea.setSelectionRange(0, 10);
+    assert(
+      rowTextarea.selectionEnd - rowTextarea.selectionStart === 10,
+      "Expected RowDetails textarea text selection to work",
+    );
+    // Native drag on RowDetails label selects text
+    await nativeDrag(rowLabel, rowLabel, {
+      sx: rowLabel.getBoundingClientRect().left + 2,
+      ex: rowLabel.getBoundingClientRect().left + 60,
+    });
+    assert(
+      (window.getSelection()?.toString() ?? "").length > 0,
+      "Expected native drag on RowDetails label to select text",
+    );
+
+    // -------------------------------------------------------------------------
+    // 5c. SQL Editor (CodeMirror) keeps text selectable
+    // -------------------------------------------------------------------------
+    const cmEditor = await waitFor(() => document.querySelector(".editor .cm-editor"), "CodeMirror .cm-editor missing");
+    const cmContent = await waitFor(() => document.querySelector(".editor .cm-content"), "CodeMirror .cm-content missing");
+    const cmLine = await waitFor(() => document.querySelector(".editor .cm-line"), "CodeMirror .cm-line missing");
+    assert(
+      getComputedStyle(cmContent).webkitUserSelect !== "none" && getComputedStyle(cmLine).webkitUserSelect !== "none",
+      `Expected CodeMirror SQL editor selectable, got content="${getComputedStyle(cmContent).webkitUserSelect}" line="${getComputedStyle(cmLine).webkitUserSelect}"`,
+    );
+    const cmView = EditorView.findFromDOM(cmEditor);
+    assert(cmView, "CodeMirror EditorView not found");
+    cmView.focus();
+    cmView.dispatch({ selection: { anchor: 0, head: 6 } });
+    await nextFrame();
+    const cmSlice = cmView.state.sliceDoc(cmView.state.selection.main.from, cmView.state.selection.main.to);
+    assert(cmSlice === "SELECT", `Expected CodeMirror selection "SELECT", got ${JSON.stringify(cmSlice)}`);
+    const cmDomSel = window.getSelection()?.toString() ?? "";
+    assert(cmDomSel === "SELECT", `Expected CodeMirror DOM selection "SELECT", got ${JSON.stringify(cmDomSel)}`);
+
+    flushSync(() => root.unmount());
+    window.webkit.messageHandlers.result.postMessage("ok");
+  } catch (error) {
+    window.webkit.messageHandlers.result.postMessage(`${error?.message || error}\n${error?.stack || ""}`);
+  }
+</script>
+</body>
+</html>
