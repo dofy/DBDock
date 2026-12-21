@@ -564,7 +564,7 @@ impl Store {
         Ok(cfg)
     }
 
-    /// Insert or replace by id; secrets in the keychain are untouched.
+    /// Import configs without supplying credentials.
     #[cfg(test)]
     pub fn upsert_many(&self, items: Vec<ConnectionConfig>) -> Result<(usize, usize)> {
         self.upsert_with_secrets(items.into_iter().map(|c| (c, SecretsInput::default())).collect())
@@ -581,8 +581,9 @@ impl Store {
             if let Some(password) = strip_mongo_password(&mut cfg)? {
                 if secrets.password.is_none() { secrets.password = Some(password); }
             }
-            updates.push((cfg.id.clone(), secrets.scoped(&cfg, None)));
-            match list.iter_mut().find(|c| c.id == cfg.id) {
+            let previous = list.iter_mut().find(|c| c.id == cfg.id);
+            updates.push((cfg.id.clone(), secrets.scoped(&cfg, previous.as_deref())));
+            match previous {
                 Some(slot) => {
                     *slot = cfg;
                     updated += 1;
@@ -693,6 +694,121 @@ mod tests {
         credentials.reads.lock().unwrap().clear();
         credentials.writes.lock().unwrap().clear();
         (store, credentials, dir, cfg)
+    }
+
+    fn import_profile(store: &Store, cfg: &ConnectionConfig, secrets: Option<crate::transfer::ExportSecrets>) -> Result<crate::sources::Report> {
+        let path = store.path.with_file_name("import.json");
+        let item = crate::transfer::ExportItem { config: cfg.clone(), secrets };
+        let file = serde_json::json!({"format": "dbdock.connections", "version": 1, "connections": [item]});
+        std::fs::write(&path, serde_json::to_vec(&file)?)?;
+        crate::sources::import_file(store, &path, None)
+    }
+
+    #[test]
+    fn ssh_import_switch_or_disable_clears_only_the_replaced_profiles_stale_copies() {
+        for vault in [false, true] {
+            for next in [Some(SshAuth::Key), Some(SshAuth::Password), None] {
+                let (store, credentials, dir, mut cfg) = ssh_fixture(vault);
+                let other = store.legacy_secrets("two").unwrap();
+                let expected = Secrets { password: store.legacy_secrets("one").unwrap().password, ..Default::default() };
+                if next == Some(SshAuth::Password) {
+                    cfg.ssh.auth = SshAuth::Key;
+                    store.write(&[cfg.clone(), store.get("two").unwrap()]).unwrap();
+                }
+                cfg.ssh.enabled = next.is_some();
+                cfg.ssh.auth = next.unwrap_or_default();
+                let report = import_profile(&store, &cfg, None).unwrap();
+                assert_eq!((report.added, report.updated, report.with_secrets), (0, 1, 0));
+                assert_eq!(store.get("one").unwrap().ssh_auth(), next);
+                assert!(store.legacy_secrets("one").unwrap() == expected, "stale per-field copy");
+                assert!(store.legacy_secrets("two").unwrap() == other);
+                assert!(!credentials.writes.lock().unwrap().iter().any(|(k, _)| k.starts_with("two:") || k == "one:password"));
+                if vault {
+                    let saved = store.vault().unwrap().unwrap();
+                    assert!(saved.secrets["one"] == expected && saved.secrets["two"] == other);
+                }
+                assert!(store.preview_secrets(&cfg, &SecretsInput::default()).unwrap() == expected);
+                assert!(saved_secrets(&store).unwrap() == expected);
+                assert!(store.export_snapshot(true, Some(&[cfg.id])).unwrap().1["one"] == expected);
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn ssh_import_repeated_id_uses_the_preceding_route_without_reviving_vault_secrets() {
+        let (store, _, dir, cfg) = ssh_fixture(true);
+        let mut off = cfg.clone();
+        off.ssh.enabled = false;
+        assert_eq!(store.upsert_many(vec![off, cfg]).unwrap(), (0, 2));
+        let saved = saved_secrets(&store).unwrap();
+        assert!(saved.password.is_some() && saved.ssh_password.is_none() && saved.ssh_passphrase.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ssh_import_distinguishes_empty_file_fields_mixed_payloads_and_explicit_clears() {
+        use crate::transfer::ExportSecrets;
+        for vault in [false, true] {
+            let (store, _, dir, mut cfg) = ssh_fixture(vault);
+            let original = store.legacy_secrets("one").unwrap();
+            let empty = ExportSecrets { ssh_password: Some(String::new()), ..Default::default() };
+            assert_eq!(import_profile(&store, &cfg, Some(empty)).unwrap().with_secrets, 0);
+            let raw = || if vault { store.vault().unwrap().unwrap().secrets["one"].clone() }
+                else { store.legacy_secrets("one").unwrap() };
+            assert!(raw().ssh_password == original.ssh_password && raw().ssh_passphrase.is_none());
+            assert!(store.legacy_secrets("one").unwrap().ssh_passphrase.is_none());
+
+            cfg.ssh.auth = SshAuth::Key;
+            let sample = || Some(uuid::Uuid::new_v4().to_string());
+            let mixed = ExportSecrets { password: sample(), ssh_password: sample(), ssh_passphrase: sample() };
+            assert_eq!(import_profile(&store, &cfg, Some(mixed.clone())).unwrap().with_secrets, 1);
+            let expected = Secrets { password: mixed.password, ssh_passphrase: mixed.ssh_passphrase, ..Default::default() };
+            assert!(raw() == expected && store.legacy_secrets("one").unwrap().ssh_password.is_none());
+            import_profile(&store, &cfg, None).unwrap();
+            assert!(raw() == expected);
+            let clear = SecretsInput { ssh_passphrase: Some(String::new()), ..Default::default() };
+            store.upsert_with_secrets(vec![(cfg, clear)]).unwrap();
+            assert!(raw().ssh_passphrase.is_none() && raw().password == expected.password);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn ssh_import_unrelated_edits_and_new_profiles_leave_historical_entries_alone() {
+        let (store, credentials, dir, mut cfg) = ssh_fixture(true);
+        cfg.ssh.enabled = false;
+        store.write(&[cfg.clone(), store.get("two").unwrap()]).unwrap();
+        let before = credentials.values.lock().unwrap().clone();
+        assert_eq!(import_profile(&store, &cfg, None).unwrap().updated, 1);
+        cfg.id.clear();
+        cfg.ssh.enabled = true;
+        assert_eq!(import_profile(&store, &cfg, None).unwrap().added, 1);
+        assert!(credentials.reads.lock().unwrap().is_empty());
+        assert!(credentials.writes.lock().unwrap().is_empty());
+        assert!(*credentials.values.lock().unwrap() == before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ssh_import_failed_delete_rolls_back_and_retry_preserves_recovery_vault() {
+        let (store, credentials, dir, mut cfg) = ssh_fixture(true);
+        let mut values = credentials.values.lock().unwrap();
+        let old = values.remove(VAULT_ACCOUNT).unwrap();
+        values.insert(OLD_VAULT_ACCOUNT.into(), old.clone());
+        let before = values.clone();
+        drop(values);
+        cfg.ssh.enabled = false;
+        *credentials.fail_delete.lock().unwrap() = Some("one:ssh_password".into());
+        assert!(import_profile(&store, &cfg, None).is_err());
+        assert!(store.get("one").unwrap().ssh.enabled);
+        assert!(*credentials.values.lock().unwrap() == before);
+        *credentials.fail_delete.lock().unwrap() = None;
+        import_profile(&store, &cfg, None).unwrap();
+        let saved = store.vault().unwrap().unwrap();
+        assert!(saved.secrets["one"].ssh_password.is_none() && saved.secrets["one"].ssh_passphrase.is_none());
+        assert!(credentials.values.lock().unwrap()[OLD_VAULT_ACCOUNT] == old);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
