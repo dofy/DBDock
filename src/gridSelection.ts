@@ -23,6 +23,8 @@ export interface GridSelectionSummary {
   colCount: number;
   cellCount: number;
   selectedRows: readonly number[];
+  /** Inclusive column bounds of the active selection (omitted when mode === "none"). */
+  colRange?: { start: number; end: number };
 }
 
 export interface RowSelectionSlice {
@@ -179,18 +181,102 @@ export function clampSelection(
     return { kind: "range", anchor, focus, fullRows: state.fullRows };
   }
 
+  let allInBounds = true;
+  for (const r of state.rows) {
+    if (!Number.isInteger(r) || r < 0 || r >= rowCount) {
+      allInBounds = false;
+      break;
+    }
+  }
+  const focusCol = Math.max(0, Math.min(colCount - 1, Math.trunc(state.focus.c)));
+  const anchorCol = Math.max(0, Math.min(colCount - 1, Math.trunc(state.anchor.c)));
+  if (
+    allInBounds &&
+    state.rows.size > 0 &&
+    state.rows.has(state.focus.r) &&
+    state.rows.has(state.anchor.r) &&
+    focusCol === state.focus.c &&
+    anchorCol === state.anchor.c
+  ) {
+    return state;
+  }
+
   const rows = new Set<number>();
   for (const r of state.rows) {
     if (Number.isInteger(r) && r >= 0 && r < rowCount) rows.add(r);
   }
   if (rows.size === 0) return EMPTY_SELECTION;
-  const focusCol = Math.max(0, Math.min(colCount - 1, Math.trunc(state.focus.c)));
   const focusRow = rows.has(state.focus.r) ? state.focus.r : nearestRow(rows, Math.min(state.focus.r, rowCount - 1));
   const focus: CellCoord = { r: focusRow, c: focusCol };
-  const anchorCol = Math.max(0, Math.min(colCount - 1, Math.trunc(state.anchor.c)));
   const anchorRow = rows.has(state.anchor.r) ? state.anchor.r : focusRow;
   const anchor: CellCoord = { r: anchorRow, c: anchorCol };
   return { kind: "rows", rows, anchor, focus };
+}
+
+export function selectionsEqual(a: GridSelectionState, b: GridSelectionState): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "none") return true;
+  if (a.kind === "range" && b.kind === "range") {
+    return (
+      a.fullRows === b.fullRows &&
+      a.anchor.r === b.anchor.r &&
+      a.anchor.c === b.anchor.c &&
+      a.focus.r === b.focus.r &&
+      a.focus.c === b.focus.c
+    );
+  }
+  if (a.kind === "rows" && b.kind === "rows") {
+    if (
+      a.anchor.r !== b.anchor.r ||
+      a.anchor.c !== b.anchor.c ||
+      a.focus.r !== b.focus.r ||
+      a.focus.c !== b.focus.c ||
+      a.rows.size !== b.rows.size
+    ) {
+      return false;
+    }
+    for (const r of a.rows) {
+      if (!b.rows.has(r)) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Reconciles stored multi-selection state against current bounds and (when controlled)
+ * external focus changes so stale ranges or rows can never resurrect when coordinates repeat.
+ */
+export function reconcileSelection(
+  stored: GridSelectionState,
+  controlled: boolean,
+  rawSel: CellCoord | null,
+  rowCount: number,
+  colCount: number,
+): GridSelectionState {
+  if (rowCount <= 0 || colCount <= 0) return EMPTY_SELECTION;
+  const clamped = clampSelection(stored, rowCount, colCount);
+  if (!controlled) return clamped;
+  if (!rawSel) return EMPTY_SELECTION;
+  if (rawSel.r < 0 || rawSel.r >= rowCount || rawSel.c < 0 || rawSel.c >= colCount) {
+    return EMPTY_SELECTION;
+  }
+  const focus = getSelectionFocus(clamped);
+  if (focus && focus.r === rawSel.r && focus.c === rawSel.c) {
+    return clamped;
+  }
+  return selectSingleCell(rawSel.r, rawSel.c, rowCount, colCount);
+}
+
+/**
+ * Vertical-only Shift navigation (Shift+ArrowUp/Down, Shift+PageUp/PageDown) keeps full-row
+ * mode when the current selection is already full-row; horizontal Shift movement switches to a
+ * rectangular cell range.
+ */
+export function shouldPreserveFullRows(state: GridSelectionState, verticalOnly: boolean): boolean {
+  if (!verticalOnly) return false;
+  return (state.kind === "range" && state.fullRows) || state.kind === "rows";
 }
 
 export function getSelectionFocus(state: GridSelectionState): CellCoord | null {
@@ -228,6 +314,7 @@ export function summarizeSelection(state: GridSelectionState, colCount: number):
       colCount,
       cellCount: selectedRows.length * colCount,
       selectedRows,
+      colRange: { start: 0, end: colCount - 1 },
     };
   }
   const range = getSelectionRange(state, colCount)!;
@@ -235,13 +322,14 @@ export function summarizeSelection(state: GridSelectionState, colCount: number):
   const spanCols = range.maxC - range.minC + 1;
   const cellCount = rowCount * spanCols;
   const selectedRows = getSelectedRowsAscending(state);
+  const colRange = { start: range.minC, end: range.maxC };
   if (state.fullRows) {
-    return { mode: "rows", rowCount, colCount: spanCols, cellCount, selectedRows };
+    return { mode: "rows", rowCount, colCount: spanCols, cellCount, selectedRows, colRange };
   }
   if (cellCount <= 1) {
-    return { mode: "cell", rowCount: 1, colCount: 1, cellCount: 1, selectedRows };
+    return { mode: "cell", rowCount: 1, colCount: 1, cellCount: 1, selectedRows, colRange };
   }
-  return { mode: "range", rowCount, colCount: spanCols, cellCount, selectedRows };
+  return { mode: "range", rowCount, colCount: spanCols, cellCount, selectedRows, colRange };
 }
 
 export function isMultiCellSelection(state: GridSelectionState, colCount: number): boolean {

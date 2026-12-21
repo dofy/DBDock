@@ -16,7 +16,6 @@ import {
   type RafThrottle,
 } from "../gridVirtual";
 import {
-  clampSelection,
   EMPTY_SELECTION,
   extendRangeSelection,
   getRowSelectionSlice,
@@ -25,9 +24,12 @@ import {
   isMultiRowModifier,
   RANGE_EDGE_BOTTOM,
   RANGE_EDGE_TOP,
+  reconcileSelection,
+  selectionsEqual,
   selectSingleCell,
   selectWholeRow,
   serializeSelectionToTsv,
+  shouldPreserveFullRows,
   summarizeSelection,
   toggleRowSelection,
   type GridSelectionState,
@@ -370,18 +372,13 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
   const [multiSel, setMultiSel] = useState<GridSelectionState>(EMPTY_SELECTION);
   const columns = result.columns.length ? result.columns : (fallbackColumns ?? EMPTY_COLUMNS);
   const rawSel = selection ? selection.current : localSelection;
-  const effectiveSel = useMemo<GridSelectionState>(() => {
-    const rowCount = result.rows.length;
-    const colCount = columns.length;
-    if (rowCount <= 0 || colCount <= 0) return EMPTY_SELECTION;
-    const clamped = clampSelection(multiSel, rowCount, colCount);
-    if (!selection) return clamped;
-    if (!rawSel) return EMPTY_SELECTION;
-    if (rawSel.r < 0 || rawSel.r >= rowCount || rawSel.c < 0 || rawSel.c >= colCount) return EMPTY_SELECTION;
-    const focus = getSelectionFocus(clamped);
-    if (focus && focus.r === rawSel.r && focus.c === rawSel.c) return clamped;
-    return selectSingleCell(rawSel.r, rawSel.c, rowCount, colCount);
-  }, [multiSel, selection, rawSel, result.rows.length, columns.length]);
+  const rawSelRef = useRef(rawSel);
+  rawSelRef.current = rawSel;
+  const selfEmittedRef = useRef<{ focus: Selection | null; prevRaw: Selection | null } | null>(null);
+  const effectiveSel = useMemo(
+    () => reconcileSelection(multiSel, !!selection, rawSel, result.rows.length, columns.length),
+    [multiSel, selection, rawSel, result.rows.length, columns.length],
+  );
   const effectiveSelRef = useRef(effectiveSel);
   effectiveSelRef.current = effectiveSel;
 
@@ -404,12 +401,43 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
   const pointerFocusingRef = useRef(false);
 
   const applySelection = useCallback((next: GridSelectionState) => {
+    const focus = getSelectionFocus(next);
+    selfEmittedRef.current = { focus, prevRaw: rawSelRef.current };
     effectiveSelRef.current = next;
     setMultiSel(next);
-    const focus = getSelectionFocus(next);
     selRef.current = focus;
     setSelRef.current(focus);
   }, []);
+
+  // Persist clearing/clamping of internal multiSel whenever external controlled focus clears/diverges
+  // or row/column bounds shrink, so stale ranges or rows can never resurrect on coordinate reuse.
+  useLayoutEffect(() => {
+    const pending = selfEmittedRef.current;
+    if (pending) {
+      const sameCoord = (a: Selection | null, b: Selection | null) =>
+        (!a && !b) || (!!a && !!b && a.r === b.r && a.c === b.c);
+      const rawMatchesEmitted = sameCoord(pending.focus, rawSel);
+      const rawStillPrev = sameCoord(pending.prevRaw, rawSel);
+      if (rawMatchesEmitted) {
+        selfEmittedRef.current = null;
+      } else if (selection && !rawStillPrev) {
+        selfEmittedRef.current = null;
+      } else if (selection && rawStillPrev) {
+        return;
+      } else {
+        selfEmittedRef.current = null;
+      }
+    }
+    if (!selectionsEqual(multiSel, effectiveSel)) {
+      effectiveSelRef.current = effectiveSel;
+      setMultiSel(effectiveSel);
+      if (!selection) {
+        const nextFocus = getSelectionFocus(effectiveSel);
+        selRef.current = nextFocus;
+        setLocalSelection(nextFocus);
+      }
+    }
+  }, [multiSel, effectiveSel, rawSel, selection]);
 
   const selectionSummary = useMemo(
     () => summarizeSelection(effectiveSel, columns.length),
@@ -421,7 +449,10 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
   useLayoutEffect(() => {
     const cb = onSelectionSummaryChangeRef.current;
     if (!cb) return;
-    const sig = `${selectionSummary.mode}:${selectionSummary.rowCount}:${selectionSummary.colCount}:${selectionSummary.cellCount}:${selectionSummary.selectedRows.join(",")}`;
+    const colRangeSig = selectionSummary.colRange
+      ? `${selectionSummary.colRange.start}-${selectionSummary.colRange.end}`
+      : "";
+    const sig = `${selectionSummary.mode}:${selectionSummary.rowCount}:${selectionSummary.colCount}:${selectionSummary.cellCount}:${colRangeSig}:${selectionSummary.selectedRows.join(",")}`;
     if (sig === lastSummarySigRef.current) return;
     lastSummarySigRef.current = sig;
     cb(selectionSummary);
@@ -505,6 +536,7 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
   // before measuring the new window, so a stale editor can never write into the replacement dataset.
   useLayoutEffect(() => {
     datasetGenRef.current += 1;
+    selfEmittedRef.current = null;
     activeEditorRef.current = null;
     editCellRef.current = null;
     restoreFocus.current = false;
@@ -608,7 +640,11 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
     if (e.shiftKey) {
       applySelection(extendRangeSelection(effectiveSelRef.current, r, c, totalRows, totalCols, false));
     } else if (isMultiRowModifier(e)) {
-      applySelection(toggleRowSelection(effectiveSelRef.current, r, c, totalRows, totalCols));
+      const next = toggleRowSelection(effectiveSelRef.current, r, c, totalRows, totalCols);
+      const nextFocus = getSelectionFocus(next);
+      // One-shot reveal when deselecting the clicked row falls focus back to another (possibly offscreen) row.
+      if (nextFocus && nextFocus.r !== r) revealCell.current = true;
+      applySelection(next);
     } else {
       applySelection(selectSingleCell(r, c, totalRows, totalCols));
     }
@@ -622,7 +658,10 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
     if (e.shiftKey) {
       applySelection(extendRangeSelection(effectiveSelRef.current, r, 0, totalRows, totalCols, true));
     } else if (isMultiRowModifier(e)) {
-      applySelection(toggleRowSelection(effectiveSelRef.current, r, 0, totalRows, totalCols));
+      const next = toggleRowSelection(effectiveSelRef.current, r, 0, totalRows, totalCols);
+      const nextFocus = getSelectionFocus(next);
+      if (nextFocus && nextFocus.r !== r) revealCell.current = true;
+      applySelection(next);
     } else {
       applySelection(selectWholeRow(r, totalRows, totalCols));
     }
@@ -848,36 +887,38 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
             }}
             onKeyDown={(e) => {
               if (e.target !== e.currentTarget || activeEdit || !result.rows.length || isImeKey(e.nativeEvent)) return;
-              const moveTo = (targetRow: number, targetCol: number) => {
+              const moveTo = (targetRow: number, targetCol: number, verticalOnly = false) => {
                 e.preventDefault();
                 revealCell.current = true;
                 clearNativeSelection();
                 const r = Math.max(0, Math.min(result.rows.length - 1, targetRow));
                 const c = Math.max(0, Math.min(columns.length - 1, targetCol));
                 if (e.shiftKey) {
-                  applySelection(extendRangeSelection(effectiveSelRef.current, r, c, result.rows.length, columns.length, false));
+                  const cur = effectiveSelRef.current;
+                  const keepFullRows = shouldPreserveFullRows(cur, verticalOnly);
+                  applySelection(extendRangeSelection(cur, r, c, result.rows.length, columns.length, keepFullRows));
                 } else {
                   applySelection(selectSingleCell(r, c, result.rows.length, columns.length));
                 }
               };
               const curR = sel ? sel.r : 0;
               const curC = sel ? sel.c : 0;
-              const move = (dr: number, dc: number) => moveTo(sel ? curR + dr : 0, sel ? curC + dc : 0);
+              const move = (dr: number, dc: number) => moveTo(sel ? curR + dr : 0, sel ? curC + dc : 0, dc === 0);
               if (e.key === "ArrowDown") move(1, 0);
               else if (e.key === "ArrowUp") move(-1, 0);
               else if (e.key === "ArrowLeft") move(0, -1);
               else if (e.key === "ArrowRight") move(0, 1);
               else if (e.key === "Home") {
-                moveTo(e.ctrlKey || e.metaKey ? 0 : curR, 0);
+                moveTo(e.ctrlKey || e.metaKey ? 0 : curR, 0, false);
               } else if (e.key === "End") {
-                moveTo(e.ctrlKey || e.metaKey ? result.rows.length - 1 : curR, columns.length - 1);
+                moveTo(e.ctrlKey || e.metaKey ? result.rows.length - 1 : curR, columns.length - 1, false);
               } else if (e.key === "PageUp" || e.key === "PageDown") {
                 const vp = viewport.current;
                 const thRect = vp ? stickyHeaderRect(vp) : null;
                 const headerHeight = thRect && thRect.height > 0 ? thRect.height : GRID_ROW_HEIGHT;
                 const visibleBodyHeight = vp ? Math.max(GRID_ROW_HEIGHT, vp.clientHeight - headerHeight) : GRID_ROW_HEIGHT;
                 const pageStep = Math.max(1, Math.floor(visibleBodyHeight / GRID_ROW_HEIGHT));
-                moveTo(e.key === "PageDown" ? curR + pageStep : curR - pageStep, curC);
+                moveTo(e.key === "PageDown" ? curR + pageStep : curR - pageStep, curC, true);
               } else if (e.key === "Enter" && hasSel && sel && editing?.canEdit(sel.c) && editing.rowState(sel.r) !== "deleted") {
                 e.preventDefault();
                 startEdit(sel.r, sel.c);

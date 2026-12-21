@@ -4697,40 +4697,40 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
   background: color-mix(in srgb, var(--accent) 14%, var(--surface-0));
 }
 .grid.data-grid td.in-range.range-right {
-  border-right-color: color-mix(in srgb, var(--accent) 62%, var(--border-default));
+  border-right-color: color-mix(in srgb, var(--accent) 72%, var(--border-default));
 }
 .grid.data-grid td.in-range.range-bottom {
-  border-bottom-color: color-mix(in srgb, var(--accent) 62%, var(--border-default));
+  border-bottom-color: color-mix(in srgb, var(--accent) 72%, var(--border-default));
 }
 .grid.data-grid td.in-range.range-top:not(.dirty) {
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--accent) 62%, var(--border-default));
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--accent) 72%, var(--border-default));
 }
 .grid.data-grid td.in-range.range-left:not(.dirty) {
-  box-shadow: inset 1px 0 0 color-mix(in srgb, var(--accent) 62%, var(--border-default));
+  box-shadow: inset 1px 0 0 color-mix(in srgb, var(--accent) 72%, var(--border-default));
 }
 .grid.data-grid td.in-range.range-top.range-left:not(.dirty) {
   box-shadow:
-    inset 0 1px 0 color-mix(in srgb, var(--accent) 62%, var(--border-default)),
-    inset 1px 0 0 color-mix(in srgb, var(--accent) 62%, var(--border-default));
+    inset 0 1px 0 color-mix(in srgb, var(--accent) 72%, var(--border-default)),
+    inset 1px 0 0 color-mix(in srgb, var(--accent) 72%, var(--border-default));
 }
 .grid.data-grid td.dirty.in-range,
 .grid.data-grid tr.row-selected td.dirty {
-  background: color-mix(in srgb, var(--accent) 12%, var(--grid-dirty-bg));
+  background: color-mix(in srgb, var(--sel) 35%, var(--grid-dirty-bg));
   box-shadow: inset 3px 0 0 var(--grid-dirty-border);
 }
 .grid.data-grid td.dirty.in-range.range-top {
   box-shadow:
     inset 3px 0 0 var(--grid-dirty-border),
-    inset 0 1px 0 color-mix(in srgb, var(--accent) 62%, var(--border-default));
+    inset 0 1px 0 color-mix(in srgb, var(--accent) 72%, var(--border-default));
 }
 .grid.data-grid tr.row-deleted td.in-range:not(.rownum),
 .grid.data-grid tr.row-deleted.row-selected td:not(.rownum) {
   text-decoration: line-through;
-  background: color-mix(in srgb, var(--accent) 12%, var(--grid-deleted-bg));
+  background: color-mix(in srgb, var(--sel) 35%, var(--grid-deleted-bg));
 }
 .grid.data-grid tr.row-inserted td.in-range:not(.rownum),
 .grid.data-grid tr.row-inserted.row-selected td:not(.rownum) {
-  background: color-mix(in srgb, var(--accent) 12%, var(--grid-inserted-bg));
+  background: color-mix(in srgb, var(--sel) 35%, var(--grid-inserted-bg));
 }
 .grid.data-grid td.rownum.in-range,
 .grid.data-grid tr.row-selected td.rownum {

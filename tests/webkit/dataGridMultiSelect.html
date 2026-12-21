@@ -11,6 +11,7 @@
   import { sql as sqlLang } from "@codemirror/lang-sql";
   import { EditorView } from "@codemirror/view";
   import { createEditorTheme } from "../../src/editorTheme";
+  import { DataGrid } from "../../src/components/DataGrid";
   import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
   import { TableView } from "../../src/components/TableView";
   import { ToastProvider } from "../../src/components/Toast";
@@ -152,6 +153,42 @@
       },
     });
 
+    function assertCopyKeyPair(expected, label) {
+      const active = document.activeElement;
+      assert(active === getTbody(), `${label}: expected document.activeElement === tbody, got ${active?.tagName}.${active?.className}`);
+      const beforeMeta = copied.length;
+      press(active, "c", { metaKey: true });
+      assert(
+        copied.length === beforeMeta + 1 && copied.at(-1) === expected,
+        `${label} (Cmd+C): expected +1 copy ${JSON.stringify(expected)}, got len=${copied.length} (before=${beforeMeta}) val=${JSON.stringify(copied.at(-1))}`,
+      );
+      const beforeCtrl = copied.length;
+      press(active, "c", { ctrlKey: true });
+      assert(
+        copied.length === beforeCtrl + 1 && copied.at(-1) === expected,
+        `${label} (Ctrl+C): expected +1 copy ${JSON.stringify(expected)}, got len=${copied.length} (before=${beforeCtrl}) val=${JSON.stringify(copied.at(-1))}`,
+      );
+    }
+
+    function assertFocusHitTested(label) {
+      assertFocusVisibleAvoidSticky(label);
+      const scroll = document.querySelector(".grid-scroll");
+      const stickyTh = document.querySelector("table.grid thead th.rownum");
+      const cell = document.querySelector("tbody td.sel");
+      const vpRect = scroll.getBoundingClientRect();
+      const headRect = stickyTh.getBoundingClientRect();
+      const cellRect = cell.getBoundingClientRect();
+      const rownumRect = (cell.parentElement?.querySelector("td.rownum") ?? stickyTh).getBoundingClientRect();
+      const visibleTop = Math.max(vpRect.top, headRect.bottom);
+      const visibleBottom = vpRect.top + scroll.clientHeight;
+      const visibleLeft = Math.max(vpRect.left, rownumRect.right);
+      const visibleRight = vpRect.left + scroll.clientWidth;
+      const cx = Math.min(Math.max(cellRect.left + cellRect.width / 2, visibleLeft + 1), visibleRight - 1);
+      const cy = Math.min(Math.max(cellRect.top + cellRect.height / 2, visibleTop + 1), visibleBottom - 1);
+      const hit = document.elementFromPoint(cx, cy);
+      assert(hit && (hit === cell || cell.contains(hit)), `${label}: elementFromPoint(${cx.toFixed(1)}, ${cy.toFixed(1)}) hit ${hit?.tagName}.${hit?.className} instead of td.sel`);
+    }
+
     const columns = ["id", "name", "note", "tag", "active"];
     const baseSpecialRows = [
       [1, "alpha", "plain note", 'say "hi"', true],
@@ -168,6 +205,12 @@
       i === 1 ? 'q"uote' : `tag_${i + 1}`,
       i % 2 === 0,
     ]);
+    const big520Cols = Array.from({ length: 26 }, (_, c) => `c${c}`);
+    const big520Rows = Array.from({ length: 520 }, (_, r) =>
+      Array.from({ length: 26 }, (_, c) => `r${r}c${c}`),
+    );
+    const big520Result = { columns: big520Cols, rows: big520Rows, elapsedMs: 3 };
+    const shrinkBaseResult = { columns: ["id", "val"], rows: [[1, "r0"], [2, "r1"], [3, "r2"], [4, "r3"], [5, "r4"]], elapsedMs: 1 };
 
     window.__TAURI_INTERNALS__ = {
       invoke(cmd) {
@@ -202,14 +245,38 @@
     };
 
     let switchDataset;
+    let setHostMode;
+    let setShrinkRowCount;
     function Host() {
       useSettings();
+      const [mode, setMode] = useState("table");
       const [tableKey, setTableKey] = useState("small");
+      const [shrinkCount, setShrinkCount] = useState(5);
       const [sql, setSql] = useState('SELECT "id", "name" FROM "public"."events";');
       switchDataset = (next) => {
         datasetMode = next;
-        flushSync(() => setTableKey(next));
+        flushSync(() => {
+          setMode("table");
+          setTableKey(next);
+        });
       };
+      setHostMode = (next) => flushSync(() => setMode(next));
+      setShrinkRowCount = (n) => flushSync(() => setShrinkCount(n));
+      if (mode === "shrink") {
+        const sliced = { ...shrinkBaseResult, rows: shrinkBaseResult.rows.slice(0, shrinkCount) };
+        return createElement(
+          "div",
+          { className: "sql-workspace", style: { width: "100vw", height: "100vh", display: "flex", flexDirection: "column", overflow: "hidden" } },
+          createElement(ToastProvider, null, createElement(DataGrid, { result: sliced, resetKey: "fixed-shrink-key" })),
+        );
+      }
+      if (mode === "uncontrolled520") {
+        return createElement(
+          "div",
+          { className: "sql-workspace", style: { width: "100vw", height: "100vh", display: "flex", flexDirection: "column", overflow: "hidden" } },
+          createElement(ToastProvider, null, createElement(DataGrid, { result: big520Result })),
+        );
+      }
       return createElement(
         "div",
         {
@@ -454,6 +521,165 @@
     assert(deepLines.length === deepFocus.r + 1, `Expected ${deepFocus.r + 1} TSV lines across virtual window, got ${deepLines.length}`);
     assert(deepLines[0] === "item_1\t", `First virtual TSV line wrong: ${JSON.stringify(deepLines[0])}`);
     assert(deepLines.at(-1) === `item_${deepFocus.r + 1}\t${deepFocus.r % 4 === 0 ? "" : `note_${deepFocus.r + 1}`}`, `Last virtual TSV line wrong: ${JSON.stringify(deepLines.at(-1))}`);
+
+    // =========================================================================
+    // 6. Round 2 CTO #2: fullRows Shift+ArrowUp/Down preserves whole rows; Shift+ArrowRight switches to cell range
+    // =========================================================================
+    switchDataset("small-r2");
+    await waitFor(() => document.querySelector("table.grid.data-grid tbody tr[aria-rowindex=\"6\"]"), "Round 2 small table did not load");
+    await nextFrame();
+
+    await nativeClick(cellAt(1, -1));
+    await waitFor(() => document.querySelectorAll("tbody tr.row-selected").length === 1, "Clicking # on row 1 did not select whole row");
+    press(document.activeElement, "ArrowDown", { shiftKey: true });
+    await waitFor(() => document.querySelectorAll("tbody tr.row-selected").length === 2, "Shift+ArrowDown from fullRows did not preserve whole-row mode");
+    assert(document.querySelector(".table-selection-summary")?.textContent?.trim() === "2 rows selected", "Expected 2 rows selected after Shift+ArrowDown");
+    assertCopyKeyPair(
+      ['2\t"beta\ttab"\t\t"line1\nline2"\tfalse', '3\tgamma\t\t"mix\t""q""\r\nend"\ttrue'].join("\n"),
+      "fullRows Shift+ArrowDown",
+    );
+
+    press(document.activeElement, "ArrowUp", { shiftKey: true });
+    await waitFor(() => document.querySelectorAll("tbody tr.row-selected").length === 1, "Shift+ArrowUp did not shrink fullRows back to 1 row");
+
+    press(document.activeElement, "ArrowDown", { shiftKey: true });
+    await waitFor(() => document.querySelectorAll("tbody tr.row-selected").length === 2, "Shift+ArrowDown re-expand failed");
+    press(document.activeElement, "ArrowRight", { shiftKey: true });
+    await waitFor(
+      () => document.querySelectorAll("tbody tr.row-selected").length === 0 && document.querySelectorAll("tbody td.in-range:not(.rownum)").length === 4,
+      "Shift+ArrowRight from fullRows did not switch to 2x2 rectangular cell range",
+    );
+    assertCopyKeyPair('2\t"beta\ttab"\n3\tgamma', "fullRows -> Shift+ArrowRight cell range");
+
+    // =========================================================================
+    // 7. Round 2 P1 Path A: +Row A (idx 5) -> click (1,0) -> Shift+Click (5,0) -> delete row A -> +Row B (idx 5)
+    //    must NOT resurrect stale 5-cell range; Cmd+C & Ctrl+C must copy only "DEFAULT"
+    // =========================================================================
+    const addRowBtn = () => document.querySelector('button[aria-label="Add a row"]');
+    const delRowBtn = () => document.querySelector('button[aria-label="Delete or restore the selected row"]');
+    flushSync(() => addRowBtn().click());
+    await waitFor(() => document.querySelector('tbody tr[aria-rowindex="7"]'), "Inserted row A (index 5) missing");
+    await nativeClick(cellAt(1, 0));
+    await waitFor(() => selectedCoords()?.r === 1 && selectedCoords()?.c === 0, "Click (1,0) failed in Path A");
+    await nativeClick(cellAt(5, 0), { shift: true });
+    await waitFor(() => document.querySelectorAll("tbody td.in-range:not(.rownum)").length === 5, "Shift+Click (5,0) did not select 5 cells in Path A");
+
+    // Delete inserted row A -> selection clears to null and row count drops to 5
+    flushSync(() => delRowBtn().click());
+    await waitFor(() => !document.querySelector('tbody tr[aria-rowindex="7"]') && !selectedCoords(), "Delete inserted row A did not clear selection");
+
+    // Insert row B (reuses index 5!) -> focus tbody without clicking a cell -> stale range MUST NOT resurrect
+    flushSync(() => addRowBtn().click());
+    await waitFor(() => document.querySelector('tbody tr[aria-rowindex="7"]') && selectedCoords()?.r === 5 && selectedCoords()?.c === 0, "Inserted row B (index 5) did not select (5,0)");
+    assert(document.querySelectorAll("tbody td.in-range").length === 0, "Path A resurrected stale .in-range cells after re-inserting row index 5");
+    assert(!document.querySelector(".table-selection-summary"), "Path A resurrected stale selection summary");
+    getTbody().focus({ preventScroll: true });
+    assertCopyKeyPair("DEFAULT", "Path A re-inserted row index 5");
+
+    // Clean up inserted row B before Path B
+    flushSync(() => delRowBtn().click());
+    await waitFor(() => !document.querySelector('tbody tr[aria-rowindex="7"]'), "Cleanup delete row B failed");
+
+    // =========================================================================
+    // 8. Round 2 P1 Path B: click (2,2) -> Shift+Click (0,1) -> RowDetails Next -> Prev -> Close
+    //    must NOT resurrect stale 3x2 range when rawSel returns to (0,1)
+    // =========================================================================
+    await nativeClick(cellAt(2, 2));
+    await nativeClick(cellAt(0, 1), { shift: true });
+    await waitFor(() => document.querySelectorAll("tbody td.in-range:not(.rownum)").length === 6, "Path B 3x2 range did not form");
+    assert(selectedCoords()?.r === 0 && selectedCoords()?.c === 1, "Path B focus should be (0,1)");
+
+    flushSync(() => document.querySelector(".row-details-toggle").click());
+    await waitFor(() => document.querySelector(".row-details"), "Path B RowDetails did not open");
+    flushSync(() => document.querySelector('button[aria-label="Next row"]').click());
+    await waitFor(() => selectedCoords()?.r === 1 && selectedCoords()?.c === 1, "Path B RowDetails Next row failed");
+    flushSync(() => document.querySelector('button[aria-label="Previous row"]').click());
+    await waitFor(() => selectedCoords()?.r === 0 && selectedCoords()?.c === 1, "Path B RowDetails Previous row failed");
+    flushSync(() => document.querySelector('button[aria-label="Close row details"]').click());
+    await waitFor(() => !document.querySelector(".row-details"), "Path B RowDetails did not close");
+
+    assert(document.querySelectorAll("tbody td.in-range").length === 0, "Path B resurrected stale 3x2 range after RowDetails round-trip");
+    assert(!document.querySelector(".table-selection-summary"), "Path B resurrected stale selection summary");
+    assertCopyKeyPair("alpha", "Path B after RowDetails round-trip");
+
+    // =========================================================================
+    // 9. Round 2 P1 Path C: shrink rows past range/row selection then restore rows under same resetKey
+    //    evicted tail rows must NEVER resurrect
+    // =========================================================================
+    setHostMode("shrink");
+    await waitFor(() => document.querySelectorAll("table.grid.data-grid tbody tr").length === 5, "Path C 5-row grid did not mount");
+    await nextFrame();
+
+    // 9a. Range (1,0)..(4,0) -> shrink to 3 -> restore to 5 -> stays clamped to (1,0)..(2,0)
+    await nativeClick(cellAt(1, 0));
+    await nativeClick(cellAt(4, 0), { shift: true });
+    await waitFor(() => document.querySelectorAll("tbody td.in-range:not(.rownum)").length === 4, "Path C 4-cell range did not form");
+    setShrinkRowCount(3);
+    await waitFor(() => document.querySelectorAll("table.grid.data-grid tbody tr").length === 3, "Path C shrink to 3 failed");
+    await nextFrame();
+    setShrinkRowCount(5);
+    await waitFor(() => document.querySelectorAll("table.grid.data-grid tbody tr").length === 5, "Path C restore to 5 failed");
+    await nextFrame();
+    assert(
+      document.querySelectorAll("tbody td.in-range:not(.rownum)").length === 2,
+      `Path C resurrected evicted range rows: got ${document.querySelectorAll("tbody td.in-range:not(.rownum)").length} cells`,
+    );
+    assertCopyKeyPair("2\n3", "Path C clamped range after regrow");
+
+    // 9b. Multi-row {1, 4} -> shrink to 3 -> restore to 5 -> row 4 must NOT resurrect
+    await nativeClick(cellAt(1, -1));
+    await nativeClick(cellAt(4, 0), { meta: true });
+    await waitFor(() => document.querySelectorAll("tbody tr.row-selected").length === 2, "Path C multi-row {1,4} failed");
+    setShrinkRowCount(3);
+    await waitFor(() => document.querySelectorAll("table.grid.data-grid tbody tr").length === 3, "Path C multi-row shrink failed");
+    await nextFrame();
+    setShrinkRowCount(5);
+    await waitFor(() => document.querySelectorAll("table.grid.data-grid tbody tr").length === 5, "Path C multi-row restore failed");
+    await nextFrame();
+    assert(document.querySelectorAll("tbody tr.row-selected").length === 1, "Path C resurrected evicted multi-row index 4");
+    assertCopyKeyPair("2\tr1", "Path C clamped multi-row after regrow");
+
+    // =========================================================================
+    // 10. Round 2 P2: Uncontrolled 520x26 grid Cmd+Click deselect falls back to offscreen row 1 ->
+    //     one-shot reveal brings td.sel below sticky thead th & hit-tested; manual scroll stays free
+    // =========================================================================
+    setHostMode("uncontrolled520");
+    await waitFor(() => document.querySelector("table.grid.data-grid.grid-windowed tbody td"), "520x26 grid did not mount");
+    await nextFrame();
+
+    await nativeClick(cellAt(1, 1));
+    await waitFor(() => selectedCoords()?.r === 1 && selectedCoords()?.c === 1, "520x26 initial click (1,1) failed");
+
+    const vp520 = document.querySelector(".grid-scroll");
+    vp520.scrollTop = 11340;
+    vp520.dispatchEvent(new Event("scroll"));
+    await waitFor(() => document.querySelector('tbody tr[aria-rowindex="412"]'), "Row 410 did not mount after scrolling to 11340");
+    await nextFrame();
+
+    // Add row 410 via Cmd+Click, then deselect row 410 via Cmd+Click -> focus falls back to (1,1)
+    await nativeClick(cellAt(410, 1), { meta: true });
+    await waitFor(() => document.querySelector(".grid-selection-badge")?.textContent?.trim() === "2 rows selected", "520x26 Cmd+Click add row 410 failed");
+    assert(vp520.scrollTop >= 10000, `Adding row 410 should not jump scrollTop (got ${vp520.scrollTop})`);
+
+    await nativeClick(cellAt(410, 1), { meta: true });
+    await waitFor(
+      () => vp520.scrollTop < 500 && selectedCoords()?.r === 1 && selectedCoords()?.c === 1,
+      `520x26 deselecting row 410 did not reveal fallback row 1 (scrollTop=${vp520.scrollTop})`,
+    );
+    await nextFrame();
+    assert(document.querySelector(".grid-selection-badge")?.textContent?.trim() === "1 row selected", "Expected '1 row selected' badge after deselecting row 410");
+    assertFocusHitTested("520x26 fallback reveal to (1,1)");
+    assertNoNativeSelection("520x26 after fallback reveal");
+
+    const expectedRow1Tsv = Array.from({ length: 26 }, (_, c) => `r1c${c}`).join("\t");
+    assertCopyKeyPair(expectedRow1Tsv, "520x26 fallback row 1 TSV");
+
+    // Manual scroll freedom must be preserved after one-shot reveal
+    vp520.scrollTop = 6000;
+    vp520.dispatchEvent(new Event("scroll"));
+    await nextFrame();
+    await nextFrame();
+    assert(Math.abs(vp520.scrollTop - 6000) <= 2, `Manual scroll snapped back after one-shot reveal (scrollTop=${vp520.scrollTop})`);
 
     flushSync(() => root.unmount());
     window.webkit.messageHandlers.result.postMessage("ok");

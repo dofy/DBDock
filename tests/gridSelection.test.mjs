@@ -52,6 +52,7 @@ test("rectangular Shift range extends, contracts and pivots around a stable anch
     colCount: 1,
     cellCount: 1,
     selectedRows: [1],
+    colRange: { start: 2, end: 2 },
   });
 
   // Same-column downward extension
@@ -65,6 +66,7 @@ test("rectangular Shift range extends, contracts and pivots around a stable anch
     colCount: 1,
     cellCount: 3,
     selectedRows: [1, 2, 3],
+    colRange: { start: 2, end: 2 },
   });
 
   // Cross-row, cross-column extension to bottom-right
@@ -76,6 +78,7 @@ test("rectangular Shift range extends, contracts and pivots around a stable anch
     colCount: 3,
     cellCount: 12,
     selectedRows: [1, 2, 3, 4],
+    colRange: { start: 2, end: 4 },
   });
 
   // Pivot above and left of anchor (1, 2) -> (0, 0)
@@ -88,6 +91,7 @@ test("rectangular Shift range extends, contracts and pivots around a stable anch
     colCount: 3,
     cellCount: 6,
     selectedRows: [0, 1],
+    colRange: { start: 0, end: 2 },
   });
 
   // Contract all the way back to anchor (1, 2) -> single cell again
@@ -105,6 +109,7 @@ test("rectangular Shift range extends, contracts and pivots around a stable anch
     colCount: 5,
     cellCount: 20,
     selectedRows: [1, 2, 3, 4],
+    colRange: { start: 0, end: 4 },
   });
 
   // Shift+Click with no prior anchor initializes anchor at clicked cell
@@ -122,6 +127,7 @@ test("Cmd+Click toggles non-contiguous rows, promotes single/range selections an
     colCount: 5,
     cellCount: 5,
     selectedRows: [0],
+    colRange: { start: 0, end: 4 },
   });
   assert.deepEqual(sel.getSelectionFocus(s), { r: 0, c: 1 });
 
@@ -152,6 +158,7 @@ test("Cmd+Click toggles non-contiguous rows, promotes single/range selections an
     colCount: 5,
     cellCount: 10,
     selectedRows: [1, 3],
+    colRange: { start: 0, end: 4 },
   });
 
   // Smooth promotion from rectangular range (rows 1..3) + Cmd+Click row 2 -> removes row 2 leaving [1, 3]
@@ -350,7 +357,7 @@ test("PR-B2 CSS block obeys strict token hygiene and WCAG 2.1 AA 8-bit sRGB cont
   );
   assert.deepEqual(undefinedVars, [], `Undefined CSS variables in PR-B2 block: ${undefinedVars.join(", ")}`);
 
-  // 8-bit sRGB contrast check for range background & rownum highlight in both light and dark modes
+  // 8-bit sRGB contrast check for range background, state mixes, outer range border & rownum highlight
   const readThemeTokens = (theme) => {
     const parse = (selector) => {
       const b = stylesCss.split(selector + " {")[1]?.split("}")[0];
@@ -385,24 +392,138 @@ test("PR-B2 CSS block obeys strict token hygiene and WCAG 2.1 AA 8-bit sRGB cont
     return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
   };
 
+  assert.match(block, /color-mix\(in srgb, var\(--sel\) 35%, var\(--grid-dirty-bg\)\)/);
+  assert.match(block, /color-mix\(in srgb, var\(--sel\) 35%, var\(--grid-deleted-bg\)\)/);
+  assert.match(block, /color-mix\(in srgb, var\(--sel\) 35%, var\(--grid-inserted-bg\)\)/);
+  assert.match(block, /color-mix\(in srgb, var\(--accent\) 72%, var\(--border-default\)\)/);
+
   for (const theme of ["light", "dark"]) {
     const tokens = readThemeTokens(theme);
+    const bg = resolveRgb(tokens, "var(--surface-0)");
     const rangeBg = resolveRgb(tokens, "color-mix(in srgb, var(--accent) 11%, var(--surface-0))");
+    const dirtyRangeBg = resolveRgb(tokens, "color-mix(in srgb, var(--sel) 35%, var(--grid-dirty-bg))");
+    const deletedRangeBg = resolveRgb(tokens, "color-mix(in srgb, var(--sel) 35%, var(--grid-deleted-bg))");
+    const insertedRangeBg = resolveRgb(tokens, "color-mix(in srgb, var(--sel) 35%, var(--grid-inserted-bg))");
+    const rangeBorder = resolveRgb(tokens, "color-mix(in srgb, var(--accent) 72%, var(--border-default))");
     const rownumBg = resolveRgb(tokens, "color-mix(in srgb, var(--accent) 16%, var(--grid-header-bg))");
     const selBg = resolveRgb(tokens, "var(--sel)");
 
-    for (const [label, fgExpr, bg] of [
+    for (const [label, fgExpr, surface] of [
       ["text-primary on rangeBg", "var(--text-primary)", rangeBg],
       ["cell-num-fg on rangeBg", "var(--cell-num-fg)", rangeBg],
       ["cell-bool-fg on rangeBg", "var(--cell-bool-fg)", rangeBg],
       ["text-null on rangeBg", "var(--text-null)", rangeBg],
+      ["text-primary on dirtyRangeBg", "var(--text-primary)", dirtyRangeBg],
+      ["cell-num-fg on dirtyRangeBg", "var(--cell-num-fg)", dirtyRangeBg],
+      ["cell-bool-fg on dirtyRangeBg", "var(--cell-bool-fg)", dirtyRangeBg],
+      ["text-primary on deletedRangeBg", "var(--text-primary)", deletedRangeBg],
+      ["cell-num-fg on deletedRangeBg", "var(--cell-num-fg)", deletedRangeBg],
+      ["cell-bool-fg on deletedRangeBg", "var(--cell-bool-fg)", deletedRangeBg],
+      ["text-primary on insertedRangeBg", "var(--text-primary)", insertedRangeBg],
+      ["cell-num-fg on insertedRangeBg", "var(--cell-num-fg)", insertedRangeBg],
+      ["cell-bool-fg on insertedRangeBg", "var(--cell-bool-fg)", insertedRangeBg],
       ["focus-ring on rownumBg", "var(--focus-ring)", rownumBg],
       ["focus-ring on sel badge", "var(--focus-ring)", selBg],
     ]) {
-      const ratio = contrastRatio(resolveRgb(tokens, fgExpr), bg);
+      const ratio = contrastRatio(resolveRgb(tokens, fgExpr), surface);
       assert.ok(ratio >= 4.5, `${theme}: ${label} contrast ${ratio.toFixed(2)} < 4.5`);
     }
-    const indicatorRatio = contrastRatio(resolveRgb(tokens, "var(--sel-indicator)"), rownumBg);
-    assert.ok(indicatorRatio >= 3.0, `${theme}: sel-indicator on rownumBg ${indicatorRatio.toFixed(2)} < 3.0`);
+    for (const [label, fg, surface] of [
+      ["sel-indicator on rownumBg", resolveRgb(tokens, "var(--sel-indicator)"), rownumBg],
+      ["grid-dirty-border on dirtyRangeBg", resolveRgb(tokens, "var(--grid-dirty-border)"), dirtyRangeBg],
+      ["rangeBorder on surface-0", rangeBorder, bg],
+      ["rangeBorder on rangeBg", rangeBorder, rangeBg],
+    ]) {
+      const ratio = contrastRatio(fg, surface);
+      assert.ok(ratio >= 3.0, `${theme}: ${label} contrast ${ratio.toFixed(2)} < 3.0`);
+    }
   }
+});
+
+test("reconcileSelection prevents stale range/row resurrection across external clears, focus divergence and shrink/regrow", () => {
+  // Path A: controlled range (1,0)..(5,0) cleared when rawSel becomes null -> persisted EMPTY_SELECTION never resurrects at (5,0)
+  const rangeTo5 = sel.extendRangeSelection(sel.selectSingleCell(1, 0, 6, 5), 5, 0, 6, 5, false);
+  const afterClear = sel.reconcileSelection(rangeTo5, true, null, 5, 5);
+  assert.equal(afterClear.kind, "none");
+  assert.equal(sel.selectionsEqual(rangeTo5, afterClear), false);
+  const afterReinsert = sel.reconcileSelection(afterClear, true, { r: 5, c: 0 }, 6, 5);
+  assert.deepEqual(sel.summarizeSelection(afterReinsert, 5), {
+    mode: "cell",
+    rowCount: 1,
+    colCount: 1,
+    cellCount: 1,
+    selectedRows: [5],
+    colRange: { start: 0, end: 0 },
+  });
+
+  // Path B: controlled range (0,1)..(2,2) diverges when RowDetails moves to (3,2) -> returning to (2,2) stays single cell
+  const rect3x2 = sel.extendRangeSelection(sel.selectSingleCell(0, 1, 5, 5), 2, 2, 5, 5, false);
+  const afterNext = sel.reconcileSelection(rect3x2, true, { r: 3, c: 2 }, 5, 5);
+  assert.equal(sel.summarizeSelection(afterNext, 5).mode, "cell");
+  const afterPrev = sel.reconcileSelection(afterNext, true, { r: 2, c: 2 }, 5, 5);
+  assert.deepEqual(sel.summarizeSelection(afterPrev, 5), {
+    mode: "cell",
+    rowCount: 1,
+    colCount: 1,
+    cellCount: 1,
+    selectedRows: [2],
+    colRange: { start: 2, end: 2 },
+  });
+
+  // Path C: shrink drops out-of-bounds tail rows/endpoints -> regrowing rows never resurrects evicted rows
+  const tailRange = sel.extendRangeSelection(sel.selectSingleCell(1, 0, 5, 5), 4, 0, 5, 5, false);
+  const shrunkRange = sel.reconcileSelection(tailRange, false, null, 3, 5);
+  assert.deepEqual(sel.getSelectionRange(shrunkRange, 5), { minR: 1, maxR: 2, minC: 0, maxC: 0 });
+  const regrownRange = sel.reconcileSelection(shrunkRange, false, null, 5, 5);
+  assert.deepEqual(sel.getSelectionRange(regrownRange, 5), { minR: 1, maxR: 2, minC: 0, maxC: 0 });
+
+  let tailRows = sel.toggleRowSelection(sel.EMPTY_SELECTION, 1, 0, 5, 5);
+  tailRows = sel.toggleRowSelection(tailRows, 4, 0, 5, 5);
+  const shrunkRows = sel.reconcileSelection(tailRows, false, null, 3, 5);
+  assert.deepEqual(sel.summarizeSelection(shrunkRows, 5).selectedRows, [1]);
+  const regrownRows = sel.reconcileSelection(shrunkRows, false, null, 5, 5);
+  assert.deepEqual(sel.summarizeSelection(regrownRows, 5).selectedRows, [1]);
+
+  // Idempotent clampSelection preserves reference when in bounds
+  assert.equal(sel.clampSelection(shrunkRows, 5, 5), shrunkRows);
+});
+
+test("shouldPreserveFullRows keeps full-row selection on vertical Shift moves and exits on horizontal moves", () => {
+  const wholeRow = sel.selectWholeRow(2, 10, 5);
+  assert.equal(sel.shouldPreserveFullRows(wholeRow, true), true);
+  assert.equal(sel.shouldPreserveFullRows(wholeRow, false), false);
+
+  const extendedRows = sel.extendRangeSelection(wholeRow, 4, 0, 10, 5, sel.shouldPreserveFullRows(wholeRow, true));
+  assert.equal(extendedRows.kind === "range" && extendedRows.fullRows, true);
+  assert.deepEqual(sel.summarizeSelection(extendedRows, 5), {
+    mode: "rows",
+    rowCount: 3,
+    colCount: 5,
+    cellCount: 15,
+    selectedRows: [2, 3, 4],
+    colRange: { start: 0, end: 4 },
+  });
+
+  // Shift+ArrowRight switches cleanly to rectangular cell range
+  const switchedToCellRange = sel.extendRangeSelection(
+    extendedRows,
+    4,
+    1,
+    10,
+    5,
+    sel.shouldPreserveFullRows(extendedRows, false),
+  );
+  assert.equal(switchedToCellRange.kind === "range" && switchedToCellRange.fullRows, false);
+  assert.deepEqual(sel.summarizeSelection(switchedToCellRange, 5), {
+    mode: "range",
+    rowCount: 3,
+    colCount: 2,
+    cellCount: 6,
+    selectedRows: [2, 3, 4],
+    colRange: { start: 0, end: 1 },
+  });
+
+  // Normal cell range stays cell range on vertical Shift moves
+  const cellRange = sel.selectSingleCell(1, 2, 10, 5);
+  assert.equal(sel.shouldPreserveFullRows(cellRange, true), false);
 });
