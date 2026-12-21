@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use futures::TryStreamExt;
-use mongodb::bson::{doc, oid::ObjectId, Bson, DateTime, Decimal128, Document, JavaScriptCodeWithScope, Timestamp};
+use mongodb::bson::{doc, oid::ObjectId, Bson, DateTime, Decimal128, Document, JavaScriptCodeWithScope, RawDocument, Timestamp};
 use mongodb::options::{ClientOptions, FindOptions};
 use mongodb::Client;
 use serde::{Deserialize, Serialize};
@@ -138,6 +138,12 @@ pub fn bson_to_json(b: Bson) -> Value {
 
 pub fn to_json(d: Document) -> Value {
     bson_to_js_safe_json(Bson::Document(d))
+}
+
+// The serde Document visitor can return a scalar as soon as it sees e.g. "$date",
+// even in BSON. Decode by wire type before exposing the document to the editor.
+fn editor_json(raw: &RawDocument) -> Result<Value> {
+    Ok(to_json(Document::try_from(raw)?))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -373,7 +379,35 @@ fn bson_to_u32(v: &Bson) -> Option<u32> {
     }
 }
 
-fn maybe_convert_extjson(doc: Document) -> Result<Bson> {
+// Match wrappers before decoding their children. Otherwise, for example, a
+// nested $numberInt looks indistinguishable from bare legacy date millis.
+fn convert_extjson(value: &mut Bson) -> Result<()> {
+    if let Bson::Document(doc) = value {
+        *value = maybe_convert_extjson(std::mem::take(doc))?;
+    }
+    // The scope itself is a document, even when its only key is reserved.
+    match value {
+        Bson::Document(doc) | Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope { scope: doc, .. }) => {
+            doc.iter_mut().try_for_each(|(_, v)| convert_extjson(v))
+        }
+        Bson::Array(items) => items.iter_mut().try_for_each(convert_extjson),
+        _ => Ok(()),
+    }
+}
+
+// Use the strict v2 models (deny_unknown_fields, including nested $id) only on
+// wrapper candidates. Invalid shapes fall through as ordinary documents.
+fn compound_wrapper(value: Value) -> Option<Bson> {
+    let wrapper = Bson::try_from(value).ok()?;
+    if let Bson::RegularExpression(re) = &wrapper {
+        if re.pattern.contains('\0') || !re.options.chars().all(|c| "ilmsux".contains(c)) {
+            return None;
+        }
+    }
+    Some(wrapper)
+}
+
+fn maybe_convert_extjson(mut doc: Document) -> Result<Bson> {
     if doc.len() == 1 {
         if let Some((key, val)) = doc.iter().next() {
             match key.as_str() {
@@ -423,34 +457,43 @@ fn maybe_convert_extjson(doc: Document) -> Result<Bson> {
                 }
                 "$date" => {
                     return match val {
+                        Bson::Document(body) if body.len() > 1 => Ok(Bson::Document(doc)),
+                        Bson::Document(body) => {
+                            let ms = body.get_str("$numberLong").context("document: invalid $date")?;
+                            Ok(Bson::DateTime(DateTime::from_millis(ms.parse().context("document: invalid $date")?)))
+                        }
                         Bson::Int32(ms) => Ok(Bson::DateTime(DateTime::from_millis(i64::from(*ms)))),
                         Bson::Int64(ms) => Ok(Bson::DateTime(DateTime::from_millis(*ms))),
-                        Bson::String(iso) => Bson::try_from(serde_json::json!({ "$date": iso }))
-                            .context("document: invalid $date"),
+                        Bson::String(iso) => DateTime::parse_rfc3339_str(iso)
+                            .map(Bson::DateTime).context("document: invalid $date"),
                         _ => bail!("document: invalid $date"),
                     };
                 }
                 "$timestamp" => {
-                    let ts = val.as_document().context("document: invalid $timestamp")?;
-                    if ts.len() != 2 {
-                        bail!("document: invalid $timestamp");
+                    if let Bson::Document(ts) = val {
+                        if let (2, Some(time), Some(increment)) = (
+                            ts.len(), ts.get("t").and_then(bson_to_u32), ts.get("i").and_then(bson_to_u32),
+                        ) {
+                            return Ok(Bson::Timestamp(Timestamp { time, increment }));
+                        }
                     }
-                    let time = ts.get("t").and_then(bson_to_u32).context("document: invalid $timestamp")?;
-                    let increment = ts.get("i").and_then(bson_to_u32).context("document: invalid $timestamp")?;
-                    return Ok(Bson::Timestamp(Timestamp { time, increment }));
                 }
                 "$code" => {
                     let s = val.as_str().context("document: invalid $code")?;
                     return Ok(Bson::JavaScriptCode(s.to_string()));
                 }
-                "$binary"
-                | "$regularExpression"
-                | "$uuid"
+                "$binary" | "$regularExpression" | "$dbPointer" => {
+                    if val.as_document().is_some_and(|body| body.len() == 2)
+                        && let Some(wrapper) = compound_wrapper(serde_json::to_value(&doc)?)
+                    {
+                        return Ok(wrapper);
+                    }
+                }
+                "$uuid"
                 | "$symbol"
                 | "$minKey"
                 | "$maxKey"
-                | "$undefined"
-                | "$dbPointer" => {
+                | "$undefined" => {
                     let v = bson_to_js_safe_json(Bson::Document(doc));
                     return Bson::try_from(v).context("document: not valid Extended JSON");
                 }
@@ -458,22 +501,28 @@ fn maybe_convert_extjson(doc: Document) -> Result<Bson> {
             }
         }
     } else if doc.len() == 2 {
-        if doc.contains_key("$code") && doc.contains_key("$scope") {
-            let code = doc
-                .get_str("$code")
-                .context("document: invalid $code")?
-                .to_string();
-            let scope = doc
-                .get_document("$scope")
-                .context("document: invalid $scope")?
-                .clone();
-            return Ok(Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope { code, scope }));
+        if let Ok(code) = doc.get_str("$code") {
+            let code = code.to_owned();
+            if let Ok(scope) = doc.get_document_mut("$scope") {
+                return Ok(Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope {
+                    code, scope: std::mem::take(scope),
+                }));
+            }
         }
-        if (doc.contains_key("$regex") && doc.contains_key("$options"))
-            || (doc.contains_key("$binary") && doc.contains_key("$type"))
-        {
-            let v = bson_to_js_safe_json(Bson::Document(doc));
-            return Bson::try_from(v).context("document: not valid Extended JSON");
+        // Normalize only complete legacy pairs to their v2 representation.
+        if let (Ok(pattern), Ok(options)) = (doc.get_str("$regex"), doc.get_str("$options")) {
+            if let Some(regex) = compound_wrapper(serde_json::json!({
+                "$regularExpression": { "pattern": pattern, "options": options }
+            })) {
+                return Ok(regex);
+            }
+        }
+        if let (Ok(data), Ok(subtype)) = (doc.get_str("$binary"), doc.get_str("$type")) {
+            if let Some(binary) = compound_wrapper(serde_json::json!({
+                "$binary": { "base64": data, "subType": subtype }
+            })) {
+                return Ok(binary);
+            }
         }
     }
     Ok(Bson::Document(doc))
@@ -502,11 +551,12 @@ impl<'a> LosslessJsonParser<'a> {
 
     fn parse_root_doc(&mut self) -> Result<Document> {
         self.skip_ws();
-        let val = self.parse_value(0)?;
+        let mut val = self.parse_value(0)?;
         self.skip_ws();
         if self.pos != self.bytes.len() {
             bail!("invalid JSON syntax: trailing characters");
         }
+        convert_extjson(&mut val)?;
         match val {
             Bson::Document(doc) => Ok(doc),
             _ => bail!("document must be a JSON object"),
@@ -697,7 +747,7 @@ impl<'a> LosslessJsonParser<'a> {
                 _ => bail!("invalid JSON syntax: expected ',' or '}}'"),
             }
         }
-        maybe_convert_extjson(doc)
+        Ok(Bson::Document(doc))
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<Bson> {
@@ -735,7 +785,7 @@ pub fn parse_lossless_mongo_doc(raw: &str) -> Result<Document> {
 pub fn parse_mongo_doc_input(input: MongoDocInput) -> Result<Document> {
     match input {
         MongoDocInput::RawJson(raw) => parse_lossless_mongo_doc(&raw),
-        MongoDocInput::Value(Value::Object(map)) => to_doc(Value::Object(map), "document"),
+        MongoDocInput::Value(v @ Value::Object(_)) => parse_lossless_mongo_doc(&v.to_string()),
         MongoDocInput::Value(_) => bail!("document must be a JSON object"),
     }
 }
@@ -769,6 +819,24 @@ fn opt_doc(v: Option<Value>, what: &str) -> Result<Option<Document>> {
 fn id_filter(id: Value) -> Result<Document> {
     let id = Bson::try_from(id).context("bad _id")?;
     Ok(doc! { "_id": id })
+}
+
+fn prepare_replacement(id: Value, input: MongoDocInput) -> Result<(Document, Document)> {
+    let mut d = parse_mongo_doc_input(input)?;
+    let filter = id_filter(id)?;
+    if let (Some(new), Some(expected)) = (d.remove("_id"), filter.get("_id")) {
+        if !same_bson_id(&new, expected) {
+            bail!("_id cannot be changed; insert a new document instead")
+        }
+    }
+    // replace_one rejects a leading '$' as an update modifier. Keep the matched
+    // _id first in this case so the user fields can stay in their original order.
+    if d.keys().next().is_some_and(|key| key.starts_with('$')) {
+        let mut replacement = filter.clone();
+        replacement.extend(d);
+        d = replacement;
+    }
+    Ok((filter, d))
 }
 
 fn ensure_replace_matched_one(matched_count: u64) -> Result<()> {
@@ -891,8 +959,8 @@ impl MongoConn {
             .with_options(opts)
             .await?;
         let mut docs = Vec::new();
-        while let Some(d) = cur.try_next().await? {
-            docs.push(to_json(d));
+        while cur.advance().await? {
+            docs.push(editor_json(cur.current())?);
         }
         let has_more = docs.len() as i64 > limit;
         docs.truncate(limit as usize);
@@ -915,16 +983,7 @@ impl MongoConn {
 
     /// Replace one document by `_id`; fails unless exactly one matched.
     pub async fn replace(&self, db: &str, coll: &str, id: Value, doc: impl Into<MongoDocInput>) -> Result<()> {
-        let mut d = parse_mongo_doc_input(doc.into())?;
-        let filter = id_filter(id)?;
-        match (d.get("_id"), filter.get("_id")) {
-            (Some(new), Some(expected)) if !same_bson_id(new, expected) => {
-                bail!("_id cannot be changed; insert a new document instead")
-            }
-            _ => {
-                d.remove("_id");
-            }
-        }
+        let (filter, d) = prepare_replacement(id, doc.into())?;
         let r = self.client.database(db).collection::<Document>(coll).replace_one(filter, d).await?;
         ensure_replace_matched_one(r.matched_count)?;
         Ok(())
@@ -1239,6 +1298,75 @@ mod tests {
             Some(Bson::Double(f)) => assert_eq!(f.to_bits(), (1.23e40_f64).to_bits()),
             other => panic!("expected Double in nested object, got {other:?}"),
         }
+    }
+
+    fn assert_editor_round_trip(mut original: Document) {
+        use mongodb::bson::to_raw_document_buf;
+
+        let wire = to_raw_document_buf(&original).unwrap();
+        let editor = editor_json(&wire).unwrap();
+        assert_eq!(editor, to_json(original.clone()));
+        let id = editor["_id"].clone();
+        let text = Value::String(serde_json::to_string_pretty(&editor).unwrap());
+        // Compare driver bytes, including order, numeric widths and negative zero.
+        let inserted = parse_mongo_doc_input(serde_json::from_value(editor).unwrap()).unwrap();
+        assert_eq!(to_raw_document_buf(&inserted).unwrap(), wire);
+        let (filter, replacement) = prepare_replacement(id, serde_json::from_value(text).unwrap()).unwrap();
+        assert_eq!(filter.get("_id"), original.get("_id"));
+        assert!(!replacement.keys().next().unwrap().starts_with('$'));
+        if !replacement.contains_key("_id") {
+            original.remove("_id");
+        }
+        assert_eq!(to_raw_document_buf(&replacement).unwrap(), to_raw_document_buf(&original).unwrap());
+    }
+
+    #[test]
+    fn dollar_fields_survive_find_and_unedited_save() {
+        assert_editor_round_trip(doc! {
+            "_id": 7, "x": { "$date": 0, "s": 1 },
+            "items": [[{ "s": 2, "$date": 0 }]],
+            "at": DateTime::from_millis(0), "long": 9_007_199_254_740_993_i64, "dbl": -0.0,
+        });
+        assert_editor_round_trip(doc! {
+            "_id": 8, "$date": 0, "s": 1, "nested": [
+                { "$oid": "0123456789abcdef01234567", "s": 1 },
+                { "s": 2, "$numberLong": "42" },
+                { "$numberDouble": "3.14", "$unknown": 42_i64 },
+                { "$date": { "$numberLong": "42", "s": 1 } },
+                { "$timestamp": { "t": 2, "i": 1, "extra": true } },
+                { "$regularExpression": { "options": "", "pattern": "x", "more": 0 } },
+                { "$binary": { "subType": "00", "base64": "AQ==", "more": 0 } },
+                { "$dbPointer": { "$ref": "r", "$id": { "$oid": "0123456789abcdef01234567", "s": 1 } } },
+                { "$code": "f", "$scope": {}, "s": true },
+                { "$regex": "x", "$options": "i", "s": 2 },
+                { "$type": "00", "s": 3, "$binary": "AQ==" },
+                { "$scope": 1, "$code": "f" },
+                { "$regex": "x", "$options": 1 },
+                { "$regex": "x", "$options": "invalid" },
+                { "$binary": "AQ==", "$type": 0 },
+                { "$binary": "???", "$type": "00" },
+                { "$timestamp": { "i": 1, "t": 2.0 } },
+                { "$timestamp": { "i": 1, "t": 2_i64 } },
+            ],
+            "real": [DateTime::from_millis(-1), DateTime::MAX, Timestamp { time: u32::MAX, increment: 1 }],
+            "js": JavaScriptCodeWithScope { code: "f".into(), scope: doc! { "$date": 0, "s": 1 } },
+        });
+    }
+
+    #[test]
+    fn dollar_fields_only_convert_complete_wrappers() {
+        let parsed = parse_lossless_mongo_doc(r#"{
+            "js": {"$scope":{"$date":0},"$code":"f"},
+            "bin": {"$type":"00","$binary":"AQ=="},
+            "re": {"$options":"i","$regex":"x"}
+        }"#).unwrap();
+        assert!(matches!(&parsed["js"], Bson::JavaScriptCodeWithScope(js) if js.scope == doc! { "$date": 0 }));
+        assert!(matches!(&parsed["bin"], Bson::Binary(bin) if bin.bytes == [1]));
+        assert!(matches!(&parsed["re"], Bson::RegularExpression(re) if re.pattern == "x" && re.options == "i"));
+        assert!(parse_lossless_mongo_doc(r#"{"x":{"$date":{"$numberInt":"0"}}}"#).is_err());
+        assert!(prepare_replacement(7.into(), serde_json::json!({"_id":8,"$date":0,"s":1}).into()).is_err());
+        let dup = r#"{"x":[{"$date":0,"s":1,"\u0024date":2}]}"#;
+        assert!(parse_lossless_mongo_doc(dup).unwrap_err().to_string().contains("duplicate JSON key"));
     }
 
     #[test]

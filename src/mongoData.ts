@@ -45,7 +45,8 @@ export function isExtendedJsonNumeric(v: unknown): boolean {
   const keys = Object.keys(v as Record<string, unknown>);
   if (keys.length !== 1) return false;
   const k = keys[0];
-  return k === "$numberInt" || k === "$numberLong" || k === "$numberDouble" || k === "$numberDecimal";
+  return (k === "$numberInt" || k === "$numberLong" || k === "$numberDouble" || k === "$numberDecimal")
+    && typeof (v as Record<string, unknown>)[k] === "string";
 }
 
 /**
@@ -58,23 +59,28 @@ export function isExtendedJsonScalar(v: unknown): boolean {
   const keys = Object.keys(o);
   if (keys.length === 1) {
     const k = keys[0];
-    return (
-      k === "$oid" ||
-      k === "$date" ||
-      k === "$numberDecimal" ||
-      k === "$numberLong" ||
-      k === "$numberInt" ||
-      k === "$numberDouble" ||
-      k === "$uuid" ||
-      k === "$binary" ||
-      k === "$timestamp" ||
-      k === "$regularExpression"
+    const value = o[k];
+    if (k === "$oid" || k === "$uuid") return typeof value === "string";
+    if (k === "$date" && (typeof value === "string" || Number.isSafeInteger(value))) return true;
+    if (k !== "$date" && k !== "$timestamp" && k !== "$binary" && k !== "$regularExpression") {
+      return isExtendedJsonNumeric(o);
+    }
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+    const body = value as Record<string, unknown>;
+    const count = Object.keys(body).length;
+    if (k === "$date") return count === 1 && typeof body.$numberLong === "string";
+    if (count !== 2) return false;
+    if (k === "$binary") return typeof body.base64 === "string" && typeof body.subType === "string";
+    if (k === "$regularExpression") return typeof body.pattern === "string" && typeof body.options === "string";
+    return k === "$timestamp" && [body.t, body.i].every(
+      (n) => typeof n === "number" && Number.isInteger(n) && n >= 0 && n <= 0xffffffff,
     );
   }
   if (keys.length === 2) {
     return (
-      ("$regex" in o && "$options" in o) ||
-      ("$binary" in o && "$type" in o)
+      (typeof o.$regex === "string" && !o.$regex.includes("\0")
+        && typeof o.$options === "string" && /^[ilmsux]*$/.test(o.$options)) ||
+      (typeof o.$binary === "string" && typeof o.$type === "string")
     );
   }
   return false;
@@ -82,6 +88,7 @@ export function isExtendedJsonScalar(v: unknown): boolean {
 
 /** Format Extended JSON scalar wrappers compactly without serializing large subtrees. */
 export function formatExtendedJsonScalar(o: Record<string, unknown>): string | null {
+  if (!isExtendedJsonScalar(o)) return null;
   if (typeof o.$oid === "string") return `ObjectId("${o.$oid}")`;
   if (o.$date !== undefined) {
     if (typeof o.$date === "string") return o.$date;
@@ -114,10 +121,8 @@ function previewBounded(v: unknown, budget: number, depth = 0): string {
   if (typeof v === "number" || typeof v === "boolean") return String(v);
   if (typeof v !== "object") return String(v);
 
-  if (isExtendedJsonScalar(v)) {
-    const formatted = formatExtendedJsonScalar(v as Record<string, unknown>);
-    if (formatted !== null) return formatted.slice(0, budget);
-  }
+  const formatted = formatExtendedJsonScalar(v as Record<string, unknown>);
+  if (formatted !== null) return formatted.slice(0, budget);
 
   if (Array.isArray(v)) {
     if (v.length === 0) return "[]";

@@ -12,6 +12,7 @@
   import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
   import { ToastProvider } from "../../src/components/Toast";
   import { MongoWorkspace } from "../../src/components/MongoWorkspace";
+  import { cellText, jsonNodeKind } from "../../src/mongoData";
   import { updateSettings } from "../../src/settings";
   import "../../src/styles.css";
 
@@ -69,6 +70,14 @@
       note: "A",
       bigDouble: { $numberDouble: "1e30" },
       safeLong: { $numberLong: "42" },
+    },
+    {
+      _id: 7,
+      x: { $date: 0, s: 1 },
+      items: [[{ s: 2, $date: 0 }]],
+      at: { $date: "1970-01-01T00:00:00Z" },
+      long: { $numberLong: "9007199254740993" },
+      dbl: { $numberDouble: "-0.0" },
     },
   ];
 
@@ -353,6 +362,21 @@
       assert(call.doc.includes('"$numberLong": "42"'), `doc lost safeLong $numberLong (format=${withFormat})`);
       assert(call.doc.includes('"note": "B"'), `doc missing updated note B (format=${withFormat})`);
     }
+
+    // Unedited save must retain both key orders alongside real date/numeric wrappers.
+    const cells = document.querySelectorAll('tr[data-doc-index="2"] td');
+    assert([...cells].some((td) => td.textContent === "{$date: 0, s: 1}"), "Table preview hid a sibling field");
+    for (const value of [{ $date: { $numberLong: "0", s: 1 } }, { s: 1, $oid: "0123456789abcdef01234567" }]) {
+      assert(jsonNodeKind(value) === "object" && cellText(value).includes("s: 1"), "Hidden sibling in table or tree");
+    }
+    const dlg = await openEditRow(2);
+    const expected = JSON.stringify(sampleDocs[2], null, 2);
+    assert(getEditorText(dlg) === expected, "Dollar fields changed when opening the editor");
+    const before = writeCount();
+    clickButton(dlg.querySelector(".modal-footer"), "Save");
+    await waitFor(() => !document.querySelector('.modal[role="dialog"]'), "unedited save closed");
+    const saved = commands.filter((c) => c.command === "mongo_replace").at(-1).args;
+    assert(writeCount() === before + 1 && saved.id === 7 && saved.doc === expected, "Unedited IPC payload changed");
 
     window.webkit.messageHandlers.result.postMessage("ok");
   }
