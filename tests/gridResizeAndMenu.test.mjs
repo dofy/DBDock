@@ -324,17 +324,21 @@ test("column width persistence supports prototype-named columns without pollutin
   store.clear();
   const protoCols = ["constructor", "toString", "__proto__", "prototype", "valueOf"];
   const scope = colWidths.buildTableColumnWidthScope("c", "db", "public", "proto_tbl");
-  const input = Object.assign(Object.create(null), {
+  const input = Object.assign(colWidths.emptyColumnWidths(), {
     constructor: 140,
     toString: 180,
-    __proto__: 220,
+    ["__proto__"]: 220,
     prototype: 260,
     valueOf: 300,
   });
+  assert.equal(Object.hasOwn(input, "__proto__"), true);
   colWidths.writeTableColumnWidths(scope, input);
   const loaded = colWidths.readTableColumnWidths(scope, protoCols);
   assert.equal(Object.getPrototypeOf(loaded), null);
+  assert.equal(Object.hasOwn(loaded, "__proto__"), true);
+  assert.equal(loaded["__proto__"], 220);
   for (const col of protoCols) {
+    assert.equal(Object.hasOwn(loaded, col), true, `Missing own key for prototype-named column ${col}`);
     assert.equal(loaded[col], input[col], `Expected persisted width for prototype-named column ${col}`);
   }
   assert.equal(({}).constructor, Object);

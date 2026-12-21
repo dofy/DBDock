@@ -1200,8 +1200,21 @@ export function DataGrid({
 
   useLayoutEffect(() => {
     const pendingTarget = pendingKeyboardMenuRef.current;
-    if (!pendingTarget || !hasSel || !sel) return;
-    if (sel.r !== pendingTarget.r || sel.c !== pendingTarget.c) return;
+    if (!pendingTarget) return;
+    if (
+      pendingTarget.r < 0 ||
+      pendingTarget.r >= result.rows.length ||
+      pendingTarget.c < 0 ||
+      pendingTarget.c >= columns.length
+    ) {
+      pendingKeyboardMenuRef.current = null;
+      return;
+    }
+    if (!hasSel || !sel) return;
+    if (sel.r !== pendingTarget.r || sel.c !== pendingTarget.c) {
+      pendingKeyboardMenuRef.current = null;
+      return;
+    }
     const vp = viewport.current;
     if (windowed && vp && (sel.r < firstRow || sel.r >= endRow || !selectedCell.current)) {
       const thRect = stickyHeaderRect(vp);
@@ -1214,7 +1227,12 @@ export function DataGrid({
       } else if (rowBottom > vp.scrollTop + visibleBodyHeight) {
         vp.scrollTop = Math.max(0, rowBottom - visibleBodyHeight);
       }
-      measure(vp, false);
+      const nextWindow = computeGridWindow(vp.scrollTop, vp.clientHeight, GRID_ROW_HEIGHT);
+      if (nextWindow.start !== windowRows.start || nextWindow.count !== windowRows.count) {
+        measure(vp, false);
+        return;
+      }
+      pendingKeyboardMenuRef.current = null;
       return;
     }
     const cellEl =
@@ -1227,7 +1245,6 @@ export function DataGrid({
       const scrolledY = revealCellInViewport(vp, cellEl);
       if (windowed && scrolledY) {
         measure(vp, false);
-        return;
       }
     }
     pendingKeyboardMenuRef.current = null;
@@ -1242,7 +1259,7 @@ export function DataGrid({
         ? Math.round(cellRect.bottom + 2)
         : Math.round((vpRect?.top ?? 16) + 36);
     setContextMenu({ x, y, cell: pendingTarget });
-  }, [sel, hasSel, firstRow, endRow, windowed, keyboardMenuTick, measure]);
+  }, [sel, hasSel, firstRow, endRow, windowed, windowRows.start, windowRows.count, result.rows.length, columns.length, keyboardMenuTick, measure]);
 
   const valueAt = (r: number, c: number): Cell | undefined => {
     const p = editing?.pending(r, c);
@@ -1607,6 +1624,7 @@ export function DataGrid({
               }
               const moveTo = (targetRow: number, targetCol: number, verticalOnly = false) => {
                 e.preventDefault();
+                pendingKeyboardMenuRef.current = null;
                 revealCell.current = true;
                 clearNativeSelection();
                 const r = Math.max(0, Math.min(result.rows.length - 1, targetRow));

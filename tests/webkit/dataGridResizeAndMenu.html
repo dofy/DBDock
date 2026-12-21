@@ -32,13 +32,13 @@
     return new Promise((resolve) => requestAnimationFrame(resolve));
   }
 
-  async function waitFor(check, message, tries = 120) {
+  async function waitFor(check, message, tries = 24) {
     for (let i = 0; i < tries; i++) {
       const value = check();
       if (value) return value;
       await nextTick();
     }
-    for (let i = 0; i < 16; i++) {
+    for (let i = 0; i < 24; i++) {
       const value = check();
       if (value) return value;
       await nextFrame();
@@ -252,6 +252,14 @@
       elapsedMs: 1,
     };
 
+    const virtual300Result = {
+      columns: ["id", "name", "note"],
+      rows: Array.from({ length: 300 }, (_, i) => [i + 1, `vrow-${i}`, `vnote-${i}`]),
+      rowsAffected: null,
+      truncated: false,
+      elapsedMs: 2,
+    };
+
     const memoRowReads = new Array(20).fill(0);
     const memoRows = Array.from({ length: 20 }, (_, r) => {
       const backing = [r + 1, `memo-name-${r}`, `memo-note-${r}`];
@@ -362,7 +370,13 @@
                 ? createElement(DataGrid, { result: adHocResult })
                 : state.mode === "dup-json"
                   ? createElement(DataGrid, { result: dupColResult })
-                  : state.mode === "memo-and-cancel"
+                  : state.mode === "virtual-menu"
+                    ? createElement(
+                        "div",
+                        { style: { height: "280px", width: "100%", display: "flex", flexDirection: "column" } },
+                        createElement(DataGrid, { result: virtual300Result, hideCellDetails: true }),
+                      )
+                    : state.mode === "memo-and-cancel"
                     ? createElement(
                         "div",
                         { className: "tab-pane", hidden: tabHidden, style: { display: "flex", flexDirection: "column", flex: 1, minHeight: 0 } },
@@ -393,7 +407,7 @@
     const root = createRoot(document.getElementById("root"));
     flushSync(() => root.render(createElement(Host)));
     await waitFor(() => document.querySelector("table.grid.data-grid tbody td"), "Initial TableView did not load");
-    await nextFrame();
+    await nextTick();
 
     // Narrow viewport (760x480) focused clamping & interaction check
     if (viewportMode === "760x480") {
@@ -401,7 +415,7 @@
       const cell = cellAt(3, 4);
       rightClick(cell, 752, 472);
       const menu = await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not open at 760x480");
-      await nextFrame();
+      await nextTick();
       const rect = menu.getBoundingClientRect();
       assert(rect.left >= 8, `760x480 menu left clipped: ${rect.left}`);
       assert(rect.top >= 8, `760x480 menu top clipped: ${rect.top}`);
@@ -446,7 +460,7 @@
       nameSortBtn.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: sortRect.left + 8, clientY: sortRect.top + 8 }));
       nameSortBtn.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, clientX: sortRect.left + 8, clientY: sortRect.top + 8 }));
     });
-    await nextFrame();
+    await nextTick();
     const widenedWidth = Math.round(nameTh.getBoundingClientRect().width);
     assert(widenedWidth > 360, `Expected widened column > 360px (overriding default max-width), got ${widenedWidth}px`);
     assert(tableDataCalls.length === callsBeforeDrag, `Drag mouseup/click on <th> triggered unexpected sort (${tableDataCalls.length} vs ${callsBeforeDrag})`);
@@ -494,7 +508,7 @@
       window.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: ehRect.left + 24, clientY: ehRect.top + 4 }));
       window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: ehRect.left + 24, clientY: ehRect.top + 4 }));
     });
-    await nextFrame();
+    await nextTick();
     clickCell(cellAt(2, 1));
     assert(cellAt(2, 1).classList.contains("sel"), "Back-to-back column drags leaked click suppressor onto subsequent cell click");
 
@@ -525,7 +539,7 @@
     flushSync(() => {
       nameHandle.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
     });
-    await nextFrame();
+    await nextTick();
     const resetNameWidth = Math.round(nameTh.getBoundingClientRect().width);
     assert(Math.abs(resetNameWidth - initialNameWidth) <= 2, `Double-click reset failed: ${resetNameWidth} vs initial ${initialNameWidth}`);
     assert(tableDataCalls.length === callsBeforeDbl, "Double-click reset triggered sort");
@@ -536,23 +550,23 @@
     assert(document.activeElement === tbody, "tbody not focused");
     const w0 = Math.round(headerAt(1).getBoundingClientRect().width);
     press(tbody, "ArrowRight", { altKey: true });
-    await nextFrame();
+    await nextTick();
     const w1 = Math.round(headerAt(1).getBoundingClientRect().width);
     assert(w1 === w0 + 16, `Alt+ArrowRight expected ${w0 + 16}, got ${w1}`);
 
     press(tbody, "ArrowRight", { altKey: true, shiftKey: true });
-    await nextFrame();
+    await nextTick();
     const w2 = Math.round(headerAt(1).getBoundingClientRect().width);
     assert(w2 === w1 + 48, `Alt+Shift+ArrowRight expected ${w1 + 48}, got ${w2}`);
 
     press(tbody, "ArrowLeft", { altKey: true });
-    await nextFrame();
+    await nextTick();
     const w3 = Math.round(headerAt(1).getBoundingClientRect().width);
     assert(w3 === w2 - 16, `Alt+ArrowLeft expected ${w2 - 16}, got ${w3}`);
 
     // macOS Option+0 sends key "º" with code "Digit0"
     press(tbody, "º", { altKey: true, code: "Digit0" });
-    await nextFrame();
+    await nextTick();
     assert(Math.abs(Math.round(headerAt(1).getBoundingClientRect().width) - initialNameWidth) <= 2, "Alt+0 (Digit0) did not reset column width");
 
     // Separator handle keyboard controls
@@ -560,10 +574,10 @@
     assert(document.activeElement === nameHandle, "Resize handle must be focusable");
     const s0 = Math.round(headerAt(1).getBoundingClientRect().width);
     press(nameHandle, "ArrowRight");
-    await nextFrame();
+    await nextTick();
     assert(Math.round(headerAt(1).getBoundingClientRect().width) === s0 + 16, "Separator ArrowRight +16 failed");
     press(nameHandle, "ArrowRight", { shiftKey: true });
-    await nextFrame();
+    await nextTick();
     const persistedTargetWidth = s0 + 64;
     assert(Math.round(headerAt(1).getBoundingClientRect().width) === persistedTargetWidth, "Separator Shift+ArrowRight +48 failed");
     assert(Number(nameHandle.getAttribute("aria-valuenow")) === persistedTargetWidth, "Separator aria-valuenow did not sync");
@@ -572,16 +586,16 @@
     const idHandle = headerAt(0).querySelector(".col-resize-handle");
     idHandle.focus();
     for (let k = 0; k < 6; k++) press(idHandle, "ArrowLeft", { shiftKey: true });
-    await nextFrame();
+    await nextTick();
     assert(Math.round(headerAt(0).getBoundingClientRect().width) === GRID_COL_MIN_WIDTH, `Expected min width ${GRID_COL_MIN_WIDTH}, got ${Math.round(headerAt(0).getBoundingClientRect().width)}`);
     press(idHandle, "Home");
-    await nextFrame();
+    await nextTick();
 
     // ===== 3. PERSISTENCE ACROSS REMOUNT & TABLE ISOLATION =====
     // Remount same table -> users.name width MUST persist!
     flushSync(() => setHostState((s) => ({ ...s, mountKey: s.mountKey + 1 })));
     await waitFor(() => document.querySelector("table.grid.data-grid tbody td"), "Remounted TableView did not load");
-    await nextFrame();
+    await nextTick();
     assert(
       Math.round(headerAt(1).getBoundingClientRect().width) === persistedTargetWidth,
       `Persisted width did not survive remount: got ${Math.round(headerAt(1).getBoundingClientRect().width)}, expected ${persistedTargetWidth}`,
@@ -590,7 +604,7 @@
     // Switch to orders table -> zero bleed from users table!
     flushSync(() => setHostState((s) => ({ ...s, table: "orders", mountKey: s.mountKey + 1 })));
     await waitFor(() => document.querySelectorAll("thead th")[2]?.textContent?.includes("customer"), "Orders table did not load");
-    await nextFrame();
+    await nextTick();
     assert(
       Math.round(headerAt(1).getBoundingClientRect().width) !== persistedTargetWidth,
       "Width from users table leaked into orders table",
@@ -599,7 +613,7 @@
     // Switch back to users table -> persisted width restored cleanly
     flushSync(() => setHostState((s) => ({ ...s, table: "users", mountKey: s.mountKey + 1 })));
     await waitFor(() => document.querySelectorAll("thead th")[2]?.textContent?.includes("name"), "Users table did not reload");
-    await nextFrame();
+    await nextTick();
     assert(
       Math.round(headerAt(1).getBoundingClientRect().width) === persistedTargetWidth,
       "Users table persisted width lost after switching tables",
@@ -915,7 +929,7 @@
     // while normal cells remain filterable!
     flushSync(() => setHostState((s) => ({ ...s, mode: "table", table: "users", kind: "sqlite", protection: "confirm", mountKey: s.mountKey + 1 })));
     await waitFor(() => document.querySelector("table.grid.data-grid tbody td"), "Protected SQLite table did not load");
-    await nextFrame();
+    await nextTick();
     rightClick(cellAt(3, 2)); // "nul\0byte"
     await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not open on protected SQLite NUL-byte cell");
     assert(
@@ -971,10 +985,10 @@
     const kcHandle = headerAt(0).querySelector(".col-resize-handle");
     kcHandle.focus();
     press(kcHandle, "ArrowRight", { shiftKey: true });
-    await nextFrame();
+    await nextTick();
     assert(document.querySelector("table.grid.data-grid").style.getPropertyValue("--dg-col-0") !== "", "Expected custom width on keyed DataGrid");
     flushSync(() => hostAdHocScopeSetter(undefined));
-    await nextFrame();
+    await nextTick();
     assert(
       document.querySelector("table.grid.data-grid").style.getPropertyValue("--dg-col-0") === "",
       "Clearing columnWidthKey to undefined left residual column width",
@@ -988,7 +1002,7 @@
     // ===== 6. PROTOTYPE-NAMED COLUMNS (RESIZE, PERSIST, ARIA, COPY AS JSON) =====
     flushSync(() => setHostState((s) => ({ ...s, mode: "table", table: "proto_tbl", kind: "postgres", protection: "automatic", mountKey: s.mountKey + 1 })));
     await waitFor(() => document.querySelectorAll("thead th")[2]?.textContent?.includes("constructor"), "proto_tbl did not load");
-    await nextFrame();
+    await nextTick();
     const protoTable = document.querySelector("table.grid.data-grid");
     for (let ci = 1; ci <= 5; ci++) {
       const h = headerAt(ci).querySelector(".col-resize-handle");
@@ -1008,7 +1022,7 @@
       window.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: pr1.left + 64, clientY: pr1.top + 4 }));
       window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: pr1.left + 64, clientY: pr1.top + 4 }));
     });
-    await nextFrame();
+    await nextTick();
     assert(
       protoTable.style.getPropertyValue("--dg-col-1") === `${ctorStart + 60}px`,
       `constructor column --dg-col-1 expected ${ctorStart + 60}px, got ${JSON.stringify(protoTable.style.getPropertyValue("--dg-col-1"))}`,
@@ -1017,7 +1031,7 @@
     clickCell(cellAt(0, 2)); // toString
     const toStrStart = Math.round(headerAt(2).getBoundingClientRect().width);
     press(document.querySelector("tbody"), "ArrowRight", { altKey: true });
-    await nextFrame();
+    await nextTick();
     assert(
       protoTable.style.getPropertyValue("--dg-col-2") === `${toStrStart + 16}px`,
       `toString column --dg-col-2 expected ${toStrStart + 16}px, got ${JSON.stringify(protoTable.style.getPropertyValue("--dg-col-2"))}`,
@@ -1032,7 +1046,7 @@
     press(protoHandle3, "ArrowRight", { altKey: true });
     assert(protoTable.style.getPropertyValue("--dg-col-3") === "", "Modified ArrowRight on separator must not resize");
     press(protoHandle3, "ArrowRight", { shiftKey: true });
-    await nextFrame();
+    await nextTick();
     assert(
       protoTable.style.getPropertyValue("--dg-col-3") === `${dunderStart + 48}px`,
       `__proto__ column --dg-col-3 expected ${dunderStart + 48}px, got ${JSON.stringify(protoTable.style.getPropertyValue("--dg-col-3"))}`,
@@ -1054,14 +1068,14 @@
     clickCell(cellAt(0, 5)); // valueOf
     const valOfStart = Math.round(headerAt(5).getBoundingClientRect().width);
     press(document.querySelector("tbody"), "ArrowRight", { altKey: true, shiftKey: true });
-    await nextFrame();
+    await nextTick();
     assert(protoTable.style.getPropertyValue("--dg-col-4") === `${proto4Start + 40}px`, "prototype column resize failed");
     assert(protoTable.style.getPropertyValue("--dg-col-5") === `${valOfStart + 48}px`, "valueOf column resize failed");
 
     // Remount proto_tbl and confirm persisted widths survive reload for all 5 prototype-named columns!
     flushSync(() => setHostState((s) => ({ ...s, mountKey: s.mountKey + 1 })));
     await waitFor(() => document.querySelectorAll("thead th")[2]?.textContent?.includes("constructor"), "proto_tbl did not remount");
-    await nextFrame();
+    await nextTick();
     const reloadedProtoTable = document.querySelector("table.grid.data-grid");
     assert(reloadedProtoTable.style.getPropertyValue("--dg-col-1") === `${ctorStart + 60}px`, "constructor width did not persist across reload");
     assert(reloadedProtoTable.style.getPropertyValue("--dg-col-2") === `${toStrStart + 16}px`, "toString width did not persist across reload");
@@ -1073,7 +1087,7 @@
     flushSync(() => headerAt(3).querySelector(".col-resize-handle").dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true })));
     clickCell(cellAt(0, 2));
     press(document.querySelector("tbody"), "0", { altKey: true });
-    await nextFrame();
+    await nextTick();
     assert(reloadedProtoTable.style.getPropertyValue("--dg-col-3") === "", "__proto__ double-click reset failed");
     assert(reloadedProtoTable.style.getPropertyValue("--dg-col-2") === "", "toString Alt+0 reset failed");
 
@@ -1100,7 +1114,7 @@
     // ===== 6b. NARROW AUTO COLUMN ARIA-VALUENOW >= 56 & SCROLLED-DOWN SHIFT+F10 REVEAL =====
     flushSync(() => setHostState((s) => ({ ...s, mode: "table", table: "tall_tbl", kind: "postgres", protection: "automatic", mountKey: s.mountKey + 1 })));
     await waitFor(() => document.querySelectorAll("thead th")[1]?.textContent?.trim() === "x", "tall_tbl did not load");
-    await nextFrame();
+    await nextTick();
     const narrowXTh = headerAt(0);
     const narrowXHandle = narrowXTh.querySelector(".col-resize-handle");
     assert(
@@ -1111,7 +1125,7 @@
     // must auto-scroll to reveal (0,0), keep menu open across the async scroll event from reveal, and then close on a real scroll!
     const tallScroll = document.querySelector(".grid-scroll");
     tallScroll.scrollTop = 900;
-    await nextFrame();
+    await nextTick();
     assert(tallScroll.scrollTop > 400, `Expected tall_tbl scrolled down, got scrollTop=${tallScroll.scrollTop}`);
     assert(!document.querySelector("tbody td.sel"), "Expected no selection before Shift+F10");
     const tallTbody = document.querySelector("tbody");
@@ -1122,12 +1136,73 @@
     assert(cellAt(0, 0).classList.contains("sel"), "Shift+F10 did not select (0,0)");
     // Simulate the async scroll event queued from reveal (scrollTop unchanged) -> menu MUST stay open!
     flushSync(() => tallScroll.dispatchEvent(new Event("scroll")));
-    await nextFrame();
+    await nextTick();
     assert(document.querySelector(".grid-context-menu") === revealedMenu, "Async scroll event from reveal prematurely closed Shift+F10 menu");
     // Now perform a REAL user scroll -> menu MUST close immediately!
     tallScroll.scrollTop = 180;
     flushSync(() => tallScroll.dispatchEvent(new Event("scroll")));
     await waitFor(() => !document.querySelector(".grid-context-menu"), "Real user scroll did not close context menu");
+
+    // ===== 6b2. VIRTUAL 300-ROW GRID SAME-WINDOW & CROSS-WINDOW SHIFT+F10 / CONTEXTMENU =====
+    flushSync(() => setHostState((s) => ({ ...s, mode: "virtual-menu" })));
+    await waitFor(() => document.querySelector("table.grid-windowed tbody td"), "virtual-menu 300-row grid did not mount");
+    await nextTick();
+    const vScroll = document.querySelector(".grid-scroll");
+    const vTbody = document.querySelector("tbody");
+    for (const [label, key, opts] of [
+      ["Shift+F10", "F10", { shiftKey: true }],
+      ["ContextMenu", "ContextMenu", {}],
+    ]) {
+      // (1) Same-window mounted but scrolled above viewport: select (5, 1), scroll to 280 (stays inside [0, 36))
+      if (!document.querySelector('tbody tr[aria-rowindex="7"]')) {
+        vScroll.scrollTop = 0;
+        flushSync(() => vScroll.dispatchEvent(new Event("scroll")));
+        await waitFor(() => document.querySelector('tbody tr[aria-rowindex="7"]'), `${label}: row 5 did not mount at top`);
+      } else {
+        vScroll.scrollTop = 0;
+      }
+      clickCell(cellAt(5, 1));
+      vScroll.scrollTop = 280;
+      flushSync(() => vScroll.dispatchEvent(new Event("scroll")));
+      await nextTick();
+      assert(!!document.querySelector('tbody tr[aria-rowindex="7"]'), `${label}: row 5 should stay mounted in [0, 36) at scrollTop=280`);
+      vTbody.focus({ preventScroll: true });
+      press(vTbody, key, opts);
+      // Must open immediately without any further scroll!
+      await nextTick();
+      assert(
+        !!document.querySelector(".grid-context-menu"),
+        `${label} same-window virtual reveal did not open menu immediately (scrollTop=${vScroll.scrollTop})`,
+      );
+      assert(vScroll.scrollTop < 200, `${label} same-window virtual reveal did not scroll row 5 back into view (scrollTop=${vScroll.scrollTop})`);
+      press(document.activeElement, "Escape");
+      await waitFor(() => !document.querySelector(".grid-context-menu"), `${label}: Escape did not close same-window virtual menu`);
+      // Scrolling away to 900 must NEVER pop up a stale deferred menu!
+      vScroll.scrollTop = 900;
+      flushSync(() => vScroll.dispatchEvent(new Event("scroll")));
+      await waitFor(() => !document.querySelector('tbody tr[aria-rowindex="7"]'), `${label}: row 5 did not unmount at scrollTop=900`);
+      assert(!document.querySelector(".grid-context-menu"), `${label}: stale deferred menu popped open after scrolling to 900`);
+
+      // (2) Cross-window unmounted: select (5, 1), scroll to 2400 so row 5 unmounts, press key -> remounts, reveals & opens menu!
+      vScroll.scrollTop = 0;
+      flushSync(() => vScroll.dispatchEvent(new Event("scroll")));
+      await waitFor(() => document.querySelector('tbody tr[aria-rowindex="7"]'), `${label}: row 5 did not remount for cross-window test`);
+      clickCell(cellAt(5, 1));
+      vScroll.scrollTop = 2400;
+      flushSync(() => vScroll.dispatchEvent(new Event("scroll")));
+      await waitFor(() => !document.querySelector('tbody tr[aria-rowindex="7"]'), `${label}: row 5 did not unmount at scrollTop=2400`);
+      vTbody.focus({ preventScroll: true });
+      press(vTbody, key, opts);
+      await waitFor(() => !!document.querySelector(".grid-context-menu"), `${label} cross-window virtual reveal did not open menu`);
+      assert(!!document.querySelector('tbody tr[aria-rowindex="7"]'), `${label} cross-window virtual reveal did not remount row 5`);
+      assert(vScroll.scrollTop < 200, `${label} cross-window virtual reveal did not scroll back to row 5 (scrollTop=${vScroll.scrollTop})`);
+      press(document.activeElement, "Escape");
+      await waitFor(() => !document.querySelector(".grid-context-menu"), `${label}: Escape did not close cross-window menu`);
+      vScroll.scrollTop = 2400;
+      flushSync(() => vScroll.dispatchEvent(new Event("scroll")));
+      await waitFor(() => !document.querySelector('tbody tr[aria-rowindex="7"]'), `${label}: row 5 did not unmount after scrolling back to 2400`);
+      assert(!document.querySelector(".grid-context-menu"), `${label}: stale menu reopened after scrolling away from cross-window reveal`);
+    }
 
     // ===== 6c. WEBKIT DUPLICATE COLUMN NAMES JSON FALLBACK =====
     flushSync(() => setHostState((s) => ({ ...s, mode: "dup-json" })));
@@ -1146,7 +1221,7 @@
     // ===== 6d. GRIDROW REACT.MEMO ZERO RE-RENDERS DURING DRAG/KEYBOARD RESIZE & DRAG CANCEL ON BLUR/DATASET/COLS & TAB-PANE HIDDEN =====
     flushSync(() => setHostState((s) => ({ ...s, mode: "memo-and-cancel" })));
     await waitFor(() => document.querySelector("table.grid.data-grid tbody td"), "memo-and-cancel grid did not mount");
-    await nextFrame();
+    await nextTick();
     memoRowReads.fill(0);
     const memoTable = document.querySelector("table.grid.data-grid");
     const memoHandle1 = headerAt(1).querySelector(".col-resize-handle");
