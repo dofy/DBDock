@@ -66,57 +66,76 @@ function Shell() {
     return () => window.removeEventListener("languagechange", changed);
   }, []);
   const toast = useToast();
-  const sessions = useConnectionSessions(loadWorkspace);
-  const {
-    opened, active, connecting, navigationRequest, dirtyTabs,
-    connect, cancelPending, forceClose, isSessionOpen,
-  } = sessions;
-  const connectRef = useRef(connect);
-  connectRef.current = connect;
   type IncomingDraft = { id: string; connectionId: string; sql: string };
+  type ActiveDraft = IncomingDraft & { sid?: string; state: "pending" | "ready" };
+  const MAX_SETTLED_DRAFTS = 256;
   const [drafts, setDrafts] = useState<(IncomingDraft & { sid: string })[]>([]);
-  const draftsRef = useRef(drafts);
-  draftsRef.current = drafts;
+  const activeDraftsRef = useRef(new Map<string, ActiveDraft>());
   const settledDraftsRef = useRef(new Set<string>());
   const finishDraft = useCallback((id: string, wasOpened: boolean) => {
+    activeDraftsRef.current.delete(id);
     setDrafts(items => items.filter(item => item.id !== id));
     if (settledDraftsRef.current.has(id)) return;
     settledDraftsRef.current.add(id);
+    while (settledDraftsRef.current.size > MAX_SETTLED_DRAFTS) {
+      const oldest = settledDraftsRef.current.values().next().value;
+      if (oldest === undefined) break;
+      settledDraftsRef.current.delete(oldest);
+    }
     void invoke("finish_mcp_draft", { id, opened: wasOpened }).catch(() => {});
   }, []);
   const nackSessionDrafts = useCallback((sessionId: string) => {
-    for (const item of draftsRef.current) {
-      if (item.sid === sessionId) finishDraft(item.id, false);
+    for (const [id, item] of [...activeDraftsRef.current.entries()]) {
+      if (item.sid === sessionId) finishDraft(id, false);
     }
   }, [finishDraft]);
+  const sessions = useConnectionSessions(loadWorkspace, nackSessionDrafts);
+  const {
+    opened, active, connecting, navigationRequest, dirtyTabs,
+    connect, cancelPending, forceClose, isSessionHealthy, markSessionFailed, clearSessionFailed,
+  } = sessions;
+  const connectRef = useRef(connect);
+  connectRef.current = connect;
   useEffect(() => {
     const openIds = new Set(opened.map(item => item.session.sessionId));
-    for (const item of drafts) {
-      if (!openIds.has(item.sid)) finishDraft(item.id, false);
+    for (const [id, item] of [...activeDraftsRef.current.entries()]) {
+      if (item.sid && !openIds.has(item.sid)) finishDraft(id, false);
     }
-  }, [opened, drafts, finishDraft]);
+  }, [opened, finishDraft]);
   useEffect(() => () => {
-    for (const item of draftsRef.current) finishDraft(item.id, false);
+    for (const id of [...activeDraftsRef.current.keys()]) finishDraft(id, false);
   }, [finishDraft]);
   useEffect(() => {
     let mounted = true;
     const subscription = listen<IncomingDraft>("mcp-draft", async ({ payload }) => {
-      if (!mounted) return;
-      settledDraftsRef.current.delete(payload.id);
+      if (!mounted || settledDraftsRef.current.has(payload.id) || activeDraftsRef.current.has(payload.id)) return;
+      activeDraftsRef.current.set(payload.id, { ...payload, state: "pending" });
       try {
         const conn = (await api.listConnections()).find(item => item.id === payload.connectionId && item.mcpAccess && item.mcpAccess !== "off");
+        if (!mounted || !activeDraftsRef.current.has(payload.id)) return;
         if (!conn) { finishDraft(payload.id, false); return; }
         await connectRef.current(conn, undefined, sid => {
-          if (!sid || !mounted) { finishDraft(payload.id, false); return; }
+          if (!sid || !mounted || !activeDraftsRef.current.has(payload.id) || !isSessionHealthy(sid)) {
+            finishDraft(payload.id, false);
+            return;
+          }
+          const entry = activeDraftsRef.current.get(payload.id);
+          if (!entry) return;
+          entry.sid = sid;
           void invoke<boolean>("mcp_draft_pending", { id: payload.id, connectionId: conn.id }).then(pending => {
-            if (mounted && pending && isSessionOpen(sid)) setDrafts(items => [...items, { ...payload, sid }]);
-            else finishDraft(payload.id, false);
+            const current = activeDraftsRef.current.get(payload.id);
+            if (mounted && pending && current && current.sid === sid && isSessionHealthy(sid)) {
+              current.state = "ready";
+              setDrafts(items => items.some(item => item.id === payload.id) ? items : [...items, { ...payload, sid }]);
+            } else {
+              finishDraft(payload.id, false);
+            }
           }).catch(() => finishDraft(payload.id, false));
         });
       } catch { finishDraft(payload.id, false); }
     }, { target: "main" });
     return () => { mounted = false; void subscription.then(unlisten => unlisten()).catch(() => {}); };
-  }, [finishDraft, isSessionOpen]);
+  }, [finishDraft, isSessionHealthy]);
   const [showAbout, setShowAbout] = useState(false);
   const {
     showCommand, showQuick, openCommands, openQuick, closeCommands, closeQuick, runCommand,
@@ -200,12 +219,30 @@ function Shell() {
           nackSessionDrafts(session.sessionId);
           forceClose(session.sessionId);
         };
-        const onWorkspaceError = () => nackSessionDrafts(session.sessionId);
+        const onWorkspaceError = () => {
+          markSessionFailed(session.sessionId);
+          nackSessionDrafts(session.sessionId);
+        };
+        const onWorkspaceRetry = () => {
+          clearSessionFailed(session.sessionId);
+        };
+        const activeDraft = isSessionHealthy(session.sessionId)
+          ? drafts.find(item => item.sid === session.sessionId && activeDraftsRef.current.has(item.id))
+          : undefined;
+        const onDraftOpened = (id: string, wasOpened: boolean) => {
+          if (wasOpened && (!activeDraftsRef.current.has(id) || !isSessionHealthy(session.sessionId))) {
+            finishDraft(id, false);
+            return;
+          }
+          finishDraft(id, wasOpened);
+        };
         const errorLabels = {
           title: t("Could not load the workspace."),
           description: t("Retry or close this tab. Other open tabs are unaffected."),
+          retryFailedDescription: t("Retry did not recover this workspace. Close this tab or restart DBDock after saving other tabs."),
           retryLabel: t("Retry"),
           closeLabel: t("Close tab"),
+          onRetry: onWorkspaceRetry,
           onClose: closeFailed,
           onError: onWorkspaceError,
         };
@@ -218,8 +255,8 @@ function Shell() {
             <LazySlot
               entry={sqlWorkspaceEntry}
               componentProps={{
-                draft: drafts.find(item => item.sid === session.sessionId),
-                onDraftOpened: finishDraft,
+                draft: activeDraft,
+                onDraftOpened,
                 ...workspace,
                 connectionId: conn.id,
                 database,
@@ -247,6 +284,7 @@ function Shell() {
           componentProps={{ aiRequest: inline, onClose: closeSettings }}
           title={t("Could not load settings.")}
           description={t("Retry loading settings or close the dialog.")}
+          retryFailedDescription={t("Retry did not recover settings. Close this dialog or restart DBDock after saving open tabs.")}
           retryLabel={t("Retry")}
           closeLabel={t("Close")}
           className="modal-backdrop settings-backdrop"

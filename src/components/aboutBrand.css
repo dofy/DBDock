@@ -1,5 +1,4 @@
 .preference-brand { position: relative; display: flex; align-items: center; gap: 16px; padding: 8px 0 24px; }
-.preference-brand h2 { margin: 0; font-size: var(--text-xl); }
 .preference-brand p, .preference-brand small { color: var(--muted); font-size: 12px; margin: 2px 0 0; }
 .preference-brand .dock-icon {
   --control-shadow: none;

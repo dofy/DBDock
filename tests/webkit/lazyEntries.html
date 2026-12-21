@@ -24,27 +24,59 @@
   });
 
   function waitFor(read, reason, timeoutMs = 6000, observeDoc = document) {
-    const first = read();
-    if (first) return Promise.resolve(first);
+    const deadline = performance.now() + timeoutMs;
+    try {
+      const first = read();
+      if (first) return Promise.resolve(first);
+    } catch (error) {
+      return Promise.reject(error);
+    }
     return new Promise((resolve, reject) => {
-      const deadline = performance.now() + timeoutMs;
+      let settled = false;
       let timer = 0;
       let hop = 0;
       const ch = new MessageChannel();
-      const done = () => { observer.disconnect(); clearTimeout(timer); ch.port1.onmessage = null; ch.port1.close(); ch.port2.close(); };
+      const cleanup = () => {
+        observer.disconnect();
+        clearTimeout(timer);
+        ch.port1.onmessage = null;
+        ch.port1.close();
+        ch.port2.close();
+      };
+      const finishResolve = (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      };
+      const finishReject = (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      };
       const check = () => {
+        if (settled) return true;
         hop = 0;
-        const value = read();
-        if (value) { done(); resolve(value); return true; }
-        if (performance.now() >= deadline) { done(); reject(Error(reason)); return true; }
+        if (performance.now() >= deadline) { finishReject(Error(reason)); return true; }
+        let value;
+        try {
+          value = read();
+        } catch (error) {
+          finishReject(error);
+          return true;
+        }
+        if (value) { finishResolve(value); return true; }
+        if (performance.now() >= deadline) { finishReject(Error(reason)); return true; }
         return false;
       };
       ch.port1.onmessage = () => {
+        if (settled) return;
         if (hop === 1) { hop = 2; ch.port2.postMessage(0); return; }
         check();
       };
       const observer = new MutationObserver(() => {
-        if (hop === 0) { hop = 1; ch.port2.postMessage(0); }
+        if (!settled && hop === 0) { hop = 1; ch.port2.postMessage(0); }
       });
       if (observeDoc?.documentElement) {
         observer.observe(observeDoc.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
@@ -94,8 +126,10 @@
   const callbacks = new Map();
   const nativeListeners = new Map();
   const calls = [];
+  const activeCleanups = [];
   let connectGate = null;
   let mcpDraftPendingHandler = () => true;
+  let settingsCloseShouldFail = false;
   let sessionSeq = 0;
 
   const handlers = {
@@ -110,7 +144,16 @@
     "plugin:app|version": () => "1.5.1",
     "plugin:window|set_title": () => {},
     "plugin:window|set_focus": () => {},
-    "plugin:window|close": () => {},
+    "plugin:window|close": (args, windowLabel) => {
+      // Match real src-tauri/capabilities/*.json permissions: only settings grants core:window:allow-close.
+      if (windowLabel !== "settings") {
+        return Promise.reject(new Error(`window.close not allowed for ${windowLabel}`));
+      }
+      if (settingsCloseShouldFail) {
+        return Promise.reject(new Error("Simulated settings window close failure"));
+      }
+      return undefined;
+    },
     supports_app_updates: () => false,
     has_ai_key: () => false,
     mcp_client_configurations: () => [],
@@ -181,24 +224,29 @@
   };
 
   const unexpected = [];
+  function createTauriInternals(windowLabel) {
+    return {
+      metadata: { currentWindow: { label: windowLabel }, currentWebview: { label: windowLabel } },
+      transformCallback(callback) {
+        const id = callbacks.size + 1;
+        callbacks.set(id, callback);
+        return id;
+      },
+      async invoke(command, args) {
+        calls.push({ command, args, windowLabel });
+        if (!(command in handlers)) {
+          unexpected.push(command);
+          throw Error("Unexpected IPC: " + command);
+        }
+        return handlers[command](args, windowLabel);
+      },
+    };
+  }
+
   window.isTauri = true;
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
-  window.__TAURI_INTERNALS__ = {
-    metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
-    transformCallback(callback) {
-      const id = callbacks.size + 1;
-      callbacks.set(id, callback);
-      return id;
-    },
-    async invoke(command, args) {
-      calls.push({ command, args });
-      if (!(command in handlers)) {
-        unexpected.push(command);
-        throw Error("Unexpected IPC: " + command);
-      }
-      return handlers[command](args);
-    },
-  };
+  window.__TAURI_INTERNALS__ = createTauriInternals("main");
+  window.__createChildTauriInternals = createTauriInternals;
 
   const ipc = (command) => calls.filter(entry => entry.command === command);
 
@@ -211,19 +259,88 @@
     );
   }
 
-  function mountWindow(label, hookKey) {
+  function mountWindow(label, hookKey, extraSetup = "") {
     const frame = document.createElement("iframe");
     frame.style.cssText = "width:760px;height:480px;border:0;position:fixed;inset:0";
     const hookSetup = hookKey ? `window.__dbdockLazyHook=parent.${hookKey};` : "";
     frame.srcdoc =
       '<!doctype html><div id="root"></div>' +
-      `<script>window.isTauri=true;window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener(){}};window.__TAURI_INTERNALS__={...parent.__TAURI_INTERNALS__,metadata:{currentWindow:{label:${JSON.stringify(label)}},currentWebview:{label:${JSON.stringify(label)}}}};${hookSetup}window.addEventListener("error",e=>parent.__childError?.(e.error?.message||e.message));window.addEventListener("unhandledrejection",e=>parent.__childError?.("ChildUnhandled:"+String(e.reason?.message||e.reason)));<\/script>` +
+      `<script>window.isTauri=true;window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener(){}};window.__TAURI_INTERNALS__=parent.__createChildTauriInternals(${JSON.stringify(label)});${hookSetup}${extraSetup}window.addEventListener("error",e=>parent.__childError?.(e.error?.message||e.message));window.addEventListener("unhandledrejection",e=>parent.__childError?.("ChildUnhandled:"+String(e.reason?.message||e.reason)));<\/script>` +
       '<script type="module" src="/src/main.tsx"><\/script>';
     document.body.append(frame);
+    activeCleanups.push(() => frame.remove());
     return frame;
   }
 
   window.__childError = (msg) => { pageErrors.push("IframeError: " + msg); };
+
+  function waitForFrame(frame, read, reason, timeoutMs = 6000) {
+    const deadline = performance.now() + timeoutMs;
+    const readInFrame = () => {
+      const doc = frame.contentDocument;
+      return doc ? read(doc) : null;
+    };
+    try {
+      const first = readInFrame();
+      if (first) return Promise.resolve(first);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timer = 0;
+      let hop = 0;
+      let observedRoot = null;
+      const ch = new MessageChannel();
+      const observer = new MutationObserver(() => {
+        if (!settled && hop === 0) { hop = 1; ch.port2.postMessage(0); }
+      });
+      const attach = () => {
+        const root = frame.contentDocument?.documentElement ?? null;
+        if (root && root !== observedRoot) {
+          observer.disconnect();
+          observedRoot = root;
+          observer.observe(root, { childList: true, subtree: true, attributes: true, characterData: true });
+        }
+      };
+      const onLoad = () => { attach(); if (!settled && hop === 0) { hop = 1; ch.port2.postMessage(0); } };
+      frame.addEventListener("load", onLoad);
+      const cleanup = () => {
+        frame.removeEventListener("load", onLoad);
+        observer.disconnect();
+        clearTimeout(timer);
+        ch.port1.onmessage = null;
+        ch.port1.close();
+        ch.port2.close();
+      };
+      const finishResolve = (value) => { if (settled) return; settled = true; cleanup(); resolve(value); };
+      const finishReject = (error) => { if (settled) return; settled = true; cleanup(); reject(error); };
+      const check = () => {
+        if (settled) return true;
+        hop = 0;
+        attach();
+        if (performance.now() >= deadline) { finishReject(Error(reason)); return true; }
+        let value;
+        try {
+          value = readInFrame();
+        } catch (error) {
+          finishReject(error);
+          return true;
+        }
+        if (value) { finishResolve(value); return true; }
+        if (performance.now() >= deadline) { finishReject(Error(reason)); return true; }
+        return false;
+      };
+      ch.port1.onmessage = () => {
+        if (settled) return;
+        if (hop === 1) { hop = 2; ch.port2.postMessage(0); return; }
+        check();
+      };
+      attach();
+      const tick = () => { if (!check()) timer = setTimeout(tick, 15); };
+      timer = setTimeout(tick, 15);
+    });
+  }
 
   async function testWindows() {
     // 1. All 3 unhooked window entry points via /src/main.tsx
@@ -232,9 +349,9 @@
     const debugFrame = mountWindow("debug-console");
 
     await Promise.all([
-      waitFor(() => mainFrame.contentDocument?.querySelectorAll(".card").length === 3, "Lazy main window did not load Home"),
-      waitFor(() => settingsFrame.contentDocument?.querySelector(".preferences"), "Lazy settings window did not render"),
-      waitFor(() => debugFrame.contentDocument?.querySelector(".debug-console"), "Lazy debug-console window did not render"),
+      waitForFrame(mainFrame, (doc) => doc.querySelectorAll(".card").length === 3, "Lazy main window did not load Home"),
+      waitForFrame(settingsFrame, (doc) => doc.querySelector(".preferences"), "Lazy settings window did not render"),
+      waitForFrame(debugFrame, (doc) => doc.querySelector(".debug-console"), "Lazy debug-console window did not render"),
     ]);
 
     assert(hasGlobalTokens(mainFrame.contentWindow, mainFrame.contentDocument), "Global CSS tokens missing in main window");
@@ -245,48 +362,121 @@
     settingsFrame.remove();
     debugFrame.remove();
 
-    // 2. Window entry failure isolation + Retry-fail-then-recover + Close window
+    // 2. main & debug-console omit unpermitted Close window button and show title-bar / shortcut guidance;
+    //    detectWindowLocale() iterates navigator.languages (matching src/locale.ts)
+    const savedSettings = localStorage.getItem("dbdock.settings");
+    window.__mainFailHook = (name, importer) =>
+      name === "App" ? Promise.reject(new Error("Simulated main chunk failure")) : importer();
+    window.__debugFailHook = (name, importer) =>
+      name === "DebugConsole" ? Promise.reject(new Error("Simulated debug chunk failure")) : importer();
+    const mainFailFrame = mountWindow("main", "__mainFailHook");
+    const debugFailFrame = mountWindow("debug-console", "__debugFailHook");
+
+    const [mainAlert, debugAlert] = await Promise.all([
+      waitForFrame(mainFailFrame, (doc) => doc.querySelector('[role="alert"]'), "Main window error boundary missing"),
+      waitForFrame(debugFailFrame, (doc) => doc.querySelector('[role="alert"]'), "Debug window error boundary missing"),
+    ]);
+    assert(mainAlert.textContent.includes("Could not load this window."), "Missing main window error title");
+    assert(mainAlert.textContent.includes("⌘Q"), "Main window error must show ⌘Q / title-bar close guidance");
+    assert(mainAlert.querySelectorAll("button").length === 1, "Main window must omit unpermitted Close window button");
+    assert(debugAlert.textContent.includes("⌘W"), "Debug window error must show ⌘W / title-bar close guidance");
+    assert(debugAlert.querySelectorAll("button").length === 1, "Debug window must omit unpermitted Close window button");
+    mainFailFrame.remove();
+    debugFailFrame.remove();
+    delete window.__mainFailHook;
+    delete window.__debugFailHook;
+
+    // 3. detectWindowLocale() iterates navigator.languages
+    localStorage.setItem("dbdock.settings", JSON.stringify({ language: "system" }));
+    window.__jaFailHook = (name, importer) =>
+      name === "DebugConsole" ? Promise.reject(new Error("Simulated ja chunk failure")) : importer();
+    const jaFrame = mountWindow(
+      "debug-console",
+      "__jaFailHook",
+      'Object.defineProperty(navigator,"languages",{value:["fr-FR","ja-JP"],configurable:true});',
+    );
+    const jaAlert = await waitForFrame(jaFrame, (doc) => doc.querySelector('[role="alert"]'), "Japanese fallback alert did not render");
+    assert(jaAlert.textContent.includes("このウィンドウを読み込めませんでした。"), "detectWindowLocale did not iterate navigator.languages");
+    jaFrame.remove();
+    delete window.__jaFailHook;
+    if (savedSettings === null) localStorage.removeItem("dbdock.settings");
+    else localStorage.setItem("dbdock.settings", savedSettings);
+
+    // 4. settings window has Close window button; rejected close() displays visible inline error; retry-fail-then-recover works
     let settingsAttempts = 0;
+    let settingsShouldFail = true;
     window.__settingsFailHook = (name, importer) => {
-      if (name === "SettingsDialog" && settingsAttempts < 2) {
+      if (name === "SettingsDialog" && settingsShouldFail) {
         settingsAttempts++;
         return Promise.reject(new Error("Simulated settings chunk failure #" + settingsAttempts));
       }
       return importer();
     };
+    settingsCloseShouldFail = true;
     const retryFrame = mountWindow("settings", "__settingsFailHook");
-    const alert1 = await waitFor(() => retryFrame.contentDocument?.querySelector('[role="alert"]'), "Window error boundary did not appear on 1st failure");
+    const alert1 = await waitForFrame(retryFrame, (doc) => doc.querySelector('[role="alert"]'), "Window error boundary did not appear on 1st failure");
     assert(alert1.textContent.includes("Could not load this window."), "Missing window error message");
-    const retryBtn1 = alert1.querySelector("button.primary");
-    assert(retryBtn1 && alert1.querySelectorAll("button").length === 2, "Expected Retry and Close window buttons");
-    // 1st Retry also fails -> boundary stays isolated
-    retryBtn1.click();
-    await waitFor(() => settingsAttempts === 2 && retryFrame.contentDocument?.querySelector('[role="alert"]'), "1st Retry should fail and keep error boundary");
+    const buttons1 = alert1.querySelectorAll("button");
+    assert(buttons1.length === 2, "Expected Retry and Close window buttons on settings window");
+    // Clicking Close window when close() rejects must show visible inline error
+    buttons1[1].click();
+    const closeErr = await waitForFrame(
+      retryFrame,
+      (doc) => doc.querySelector('[role="alert"] [role="status"].field-error'),
+      "Rejected settings window.close() did not render visible inline error feedback",
+    );
+    assert(closeErr.textContent.includes("Could not close this window."), "Unexpected close error text: " + closeErr.textContent);
+    // 1st Retry also fails -> boundary unmounts old alert, catches 2nd failure, and mounts a fresh alert button
+    const attemptsBeforeRetry1 = settingsAttempts;
+    buttons1[0].click();
+    const retryBtn2 = await waitForFrame(
+      retryFrame,
+      (doc) => {
+        const btn = doc.querySelector('[role="alert"] button.primary');
+        return settingsAttempts > attemptsBeforeRetry1 && btn && btn !== buttons1[0] ? btn : null;
+      },
+      "1st Retry should fail and keep error boundary",
+    );
     // 2nd Retry succeeds -> SettingsDialog mounts cleanly
-    retryFrame.contentDocument.querySelector('[role="alert"] button.primary').click();
-    await waitFor(() => retryFrame.contentDocument?.querySelector(".preferences"), "2nd Retry did not recover SettingsDialog window");
+    settingsShouldFail = false;
+    retryBtn2.click();
+    await waitForFrame(retryFrame, (doc) => doc.querySelector(".preferences"), "2nd Retry did not recover SettingsDialog window");
     retryFrame.remove();
     delete window.__settingsFailHook;
 
-    // 3. Failed debug-console window Close invokes plugin:window|close
-    window.__debugFailHook = (name, importer) =>
-      name === "DebugConsole" ? Promise.reject(new Error("Simulated debug chunk failure")) : importer();
-    const closeCountBefore = ipc("plugin:window|close").length;
-    const debugFailFrame = mountWindow("debug-console", "__debugFailHook");
-    const debugAlert = await waitFor(() => debugFailFrame.contentDocument?.querySelector('[role="alert"]'), "Debug window error boundary missing");
-    debugAlert.querySelectorAll("button")[1].click();
-    await waitFor(() => ipc("plugin:window|close").length === closeCountBefore + 1, "Close window button did not invoke window.close()");
-    debugFailFrame.remove();
-    delete window.__debugFailHook;
+    // 5. settings window permitted Close window succeeds
+    settingsCloseShouldFail = false;
+    window.__settingsCloseOkHook = (name, importer) =>
+      name === "SettingsDialog" ? Promise.reject(new Error("Simulated settings close test")) : importer();
+    const closeCountBefore = ipc("plugin:window|close").filter(c => c.windowLabel === "settings").length;
+    const closeOkFrame = mountWindow("settings", "__settingsCloseOkHook");
+    const closeOkAlert = await waitForFrame(closeOkFrame, (doc) => doc.querySelector('[role="alert"]'), "Settings close test boundary missing");
+    closeOkAlert.querySelectorAll("button")[1].click();
+    await waitFor(
+      () => ipc("plugin:window|close").filter(c => c.windowLabel === "settings").length === closeCountBefore + 1,
+      "Permitted settings Close window did not invoke plugin:window|close",
+    );
+    closeOkFrame.remove();
+    delete window.__settingsCloseOkHook;
   }
 
   async function testWorkspaces() {
     window.isTauri = false; // also exercise inline lazy SettingsDialog
     const root = createRoot(document.querySelector("#root"));
+    activeCleanups.push(() => root.unmount());
     flushSync(() => root.render(h(App)));
 
     await waitFor(() => document.querySelectorAll(".card").length === 3, "Home connections did not load");
     assert(hasGlobalTokens(window, document), "Global CSS tokens missing in App");
+
+    // Verify AboutDialog h2 matches baseline v1.5.1 (16px, margin-bottom: 12px) BEFORE SettingsDialog loads
+    window.dispatchEvent(new CustomEvent("dbdock:menu", { detail: "about" }));
+    const aboutH2Before = await waitFor(() => document.querySelector(".modal.about .preference-brand h2"), "AboutDialog h2 did not render before Settings");
+    const aboutStyleBefore = getComputedStyle(aboutH2Before);
+    assert(aboutStyleBefore.fontSize === "16px", `Expected AboutDialog h2 16px before Settings, got ${aboutStyleBefore.fontSize}`);
+    assert(aboutStyleBefore.marginBottom === "12px", `Expected AboutDialog h2 margin-bottom 12px before Settings, got ${aboutStyleBefore.marginBottom}`);
+    document.querySelector(".modal.about .modal-head button").click();
+    await waitFor(() => !document.querySelector(".modal.about"), "AboutDialog did not close");
 
     const openConn = async (name, selector) => {
       const card = [...document.querySelectorAll(".card")].find(el => el.textContent.includes(name));
@@ -325,11 +515,27 @@
     tabs().find(tab => tab.textContent.includes("Mongo Lazy")).click();
     await waitFor(() => !mongoEl.closest(".session").hidden && redisEl.closest(".session").hidden, "Failed to switch back to Mongo workspace");
 
-    // Inline lazy SettingsDialog opens and closes cleanly
+    // Inline lazy SettingsDialog opens, its About h2 is 20px / 0px, and closes cleanly
     window.dispatchEvent(new CustomEvent("dbdock:menu", { detail: "settings" }));
     await waitFor(() => document.querySelector(".preferences"), "Lazy inline SettingsDialog did not open");
+    const settingsAboutNav = [...document.querySelectorAll(".preference-sidebar nav button")].find(b => b.textContent.includes("About"));
+    assert(settingsAboutNav, "Settings About nav button missing");
+    settingsAboutNav.click();
+    const settingsH2 = await waitFor(() => document.querySelector(".preferences .preference-brand h2"), "Settings About h2 did not render");
+    const settingsH2Style = getComputedStyle(settingsH2);
+    assert(settingsH2Style.fontSize === "20px", `Expected Settings About h2 20px, got ${settingsH2Style.fontSize}`);
+    assert(settingsH2Style.marginBottom === "0px", `Expected Settings About h2 margin-bottom 0px, got ${settingsH2Style.marginBottom}`);
     document.querySelector(".preference-close").click();
     await waitFor(() => !document.querySelector(".preferences"), "Lazy inline SettingsDialog did not close");
+
+    // AboutDialog h2 STILL matches baseline v1.5.1 (16px, margin-bottom: 12px) AFTER SettingsDialog loaded
+    window.dispatchEvent(new CustomEvent("dbdock:menu", { detail: "about" }));
+    const aboutH2After = await waitFor(() => document.querySelector(".modal.about .preference-brand h2"), "AboutDialog h2 did not render after Settings");
+    const aboutStyleAfter = getComputedStyle(aboutH2After);
+    assert(aboutStyleAfter.fontSize === "16px", `Expected AboutDialog h2 16px after Settings, got ${aboutStyleAfter.fontSize}`);
+    assert(aboutStyleAfter.marginBottom === "12px", `Expected AboutDialog h2 margin-bottom 12px after Settings, got ${aboutStyleAfter.marginBottom}`);
+    document.querySelector(".modal.about .modal-head button").click();
+    await waitFor(() => !document.querySelector(".modal.about"), "AboutDialog did not close after Settings");
   }
 
   async function testIsolationAndParallel() {
@@ -338,33 +544,36 @@
     window.__dbdockLazyHook = (name, importer) => hookImpl ? hookImpl(name, importer) : importer();
 
     const root = createRoot(document.querySelector("#root"));
+    activeCleanups.push(() => root.unmount());
     flushSync(() => root.render(h(App)));
     await waitFor(() => document.querySelectorAll(".card").length === 3, "Home connections did not load");
 
     const findCard = (name) => [...document.querySelectorAll(".card")].find(el => el.textContent.includes(name));
     const goHome = () => document.querySelector(".topbar .top-tab.home").click();
 
-    // --- P2 Cold-start MCP draft cancel while SqlWorkspace chunk is truly cold -> immediate nack ---
+    // --- Fix 1 + P2 Order 1: Hold SQL chunk -> connect resolves sess-postgres-1 -> cancel ->
+    //     disconnect("sess-postgres-1") + finish_mcp_draft(..., opened:false) MUST fire BEFORE held chunk releases ->
+    //     reconnect same target (sess-postgres-2) -> THEN release old chunk -> sess-postgres-2 stays intact! ---
     const mcpListenerId = nativeListeners.get("mcp-draft");
     assert(mcpListenerId, "Missing mcp-draft listener");
-    const mcpChunkGate = deferred();
-    hookImpl = (name, importer) => name === "SqlWorkspace" ? mcpChunkGate.promise.then(() => importer()) : importer();
-    const mcpDisconnectsBefore = ipc("disconnect").length;
-    callbacks.get(mcpListenerId)({ event: "mcp-draft", id: mcpListenerId, payload: { id: "draft-cancel", connectionId: "c-sql", sql: "SELECT 1" } });
-    await waitFor(() => document.querySelector(".connecting-content")?.textContent.includes("Loading workspace"), "Cold MCP connect did not reach workspace loading stage");
-    document.querySelector(".connecting-content button").click(); // Cancel while chunk pending
-    await waitFor(() => ipc("finish_mcp_draft").some(c => c.args.id === "draft-cancel" && c.args.opened === false), "Cancelled cold MCP draft was not negatively acknowledged");
-    // Reject the cancelled chunk so SqlWorkspace remains cold for Order 1 below
-    mcpChunkGate.reject(new Error("Aborted cold chunk"));
-    await waitFor(() => ipc("disconnect").length === mcpDisconnectsBefore + 1, "Cancelled cold MCP session was not disconnected");
-    assert(!document.querySelector(".sql-workspace"), "Cancelled cold MCP session unexpectedly opened");
-
-    // --- P2 Order 1: api.connect finishes BEFORE SqlWorkspace chunk, then Cancel ---
-    const sqlChunkGate1 = deferred();
-    hookImpl = (name, importer) => name === "SqlWorkspace" ? sqlChunkGate1.promise.then(() => importer()) : importer();
-    const disconnectsBeforeCancel = ipc("disconnect").length;
-    findCard("PG Lazy").querySelector(".card-connect").click();
-    await waitFor(() => document.querySelector(".connecting-content")?.textContent.includes("Loading workspace"), "Workspace loading stage did not appear while chunk pending");
+    const heldSqlGate = deferred();
+    let holdFirstSqlLoad = true;
+    hookImpl = (name, importer) => {
+      if (name === "SqlWorkspace" && holdFirstSqlLoad) {
+        holdFirstSqlLoad = false;
+        return heldSqlGate.promise.then(() => importer());
+      }
+      return importer();
+    };
+    callbacks.get(mcpListenerId)({
+      event: "mcp-draft",
+      id: mcpListenerId,
+      payload: { id: "draft-cancel-immediate", connectionId: "c-sql", sql: "SELECT 1" },
+    });
+    await waitFor(
+      () => document.querySelector(".connecting-content")?.textContent.includes("Loading workspace"),
+      "Cold MCP connect did not reach workspace loading stage",
+    );
     // While in connecting/workspace-loading, Command Palette must NOT offer New query
     window.dispatchEvent(new CustomEvent("dbdock:menu", { detail: "command-palette" }));
     await waitFor(() => document.querySelector(".palette-item"), "Command palette did not open");
@@ -372,50 +581,168 @@
     assert(!hasNewQueryWhilePending, "New query must not be offered before workspace is ready");
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
     await waitFor(() => !document.querySelector(".palette"), "Command palette did not close");
-    // close-database-tab cancels cleanly without live-session confirmation dialog
+    // Cancel via close-database-tab without live-session confirmation dialog
     window.dispatchEvent(new CustomEvent("dbdock:menu", { detail: "close-database-tab" }));
     await waitFor(() => !document.querySelector(".connecting-workspace"), "close-database-tab did not cancel pending workspace load");
     assert(!document.querySelector("dialog[open]"), "Cancelling pending workspace load must not trigger live-session close confirmation");
-    // Release chunk -> backend session from api.connect MUST be disconnected and never enter opened
-    sqlChunkGate1.resolve();
-    await waitFor(() => ipc("disconnect").length === disconnectsBeforeCancel + 1, "Cancelled session was not disconnected after chunk settled");
-    assert(!document.querySelector(".sql-workspace"), "Cancelled session unexpectedly entered opened");
+    // ASSERT BEFORE RELEASING heldSqlGate: sess-postgres-1 disconnected & MCP draft nacked immediately!
+    await waitFor(
+      () => ipc("disconnect").some(c => c.args.sessionId === "sess-postgres-1"),
+      "disconnect(sess-postgres-1) did not fire immediately BEFORE held chunk resolved",
+    );
+    await waitFor(
+      () => ipc("finish_mcp_draft").some(c => c.args.id === "draft-cancel-immediate" && c.args.opened === false),
+      "Cancelled cold MCP draft was not immediately negatively acknowledged",
+    );
+    assert(!document.querySelector(".sql-workspace"), "Cancelled cold session unexpectedly entered opened");
 
-    // --- P2 Order 2: SqlWorkspace chunk resolves BEFORE api.connect ---
+    // Reconnect same target -> gets sess-postgres-2 while old heldSqlGate is STILL pending,
+    // THEN release heldSqlGate -> sess-postgres-2 opens cleanly and stays open & untouched!
     hookImpl = null;
+    findCard("PG Lazy").querySelector(".card-connect").click();
+    await waitFor(
+      () => document.querySelector(".connecting-content")?.textContent.includes("Loading workspace") && sessionSeq === 2,
+      "Reconnect sess-postgres-2 did not enter workspace loading stage",
+    );
+    heldSqlGate.resolve();
+    const sql2Panel = await waitFor(() => document.querySelector("#panel-session-sess-postgres-2 .sql-workspace"), "Reconnect sess-postgres-2 did not open after chunk released");
+    await flushMacrotask();
+    await flushMacrotask();
+    assert(sql2Panel.isConnected && !sql2Panel.closest(".session").hidden, "Releasing stale held chunk disturbed reconnected sess-postgres-2");
+    assert(!ipc("disconnect").some(c => c.args.sessionId === "sess-postgres-2"), "Stale held chunk unexpectedly disconnected sess-postgres-2");
+    // Close sess-postgres-2 cleanly
+    const closeTab = (label) => {
+      const btn = [...document.querySelectorAll(".topbar .top-tab")].find(tab => tab.textContent.includes(label))?.parentElement?.querySelector("button.x");
+      assert(btn, "Missing close button for " + label);
+      btn.click();
+    };
+    closeTab("PG Lazy");
+    await waitFor(() => !document.querySelector(".sql-workspace"), "Could not close sess-postgres-2");
+
+    // --- Fix 5 + P2 Order 2: SqlWorkspace chunk already resolved before api.connect AND
+    //     first-microtask MutationObserver on #panel-session-sess-postgres-3 -> dbdock:menu new-sql-tab -> 2 SQL tabs! ---
     const gate2 = deferred();
     connectGate = gate2;
+    let firstMicrotaskMenuFired = false;
+    const menuObs = new MutationObserver(() => {
+      if (!firstMicrotaskMenuFired && document.querySelector("#panel-session-sess-postgres-3")) {
+        firstMicrotaskMenuFired = true;
+        menuObs.disconnect();
+        window.dispatchEvent(new CustomEvent("dbdock:menu", { detail: "new-sql-tab" }));
+      }
+    });
+    menuObs.observe(document.querySelector("#root"), { childList: true, subtree: true });
     findCard("PG Lazy").querySelector(".card-connect").click();
     await waitFor(() => document.querySelector(".connecting-workspace"), "Connecting state missing");
     gate2.resolve();
-    const sqlEl = await waitFor(() => document.querySelector(".sql-workspace"), "SQL workspace did not open when chunk finished first");
+    const sqlEl = await waitFor(() => document.querySelector("#panel-session-sess-postgres-3 .sql-workspace"), "SQL workspace did not open when chunk finished first");
+    menuObs.disconnect();
+    assert(firstMicrotaskMenuFired, "MutationObserver did not detect #panel-session-sess-postgres-3 insertion");
+    await waitFor(() => sqlEl.querySelectorAll(".sql-tab-select").length === 2, "First-microtask dbdock:menu new-sql-tab was dropped; expected 2 SQL tabs");
+
     const cmDom = await waitFor(() => sqlEl.querySelector(".cm-editor"), "SQL editor did not mount");
     const view = EditorView.findFromDOM(cmDom);
     const dirtyText = "SELECT 'unsaved dirty edit stays intact';";
     view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: dirtyText } });
     assert(view.state.doc.toString() === dirtyText, "Failed to enter dirty SQL draft");
 
-    // --- P1 Connect-stage chunk rejection releases backend session & preserves SQL dirty edit ---
-    let redisFailCount = 0;
+    // --- Fix 1: Watchdog timeout on stalled workspace chunk + Unmount release (both BEFORE chunk settles) ---
+    goHome();
+    const mongoTimeoutGate = deferred();
+    window.__dbdockConnectTimeoutMs = 80;
+    hookImpl = (name, importer) => name === "MongoWorkspace" ? mongoTimeoutGate.promise.then(() => importer()) : importer();
+    findCard("Mongo Lazy").querySelector(".card-connect").click();
+    const timeoutToast = await waitFor(
+      () => [...document.querySelectorAll(".toast-text")].find(el => el.textContent.includes("Timed out loading the workspace for Mongo Lazy")),
+      "Workspace timeout watchdog toast did not appear",
+    );
+    assert(timeoutToast, "Missing workspace timeout toast");
+    const timedOutMongoSid = `sess-mongodb-${sessionSeq}`;
+    await waitFor(
+      () => ipc("disconnect").some(c => c.args.sessionId === timedOutMongoSid),
+      "Watchdog timeout did not disconnect backend session BEFORE chunk settled",
+    );
+    delete window.__dbdockConnectTimeoutMs;
+    // Reject old gate so MongoWorkspace stays unloaded for unmount test
+    mongoTimeoutGate.reject(new Error("Aborted timed-out Mongo chunk"));
+    await flushMacrotask();
+    assert(sqlEl.isConnected && view.state.doc.toString() === dirtyText, "Mongo watchdog timeout disturbed sibling SQL dirty edit");
+
+    // Unmount release while workspace chunk is held
+    const unmountHost = document.createElement("div");
+    document.body.append(unmountHost);
+    const unmountMongoGate = deferred();
+    hookImpl = (name, importer) => name === "MongoWorkspace" ? unmountMongoGate.promise.then(() => importer()) : importer();
+    const unmountRoot = createRoot(unmountHost);
+    flushSync(() => unmountRoot.render(h(App)));
+    await waitFor(() => unmountHost.querySelectorAll(".card").length === 3, "Unmount test App did not load");
+    const unmountMongoCard = [...unmountHost.querySelectorAll(".card")].find(el => el.textContent.includes("Mongo Lazy"));
+    unmountMongoCard.querySelector(".card-connect").click();
+    await waitFor(
+      () => unmountHost.querySelector(".connecting-content")?.textContent.includes("Loading workspace"),
+      "Unmount test did not reach workspace loading stage",
+    );
+    const unmountMongoSid = `sess-mongodb-${sessionSeq}`;
+    unmountRoot.unmount();
+    unmountHost.remove();
+    // Disconnect MUST fire immediately on unmount BEFORE unmountMongoGate settles
+    await waitFor(
+      () => ipc("disconnect").some(c => c.args.sessionId === unmountMongoSid),
+      "Unmount did not immediately disconnect pending session BEFORE chunk settled",
+    );
+    unmountMongoGate.reject(new Error("Aborted unmounted Mongo chunk"));
+    await flushMacrotask();
+    assert(sqlEl.isConnected && view.state.doc.toString() === dirtyText, "Unmount test disturbed sibling SQL dirty edit");
+
+    // --- P1 Connect-stage chunk rejection (both AFTER and BEFORE api.connect resolves) releases backend session & preserves SQL dirty edit ---
+    // (a) Chunk rejects WHILE api.connect is in-flight -> aborts immediately without waiting, and still disconnects late api.connect
+    const lateRedisConnect = deferred();
+    const redisEarlyGate = deferred();
+    connectGate = lateRedisConnect;
+    let redisFailStage = 0;
+    const redisAfterConnectGate = deferred();
     hookImpl = (name, importer) => {
-      if (name === "RedisWorkspace" && redisFailCount === 0) {
-        redisFailCount++;
-        return Promise.reject(new Error("Simulated Redis chunk error"));
+      if (name === "RedisWorkspace" && redisFailStage === 0) {
+        redisFailStage = 1;
+        return redisEarlyGate.promise.then(() => importer());
+      }
+      if (name === "RedisWorkspace" && redisFailStage === 1) {
+        redisFailStage = 2;
+        return redisAfterConnectGate.promise.then(() => importer());
       }
       return importer();
     };
-    goHome();
+    const cancelCountBeforeEarly = ipc("cancel_connect").length;
+    findCard("Redis Lazy").querySelector(".card-connect").click();
+    await waitFor(() => connectGate === null, "api.connect did not start for early chunk rejection test");
+    redisEarlyGate.reject(new Error("Early Redis chunk error"));
+    await waitFor(
+      () => [...document.querySelectorAll(".toast-text")].some(el => el.textContent.includes("Early Redis chunk error")),
+      "Early Redis chunk failure did not abort before slow api.connect",
+    );
+    assert(ipc("cancel_connect").length > cancelCountBeforeEarly, "Early Redis chunk failure did not cancel pending connect");
+    // Late api.connect resolution MUST still be disconnected
+    const seqBeforeLate = sessionSeq;
+    lateRedisConnect.resolve();
+    await waitFor(
+      () => ipc("disconnect").some(c => c.args.sessionId === `sess-redis-${seqBeforeLate + 1}`),
+      "Late api.connect after early chunk failure was not disconnected",
+    );
+    // (b) Chunk rejects AFTER api.connect resolves -> disconnects already-opened backend session immediately
     const disconnectsBeforeRedisFail = ipc("disconnect").length;
     findCard("Redis Lazy").querySelector(".card-connect").click();
+    await waitFor(
+      () => document.querySelector(".connecting-content")?.textContent.includes("Loading workspace"),
+      "Redis connect did not reach workspace loading stage",
+    );
+    redisAfterConnectGate.reject(new Error("Simulated Redis chunk error"));
     await waitFor(() => ipc("disconnect").length === disconnectsBeforeRedisFail + 1, "Failed Redis chunk did not disconnect already-opened backend session");
-    await waitFor(() => document.querySelector(".toast-text"), "Error toast missing on Redis chunk failure");
     assert(sqlEl.isConnected && view.state.doc.toString() === dirtyText, "Failed Redis chunk disturbed sibling SQL dirty edit");
-    // Retry connecting Redis now succeeds
     findCard("Redis Lazy").querySelector(".card-connect").click();
     const redisEl = await waitFor(() => document.querySelector(".redis-workspace"), "Redis retry connect did not succeed");
     assert(sqlEl.isConnected && view.state.doc.toString() === dirtyText, "Redis recovery disturbed sibling SQL dirty edit");
 
-    // --- P1 Render-stage lazy rejection (inline SettingsDialog) + Retry-fail-then-recover ---
+    // --- P1 Render-stage lazy rejection (inline SettingsDialog) + Retry-fail-then-recover + honest retryFailedDescription ---
     let settingsFailCount = 0;
     let settingsDeferred = null;
     hookImpl = (name, importer) => {
@@ -427,32 +754,33 @@
       return importer();
     };
     window.dispatchEvent(new CustomEvent("dbdock:menu", { detail: "settings" }));
-    // Yield two macrotasks so React renders <LazySlot> and reads the same in-flight promise
     await flushMacrotask();
     await flushMacrotask();
     assert(settingsDeferred !== null && settingsFailCount === 1, "Settings lazy loader was not called once for shared preload + render");
     settingsDeferred.reject(new Error("Render-time Settings rejection #1"));
     const settingsAlert = await waitFor(() => document.querySelector('.settings-backdrop [role="alert"]'), "Inline Settings error boundary did not appear");
     assert(sqlEl.isConnected && redisEl.isConnected && view.state.doc.toString() === dirtyText, "Inline Settings render rejection unmounted sibling workspaces");
-    // 1st Retry also fails -> stays inside boundary
     settingsDeferred = null;
     settingsAlert.querySelector("button.primary").click();
     await flushMacrotask();
     await flushMacrotask();
     assert(settingsDeferred !== null && settingsFailCount === 2, "1st Settings retry did not invoke loader");
     settingsDeferred.reject(new Error("Render-time Settings rejection #2"));
-    await waitFor(() => document.querySelector('.settings-backdrop [role="alert"]'), "Boundary disappeared after 2nd failure");
-    // 2nd Retry succeeds -> SettingsDialog mounts!
-    document.querySelector('.settings-backdrop [role="alert"] button.primary').click();
+    const settingsAlert2 = await waitFor(
+      () => document.querySelector('.settings-backdrop [role="alert"]')?.textContent.includes("Retry did not recover settings.")
+        ? document.querySelector('.settings-backdrop [role="alert"]')
+        : null,
+      "2nd failure did not show honest retryFailedDescription guidance",
+    );
+    settingsAlert2.querySelector("button.primary").click();
     await waitFor(() => document.querySelector(".preferences"), "2nd Retry did not recover inline SettingsDialog");
     document.querySelector(".preference-close").click();
     await waitFor(() => !document.querySelector(".preferences"), "Inline SettingsDialog did not close");
 
-    // --- P1 Isolated LazySlot hidden-tab rejection + retry + close ---
+    // --- P1 Isolated LazySlot hidden-tab rejection + retry + shared-entry Slot A/B isolation ---
     const slotHost = document.createElement("div");
     document.body.append(slotHost);
     let slotAttempts = 0;
-    let slotClosed = false;
     const slotGate = deferred();
     const testEntry = createRetryableLazy("HiddenTabTest", () => {
       slotAttempts++;
@@ -470,23 +798,25 @@
           description: "Retry or close this tab.",
           retryLabel: "Retry",
           closeLabel: "Close tab",
-          onClose: () => { slotClosed = true; },
         }),
       ),
     ));
-    // Reject while hidden -> must NOT unmount App or disturb SQL dirty edit
     slotGate.reject(new Error("Hidden tab rejection"));
-    await waitFor(() => slotHost.querySelector('[role="alert"]'), "Hidden LazySlot did not catch rejection in its own boundary");
+    const firstSlotBtn = await waitFor(() => slotHost.querySelector('[role="alert"] button.primary'), "Hidden LazySlot did not catch rejection in its own boundary");
     assert(sqlEl.isConnected && view.state.doc.toString() === dirtyText, "Hidden tab rejection unmounted Shell or lost SQL dirty edit");
-    slotHost.querySelector('[role="alert"] button.primary').click();
-    await waitFor(() => slotAttempts === 2 && slotHost.querySelector('[role="alert"]'), "Hidden LazySlot retry #1 did not stay in boundary");
-    slotHost.querySelector('[role="alert"] button.primary').click();
+    firstSlotBtn.click();
+    const secondSlotBtn = await waitFor(
+      () => {
+        const btn = slotHost.querySelector('[role="alert"] button.primary');
+        return slotAttempts === 2 && btn && btn !== firstSlotBtn ? btn : null;
+      },
+      "Hidden LazySlot retry #1 did not stay in boundary",
+    );
+    secondSlotBtn.click();
     await waitFor(() => slotHost.querySelector(".recovered-hidden-tab"), "Hidden LazySlot retry #2 did not recover");
     slotRoot.unmount();
     slotHost.remove();
-    assert(!slotClosed, "Unexpected close");
 
-    // --- P1 Edge Case 1: Retrying Slot B sharing the same entry must NOT unmount/remount healthy Slot A ---
     const sharedHost = document.createElement("div");
     document.body.append(sharedHost);
     let slotAMounts = 0;
@@ -502,20 +832,8 @@
     const sharedRoot = createRoot(sharedHost);
     flushSync(() => sharedRoot.render(
       h("div", null,
-        h(LazySlot, {
-          entry: sharedEntry,
-          componentProps: { label: "A" },
-          title: "Slot A error",
-          description: "desc",
-          retryLabel: "Retry",
-        }),
-        h(LazySlot, {
-          entry: sharedEntry,
-          componentProps: { label: "B" },
-          title: "Slot B error",
-          description: "desc",
-          retryLabel: "Retry",
-        }),
+        h(LazySlot, { entry: sharedEntry, componentProps: { label: "A" }, title: "Slot A error", description: "desc", retryLabel: "Retry" }),
+        h(LazySlot, { entry: sharedEntry, componentProps: { label: "B" }, title: "Slot B error", description: "desc", retryLabel: "Retry" }),
       ),
     ));
     const slotANodeBefore = await waitFor(() => sharedHost.querySelector(".shared-slot-A"), "Healthy Slot A did not mount");
@@ -524,22 +842,79 @@
     slotBShouldThrow = false;
     slotBAlert.querySelector("button.primary").click();
     await waitFor(() => sharedHost.querySelector(".shared-slot-B"), "Slot B did not recover after retry");
-    const slotANodeAfter = sharedHost.querySelector(".shared-slot-A");
-    assert(slotANodeAfter === slotANodeBefore && slotAMounts === mountsBefore, "Retrying Slot B unmounted or remounted healthy sibling Slot A");
+    assert(sharedHost.querySelector(".shared-slot-A") === slotANodeBefore && slotAMounts === mountsBefore, "Retrying Slot B unmounted or remounted healthy sibling Slot A");
     sharedRoot.unmount();
     sharedHost.remove();
 
-    // --- P2 MCP draft expiry (mcp_draft_pending returns false) -> nack, no draft tab opened ---
+    // --- Fix 4 (retryStale): SqlWorkspace render error while mcp_draft_pending is in-flight + 2nd draft on failed SID ->
+    //     flip mcp_draft_pending=false -> recover storage & Retry -> BOTH drafts nacked (opened:false), 0 opened:true, 0 stale tabs! ---
     hookImpl = null;
-    mcpDraftPendingHandler = ({ id }) => id !== "draft-expired";
-    callbacks.get(mcpListenerId)({ event: "mcp-draft", id: mcpListenerId, payload: { id: "draft-expired", connectionId: "c-sql", sql: "SELECT 2" } });
-    await waitFor(() => ipc("finish_mcp_draft").some(c => c.args.id === "draft-expired" && c.args.opened === false), "Expired MCP draft was not negatively acknowledged");
-    assert(!document.querySelector('.sql-tab-select[aria-label="MCP draft"]'), "Expired MCP draft unexpectedly opened a tab");
+    // Close PG Lazy first so we mount a fresh SqlWorkspace session whose render throws on storage
+    closeTab("PG Lazy");
+    await waitFor(() => !document.querySelector(".sql-workspace"), "Could not close SQL tab before retryStale test");
 
-    // --- P2 Edge Case 2: Valid cold-start MCP draft resolves on immediate microtask (isSessionOpen sync check) ---
-    const tabs = () => [...document.querySelectorAll(".topbar .top-tab")];
-    const closeSqlBtn = tabs().find(tab => tab.textContent.includes("PG Lazy")).parentElement.querySelector("button.x");
-    closeSqlBtn.click();
+    const origGetItem = Storage.prototype.getItem;
+    const inflightPendingGate = deferred();
+    mcpDraftPendingHandler = ({ id }) => {
+      if (id === "draft-stale-1") return inflightPendingGate.promise;
+      return true;
+    };
+    Storage.prototype.getItem = function(key) {
+      if (String(key).startsWith("dbdock.openSql.")) throw new Error("Simulated storage read error");
+      return origGetItem.call(this, key);
+    };
+    try {
+      callbacks.get(mcpListenerId)({
+        event: "mcp-draft",
+        id: mcpListenerId,
+        payload: { id: "draft-stale-1", connectionId: "c-sql", sql: "SELECT 'stale-1';" },
+      });
+      // SqlWorkspace throws during render -> LazyErrorBoundary appears & immediately nacks in-flight draft-stale-1
+      const failedSqlAlert = await waitFor(() => document.querySelector('.connecting-content[role="alert"]'), "SqlWorkspace render error boundary did not appear");
+      await waitFor(
+        () => ipc("finish_mcp_draft").some(c => c.args.id === "draft-stale-1" && c.args.opened === false),
+        "In-flight draft-stale-1 was not immediately nacked on SqlWorkspace error",
+      );
+      // Now let the in-flight mcp_draft_pending resolve TRUE after error
+      inflightPendingGate.resolve(true);
+      await flushMacrotask();
+      // Send a 2nd mcp-draft targeting the SAME failed session
+      callbacks.get(mcpListenerId)({
+        event: "mcp-draft",
+        id: mcpListenerId,
+        payload: { id: "draft-stale-2", connectionId: "c-sql", sql: "SELECT 'stale-2';" },
+      });
+      await waitFor(
+        () => ipc("finish_mcp_draft").some(c => c.args.id === "draft-stale-2" && c.args.opened === false),
+        "2nd draft targeting failed session was not immediately nacked",
+      );
+      // Replaying draft-stale-2 must NOT double-settle
+      const stale2CountBeforeReplay = ipc("finish_mcp_draft").filter(c => c.args.id === "draft-stale-2").length;
+      callbacks.get(mcpListenerId)({
+        event: "mcp-draft",
+        id: mcpListenerId,
+        payload: { id: "draft-stale-2", connectionId: "c-sql", sql: "SELECT 'stale-2';" },
+      });
+      await flushMacrotask();
+      assert(
+        ipc("finish_mcp_draft").filter(c => c.args.id === "draft-stale-2").length === stale2CountBeforeReplay,
+        "Replaying settled draft ID double-settled finish_mcp_draft",
+      );
+      // Flip mcp_draft_pending to false, recover storage, and click Retry
+      mcpDraftPendingHandler = () => false;
+      Storage.prototype.getItem = origGetItem;
+      failedSqlAlert.querySelector("button.primary").click();
+      await waitFor(() => document.querySelector(".sql-workspace"), "SqlWorkspace did not recover on Retry");
+      await flushMacrotask();
+      await flushMacrotask();
+      assert(!ipc("finish_mcp_draft").some(c => (c.args.id === "draft-stale-1" || c.args.id === "draft-stale-2") && c.args.opened === true), "Stale draft unexpectedly acknowledged with opened:true");
+      assert(!document.querySelector('.sql-tab-select[aria-label="MCP draft"]'), "Stale MCP draft tab unexpectedly opened after Retry");
+    } finally {
+      Storage.prototype.getItem = origGetItem;
+    }
+
+    // --- P2 Valid cold-start MCP draft resolves on immediate microtask (isSessionHealthy sync check) ---
+    closeTab("PG Lazy");
     await waitFor(() => !document.querySelector(".sql-workspace"), "Could not close SQL tab before valid cold-start MCP draft test");
     mcpDraftPendingHandler = () => true;
     callbacks.get(mcpListenerId)({ event: "mcp-draft", id: mcpListenerId, payload: { id: "draft-cold-ok", connectionId: "c-sql", sql: "SELECT 'cold ok';" } });
@@ -552,10 +927,10 @@
   async function testRowDetailsInvalidJson() {
     window.isTauri = false;
     const root = createRoot(document.querySelector("#root"));
+    activeCleanups.push(() => root.unmount());
     flushSync(() => root.render(h(App)));
     await waitFor(() => document.querySelectorAll(".card").length === 3, "Home connections did not load");
 
-    // Enter through real App -> lazy SqlWorkspace (eager styles.css loaded BEFORE lazy rowDetails.css)
     const pgCard = [...document.querySelectorAll(".card")].find(el => el.textContent.includes("PG Lazy"));
     pgCard.querySelector(".card-connect").click();
     await waitFor(() => document.querySelector(".sql-workspace"), "Lazy SqlWorkspace did not mount");
@@ -576,7 +951,6 @@
     const labelTextarea = labelField.querySelector("textarea");
     assert(payloadTextarea.value === "{bad}", "Expected unedited {bad} value");
 
-    // Measure resolved --danger and --grid-dirty-border via a probe element using exact CSS variables
     const measureVar = (varName) => {
       const probe = document.createElement("div");
       probe.style.borderColor = `var(${varName})`;
@@ -590,7 +964,6 @@
     const normalBorder = getComputedStyle(labelTextarea).borderTopColor;
     assert(dangerColor !== normalBorder, `Expected --danger (${dangerColor}) to differ from normal border (${normalBorder})`);
 
-    // Click Format JSON directly WITHOUT editing first
     const formatBtn = payloadField.querySelector('button[aria-label="Format JSON for payload"]');
     assert(formatBtn, "Format JSON button missing for {bad} candidate");
     formatBtn.click();
@@ -605,7 +978,6 @@
       );
     }
 
-    // Now edit the field so data-dirty="true", then trigger Format JSON again -> dirty border precedence preserved
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(payloadTextarea, "{still_bad}");
     payloadTextarea.dispatchEvent(new Event("input", { bubbles: true }));
     await waitFor(() => payloadField.getAttribute("data-dirty") === "true", "Edited field did not become data-dirty=true");
@@ -626,10 +998,20 @@
       else if (scenario === "row-details-invalid-json") await testRowDetailsInvalidJson();
       else throw Error("Unknown scenario: " + scenario);
 
+      // Unmount remaining roots/iframes and yield one macrotask so any same-task
+      // Promise.reject fires unhandledrejection into pageErrors before exiting.
+      for (const fn of activeCleanups.splice(0).reverse()) {
+        try { fn(); } catch { /* ignore */ }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
       assert(unexpected.length === 0, "Unexpected IPC calls: " + unexpected.join(", "));
       assert(pageErrors.length === 0, "Uncaught page/iframe errors: " + pageErrors.join(" | "));
       window.webkit.messageHandlers.result.postMessage("ok");
     } catch (error) {
+      for (const fn of activeCleanups.splice(0).reverse()) {
+        try { fn(); } catch { /* ignore */ }
+      }
       const extra = [
         unexpected.length ? `Unexpected IPC: ${unexpected.join(", ")}` : "",
         pageErrors.length ? `Page errors: ${pageErrors.join(" | ")}` : "",

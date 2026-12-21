@@ -917,8 +917,11 @@ Object.assign(extraMessages, {
 // 1.6.0 Lane B: lazy window & workspace code splitting
 Object.assign(extraMessages, {
   'Loading workspace…': ['正在加载工作区…', '載入工作區中…', 'ワークスペースを読み込み中…'],
+  'Timed out loading the workspace for {name}. Please retry.': ['加载 {name} 的工作区超时，请重试。', '載入 {name} 的工作區逾時，請重試。', '{name} のワークスペースの読み込みがタイムアウトしました。再試行してください。'],
   'Could not load the workspace.': ['无法加载工作区。', '無法載入工作區。', 'ワークスペースを読み込めませんでした。'],
   'Could not load settings.': ['无法加载设置。', '無法載入設定。', '設定を読み込めませんでした。'],
   'Retry or close this tab. Other open tabs are unaffected.': ['请重试或关闭此标签页，其他已打开的标签页不受影响。', '請重試或關閉此分頁，其他已開啟的分頁不受影響。', '再試行するかこのタブを閉じてください。他のタブには影響しません。'],
+  'Retry did not recover this workspace. Close this tab or restart DBDock after saving other tabs.': ['重试未能恢复此工作区。请关闭此标签页，或保存其他标签页后重启 DBDock。', '重試未能恢復此工作區。請關閉此分頁，或儲存其他分頁後重新啟動 DBDock。', '再試行してもこのワークスペースを復旧できませんでした。このタブを閉じるか、他のタブを保存してから DBDock を再起動してください。'],
   'Retry loading settings or close the dialog.': ['请重试加载设置或关闭此窗口。', '請重試載入設定或關閉此視窗。', '設定の読み込みを再試行するか、このダイアログを閉じてください。'],
+  'Retry did not recover settings. Close this dialog or restart DBDock after saving open tabs.': ['重试未能恢复设置。请关闭此窗口，或保存已打开的标签页后重启 DBDock。', '重試未能恢復設定。請關閉此視窗，或儲存已開啟的分頁後重新啟動 DBDock。', '再試行しても設定を復旧できませんでした。このダイアログを閉じるか、開いているタブを保存してから DBDock を再起動してください。'],
 });

@@ -1,20 +1,26 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import vm from "node:vm";
 import { build, createLogger } from "vite";
 
 const CHUNK_LIMIT_BYTES = 500_000; // Vite's default 500 kB chunkSizeWarningLimit
 
-test("vite.config.ts preserves Vite default 500 kB chunkSizeWarningLimit", () => {
+test("vite.config.ts preserves Vite default 500 kB chunkSizeWarningLimit and disables CSS code splitting", () => {
   const config = readFileSync(new URL("../vite.config.ts", import.meta.url), "utf8");
   assert.doesNotMatch(
     config,
     /\bchunkSizeWarningLimit\b/,
     "vite.config.ts must not raise or override chunkSizeWarningLimit",
   );
+  assert.match(
+    config,
+    /cssCodeSplit:\s*false/,
+    "vite.config.ts must set build.cssCodeSplit: false to prevent async CSS 503 unstyled retries",
+  );
 });
 
-test("src/main.tsx eagerly imports styles.css and lazy-loads all window entry points inside error boundaries", () => {
+test("src/main.tsx eagerly imports styles.css, lazy-loads window roots, and only reloads on explicit cold Retry", () => {
   const main = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
   assert.match(main, /import\s+["']\.\/styles\.css["']/, "src/main.tsx must eagerly import ./styles.css");
   assert.match(main, /createRetryableLazy\([^;]*import\(["']\.\/App["']\)/, "App must use createRetryableLazy in src/main.tsx");
@@ -29,7 +35,25 @@ test("src/main.tsx eagerly imports styles.css and lazy-loads all window entry po
     "DebugConsole must use createRetryableLazy in src/main.tsx",
   );
   assert.match(main, /<LazySlot\b/, "src/main.tsx must render lazy window roots through LazySlot");
-  assert.doesNotMatch(main, /location\.reload/, "src/main.tsx must never auto-reload windows on error");
+  assert.match(
+    main,
+    /if\s*\(!rootMounted\s*&&\s*!import\.meta\.env\.DEV\)\s*\{\s*window\.location\.reload\(\);/,
+    "src/main.tsx may only call window.location.reload() on explicit user Retry when !rootMounted in production",
+  );
+  assert.doesNotMatch(
+    main,
+    /onError\s*=\s*\{[^}]*location\.reload/,
+    "src/main.tsx must never auto-reload inside onError",
+  );
+  assert.match(
+    main,
+    /windowLabel === "settings"\s*\?\s*\(\)\s*=>\s*getCurrentWindow\(\)\.close\(\)\s*:\s*undefined/,
+    "Only settings window has core:window:allow-close permission",
+  );
+  const lazy = readFileSync(new URL("../src/lazy.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(lazy, /location\.reload/, "src/lazy.tsx must never call location.reload (especially in componentDidCatch)");
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(app, /location\.reload/, "src/App.tsx must never call location.reload inside Shell");
 });
 
 test("src/App.tsx lazy-loads SettingsDialog and all workspace entry points behind isolated boundaries", () => {
@@ -49,7 +73,7 @@ test("src/App.tsx lazy-loads SettingsDialog and all workspace entry points behin
   assert.match(app, /<LazySlot\b/, "src/App.tsx must wrap lazy workspaces and inline settings in LazySlot");
 });
 
-test("rowDetails.css preserves invalid border color and dirty border precedence after global styles.css", () => {
+test("rowDetails.css and settings.css preserve invalid border, dirty precedence, and About h2 baseline", () => {
   const css = readFileSync(new URL("../src/components/rowDetails.css", import.meta.url), "utf8");
   const invalidIdx = css.indexOf('.row-field textarea[aria-invalid="true"]');
   const dirtyIdx = css.indexOf('.row-field[data-dirty="true"] textarea');
@@ -61,9 +85,22 @@ test("rowDetails.css preserves invalid border color and dirty border precedence 
     /border-color:\s*var\(--danger\)/,
     "rowDetails.css invalid rule must use var(--danger)",
   );
+
+  const aboutBrandCss = readFileSync(new URL("../src/components/aboutBrand.css", import.meta.url), "utf8");
+  assert.doesNotMatch(
+    aboutBrandCss,
+    /\.preference-brand\s+h2\b/,
+    "aboutBrand.css must not override .modal h2 sizing in AboutDialog",
+  );
+  const settingsCss = readFileSync(new URL("../src/components/settings.css", import.meta.url), "utf8");
+  assert.match(
+    settingsCss,
+    /\.preferences\s+\.preference-brand\s+h2\b/,
+    "settings.css must scope .preference-brand h2 under .preferences",
+  );
 });
 
-test("Vite production build emits zero warnings, all chunks < 500 kB, valid dynamic import graph, and eager global CSS", async () => {
+test("Vite production build emits zero warnings, all JS chunks < 500 kB, valid dynamic import graph, and single eager CSS asset", async () => {
   const warnings = [];
   const baseLogger = createLogger("silent");
   const customLogger = {
@@ -100,7 +137,11 @@ test("Vite production build emits zero warnings, all chunks < 500 kB, valid dyna
     );
     assert.ok(
       !chunk.code.includes("__dbdockLazyHook"),
-      `DEV-only test hook leaked into production chunk ${chunk.fileName}`,
+      `DEV-only __dbdockLazyHook leaked into production chunk ${chunk.fileName}`,
+    );
+    assert.ok(
+      !chunk.code.includes("__dbdockConnectTimeoutMs"),
+      `DEV-only __dbdockConnectTimeoutMs leaked into production chunk ${chunk.fileName}`,
     );
   }
 
@@ -156,17 +197,145 @@ test("Vite production build emits zero warnings, all chunks < 500 kB, valid dyna
     assert.ok(appChunk.dynamicImports.includes(file), `App chunk missing dynamicImport for ${lazyChild}`);
   }
 
-  // index.html must eagerly link the global index CSS asset containing core semantic tokens
+  // Exactly 1 eager CSS asset linked in index.html, zero split async CSS chunks
   const indexHtml = outputs.find((item) => item.type === "asset" && item.fileName === "index.html");
   assert.ok(indexHtml, "Missing emitted index.html asset");
-  const entryCss = outputs.find((item) => item.type === "asset" && /^assets\/index-.*\.css$/.test(item.fileName));
-  assert.ok(entryCss, "Expected eager global index CSS asset");
+  const cssAssets = outputs.filter((item) => item.type === "asset" && item.fileName.endsWith(".css"));
+  assert.equal(
+    cssAssets.length,
+    1,
+    `Expected exactly 1 eager CSS asset (cssCodeSplit: false), got ${cssAssets.map((a) => a.fileName).join(", ")}`,
+  );
+  const [entryCss] = cssAssets;
   assert.ok(
     String(indexHtml.source).includes(`/${entryCss.fileName}`),
     `index.html must eagerly link /${entryCss.fileName}`,
   );
   const cssText = String(entryCss.source);
-  for (const token of [":root{", "--bg:", "--accent:", "--danger:"]) {
-    assert.ok(cssText.includes(token), `Eager global CSS missing expected token ${token}`);
+  for (const token of [":root{", "--bg:", "--accent:", "--danger:", ".preferences"]) {
+    assert.ok(cssText.includes(token), `Eager global CSS missing expected token/selector ${token}`);
   }
+  assert.match(
+    cssText,
+    /\.row-field textarea\[aria-invalid=["']?true["']?\][^}]*border-color:\s*var\(--danger\)/,
+    "Eager global CSS missing minified .row-field textarea[aria-invalid=true] danger border rule",
+  );
+  assert.match(
+    cssText,
+    /\.preferences \.preference-brand h2\{/,
+    "Eager global CSS missing scoped .preferences .preference-brand h2 rule",
+  );
 });
+
+function extractWaitFor(htmlRelativePath) {
+  const src = readFileSync(new URL(htmlRelativePath, import.meta.url), "utf8");
+  const start = src.search(/(?:async\s+)?function waitFor\(/);
+  assert.ok(start !== -1, `Could not locate waitFor in ${htmlRelativePath}`);
+  let depth = 0;
+  let end = -1;
+  for (let i = src.indexOf("{", start); i < src.length; i++) {
+    if (src[i] === "{") depth++;
+    else if (src[i] === "}") {
+      depth--;
+      if (depth === 0) {
+        end = i + 1;
+        break;
+      }
+    }
+  }
+  assert.ok(end > start, `Could not parse waitFor body in ${htmlRelativePath}`);
+  return src.slice(start, end);
+}
+
+for (const [label, relPath] of [
+  ["auxiliary.html", "./webkit/auxiliary.html"],
+  ["workspaceLifecycle.html", "./webkit/workspaceLifecycle.html"],
+  ["lazyEntries.html", "./webkit/lazyEntries.html"],
+]) {
+  test(`waitFor in ${label} rejects late truthy values after deadline and rejects exceptions thrown on 2nd read`, async () => {
+    const fnSrc = extractWaitFor(relPath);
+    let now = 0;
+    const observers = [];
+    const timers = [];
+    const closedPorts = [];
+
+    class FakeMutationObserver {
+      constructor(cb) {
+        this.cb = cb;
+        this.disconnected = false;
+        observers.push(this);
+      }
+      observe() {}
+      disconnect() {
+        this.disconnected = true;
+      }
+    }
+
+    class FakeMessageChannel {
+      constructor() {
+        this.port1 = {
+          onmessage: null,
+          close: () => closedPorts.push("port1"),
+        };
+        this.port2 = {
+          postMessage: () => {
+            queueMicrotask(() => this.port1.onmessage?.({ data: 0 }));
+          },
+          close: () => closedPorts.push("port2"),
+        };
+      }
+    }
+
+    const sandbox = {
+      performance: { now: () => now },
+      document: { documentElement: {} },
+      MutationObserver: FakeMutationObserver,
+      MessageChannel: FakeMessageChannel,
+      setTimeout: (fn) => {
+        const id = timers.length + 1;
+        timers.push({ id, fn, cleared: false });
+        return id;
+      },
+      clearTimeout: (id) => {
+        const entry = timers.find((t) => t.id === id);
+        if (entry) entry.cleared = true;
+      },
+      Error,
+      Promise,
+    };
+
+    const waitFor = vm.runInNewContext(`(${fnSrc})`, sandbox);
+
+    // (a) Late truthy value after deadline MUST reject without calling read() again
+    now = 0;
+    let readsA = 0;
+    const promiseA = waitFor(() => {
+      readsA++;
+      return readsA >= 2 ? "late-truthy" : null;
+    }, "timed-out-deadline");
+    assert.equal(readsA, 1);
+    now = 10_000; // Past any fixture budget (3500 / 4000 / 6000)
+    const activeTimerA = timers.at(-1);
+    activeTimerA.fn();
+    await assert.rejects(promiseA, /timed-out-deadline/);
+    assert.equal(readsA, 1, "waitFor must check deadline before reading after timeout");
+    assert.equal(observers.at(-1).disconnected, true, "observer must disconnect on timeout");
+
+    // (b) Exception thrown on 2nd read MUST reject cleanly and clean up resources
+    now = 0;
+    let readsB = 0;
+    const promiseB = waitFor(() => {
+      readsB++;
+      if (readsB === 2) throw new Error("boom-on-second-read");
+      return null;
+    }, "should-not-timeout");
+    assert.equal(readsB, 1);
+    now = 20;
+    const activeTimerB = timers.at(-1);
+    activeTimerB.fn();
+    await assert.rejects(promiseB, /boom-on-second-read/);
+    assert.equal(readsB, 2);
+    assert.equal(observers.at(-1).disconnected, true, "observer must disconnect on error");
+    assert.ok(closedPorts.length >= 4, "MessageChannel ports must be closed on every settlement");
+  });
+}
