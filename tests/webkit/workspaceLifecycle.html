@@ -1705,6 +1705,14 @@
       late();
       await new Promise(resolve => requestAnimationFrame(resolve));
       assert(editor() === second && !second.state.doc.length && !panel(), "A late result escaped a closed tab");
+
+      // An idle, unpinned drawer must still close when its tab loses activation.
+      click(find(".sql-assist-trigger"));
+      assert(field(), "Idle assistant did not open");
+      add();
+      assert(!panel(), "An idle assistant followed the new tab");
+      selectTab("Query 2");
+      assert(editor() === second && !panel(), "Returning to the tab reopened an idle assistant");
     }
     assert(!ipc("sql_execute").length, "AI drafts ran SQL");
   }
@@ -2567,16 +2575,34 @@
     assert(first.state.doc.toString() === sampleSql, "Retry modified SQL when selection changed");
     assert(draftPanel().querySelector(".assist-compose pre").textContent === "beta", "Retry did not update visible preview to new selection");
     assert(!draftPanel().querySelector(".assist-retry"), "Stale Retry button should disappear after target changed");
-    // Now user explicitly submits with beta preview visible
+    // Reopen at the close commit, before a pending passive effect can run.
+    const trigger = find('.sql-assist-trigger[aria-expanded="true"]');
+    assert(trigger, "Missing expanded assistant trigger");
+    const closed = new Promise((resolve, reject) => {
+      const observer = new MutationObserver(() => {
+        if (trigger.getAttribute("aria-expanded") !== "false") return;
+        observer.disconnect();
+        clearTimeout(timeout);
+        resolve();
+      });
+      const timeout = setTimeout(() => {
+        observer.disconnect();
+        reject(new Error("Explicit resubmit did not close the drawer"));
+      }, 4000);
+      observer.observe(trigger, { attributes: true, attributeFilter: ["aria-expanded"] });
+    });
     click(draftPanel().querySelector('button[type="submit"]'));
-    await quickWait(() => ipc("generate_sql_draft").length === 2, "Explicit resubmit failed");
+    await closed;
+    assert(ipc("generate_sql_draft").length === 2, "Explicit resubmit failed");
     assert(ipc("generate_sql_draft")[1].edit.sql === "beta", "Explicit resubmit did not target beta");
-    await quickWait(() => first.state.doc.toString().includes("changed") && find('.sql-assist-trigger[aria-expanded="false"]'), "Explicit resubmit did not apply");
+    assert(first.state.doc.toString().includes("changed") && trigger.matches('[aria-expanded="false"]') && trigger.isConnected,
+      "Explicit resubmit did not apply");
+    assert(!draftPanel() && document.activeElement === first.contentDOM, "Closing the draft did not restore editor focus");
 
     // P1 #1 (Draft receipt copy failure) + P2 #5 (63-char table name in receipt at 320px across 4 languages)
-    await new Promise(r => setTimeout(r, 0));
-    click(find(".sql-assist-trigger"));
+    click(trigger);
     await quickWait(draftInput, "Draft did not reopen");
+    assert(trigger.getAttribute("aria-expanded") === "true" && document.activeElement === draftInput(), "Reopened draft did not receive focus");
     click(draftPanel().querySelector(".assist-pin"));
     draftPanel().style.width = "320px";
     for (const language of ["en", "zh-CN", "zh-TW", "ja"]) {
@@ -2693,7 +2719,6 @@
     click(unpinFailCard.querySelector(".assist-retry"));
     await quickWait(() => ipc("generate_sql_draft").length === draftsBeforeUnpinRetry + 1 && find('.sql-assist-trigger[aria-expanded="false"]'), "Unpinned retry did not close drawer");
     assert(ipc("generate_sql_draft").at(-1).prompt === "Auth fail unpinned", "Unpinned retry sent wrong prompt");
-    await new Promise(r => setTimeout(r, 0));
     click(find(".sql-assist-trigger"));
     await quickWait(draftInput, "Draft did not reopen after unpinned retry");
     assert(draftInput().value === "unsent unpinned task", "Unpinned retry cleared newer unsent prompt");
