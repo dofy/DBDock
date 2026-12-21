@@ -11,10 +11,10 @@ permissions:
   contents: read
 
 jobs:
-  baseline:
-    name: Original v1.5.1 baseline via PR 26
+  coverage:
+    name: Runtime coverage diagnosis for PR 25 head via PR 26
     if: >-
-      github.event_name == 'workflow_dispatch' && github.run_number == '5' && github.run_attempt == '1' &&
+      github.event_name == 'workflow_dispatch' && github.run_number == '6' && github.run_attempt == '1' &&
       github.repository == 'dofy/DBDock' && github.repository_id == '1459820581' &&
       github.ref == 'refs/heads/dofy/dbdock-pr-ci' && github.actor == 'dofy' &&
       github.actor_id == '344197' && github.triggering_actor == 'dofy'
@@ -23,19 +23,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: '3766b8f51e7a3a5fae680e2ef9c9278d13ea8281'
+          ref: '5a0568a87f7f29ea2fac1ab38bb9f6eaa4c228d2'
       - name: Require the single PR 26 fast-forward
         run: |
           set -euo pipefail
           test "$GITHUB_RUN_ATTEMPT" = 1
           git fetch --no-tags --depth=2 https://github.com/dofy/DBDock.git refs/pull/26/head
           test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P FETCH_HEAD)" = 09c039d5118977c2e2a89d0d1e176ff8abf6ffcb
+          test "$(git show -s --format=%P FETCH_HEAD)" = df969590d5b0b9c72f66d5c9bd0aeb475d638ca5
           test "$(git diff --name-only FETCH_HEAD^ FETCH_HEAD)" = .github/workflows/ci.yml
           git log -1 --format='workflow=%H parent=%P' FETCH_HEAD
           git log -1 --format='HEAD=%H tree=%T'
-          test "$(git rev-parse HEAD)" = 3766b8f51e7a3a5fae680e2ef9c9278d13ea8281
-          test "$(git rev-parse 'HEAD^{tree}')" = ff0bd3998b9f6d29ef141959925619e6db466b94
+          test "$(git rev-parse HEAD)" = 5a0568a87f7f29ea2fac1ab38bb9f6eaa4c228d2
+          test "$(git rev-parse 'HEAD^{tree}')" = dd39f8349d7216f969e05ce97ee9cd460b370f3c
 
       # The hosted image reduces motion, but the SQL tab test checks its running animation.
       - name: Enable animations on the hosted Mac
@@ -60,12 +60,15 @@ jobs:
           version: '12.30.1'
       - name: Record toolchain
         run: |
+          sw_vers
+          uname -a
           node --version
           pnpm --version
           swiftc --version
           rustc --version
           cargo --version
 
+      - run: pnpm install --frozen-lockfile
       - name: Authenticate the single-use input and run the diagnostic
         run: |
           set -euo pipefail
@@ -76,10 +79,10 @@ jobs:
             const input = event.inputs.diagnostic;
             const hash = require("node:crypto").createHash("sha256").update(input).digest("hex");
             console.log("Input SHA-256:", hash);
-            if (hash !== "90a3e34392c216113a4178b99aae0eb99c8a8208994408af4b606db520888c46") process.exit(2);
-            fs.writeFileSync(process.env.RUNNER_TEMP + "/baseline.mjs", input, {flag: "wx", mode: 0o600});
+            if (hash !== "5e5c35512f9e75f748bafe82c47bceb15a82651f85cd9b57d12b664d36bad2e1") process.exit(2);
+            fs.writeFileSync(process.env.RUNNER_TEMP + "/coverage.mjs", input, {flag: "wx", mode: 0o600});
           '
-          node "$RUNNER_TEMP/baseline.mjs"
+          node "$RUNNER_TEMP/coverage.mjs"
 
   verify-25:
     name: Verify PR 25 at cbf6e4e55d9869c99da6bf3fe20816101a553d96
