@@ -3,7 +3,7 @@ name: CI
 on:
   workflow_dispatch:
     inputs:
-      diagnostic:
+      gate_target:
         required: true
         type: string
 
@@ -11,10 +11,10 @@ permissions:
   contents: read
 
 jobs:
-  coverage:
-    name: Runtime coverage diagnosis for PR 25 head via PR 26
+  gate:
+    name: Authoritative gate for PR 25 head 5a0568a8 via PR 26
     if: >-
-      github.event_name == 'workflow_dispatch' && github.run_number == '6' && github.run_attempt == '1' &&
+      github.event_name == 'workflow_dispatch' && github.run_number == '7' && github.run_attempt == '1' &&
       github.repository == 'dofy/DBDock' && github.repository_id == '1459820581' &&
       github.ref == 'refs/heads/dofy/dbdock-pr-ci' && github.actor == 'dofy' &&
       github.actor_id == '344197' && github.triggering_actor == 'dofy'
@@ -24,18 +24,32 @@ jobs:
         with:
           persist-credentials: false
           ref: '5a0568a87f7f29ea2fac1ab38bb9f6eaa4c228d2'
-      - name: Require the single PR 26 fast-forward
+      - name: Require the single PR 26 fast-forward and verify target SHA/tree
         run: |
           set -euo pipefail
           test "$GITHUB_RUN_ATTEMPT" = 1
           git fetch --no-tags --depth=2 https://github.com/dofy/DBDock.git refs/pull/26/head
           test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P FETCH_HEAD)" = df969590d5b0b9c72f66d5c9bd0aeb475d638ca5
+          test "$(git show -s --format=%P FETCH_HEAD)" = 30f597ef3bbb3f14e7b3e99b51120524eb2ebb29
           test "$(git diff --name-only FETCH_HEAD^ FETCH_HEAD)" = .github/workflows/ci.yml
           git log -1 --format='workflow=%H parent=%P' FETCH_HEAD
           git log -1 --format='HEAD=%H tree=%T'
           test "$(git rev-parse HEAD)" = 5a0568a87f7f29ea2fac1ab38bb9f6eaa4c228d2
           test "$(git rev-parse 'HEAD^{tree}')" = dd39f8349d7216f969e05ce97ee9cd460b370f3c
+          test -z "$(git status --porcelain)"
+
+      - name: Authenticate workflow_dispatch gate input
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("node:fs");
+            const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
+            if (event.sender.login !== "dofy" || event.sender.id !== 344197 || event.repository.id !== 1459820581) process.exit(2);
+            const input = event.inputs.gate_target;
+            const hash = require("node:crypto").createHash("sha256").update(input).digest("hex");
+            console.log("Gate target SHA-256:", hash);
+            if (hash !== "3f5864d97a62cbbfd51505577829204a9297e01894374f05de2296a0d0868293") process.exit(2);
+          '
 
       # The hosted image reduces motion, but the SQL tab test checks its running animation.
       - name: Enable animations on the hosted Mac
@@ -68,21 +82,71 @@ jobs:
           rustc --version
           cargo --version
 
-      - run: pnpm install --frozen-lockfile
-      - name: Authenticate the single-use input and run the diagnostic
+      - name: Frozen install and verify clean tracked files
         run: |
           set -euo pipefail
-          node -e '
-            const fs = require("node:fs");
-            const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
-            if (event.sender.login !== "dofy" || event.sender.id !== 344197 || event.repository.id !== 1459820581) process.exit(2);
-            const input = event.inputs.diagnostic;
-            const hash = require("node:crypto").createHash("sha256").update(input).digest("hex");
-            console.log("Input SHA-256:", hash);
-            if (hash !== "5e5c35512f9e75f748bafe82c47bceb15a82651f85cd9b57d12b664d36bad2e1") process.exit(2);
-            fs.writeFileSync(process.env.RUNNER_TEMP + "/coverage.mjs", input, {flag: "wx", mode: 0o600});
-          '
-          node "$RUNNER_TEMP/coverage.mjs"
+          pnpm install --frozen-lockfile
+          test -z "$(git status --porcelain)"
+
+      - name: Run 6 targeted WebKit cases 5 times each serially
+        shell: bash
+        run: |
+          set -euo pipefail
+          patterns=(
+            '^WebKit isolates draft copy retry, binds retry snapshot, preserves conflict draft, fits 760x480 glossary and uses PR-A3 settings event$'
+            '^WebKit keeps DataGrid cell-detail inside 1280x800 bounds and verifies 1000x40 8-path keyboard matrix with 100% hit-testing$'
+            '^WebKit separates MongoDB collections loading/error/empty states, guards Indexes busy/focus/long-error at 1280x800$'
+            '^WebKit drains active health checks and retries only failed connections$'
+            '^WebKit guards TableView Cmd+S/page-jump, lossless JSON formatting, duplicate keys and guarded expanded Close$'
+            '^WebKit PR-B7 core: semantic syntax, composite selection contrast, popovers, Vim badge alignment, and PR-B3 regressions$'
+          )
+          passed=0
+          for index in "${!patterns[@]}"; do
+            pattern=${patterns[$index]}
+            name=${pattern:1:${#pattern}-2}
+            for i in 1 2 3 4 5; do
+              log="$RUNNER_TEMP/webkit-$index-$i.log"
+              echo "=== GROUP $((index + 1))/6 TRIAL $i/5: $name ==="
+              set +e
+              node --test --test-name-pattern "$pattern" tests/webkit/webkit.test.mjs 2>&1 | tee "$log"
+              rc=${PIPESTATUS[0]}
+              set -e
+              echo "TRIAL_EXIT group=$((index + 1)) trial=$i exit=$rc name=$name"
+              test "$rc" -eq 0
+              grep -Fq "✔ $name (" "$log"
+              grep -Fxq 'ℹ tests 1' "$log"
+              grep -Fxq 'ℹ pass 1' "$log"
+              grep -Fxq 'ℹ fail 0' "$log"
+              grep -Fxq 'ℹ cancelled 0' "$log"
+              grep -Fxq 'ℹ skipped 0' "$log"
+              grep -Fxq 'ℹ todo 0' "$log"
+              passed=$((passed + 1))
+            done
+          done
+          echo "TARGETED_SUMMARY passed=$passed/30"
+          test "$passed" -eq 30
+          test -z "$(git status --porcelain)"
+
+      - name: Build and verify the full default suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/full.log"
+          set +e
+          (pnpm build && pnpm test) 2>&1 | tee "$log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "FULL_SUITE_EXIT=$rc"
+          test "$rc" -eq 0
+          grep -Fxq 'ℹ tests 257' "$log"
+          grep -Fxq 'ℹ pass 257' "$log"
+          grep -Fxq 'ℹ fail 0' "$log"
+          grep -Fxq 'ℹ cancelled 0' "$log"
+          grep -Fxq 'ℹ skipped 0' "$log"
+          grep -Fxq 'ℹ todo 0' "$log"
+          grep -Fq 'cargo test --locked --manifest-path src-tauri/Cargo.toml' "$log"
+          grep -E '^test result: ok[.] 116 passed; 0 failed; 34 ignored; 0 measured; 0 filtered out;' "$log"
+          test -z "$(git status --porcelain)"
 
   verify-25:
     name: Verify PR 25 at cbf6e4e55d9869c99da6bf3fe20816101a553d96
