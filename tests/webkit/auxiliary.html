@@ -187,8 +187,12 @@
       connections: profiles, groups: [], onClose: () => { closed = true; }, onDelete: () => { deleted = true; },
     })));
     const phase = value => find('.health-phase[data-phase="' + value + '"]');
+    const rowFor = id => {
+      const { name } = profiles.find(profile => profile.id === id);
+      return [...document.querySelectorAll(".health-row")].find(row => row.querySelector(".health-name b")?.textContent === name);
+    };
     assert(phase("ready") && find(".health-summary").textContent.includes("6 not run"), "Wrong initial state");
-    const remove = find(".health-row .danger");
+    const remove = rowFor(profiles[0].id).querySelector(".danger");
     assert(remove.ariaLabel.includes(profiles[0].name), "Missing connection in delete label");
     click(remove);
     assert(find("dialog[open] .feedback-target") && document.activeElement.textContent === "Cancel", "Missing production warning or unsafe default");
@@ -206,7 +210,13 @@
     click(find(".health-dialog .modal-footer button:nth-last-child(2)"));
     await waitFor(() => pending.length === 5, "Retry did not run");
     assert(pending[4].id === pending[0].id, "Retried the wrong item");
-    assert(find(".health-result.waiting").textContent === "Not run", "Skipped checks appeared queued during retry");
+    const retryResult = await waitFor(() => rowFor(pending[4].id)?.querySelector(".health-result.running:not(.waiting)"),
+      "Retried check did not start testing");
+    assert(retryResult.textContent === "Testing", "Retried check did not show Testing");
+    for (const id of ["4", "5"]) {
+      const skipped = rowFor(id)?.querySelector(".health-result.waiting");
+      assert(skipped?.textContent === "Not run", `Skipped check ${id} expected Not run during retry, got ${skipped?.textContent ?? "missing"}`);
+    }
     pending[4].resolve();
     await waitFor(() => phase("done"), "Missing completion state");
     assert(pending.length === 5 && document.querySelectorAll(".health-result.ok").length === 4 &&
