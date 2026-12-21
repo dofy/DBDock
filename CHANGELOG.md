@@ -1,5 +1,17 @@
 # DBDock changelog
 
+## 1.5.1
+
+### Data grid
+
+- Fixed `Shift+Click` and mouse dragging across cells or row numbers (`#`) in `DataGrid` triggering native WebKit cross-cell text selection highlights. Grid focus stays on the active single cell while preserving text selection in cell details, Row Details, inline cell editors, and the SQL editor, as well as `Cmd+C` / `Ctrl+C` cell copying.
+
+### 简体中文
+
+#### 数据网格
+
+- 修复在数据网格（`DataGrid`）中对单元格或行号列（`#`）执行 `Shift+Click` 或跨格拖拽时，WebKit 触发原生跨行跨列文字选中高亮的问题。网格保持单格焦点选区，同时完整保留单元格详情、行详情（RowDetails）、行内编辑器与 SQL 编辑器的文字选中能力，以及 `Cmd+C` / `Ctrl+C` 单元格复制。
+
 ## 1.5.0 (Unreleased)
 
 > [!WARNING]
