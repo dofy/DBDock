@@ -5,7 +5,7 @@ import { useToast } from "./Toast";
 import { Modal } from "./Modal";
 import { isImeKey, topLayer } from "../layers";
 import { api, cancellableBrowserRequest, errorDiagnostic, errText, type Cell, type Change, type Kind, type MetadataKind, type QueryResult, type SqlProtection, type TableData, type TableFilter } from "../api";
-import { DataGrid, ResultEmpty, type GridEditing, type RowState, type Selection } from "./DataGrid";
+import { DataGrid, ResultEmpty, type GridEditing, type GridSelectionSummary, type RowState, type Selection } from "./DataGrid";
 import { RowDetails } from "./RowDetails";
 import { SqlInput } from "./SqlInput";
 import { describeVisualFilter, VisualFilter } from "./VisualFilter";
@@ -78,6 +78,13 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
   const nextInsertId = useRef(1);
   const [inserted, setInserted] = useState<InsertedRow[]>([]);
   const [sel, setSel] = useState<Selection | null>(null);
+  const [selectionSummary, setSelectionSummary] = useState<GridSelectionSummary>({
+    mode: "none",
+    rowCount: 0,
+    colCount: 0,
+    cellCount: 0,
+    selectedRows: [],
+  });
   const [showRow, setShowRow] = useState(() => readStoredBool(ROW_DETAILS_OPEN_KEY, false));
   const [preview, setPreview] = useState<string[] | null>(null);
   const [copiedPreview, setCopiedPreview] = useState(false);
@@ -778,6 +785,7 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
             editing={editing}
             resetKey={data}
             selection={gridSelection}
+            onSelectionSummaryChange={setSelectionSummary}
             hideCellDetails={rowOpen}
             emptyState={display.rows.length ? undefined : (emptyState || undefined)}
             bodyRef={gridBodyRef}
@@ -861,6 +869,18 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
         {invalidLimit && <span className="table-page-error" id={limitErrorId} role="alert">
           {tf("Enter a whole number from 1 to {max}.", { max: MAX_PAGE_SIZE })}
         </span>}
+        {!loading && data && (selectionSummary.mode === "range" || selectionSummary.mode === "rows") && (
+          <span className="table-selection-summary" role="status" aria-live="polite">
+            {selectionSummary.mode === "rows"
+              ? tfPlural(selectionSummary.rowCount, "{count} row selected", "{count} rows selected", { count: selectionSummary.rowCount })
+              : <>
+                  {tfPlural(selectionSummary.cellCount, "{count} cell selected", "{count} cells selected", { count: selectionSummary.cellCount })}
+                  {selectionSummary.rowCount > 1 && selectionSummary.colCount > 1 && (
+                    <span className="table-selection-dims">({selectionSummary.rowCount}×{selectionSummary.colCount})</span>
+                  )}
+                </>}
+          </span>
+        )}
         {loading ? <span className="loading-status" role="status"><span className="loading-spinner" aria-hidden="true" />{t("Loading rows…")}</span> : data && <>
           {(kind === "postgres" || kind === "mysql") && <span className="muted table-info" title={t("Table browsing uses a separate connection and shows committed data.")} aria-label={t("Table browsing uses a separate connection and shows committed data.")}><Info size={14} /></span>}
           {!editable && structure && protection !== "browseOnly" && <span className="muted">{t(isView ? "view · read-only" : "no primary key · read-only")}</span>}

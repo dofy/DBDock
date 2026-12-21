@@ -4684,3 +4684,81 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
   flex-shrink: 0;
 }
 /* === End Lane B 1.5.0 Mongo Loading & Busy === */
+
+/* === Lane B 1.6.0 PR-B2 Grid Multi-Select === */
+.grid.data-grid td.in-range,
+.grid.data-grid tr.row-selected td:not(.rownum) {
+  background: color-mix(in srgb, var(--accent) 11%, var(--surface-0));
+  border-right-color: color-mix(in srgb, var(--accent) 26%, var(--grid-border));
+  border-bottom-color: color-mix(in srgb, var(--accent) 26%, var(--grid-border));
+}
+.grid.data-grid tbody tr:hover td.in-range:not(.dirty, .sel, .editing),
+.grid.data-grid tbody tr.row-selected:hover td:not(.rownum, .dirty, .sel, .editing) {
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface-0));
+}
+.grid.data-grid td.in-range.range-right {
+  border-right-color: color-mix(in srgb, var(--accent) 62%, var(--border-default));
+}
+.grid.data-grid td.in-range.range-bottom {
+  border-bottom-color: color-mix(in srgb, var(--accent) 62%, var(--border-default));
+}
+.grid.data-grid td.in-range.range-top:not(.dirty) {
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--accent) 62%, var(--border-default));
+}
+.grid.data-grid td.in-range.range-left:not(.dirty) {
+  box-shadow: inset 1px 0 0 color-mix(in srgb, var(--accent) 62%, var(--border-default));
+}
+.grid.data-grid td.in-range.range-top.range-left:not(.dirty) {
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--accent) 62%, var(--border-default)),
+    inset 1px 0 0 color-mix(in srgb, var(--accent) 62%, var(--border-default));
+}
+.grid.data-grid td.dirty.in-range,
+.grid.data-grid tr.row-selected td.dirty {
+  background: color-mix(in srgb, var(--accent) 12%, var(--grid-dirty-bg));
+  box-shadow: inset 3px 0 0 var(--grid-dirty-border);
+}
+.grid.data-grid td.dirty.in-range.range-top {
+  box-shadow:
+    inset 3px 0 0 var(--grid-dirty-border),
+    inset 0 1px 0 color-mix(in srgb, var(--accent) 62%, var(--border-default));
+}
+.grid.data-grid tr.row-deleted td.in-range:not(.rownum),
+.grid.data-grid tr.row-deleted.row-selected td:not(.rownum) {
+  text-decoration: line-through;
+  background: color-mix(in srgb, var(--accent) 12%, var(--grid-deleted-bg));
+}
+.grid.data-grid tr.row-inserted td.in-range:not(.rownum),
+.grid.data-grid tr.row-inserted.row-selected td:not(.rownum) {
+  background: color-mix(in srgb, var(--accent) 12%, var(--grid-inserted-bg));
+}
+.grid.data-grid td.rownum.in-range,
+.grid.data-grid tr.row-selected td.rownum {
+  background: color-mix(in srgb, var(--accent) 16%, var(--grid-header-bg));
+  color: var(--focus-ring);
+  font-weight: 600;
+  box-shadow: inset 3px 0 0 var(--sel-indicator);
+}
+.grid.data-grid tbody tr.row-selected:hover td.rownum,
+.grid.data-grid tbody tr:hover td.rownum.in-range {
+  background: color-mix(in srgb, var(--accent) 20%, var(--grid-header-bg));
+}
+.table-selection-summary,
+.grid-selection-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: none;
+  padding: 1px var(--space-2);
+  border-radius: var(--radius-xs);
+  background: var(--sel);
+  color: var(--focus-ring);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border-default));
+  font: 600 var(--text-xs)/16px var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.table-selection-dims {
+  font-weight: 500;
+}
+/* === End Lane B 1.6.0 PR-B2 Grid Multi-Select === */

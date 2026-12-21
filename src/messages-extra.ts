@@ -860,3 +860,14 @@ Object.assign(extraMessages, {
   'Failed to load collections': ['无法加载集合列表', '無法載入集合清單', 'コレクション一覧を読み込めませんでした'],
   'Failed to load indexes': ['无法加载索引', '無法載入索引', 'インデックスを読み込めませんでした'],
 });
+
+// 1.6.0 Lane B PR-B2: DataGrid multi-select and TSV copy
+Object.assign(extraMessages, {
+  '{count} cell selected': ['已选 {count} 个单元格', '已選取 {count} 個儲存格', '{count} セルを選択中'],
+  '{count} cells selected': ['已选 {count} 个单元格', '已選取 {count} 個儲存格', '{count} セルを選択中'],
+  '{count} row selected': ['已选 {count} 行', '已選取 {count} 列', '{count} 行を選択中'],
+  '{count} rows selected': ['已选 {count} 行', '已選取 {count} 列', '{count} 行を選択中'],
+  'Copied {rows}×{cols} cells as TSV': ['已复制 {rows}×{cols} 单元格为 TSV', '已複製 {rows}×{cols} 儲存格為 TSV', '{rows}×{cols} セルを TSV としてコピーしました'],
+  'Copied {count} row as TSV': ['已复制 {count} 行为 TSV', '已複製 {count} 列為 TSV', '{count} 行を TSV としてコピーしました'],
+  'Copied {count} rows as TSV': ['已复制 {count} 行为 TSV', '已複製 {count} 列為 TSV', '{count} 行を TSV としてコピーしました'],
+});

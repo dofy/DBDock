@@ -39,9 +39,14 @@ final class MouseInput: NSObject, WKScriptMessageHandlerWithReply {
             replyHandler(nil, "Invalid mouse input arguments"); return
         }
         let shift = (args["shift"] as? Bool) ?? false
+        let meta = (args["meta"] as? Bool) ?? false
+        let ctrl = (args["ctrl"] as? Bool) ?? false
         let clickCount = (args["clickCount"] as? NSNumber)?.intValue ?? 1
         let pt = NSPoint(x: x, y: web.bounds.height - y)
-        let flags: NSEvent.ModifierFlags = shift ? [.shift] : []
+        var flags: NSEvent.ModifierFlags = []
+        if shift { flags.insert(.shift) }
+        if meta { flags.insert(.command) }
+        if ctrl { flags.insert(.control) }
         let eventType: NSEvent.EventType
         switch action {
         case "down": eventType = .leftMouseDown
@@ -101,7 +106,10 @@ if CommandLine.arguments[1].hasSuffix("/vimInput.html") || CommandLine.arguments
 if let url = URL(string: CommandLine.arguments[1]),
    let host = url.host,
    (host == "127.0.0.1" || host == "localhost"),
-   (url.path == "/tests/webkit/dataGridShiftSelect.html" || url.path == "/dataGridShiftSelect.html") {
+   (url.path == "/tests/webkit/dataGridShiftSelect.html"
+    || url.path == "/dataGridShiftSelect.html"
+    || url.path == "/tests/webkit/dataGridMultiSelect.html"
+    || url.path == "/dataGridMultiSelect.html") {
     configuration.userContentController.addScriptMessageHandler(MouseInput(), contentWorld: .page, name: "mouse")
 }
 var width: Double = 800
