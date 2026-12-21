@@ -11,6 +11,7 @@ permissions:
 jobs:
   test:
     name: Build and test on macOS
+    if: github.event_name != 'pull_request' || github.event.number != 26
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -19,6 +20,20 @@ jobs:
       - name: Record checked-out revision
         run: git log -1 --format='HEAD=%H%ntree=%T'
 
+      # The hosted image reduces motion, but the SQL tab test checks its running animation.
+      - name: Enable animations on the hosted Mac
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = macOS
+          defaults write com.apple.universalaccess reduceMotion -bool false
+          motion=$(defaults read com.apple.universalaccess reduceMotion)
+          echo "reduceMotion=$motion"
+          case "$motion" in
+            0|false) ;;
+            *) exit 1 ;;
+          esac
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
@@ -37,3 +52,89 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm test
+
+  verify-25:
+    name: Verify PR 25 at 8917a40672d8263293cd702dbbc849e2e9d35b0c
+    if: >-
+      github.event_name == 'pull_request' && github.event.number == 26 &&
+      github.event.action == 'synchronize' && github.event.before == 'cb26a2040463673e470c9b2163abedf8d897847b' &&
+      github.event.pull_request.head.repo.full_name == 'dofy/DBDock'
+    runs-on: macos-latest
+    steps:
+      - name: Reject repeat attempts
+        run: test "$GITHUB_RUN_ATTEMPT" = 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: '8917a40672d8263293cd702dbbc849e2e9d35b0c'
+      - name: Verify the checked-out commit and tree
+        run: |
+          git log -1 --format='HEAD=%H%ntree=%T'
+          test "$(git rev-parse HEAD)" = '8917a40672d8263293cd702dbbc849e2e9d35b0c'
+          test "$(git rev-parse 'HEAD^{tree}')" = '2e5e91d49234a457a4fb1e3ecc5d1b1b4fb7e75f'
+
+      # The hosted image reduces motion, but the SQL tab test checks its running animation.
+      - name: Enable animations on the hosted Mac
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = macOS
+          defaults write com.apple.universalaccess reduceMotion -bool false
+          motion=$(defaults read com.apple.universalaccess reduceMotion)
+          echo "reduceMotion=$motion"
+          case "$motion" in
+            0|false) ;;
+            *) exit 1 ;;
+          esac
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: '12.30.1'
+      - name: Record toolchain
+        run: |
+          node --version
+          pnpm --version
+          swiftc --version
+          rustc --version
+          cargo --version
+
+      - run: pnpm install --frozen-lockfile
+      - name: Run each WebKit case five times in order
+        shell: bash
+        run: |
+          set -euo pipefail
+          patterns=(
+            '^WebKit isolates draft copy retry, binds retry snapshot, preserves conflict draft, fits 760x480 glossary and uses PR-A3 settings event$'
+            '^WebKit keeps DataGrid cell-detail inside 1280x800 bounds and verifies 1000x40 8-path keyboard matrix with 100% hit-testing$'
+            '^WebKit separates MongoDB collections loading/error/empty states, guards Indexes busy/focus/long-error at 1280x800$'
+          )
+          for index in "${!patterns[@]}"; do
+            pattern=${patterns[$index]}
+            name=${pattern:1:${#pattern}-2}
+            for i in 1 2 3 4 5; do
+              log="$RUNNER_TEMP/webkit-$index-$i.log"
+              echo "Case $((index + 1))/3, trial $i/5 $pattern"
+              node --test --test-name-pattern "$pattern" tests/webkit/webkit.test.mjs 2>&1 | tee "$log"
+              grep -Fq "✔ $name (" "$log"
+              grep -Fxq 'ℹ tests 1' "$log"
+              grep -Fxq 'ℹ pass 1' "$log"
+              grep -Fxq 'ℹ fail 0' "$log"
+              grep -Fxq 'ℹ skipped 0' "$log"
+            done
+          done
+      - name: Build and verify the full default suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/full.log"
+          (pnpm build && pnpm test) 2>&1 | tee "$log"
+          grep -Fxq 'ℹ tests 257' "$log"
+          grep -Fxq 'ℹ pass 257' "$log"
+          grep -Fxq 'ℹ fail 0' "$log"
+          grep -Fxq 'ℹ skipped 0' "$log"
+          grep -Fq 'cargo test --locked --manifest-path src-tauri/Cargo.toml' "$log"
+          grep -E '^test result: ok[.] 116 passed; 0 failed; 34 ignored; 0 measured; 0 filtered out;' "$log"
