@@ -54,10 +54,10 @@ jobs:
       - run: pnpm test
 
   verify-25:
-    name: Verify PR 25 at 8917a40672d8263293cd702dbbc849e2e9d35b0c
+    name: Verify PR 25 at cbf6e4e55d9869c99da6bf3fe20816101a553d96
     if: >-
       github.event_name == 'pull_request' && github.event.number == 26 &&
-      github.event.action == 'synchronize' && github.event.before == 'cb26a2040463673e470c9b2163abedf8d897847b' &&
+      github.event.action == 'synchronize' && github.event.before == 'c37628890854f9694318d2beabac0c133d5b9e98' &&
       github.event.pull_request.head.repo.full_name == 'dofy/DBDock'
     runs-on: macos-latest
     steps:
@@ -66,12 +66,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: '8917a40672d8263293cd702dbbc849e2e9d35b0c'
+          ref: 'cbf6e4e55d9869c99da6bf3fe20816101a553d96'
       - name: Verify the checked-out commit and tree
         run: |
           git log -1 --format='HEAD=%H%ntree=%T'
-          test "$(git rev-parse HEAD)" = '8917a40672d8263293cd702dbbc849e2e9d35b0c'
-          test "$(git rev-parse 'HEAD^{tree}')" = '2e5e91d49234a457a4fb1e3ecc5d1b1b4fb7e75f'
+          test "$(git rev-parse HEAD)" = 'cbf6e4e55d9869c99da6bf3fe20816101a553d96'
+          test "$(git rev-parse 'HEAD^{tree}')" = '97d35c94e0f901a9007c2fc08250e7be14ee8c32'
 
       # The hosted image reduces motion, but the SQL tab test checks its running animation.
       - name: Enable animations on the hosted Mac
