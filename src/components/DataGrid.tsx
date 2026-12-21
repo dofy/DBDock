@@ -153,6 +153,8 @@ interface Props {
   columnWidthKey?: string;
   /** Optional table filter handler for the "Filter by value" context menu action. */
   onFilterByValue?: (column: string, value: Cell) => void;
+  /** Optional per-cell predicate controlling whether "Filter by value" is enabled for a given column/value. */
+  canFilterByValue?: (column: string, value: Cell) => boolean;
   /** Disables "Filter by value" while the host table is loading or busy. */
   filterByValueDisabled?: boolean;
   /** Extensibility seam for host views (e.g. export selection) to append context menu items. */
@@ -451,6 +453,7 @@ export function DataGrid({
   bodyRef,
   columnWidthKey,
   onFilterByValue,
+  canFilterByValue,
   filterByValueDisabled,
   contextMenuExtraItems,
 }: Props) {
@@ -652,7 +655,8 @@ export function DataGrid({
 
   // Sync persisted column widths when table scope or column schema changes.
   useLayoutEffect(() => {
-    if (prevColumnWidthKeyRef.current !== columnWidthKey) {
+    const scopeChanged = prevColumnWidthKeyRef.current !== columnWidthKey;
+    if (scopeChanged) {
       prevColumnWidthKeyRef.current = columnWidthKey;
       resizeCleanupRef.current?.();
       resizeCleanupRef.current = null;
@@ -661,6 +665,9 @@ export function DataGrid({
       const next = readTableColumnWidths(columnWidthKey, columns);
       colWidthsRef.current = next;
       setColWidths(next);
+    } else if (scopeChanged) {
+      colWidthsRef.current = {};
+      setColWidths({});
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [columnWidthKey, columnsSig]);
@@ -852,8 +859,20 @@ export function DataGrid({
       setResizingCol(colIndex);
 
       const suppressNextClick = (clickEvent: MouseEvent) => {
-        clickEvent.preventDefault();
-        clickEvent.stopPropagation();
+        if (clickEvent.target instanceof Node && tableRef.current?.tHead?.contains(clickEvent.target)) {
+          clickEvent.preventDefault();
+          clickEvent.stopPropagation();
+          suppressClickCleanupRef.current?.();
+        }
+      };
+
+      const restoreCssVar = () => {
+        const key = columnKeyAt(colIndex, colName);
+        if (Object.prototype.hasOwnProperty.call(colWidthsRef.current, key)) {
+          tableRef.current?.style.setProperty(cssVar, `${colWidthsRef.current[key]}px`);
+        } else {
+          tableRef.current?.style.removeProperty(cssVar);
+        }
       };
 
       const onMouseMove = (moveEvent: MouseEvent) => {
@@ -874,8 +893,8 @@ export function DataGrid({
         setResizingCol((cur) => (cur === colIndex ? null : cur));
         if (commit && latestWidth !== startWidth) {
           commitColumnWidth(colIndex, colName, latestWidth);
-        } else if (!commit && !(columnKeyAt(colIndex, colName) in colWidthsRef.current)) {
-          tableRef.current?.style.removeProperty(cssVar);
+        } else {
+          restoreCssVar();
         }
         window.addEventListener("click", suppressNextClick, true);
         const timer = window.setTimeout(() => {
@@ -900,6 +919,10 @@ export function DataGrid({
         window.removeEventListener("mouseup", onMouseUp);
         window.removeEventListener("pointercancel", onCancel);
         ended = true;
+        restoreCssVar();
+        setResizingCol((cur) => (cur === colIndex ? null : cur));
+        suppressSortClickRef.current = false;
+        suppressClickCleanupRef.current?.();
       };
     },
     [measureCurrentColumnWidth, commitColumnWidth, columnKeyAt],
@@ -1231,7 +1254,11 @@ export function DataGrid({
         : [];
     const filterCol = columns[cell.c];
     const filterVal = valueAt(cell.r, cell.c);
-    const canFilter = !!onFilterByValue && !filterByValueDisabled && filterVal !== undefined;
+    const canFilter =
+      !!onFilterByValue &&
+      !filterByValueDisabled &&
+      filterVal !== undefined &&
+      (!canFilterByValue || canFilterByValue(filterCol, filterVal));
 
     const copyItems: GridContextMenuItem[] = [
       {
@@ -1343,7 +1370,7 @@ export function DataGrid({
       { id: "danger", items: dangerItems },
     ];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [contextMenu, columns, result.rows, effectiveSel, editing, onFilterByValue, filterByValueDisabled, contextMenuExtraItems, focusGridBodyFromPointer, toast]);
+  }, [contextMenu, columns, result.rows, effectiveSel, editing, onFilterByValue, canFilterByValue, filterByValueDisabled, contextMenuExtraItems, focusGridBodyFromPointer, toast]);
 
   if (!columns.length) {
     return (

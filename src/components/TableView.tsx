@@ -13,7 +13,7 @@ import { SchemaEditor } from "./SchemaEditor";
 import { TableTransfer } from "./TableTransfer";
 import { confirmSqlWrite } from "../sqlWriteConfirmation";
 import { buildTableColumnWidthScope } from "../gridColumnWidths";
-import { buildVisualFilterByValue, countPendingChanges, formatFilterByValueSql, parseStructureColumns, readStoredBool, ROW_DETAILS_OPEN_KEY, writeStoredValue } from "../tableViewHelpers";
+import { buildVisualFilterByValue, canFilterCellValue, countPendingChanges, formatFilterByValueSql, parseStructureColumns, readStoredBool, remapSelectionAfterInsertedRowDelete, ROW_DETAILS_OPEN_KEY, writeStoredValue } from "../tableViewHelpers";
 import { Check, ChevronLeft, ChevronRight, ChevronsLeft, CircleSlash, Copy, Eye, FileDown, FileUp, Filter, Info, List, Minus, Plus, RefreshCw, Settings2, Undo2, X } from "lucide-react";
 
 interface Props {
@@ -308,9 +308,7 @@ export function TableView({ sessionId, connectionId, database, kind, schema, tab
       }
       if (insertedIndices.size) {
         setInserted((current) => current.filter((_, i) => !insertedIndices.has(i)));
-        setSel((current) =>
-          current && current.r >= baseRows && insertedIndices.has(current.r - baseRows) ? null : current,
-        );
+        setSel((current) => remapSelectionAfterInsertedRowDelete(current, baseRows, insertedIndices));
       }
     },
     [editable, busy, loading, baseRows],
@@ -606,16 +604,18 @@ export function TableView({ sessionId, connectionId, database, kind, schema, tab
     setVisualFilter(visual);
     setShowFilters(false);
   }), []);
+  const canFilterByValue = useCallback(
+    (_column: string, value: Cell) => canFilterCellValue(value, kind, protection),
+    [kind, protection],
+  );
   const filterByValue = useCallback((column: string, value: Cell) => {
-    if (busy || loading) return;
+    if (busy || loading || !canFilterByValue(column, value)) return;
     if (protection === "automatic") {
       applyFilter(formatFilterByValueSql(column, value, kind));
-    } else if (typeof value === "string" && value.includes("\0")) {
-      return;
     } else {
       applyFilter("", buildVisualFilterByValue(column, value));
     }
-  }, [busy, loading, protection, kind, applyFilter]);
+  }, [busy, loading, canFilterByValue, protection, kind, applyFilter]);
   const columnWidthKey = useMemo(
     () => buildTableColumnWidthScope(connectionId ?? sessionId, database ?? "", schema, table),
     [connectionId, sessionId, database, schema, table],
@@ -838,6 +838,7 @@ export function TableView({ sessionId, connectionId, database, kind, schema, tab
             bodyRef={gridBodyRef}
             columnWidthKey={columnWidthKey}
             onFilterByValue={filterByValue}
+            canFilterByValue={canFilterByValue}
             filterByValueDisabled={loading || busy}
           />
           {rowOpen && rowSelected && <RowDetails

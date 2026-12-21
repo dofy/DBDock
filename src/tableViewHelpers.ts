@@ -1,4 +1,4 @@
-import type { Cell, ColumnDraft, ColumnType, Kind, QueryResult, SchemaChange, TableFilter } from "./api";
+import type { Cell, ColumnDraft, ColumnType, Kind, QueryResult, SchemaChange, SqlProtection, TableFilter } from "./api";
 
 export interface PendingBreakdown {
   inserted: number;
@@ -610,4 +610,23 @@ export function buildVisualFilterByValue(column: string, value: Cell): TableFilt
     matchAny: false,
     conditions: [{ column, operator: "equals", value: String(value) }],
   };
+}
+
+export function canFilterCellValue(value: Cell, kind: Kind, protection: SqlProtection): boolean {
+  return !(typeof value === "string" && value.includes("\0") && (protection !== "automatic" || kind === "postgres"));
+}
+
+export function remapSelectionAfterInsertedRowDelete<T extends { r: number; c: number }>(
+  current: T | null,
+  baseRows: number,
+  insertedIndices: ReadonlySet<number>,
+): T | null {
+  if (!current || current.r < baseRows || insertedIndices.size === 0) return current;
+  const insertedIdx = current.r - baseRows;
+  if (insertedIndices.has(insertedIdx)) return null;
+  let removedBefore = 0;
+  for (const idx of insertedIndices) {
+    if (idx < insertedIdx) removedBefore++;
+  }
+  return removedBefore > 0 ? { ...current, r: current.r - removedBefore } : current;
 }

@@ -12,6 +12,7 @@
   import { TableView } from "../../src/components/TableView";
   import { ToastProvider } from "../../src/components/Toast";
   import { GRID_COL_MAX_WIDTH, GRID_COL_MIN_WIDTH, GRID_COL_STORAGE_KEY } from "../../src/gridColumnWidths";
+  import { remapSelectionAfterInsertedRowDelete } from "../../src/tableViewHelpers";
   import { updateSettings } from "../../src/settings";
   import "../../src/styles.css";
 
@@ -143,7 +144,7 @@
           [1, "O'Reilly", null, "0xdead", true],
           [2, "Ada, Lovelace", 'say "hi"', "0xbeef", false],
           [3, "Grace\tHopper", "line1\nline2", "0xcafe", true],
-          [4, "Alan Turing", "plain", "0xface", false],
+          [4, "Alan Turing", "nul\0byte", "0xface", false],
         ],
       },
       orders: {
@@ -198,14 +199,46 @@
     };
 
     let setHostState;
+    let hostAdHocScopeSetter;
     function Host() {
       const [state, setState] = useState({
         mode: "table",
         table: "users",
         mountKey: 1,
         isView: false,
+        kind: "postgres",
+        protection: "automatic",
       });
+      const [keyedScope, setKeyedScope] = useState("temp-scope-key");
+      const [insertedRows, setInsertedRows] = useState([
+        ["ins-1", "First Inserted"],
+        ["ins-2", "Second Inserted"],
+      ]);
+      const [insSel, setInsSel] = useState({ r: 2, c: 1 });
       setHostState = setState;
+      hostAdHocScopeSetter = setKeyedScope;
+
+      const insBaseRows = 1;
+      const insResult = {
+        columns: ["id", "val"],
+        rows: [["base-0", "Base Row"], ...insertedRows],
+        rowsAffected: null,
+        truncated: false,
+        elapsedMs: 1,
+      };
+      const insEditing = {
+        canEdit: () => true,
+        pending: () => undefined,
+        rowState: (r) => (r >= insBaseRows ? "inserted" : undefined),
+        onChange() {},
+        onDeleteRows: (rows) => {
+          const indices = new Set(rows.filter((r) => r >= insBaseRows).map((r) => r - insBaseRows));
+          if (!indices.size) return;
+          setInsertedRows((cur) => cur.filter((_, i) => !indices.has(i)));
+          setInsSel((cur) => remapSelectionAfterInsertedRowDelete(cur, insBaseRows, indices));
+        },
+      };
+
       return createElement(
         ToastProvider,
         null,
@@ -217,17 +250,17 @@
             { style: { height: "100vh", width: "100vw", display: "flex", flexDirection: "column" } },
             state.mode === "table"
               ? createElement(TableView, {
-                  key: `${state.table}-${state.mountKey}`,
+                  key: `${state.table}-${state.kind}-${state.protection}-${state.mountKey}`,
                   sessionId: "sess-1",
                   connectionId: "conn-1",
                   database: "appdb",
-                  kind: "postgres",
+                  kind: state.kind,
                   schema: "public",
                   table: state.table,
                   isView: state.isView,
                   sidePanelOpen: false,
                   onRowToggle() {},
-                  protection: "automatic",
+                  protection: state.protection,
                   connectionName: "Local PG",
                   env: "local",
                   dark: false,
@@ -237,7 +270,23 @@
                 })
               : state.mode === "adhoc"
                 ? createElement(DataGrid, { result: adHocResult })
-                : null,
+                : state.mode === "key-clear"
+                  ? createElement(DataGrid, { result: adHocResult, columnWidthKey: keyedScope })
+                  : state.mode === "inserted-shift"
+                    ? createElement(DataGrid, {
+                        result: insResult,
+                        editing: insEditing,
+                        selection: { current: insSel, onChange: setInsSel },
+                        contextMenuExtraItems: () => [
+                          {
+                            id: "delete-first-inserted",
+                            label: "Delete first inserted",
+                            group: "danger",
+                            onSelect: () => insEditing.onDeleteRows([1]),
+                          },
+                        ],
+                      })
+                    : null,
           ),
         ),
       );
@@ -350,6 +399,28 @@
     await nextFrame();
     clickCell(cellAt(2, 1));
     assert(cellAt(2, 1).classList.contains("sel"), "Back-to-back column drags leaked click suppressor onto subsequent cell click");
+
+    // Drag out and drag back to startWidth: must NOT leave residual --dg-col-* inline style on <table>,
+    // and an immediate synchronous click outside <thead> (on a tbody cell or toolbar button) must NOT be swallowed!
+    const activeHandle = headerAt(4).querySelector(".col-resize-handle");
+    const ahRect = activeHandle.getBoundingClientRect();
+    const ahStartX = Math.round(ahRect.left + 4);
+    const ahStartY = Math.round(ahRect.top + 4);
+    const gridTable = document.querySelector("table.grid.data-grid");
+    assert(gridTable.style.getPropertyValue("--dg-col-4") === "", "Expected col 4 to have no custom width initially");
+    flushSync(() => {
+      activeHandle.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, clientX: ahStartX, clientY: ahStartY }));
+      window.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: ahStartX + 70, clientY: ahStartY }));
+      window.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: ahStartX, clientY: ahStartY }));
+      window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: ahStartX, clientY: ahStartY }));
+    });
+    assert(
+      gridTable.style.getPropertyValue("--dg-col-4") === "",
+      `Drag out & back left residual --dg-col-4=${JSON.stringify(gridTable.style.getPropertyValue("--dg-col-4"))}`,
+    );
+    // Synchronous click outside <thead> immediately after mouseup (before setTimeout(0) clears suppressor) must work!
+    clickCell(cellAt(1, 3));
+    assert(cellAt(1, 3).classList.contains("sel"), "Immediate click outside <thead> was wrongly swallowed after column drag");
 
     // 1c. Double-click reset restores default width without triggering sort
     const callsBeforeDbl = tableDataCalls.length;
@@ -592,6 +663,15 @@
     flushSync(() => menuItemByLabel("Revert cell").click());
     await waitFor(() => !cellAt(1, 2).classList.contains("dirty") && cellAt(1, 2).textContent === 'say "hi"', "Revert cell did not restore original value");
 
+    // Verify NUL-byte string honestly disables "Filter by value" in Postgres (automatic)
+    rightClick(cellAt(3, 2)); // "nul\0byte"
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not open on NUL-byte cell");
+    assert(
+      menuItemByLabel("Filter by value").disabled && menuItemByLabel("Filter by value").getAttribute("aria-disabled") === "true",
+      "Filter by value must be disabled for NUL-byte string on Postgres",
+    );
+    press(document.activeElement, "Escape");
+
     // Delete row on row 3 -> marks row deleted; reopening menu on deleted row disables Delete row, Set NULL, Set empty string!
     rightClick(cellAt(3, 1));
     await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not open for Delete row");
@@ -638,6 +718,80 @@
     await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not open for scroll-close test");
     flushSync(() => document.querySelector(".grid-scroll").dispatchEvent(new Event("scroll")));
     await waitFor(() => !document.querySelector(".grid-context-menu"), "Grid scroll did not close menu");
+
+    // Verify NUL-byte string honestly disables "Filter by value" on protected (confirm) SQLite connection,
+    // while normal cells remain filterable!
+    flushSync(() => setHostState((s) => ({ ...s, mode: "table", table: "users", kind: "sqlite", protection: "confirm", mountKey: s.mountKey + 1 })));
+    await waitFor(() => document.querySelector("table.grid.data-grid tbody td"), "Protected SQLite table did not load");
+    await nextFrame();
+    rightClick(cellAt(3, 2)); // "nul\0byte"
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not open on protected SQLite NUL-byte cell");
+    assert(
+      menuItemByLabel("Filter by value").disabled && menuItemByLabel("Filter by value").getAttribute("aria-disabled") === "true",
+      "Filter by value must be disabled for NUL-byte string under confirm protection",
+    );
+    press(document.activeElement, "Escape");
+    rightClick(cellAt(0, 1)); // "O'Reilly"
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not open on protected SQLite normal cell");
+    assert(!menuItemByLabel("Filter by value").disabled, "Filter by value should stay enabled for normal value under confirm protection");
+    press(document.activeElement, "Escape");
+
+    // Verify TableView adding 2 inserted rows and deleting the first inserted row via context menu keeps grid healthy
+    flushSync(() => setHostState((s) => ({ ...s, mode: "table", table: "users", kind: "postgres", protection: "automatic", mountKey: s.mountKey + 1 })));
+    await waitFor(() => document.querySelector("table.grid.data-grid tbody td"), "Postgres table did not reload for inserted rows check");
+    const addRowBtn = document.querySelector('button[aria-label="Add a row"]');
+    flushSync(() => addRowBtn.click());
+    flushSync(() => addRowBtn.click());
+    await waitFor(() => document.querySelectorAll("tbody tr.row-inserted").length === 2, "Expected 2 inserted rows");
+    // Edit second inserted row (index 5) col 1
+    flushSync(() => cellAt(5, 1).dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true })));
+    const insEd = await waitFor(() => document.querySelector(".cell-input"), "Inserted row editor did not open");
+    flushSync(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+      setter.call(insEd, "Keep Second");
+      insEd.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    press(insEd, "Enter");
+    await waitFor(() => !document.querySelector(".cell-input") && cellAt(5, 1).textContent === "Keep Second", "Second inserted edit did not commit");
+    // Delete first inserted row (index 4) via context menu -> second inserted row shifts cleanly to index 4!
+    rightClick(cellAt(4, 1));
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not open on first inserted row");
+    flushSync(() => menuItemByLabel("Delete row").click());
+    await waitFor(
+      () => document.querySelectorAll("tbody tr.row-inserted").length === 1 && cellAt(4, 1).textContent === "Keep Second",
+      "Deleting first inserted row did not shift second inserted row cleanly",
+    );
+
+    // Verify selection index remapping when selection is on later inserted row (r=2) and earlier inserted row (r=1) is deleted
+    flushSync(() => setHostState((s) => ({ ...s, mode: "inserted-shift" })));
+    await waitFor(() => cellAt(2, 1).textContent === "Second Inserted" && cellAt(2, 1).classList.contains("sel"), "Inserted-shift harness did not mount with row 2 selected");
+    rightClick(cellAt(2, 1));
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not open on inserted-shift harness");
+    flushSync(() => menuItemByLabel("Delete first inserted").click());
+    await waitFor(
+      () => document.querySelectorAll("tbody tr.row-inserted").length === 1 && cellAt(1, 1).textContent === "Second Inserted" && cellAt(1, 1).classList.contains("sel"),
+      "Deleting preceding inserted row did not shift selection cleanly to row 1 without going out of bounds",
+    );
+
+    // Verify clearing columnWidthKey from a keyed scope to undefined clears previously loaded widths!
+    flushSync(() => setHostState((s) => ({ ...s, mode: "key-clear" })));
+    await waitFor(() => document.querySelector("table.grid.data-grid tbody td"), "key-clear DataGrid did not mount");
+    const kcHandle = headerAt(0).querySelector(".col-resize-handle");
+    kcHandle.focus();
+    press(kcHandle, "ArrowRight", { shiftKey: true });
+    await nextFrame();
+    assert(document.querySelector("table.grid.data-grid").style.getPropertyValue("--dg-col-0") !== "", "Expected custom width on keyed DataGrid");
+    flushSync(() => hostAdHocScopeSetter(undefined));
+    await nextFrame();
+    assert(
+      document.querySelector("table.grid.data-grid").style.getPropertyValue("--dg-col-0") === "",
+      "Clearing columnWidthKey to undefined left residual column width",
+    );
+    // Clean up temporary scope key from storage so final storage count stays accurate
+    const cleanedStore = JSON.parse(localStorage.getItem(GRID_COL_STORAGE_KEY) || '{"v":1,"order":[],"tables":{}}');
+    delete cleanedStore.tables["temp-scope-key"];
+    cleanedStore.order = (cleanedStore.order || []).filter((k) => k !== "temp-scope-key");
+    localStorage.setItem(GRID_COL_STORAGE_KEY, JSON.stringify(cleanedStore));
 
     // ===== 6. READ-ONLY VIEW & AD-HOC GRID DISABLED STATES + UNMOUNT CLEANUP =====
     flushSync(() => setHostState({ mode: "adhoc", table: "users", mountKey: 99, isView: false }));

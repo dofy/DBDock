@@ -273,6 +273,35 @@ test("formatFilterByValueSql handles NULL, quotes, numbers, booleans and SQL dia
   });
 });
 
+test("canFilterCellValue honestly disables NUL-byte strings on protected connections and Postgres", () => {
+  assert.equal(tv.canFilterCellValue("a\0b", "postgres", "automatic"), false);
+  assert.equal(tv.canFilterCellValue("a\0b", "postgres", "confirm"), false);
+  assert.equal(tv.canFilterCellValue("a\0b", "postgres", "browseOnly"), false);
+  assert.equal(tv.canFilterCellValue("a\0b", "mysql", "confirm"), false);
+  assert.equal(tv.canFilterCellValue("a\0b", "sqlite", "browseOnly"), false);
+  assert.equal(tv.canFilterCellValue("a\0b", "sqlite", "automatic"), true);
+  assert.equal(tv.canFilterCellValue("a\0b", "mysql", "automatic"), true);
+  assert.equal(tv.canFilterCellValue("plain", "postgres", "confirm"), true);
+  assert.equal(tv.canFilterCellValue(null, "postgres", "browseOnly"), true);
+  assert.equal(tv.canFilterCellValue(42, "mysql", "confirm"), true);
+});
+
+test("remapSelectionAfterInsertedRowDelete shifts selection when earlier inserted rows are deleted", () => {
+  const baseRows = 4;
+  // Base rows stay untouched
+  assert.deepEqual(tv.remapSelectionAfterInsertedRowDelete({ r: 2, c: 1 }, baseRows, new Set([0])), { r: 2, c: 1 });
+  // Null selection stays null
+  assert.equal(tv.remapSelectionAfterInsertedRowDelete(null, baseRows, new Set([0])), null);
+  // Deleting the selected inserted row clears selection
+  assert.equal(tv.remapSelectionAfterInsertedRowDelete({ r: 4, c: 2 }, baseRows, new Set([0])), null);
+  // Deleting an earlier inserted row shifts later inserted selection backward without going out of bounds
+  assert.deepEqual(tv.remapSelectionAfterInsertedRowDelete({ r: 5, c: 1 }, baseRows, new Set([0])), { r: 4, c: 1 });
+  // Deleting two earlier inserted rows shifts by 2
+  assert.deepEqual(tv.remapSelectionAfterInsertedRowDelete({ r: 6, c: 3 }, baseRows, new Set([0, 1])), { r: 4, c: 3 });
+  // Deleting a later inserted row keeps earlier inserted selection unchanged
+  assert.deepEqual(tv.remapSelectionAfterInsertedRowDelete({ r: 4, c: 1 }, baseRows, new Set([2])), { r: 4, c: 1 });
+});
+
 test("clampMenuPosition keeps context menu inside viewport at 1280x800 and 760x480", () => {
   assert.deepEqual(clampMenuPosition(1200, 720, 220, 290, 1280, 800, 8), { left: 1052, top: 502 });
   assert.deepEqual(clampMenuPosition(700, 440, 220, 290, 760, 480, 8), { left: 532, top: 182 });
