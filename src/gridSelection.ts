@@ -41,6 +41,7 @@ export const RANGE_EDGE_TOP = 1;
 export const RANGE_EDGE_BOTTOM = 2;
 
 const TSV_NEEDS_QUOTE = /[\t\r\n"]/;
+const CSV_NEEDS_QUOTE = /[,"\r\n]/;
 
 export function isMacPlatform(platform?: string): boolean {
   const raw = platform ?? (typeof navigator !== "undefined" ? (navigator.platform || navigator.userAgent || "") : "");
@@ -339,6 +340,34 @@ export function isMultiCellSelection(state: GridSelectionState, colCount: number
   return summary.cellCount > 1;
 }
 
+export function isCellInSelection(
+  state: GridSelectionState,
+  r: number,
+  c: number,
+  colCount: number,
+): boolean {
+  if (state.kind === "none" || colCount <= 0 || c < 0 || c >= colCount) return false;
+  if (state.kind === "rows") return state.rows.has(r);
+  const range = getSelectionRange(state, colCount)!;
+  return r >= range.minR && r <= range.maxR && c >= range.minC && c <= range.maxC;
+}
+
+export function getSelectedCells(state: GridSelectionState, colCount: number): CellCoord[] {
+  if (state.kind === "none" || colCount <= 0) return [];
+  const out: CellCoord[] = [];
+  if (state.kind === "rows") {
+    for (const r of getSelectedRowsAscending(state)) {
+      for (let c = 0; c < colCount; c++) out.push({ r, c });
+    }
+    return out;
+  }
+  const range = getSelectionRange(state, colCount)!;
+  for (let r = range.minR; r <= range.maxR; r++) {
+    for (let c = range.minC; c <= range.maxC; c++) out.push({ r, c });
+  }
+  return out;
+}
+
 export function getRowSelectionSlice(
   state: GridSelectionState,
   r: number,
@@ -430,4 +459,102 @@ export function serializeSelectionToTsv(
     lines.push(cols.join("\t"));
   }
   return lines.join("\n");
+}
+
+/**
+ * RFC 4180 CSV field escaping: wrap in double quotes and double internal quotes
+ * whenever the value contains a comma, CR, LF, or double quote.
+ */
+export function escapeCsvField(raw: string): string {
+  if (!CSV_NEEDS_QUOTE.test(raw)) return raw;
+  return `"${raw.replace(/"/g, '""')}"`;
+}
+
+export function serializeSelectionToCsv(
+  state: GridSelectionState,
+  colCount: number,
+  valueAt: (r: number, c: number) => Cell | undefined,
+): string {
+  if (state.kind === "none" || colCount <= 0) return "";
+  if (state.kind === "rows") {
+    const rows = getSelectedRowsAscending(state);
+    return rows
+      .map((r) => {
+        const cols: string[] = [];
+        for (let c = 0; c < colCount; c++) {
+          cols.push(escapeCsvField(formatTsvCellValue(valueAt(r, c))));
+        }
+        return cols.join(",");
+      })
+      .join("\n");
+  }
+  const range = getSelectionRange(state, colCount)!;
+  const lines: string[] = [];
+  for (let r = range.minR; r <= range.maxR; r++) {
+    const cols: string[] = [];
+    for (let c = range.minC; c <= range.maxC; c++) {
+      cols.push(escapeCsvField(formatTsvCellValue(valueAt(r, c))));
+    }
+    lines.push(cols.join(","));
+  }
+  return lines.join("\n");
+}
+
+function normalizeJsonCellValue(value: Cell | undefined): Cell {
+  return value === undefined ? null : value;
+}
+
+/**
+ * Clean 2-space pretty JSON serialization of the current grid selection.
+ * Uses an array of column-keyed row objects when selected column names are distinct,
+ * and falls back to positional `{ columns, rows }` (matching sqlResultExport.ts)
+ * when two selected columns share a name so values are never silently overwritten.
+ */
+export function serializeSelectionToJson(
+  state: GridSelectionState,
+  columns: readonly string[],
+  valueAt: (r: number, c: number) => Cell | undefined,
+): string {
+  const colCount = columns.length;
+  if (state.kind === "none" || colCount <= 0) return "";
+
+  const rowIndexes = getSelectedRowsAscending(state);
+  let startCol = 0;
+  let endCol = colCount - 1;
+  if (state.kind === "range") {
+    const range = getSelectionRange(state, colCount)!;
+    startCol = range.minC;
+    endCol = range.maxC;
+  }
+
+  const selectedCols = columns.slice(startCol, endCol + 1);
+  const seenCols = new Set<string>();
+  let hasDuplicateCols = false;
+  for (const col of selectedCols) {
+    if (seenCols.has(col)) {
+      hasDuplicateCols = true;
+      break;
+    }
+    seenCols.add(col);
+  }
+
+  if (hasDuplicateCols) {
+    const rows = rowIndexes.map((r) => {
+      const row: Cell[] = [];
+      for (let c = startCol; c <= endCol; c++) {
+        row.push(normalizeJsonCellValue(valueAt(r, c)));
+      }
+      return row;
+    });
+    return JSON.stringify({ columns: selectedCols, rows }, null, 2);
+  }
+
+  const records = rowIndexes.map((r) => {
+    const obj: Record<string, Cell> = {};
+    for (let c = startCol; c <= endCol; c++) {
+      obj[columns[c]] = normalizeJsonCellValue(valueAt(r, c));
+    }
+    return obj;
+  });
+  return JSON.stringify(records, null, 2);
 }

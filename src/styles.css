@@ -4762,3 +4762,168 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
   font-weight: 500;
 }
 /* === End Lane B 1.6.0 PR-B2 Grid Multi-Select === */
+
+/* === Lane B 1.6.0 PR-B3 Grid Column Resize & Context Menu === */
+.grid.data-grid th.col-resizable {
+  overflow: hidden;
+  padding: 0;
+}
+.grid.data-grid th.col-resizable .col-header-inner {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+}
+.grid.data-grid th.col-resizable .col-header-label {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 3px var(--space-3) 3px var(--space-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.grid.data-grid th.col-resizable .grid-sort {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  padding-right: var(--space-3);
+}
+.grid.data-grid .col-resize-handle {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 8px;
+  cursor: col-resize;
+  touch-action: none;
+  z-index: var(--z-sticky);
+}
+.grid.data-grid .col-resize-handle::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 2px;
+  background: transparent;
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+.grid.data-grid .col-resize-handle:hover::after {
+  background: color-mix(in srgb, var(--accent) 75%, var(--border-default));
+}
+.grid.data-grid .col-resize-handle.is-resizing::after {
+  background: var(--accent);
+  transition: none;
+}
+.grid.data-grid .col-resize-handle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+.grid.data-grid .col-resize-handle:focus-visible::after {
+  background: var(--focus-ring);
+  transition: none;
+}
+
+.menu.grid-context-menu {
+  position: fixed;
+  z-index: var(--z-menu);
+  min-width: 196px;
+  max-width: min(280px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  padding: var(--space-1);
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-popover);
+  overflow-y: auto;
+  outline: none;
+}
+.menu.grid-context-menu hr.grid-menu-sep {
+  border: none;
+  border-top: 1px solid var(--border-subtle);
+  margin: var(--space-1) 0;
+  width: 100%;
+}
+.menu.grid-context-menu button.grid-menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  width: 100%;
+  min-height: 28px;
+  padding: 5px 10px;
+  gap: var(--space-2);
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  line-height: 18px;
+  text-align: left;
+  box-shadow: none;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+.menu.grid-context-menu .grid-menu-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+.menu.grid-context-menu .grid-menu-icon svg {
+  color: currentColor;
+  flex-shrink: 0;
+}
+.menu.grid-context-menu .grid-menu-glyph {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  line-height: 1;
+}
+.menu.grid-context-menu .grid-menu-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.menu.grid-context-menu button.grid-menu-item:enabled:hover {
+  background: var(--surface-2);
+}
+.menu.grid-context-menu button.grid-menu-item:enabled:focus,
+.menu.grid-context-menu button.grid-menu-item:enabled:focus-visible,
+.menu.grid-context-menu button.grid-menu-item:enabled[data-focused="true"] {
+  background: var(--sel);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+.menu.grid-context-menu button.grid-menu-item:disabled,
+.menu.grid-context-menu button.grid-menu-item[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: default;
+}
+.menu.grid-context-menu button.grid-menu-item:disabled:hover,
+.menu.grid-context-menu button.grid-menu-item[aria-disabled="true"]:hover {
+  background: transparent;
+}
+.menu.grid-context-menu button.grid-menu-item.danger {
+  color: var(--danger-text);
+}
+.menu.grid-context-menu button.grid-menu-item.danger .grid-menu-icon {
+  color: currentColor;
+}
+.menu.grid-context-menu button.grid-menu-item.danger:enabled:hover {
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface-elevated));
+}
+.menu.grid-context-menu button.grid-menu-item.danger:enabled:focus,
+.menu.grid-context-menu button.grid-menu-item.danger:enabled:focus-visible,
+.menu.grid-context-menu button.grid-menu-item.danger:enabled[data-focused="true"] {
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface-elevated));
+  outline: 2px solid var(--danger);
+  outline-offset: -2px;
+}
+/* === End Lane B 1.6.0 PR-B3 Grid Column Resize & Context Menu === */

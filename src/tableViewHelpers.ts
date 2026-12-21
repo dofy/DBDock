@@ -1,4 +1,4 @@
-import type { Cell, ColumnDraft, ColumnType, Kind, QueryResult, SchemaChange } from "./api";
+import type { Cell, ColumnDraft, ColumnType, Kind, QueryResult, SchemaChange, TableFilter } from "./api";
 
 export interface PendingBreakdown {
   inserted: number;
@@ -553,4 +553,61 @@ export function writeStoredValue(key: string, value: string | null): void {
   } catch {
     // Ignore storage errors in restricted contexts.
   }
+}
+
+function utf8ToHex(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+export function quoteSqlIdentifier(name: string, kind: Kind = "postgres"): string {
+  if (kind === "mysql") {
+    return "`" + name.replace(/`/g, "``") + "`";
+  }
+  return '"' + name.replace(/"/g, '""') + '"';
+}
+
+export function formatSqlLiteral(value: Cell, kind: Kind = "postgres"): string {
+  if (value === null) return "NULL";
+  if (typeof value === "number") {
+    if (Number.isFinite(value)) return String(value);
+  }
+  if (typeof value === "boolean") {
+    return value ? "TRUE" : "FALSE";
+  }
+  const str = String(value);
+  const quoted = str.replace(/'/g, "''");
+  if (kind === "mysql" && (str.includes("\\") || str.includes("\0"))) {
+    return `CONVERT(X'${utf8ToHex(str)}' USING utf8mb4)`;
+  }
+  if (kind === "postgres" && str.includes("\\")) {
+    return `E'${quoted.replace(/\\/g, "\\\\")}'`;
+  }
+  if ((kind === "sqlite" || kind === "d1") && str.includes("\0")) {
+    return `CAST(X'${utf8ToHex(str)}' AS TEXT)`;
+  }
+  return `'${quoted}'`;
+}
+
+export function formatFilterByValueSql(column: string, value: Cell, kind: Kind = "postgres"): string {
+  const col = quoteSqlIdentifier(column, kind);
+  if (value === null) return `${col} IS NULL`;
+  return `${col} = ${formatSqlLiteral(value, kind)}`;
+}
+
+export function buildVisualFilterByValue(column: string, value: Cell): TableFilter {
+  if (value === null) {
+    return {
+      matchAny: false,
+      conditions: [{ column, operator: "isNull", value: "" }],
+    };
+  }
+  return {
+    matchAny: false,
+    conditions: [{ column, operator: "equals", value: String(value) }],
+  };
 }

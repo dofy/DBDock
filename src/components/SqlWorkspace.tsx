@@ -1244,6 +1244,8 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
               {t.type === "table" ? (
                 <TableView
                   sessionId={sid}
+                  connectionId={connectionId}
+                  database={database}
                   kind={session.kind}
                   schema={t.schema}
                   table={t.table}

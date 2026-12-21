@@ -1,0 +1,678 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>DataGrid column resizing &amp; keyboard-reachable context menu</title></head>
+<body style="margin:0;">
+<div id="root"></div>
+<script type="module">
+  import { createElement, useState } from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import { DataGrid } from "../../src/components/DataGrid";
+  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { TableView } from "../../src/components/TableView";
+  import { ToastProvider } from "../../src/components/Toast";
+  import { GRID_COL_MAX_WIDTH, GRID_COL_MIN_WIDTH, GRID_COL_STORAGE_KEY } from "../../src/gridColumnWidths";
+  import { updateSettings } from "../../src/settings";
+  import "../../src/styles.css";
+
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+
+  function nextTick() {
+    return new Promise((resolve) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => resolve();
+      ch.port2.postMessage(null);
+    });
+  }
+
+  function nextFrame() {
+    return new Promise((resolve) => requestAnimationFrame(resolve));
+  }
+
+  async function waitFor(check, message, tries = 120) {
+    for (let i = 0; i < tries; i++) {
+      const value = check();
+      if (value) return value;
+      await nextTick();
+    }
+    for (let i = 0; i < 16; i++) {
+      const value = check();
+      if (value) return value;
+      await nextFrame();
+    }
+    throw new Error(message);
+  }
+
+  function press(target, key, opts = {}) {
+    const ev = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...opts });
+    flushSync(() => target.dispatchEvent(ev));
+    return ev;
+  }
+
+  function clickCell(td, opts = {}) {
+    const rect = td.getBoundingClientRect();
+    const init = {
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+      clientX: rect.left + Math.min(12, rect.width / 2),
+      clientY: rect.top + rect.height / 2,
+      ...opts,
+    };
+    flushSync(() => {
+      td.dispatchEvent(new MouseEvent("mousedown", init));
+      td.dispatchEvent(new MouseEvent("mouseup", init));
+      td.dispatchEvent(new MouseEvent("click", init));
+    });
+  }
+
+  function rightClick(el, x, y) {
+    const rect = el.getBoundingClientRect();
+    const cx = x ?? Math.round(rect.left + Math.min(16, rect.width / 2));
+    const cy = y ?? Math.round(rect.top + rect.height / 2);
+    const ev = new MouseEvent("contextmenu", {
+      bubbles: true,
+      cancelable: true,
+      button: 2,
+      clientX: cx,
+      clientY: cy,
+    });
+    flushSync(() => el.dispatchEvent(ev));
+    return ev;
+  }
+
+  function cellAt(rowIndex, colIndex) {
+    const tr = document.querySelector(`tbody tr[aria-rowindex="${rowIndex + 2}"]`);
+    assert(tr, `Missing row ${rowIndex}`);
+    const td = tr.querySelectorAll("td")[colIndex + 1];
+    assert(td, `Missing cell (${rowIndex}, ${colIndex})`);
+    return td;
+  }
+
+  function headerAt(colIndex) {
+    const ths = document.querySelectorAll("thead th");
+    const th = ths[colIndex + 1];
+    assert(th, `Missing header ${colIndex}`);
+    return th;
+  }
+
+  function menuItems() {
+    return [...document.querySelectorAll('.grid-context-menu button[role="menuitem"]')];
+  }
+
+  function menuItemByLabel(label) {
+    return menuItems().find((b) => (b.querySelector(".grid-menu-label")?.textContent ?? b.textContent).trim() === label);
+  }
+
+  const params = new URLSearchParams(location.search);
+  const viewportMode = params.get("viewport") || "1280x800";
+
+  try {
+    localStorage.clear();
+    updateSettings({ language: "en", theme: "light" });
+    document.documentElement.dataset.theme = "light";
+
+    const copied = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText(text) {
+          copied.push(String(text));
+          return Promise.resolve();
+        },
+      },
+    });
+
+    const tableDataCalls = [];
+    const tableConfigs = {
+      users: {
+        structure: {
+          columns: ["name", "type", "nullable", "key"],
+          rows: [
+            ["id", "integer", "NO", "PRI"],
+            ["name", "text", "YES", ""],
+            ["note", "text", "YES", ""],
+            ["payload", "bytea", "YES", ""],
+            ["active", "boolean", "NO", ""],
+          ],
+          elapsedMs: 1,
+        },
+        rows: [
+          [1, "O'Reilly", null, "0xdead", true],
+          [2, "Ada, Lovelace", 'say "hi"', "0xbeef", false],
+          [3, "Grace\tHopper", "line1\nline2", "0xcafe", true],
+          [4, "Alan Turing", "plain", "0xface", false],
+        ],
+      },
+      orders: {
+        structure: {
+          columns: ["name", "type", "nullable", "key"],
+          rows: [
+            ["id", "integer", "NO", "PRI"],
+            ["customer", "text", "YES", ""],
+            ["amount", "integer", "NO", ""],
+          ],
+          elapsedMs: 1,
+        },
+        rows: [
+          [101, "Acme Corp", 4200],
+          [102, "Globex", 990],
+        ],
+      },
+    };
+
+    window.__TAURI_INTERNALS__ = {
+      invoke(cmd, args) {
+        if (cmd === "sql_structure") {
+          const cfg = tableConfigs[args.table] ?? tableConfigs.users;
+          return Promise.resolve(cfg.structure);
+        }
+        if (cmd === "sql_table_data") {
+          tableDataCalls.push({ ...args });
+          const cfg = tableConfigs[args.table] ?? tableConfigs.users;
+          const cols = cfg.structure.rows.map((r) => r[0]);
+          return Promise.resolve({
+            result: { columns: cols, rows: cfg.rows, elapsedMs: 2 },
+            sql: `SELECT * FROM "${args.schema}"."${args.table}"${args.filter ? ` WHERE ${args.filter}` : ""}`,
+            hasMore: false,
+            rowVersions: cfg.rows.map((_, i) => `v-${args.table}-${i}`),
+          });
+        }
+        if (cmd === "sql_table_count") {
+          const cfg = tableConfigs[args.table] ?? tableConfigs.users;
+          return Promise.resolve(String(cfg.rows.length));
+        }
+        return Promise.resolve(null);
+      },
+      transformCallback() { return 0; },
+    };
+
+    const adHocResult = {
+      columns: ["k", "val"],
+      rows: [["x", "100"], ["y", null]],
+      rowsAffected: null,
+      truncated: false,
+      elapsedMs: 1,
+    };
+
+    let setHostState;
+    function Host() {
+      const [state, setState] = useState({
+        mode: "table",
+        table: "users",
+        mountKey: 1,
+        isView: false,
+      });
+      setHostState = setState;
+      return createElement(
+        ToastProvider,
+        null,
+        createElement(
+          FeedbackDialogProvider,
+          null,
+          createElement(
+            "div",
+            { style: { height: "100vh", width: "100vw", display: "flex", flexDirection: "column" } },
+            state.mode === "table"
+              ? createElement(TableView, {
+                  key: `${state.table}-${state.mountKey}`,
+                  sessionId: "sess-1",
+                  connectionId: "conn-1",
+                  database: "appdb",
+                  kind: "postgres",
+                  schema: "public",
+                  table: state.table,
+                  isView: state.isView,
+                  sidePanelOpen: false,
+                  onRowToggle() {},
+                  protection: "automatic",
+                  connectionName: "Local PG",
+                  env: "local",
+                  dark: false,
+                  onSchemaChanged() {},
+                  onReconnected() {},
+                  onDirtyChange() {},
+                })
+              : state.mode === "adhoc"
+                ? createElement(DataGrid, { result: adHocResult })
+                : null,
+          ),
+        ),
+      );
+    }
+
+    const root = createRoot(document.getElementById("root"));
+    flushSync(() => root.render(createElement(Host)));
+    await waitFor(() => document.querySelector("table.grid.data-grid tbody td"), "Initial TableView did not load");
+    await nextFrame();
+
+    // Narrow viewport (760x480) focused clamping & interaction check
+    if (viewportMode === "760x480") {
+      // Right-click near bottom-right edge of 760x480 viewport -> menu must clamp completely inside viewport!
+      const cell = cellAt(3, 4);
+      rightClick(cell, 752, 472);
+      const menu = await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not open at 760x480");
+      await nextFrame();
+      const rect = menu.getBoundingClientRect();
+      assert(rect.left >= 8, `760x480 menu left clipped: ${rect.left}`);
+      assert(rect.top >= 8, `760x480 menu top clipped: ${rect.top}`);
+      assert(rect.right <= window.innerWidth - 7, `760x480 menu right overflow: ${rect.right} > ${window.innerWidth - 8}`);
+      assert(rect.bottom <= window.innerHeight - 7, `760x480 menu bottom overflow: ${rect.bottom} > ${window.innerHeight - 8}`);
+      press(document.activeElement, "Escape");
+      await waitFor(() => !document.querySelector(".grid-context-menu"), "Menu did not close on Escape at 760x480");
+      window.webkit.messageHandlers.result.postMessage("ok");
+    } else {
+
+    // ===== 1. COLUMN RESIZING (MOUSE DRAG, SORT SUPPRESSION, ACTIVE EDITOR SAFETY, DOUBLE-CLICK RESET) =====
+    // Row-number header '#' must NOT have a resize handle
+    assert(!document.querySelector("thead th.rownum .col-resize-handle"), "Row-number column must not have resize handle");
+    const handles = document.querySelectorAll("thead th .col-resize-handle");
+    assert(handles.length === 5, `Expected 5 column resize handles, got ${handles.length}`);
+
+    const nameTh = headerAt(1);
+    const nameSortBtn = nameTh.querySelector("button.grid-sort");
+    const nameHandle = nameTh.querySelector(".col-resize-handle");
+    assert(nameHandle.getAttribute("role") === "separator", "Resize handle missing role=separator");
+    assert(nameHandle.getAttribute("aria-orientation") === "vertical", "Resize handle missing aria-orientation=vertical");
+    assert(Number(nameHandle.getAttribute("aria-valuemin")) === GRID_COL_MIN_WIDTH, "Wrong aria-valuemin");
+    assert(Number(nameHandle.getAttribute("aria-valuemax")) === GRID_COL_MAX_WIDTH, "Wrong aria-valuemax");
+
+    const initialNameWidth = Math.round(nameTh.getBoundingClientRect().width);
+    const callsBeforeDrag = tableDataCalls.length;
+
+    // 1a. Mouse drag widen beyond 360px (e.g. +300px) and verify mouseup back on <button class="grid-sort"> does NOT trigger sort!
+    const hRect = nameHandle.getBoundingClientRect();
+    const startX = Math.round(hRect.left + hRect.width / 2);
+    const startY = Math.round(hRect.top + hRect.height / 2);
+    flushSync(() => {
+      nameHandle.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, clientX: startX, clientY: startY }));
+    });
+    assert(nameHandle.classList.contains("is-resizing"), "Handle missing .is-resizing during drag");
+    flushSync(() => {
+      window.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: startX + 300, clientY: startY }));
+    });
+    const sortRect = nameSortBtn.getBoundingClientRect();
+    flushSync(() => {
+      // Simulate mouseup landing on the sort button + subsequent click on sort button!
+      nameSortBtn.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: sortRect.left + 8, clientY: sortRect.top + 8 }));
+      nameSortBtn.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, clientX: sortRect.left + 8, clientY: sortRect.top + 8 }));
+    });
+    await nextFrame();
+    const widenedWidth = Math.round(nameTh.getBoundingClientRect().width);
+    assert(widenedWidth > 360, `Expected widened column > 360px (overriding default max-width), got ${widenedWidth}px`);
+    assert(tableDataCalls.length === callsBeforeDrag, `Drag mouseup/click on <th> triggered unexpected sort (${tableDataCalls.length} vs ${callsBeforeDrag})`);
+    const nativeSel = window.getSelection()?.toString() ?? "";
+    assert(nativeSel === "", `Column drag created native text selection: ${JSON.stringify(nativeSel)}`);
+
+    // 1b. Drag resize while CellEditor is active must NOT blur or discard unsaved cell edit!
+    const editCellTd = cellAt(0, 1);
+    flushSync(() => editCellTd.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true })));
+    const activeEditor = await waitFor(() => document.querySelector(".cell-input"), "CellEditor did not open");
+    flushSync(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+      setter.call(activeEditor, "Unsaved Draft");
+      activeEditor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    assert(document.activeElement === activeEditor, "CellEditor should be focused before drag");
+    const noteHandle = headerAt(2).querySelector(".col-resize-handle");
+    const nhRect = noteHandle.getBoundingClientRect();
+    flushSync(() => {
+      noteHandle.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, clientX: nhRect.left + 4, clientY: nhRect.top + 4 }));
+      window.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: nhRect.left + 84, clientY: nhRect.top + 4 }));
+      window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: nhRect.left + 84, clientY: nhRect.top + 4 }));
+    });
+    assert(document.querySelector(".cell-input") === activeEditor, "Column drag closed active CellEditor");
+    assert(document.activeElement === activeEditor, "Column drag stole focus from active CellEditor");
+    assert(activeEditor.value === "Unsaved Draft", "Column drag discarded unsaved CellEditor draft");
+
+    // Alt+ArrowRight inside active CellEditor must NOT resize column
+    const noteWBeforeEdKey = Math.round(headerAt(2).getBoundingClientRect().width);
+    press(activeEditor, "ArrowRight", { altKey: true });
+    assert(Math.round(headerAt(2).getBoundingClientRect().width) === noteWBeforeEdKey, "Alt+ArrowRight inside CellEditor must not resize column");
+
+    // Cancel editor with Escape
+    press(activeEditor, "Escape");
+    await waitFor(() => !document.querySelector(".cell-input"), "Escape did not close editor");
+
+    // Rapid back-to-back drags must never leak capture-phase click suppressor onto subsequent clicks
+    const emailHandle = headerAt(2).querySelector(".col-resize-handle");
+    const ehRect = emailHandle.getBoundingClientRect();
+    flushSync(() => {
+      nameHandle.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, clientX: startX, clientY: startY }));
+      window.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: startX + 20, clientY: startY }));
+      window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: startX + 20, clientY: startY }));
+      emailHandle.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, clientX: ehRect.left + 4, clientY: ehRect.top + 4 }));
+      window.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: ehRect.left + 24, clientY: ehRect.top + 4 }));
+      window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: ehRect.left + 24, clientY: ehRect.top + 4 }));
+    });
+    await nextFrame();
+    clickCell(cellAt(2, 1));
+    assert(cellAt(2, 1).classList.contains("sel"), "Back-to-back column drags leaked click suppressor onto subsequent cell click");
+
+    // 1c. Double-click reset restores default width without triggering sort
+    const callsBeforeDbl = tableDataCalls.length;
+    flushSync(() => {
+      nameHandle.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+    });
+    await nextFrame();
+    const resetNameWidth = Math.round(nameTh.getBoundingClientRect().width);
+    assert(Math.abs(resetNameWidth - initialNameWidth) <= 2, `Double-click reset failed: ${resetNameWidth} vs initial ${initialNameWidth}`);
+    assert(tableDataCalls.length === callsBeforeDbl, "Double-click reset triggered sort");
+
+    // ===== 2. KEYBOARD COLUMN RESIZING (Alt+Arrow / Alt+Shift+Arrow / Alt+0 AND SEPARATOR HANDLE) =====
+    const tbody = document.querySelector("table.grid.data-grid tbody");
+    clickCell(cellAt(0, 1));
+    assert(document.activeElement === tbody, "tbody not focused");
+    const w0 = Math.round(headerAt(1).getBoundingClientRect().width);
+    press(tbody, "ArrowRight", { altKey: true });
+    await nextFrame();
+    const w1 = Math.round(headerAt(1).getBoundingClientRect().width);
+    assert(w1 === w0 + 16, `Alt+ArrowRight expected ${w0 + 16}, got ${w1}`);
+
+    press(tbody, "ArrowRight", { altKey: true, shiftKey: true });
+    await nextFrame();
+    const w2 = Math.round(headerAt(1).getBoundingClientRect().width);
+    assert(w2 === w1 + 48, `Alt+Shift+ArrowRight expected ${w1 + 48}, got ${w2}`);
+
+    press(tbody, "ArrowLeft", { altKey: true });
+    await nextFrame();
+    const w3 = Math.round(headerAt(1).getBoundingClientRect().width);
+    assert(w3 === w2 - 16, `Alt+ArrowLeft expected ${w2 - 16}, got ${w3}`);
+
+    // macOS Option+0 sends key "º" with code "Digit0"
+    press(tbody, "º", { altKey: true, code: "Digit0" });
+    await nextFrame();
+    assert(Math.abs(Math.round(headerAt(1).getBoundingClientRect().width) - initialNameWidth) <= 2, "Alt+0 (Digit0) did not reset column width");
+
+    // Separator handle keyboard controls
+    nameHandle.focus();
+    assert(document.activeElement === nameHandle, "Resize handle must be focusable");
+    const s0 = Math.round(headerAt(1).getBoundingClientRect().width);
+    press(nameHandle, "ArrowRight");
+    await nextFrame();
+    assert(Math.round(headerAt(1).getBoundingClientRect().width) === s0 + 16, "Separator ArrowRight +16 failed");
+    press(nameHandle, "ArrowRight", { shiftKey: true });
+    await nextFrame();
+    const persistedTargetWidth = s0 + 64;
+    assert(Math.round(headerAt(1).getBoundingClientRect().width) === persistedTargetWidth, "Separator Shift+ArrowRight +48 failed");
+    assert(Number(nameHandle.getAttribute("aria-valuenow")) === persistedTargetWidth, "Separator aria-valuenow did not sync");
+
+    // Test narrowing clamp to min width 56px
+    const idHandle = headerAt(0).querySelector(".col-resize-handle");
+    idHandle.focus();
+    for (let k = 0; k < 6; k++) press(idHandle, "ArrowLeft", { shiftKey: true });
+    await nextFrame();
+    assert(Math.round(headerAt(0).getBoundingClientRect().width) === GRID_COL_MIN_WIDTH, `Expected min width ${GRID_COL_MIN_WIDTH}, got ${Math.round(headerAt(0).getBoundingClientRect().width)}`);
+    press(idHandle, "Home");
+    await nextFrame();
+
+    // ===== 3. PERSISTENCE ACROSS REMOUNT & TABLE ISOLATION =====
+    // Remount same table -> users.name width MUST persist!
+    flushSync(() => setHostState((s) => ({ ...s, mountKey: s.mountKey + 1 })));
+    await waitFor(() => document.querySelector("table.grid.data-grid tbody td"), "Remounted TableView did not load");
+    await nextFrame();
+    assert(
+      Math.round(headerAt(1).getBoundingClientRect().width) === persistedTargetWidth,
+      `Persisted width did not survive remount: got ${Math.round(headerAt(1).getBoundingClientRect().width)}, expected ${persistedTargetWidth}`,
+    );
+
+    // Switch to orders table -> zero bleed from users table!
+    flushSync(() => setHostState((s) => ({ ...s, table: "orders", mountKey: s.mountKey + 1 })));
+    await waitFor(() => document.querySelectorAll("thead th")[2]?.textContent?.includes("customer"), "Orders table did not load");
+    await nextFrame();
+    assert(
+      Math.round(headerAt(1).getBoundingClientRect().width) !== persistedTargetWidth,
+      "Width from users table leaked into orders table",
+    );
+
+    // Switch back to users table -> persisted width restored cleanly
+    flushSync(() => setHostState((s) => ({ ...s, table: "users", mountKey: s.mountKey + 1 })));
+    await waitFor(() => document.querySelectorAll("thead th")[2]?.textContent?.includes("name"), "Users table did not reload");
+    await nextFrame();
+    assert(
+      Math.round(headerAt(1).getBoundingClientRect().width) === persistedTargetWidth,
+      "Users table persisted width lost after switching tables",
+    );
+
+    // ===== 4. CONTEXT MENU TRIGGERS, SELECTION PRESERVATION, KEYBOARD NAV & FOCUS =====
+    // 4a. Must NOT open on column header, row number, or empty grid space
+    rightClick(headerAt(1));
+    assert(!document.querySelector(".grid-context-menu"), "Menu must not open on column header");
+    rightClick(document.querySelector("tbody td.rownum"));
+    assert(!document.querySelector(".grid-context-menu"), "Menu must not open on # row number cell");
+    rightClick(document.querySelector(".grid-scroll"));
+    assert(!document.querySelector(".grid-context-menu"), "Menu must not open on empty grid-scroll space");
+
+    // 4b. Must NOT hijack native right-click inside active CellEditor or WHERE input
+    flushSync(() => cellAt(0, 1).dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true })));
+    const edForCtx = await waitFor(() => document.querySelector(".cell-input"), "Editor did not open for right-click guard");
+    const edCtxEv = rightClick(edForCtx);
+    assert(!edCtxEv.defaultPrevented, "Right-click inside CellEditor must NOT call preventDefault()");
+    assert(!document.querySelector(".grid-context-menu"), "Grid context menu must not open inside CellEditor");
+    press(edForCtx, "Escape");
+    await waitFor(() => !document.querySelector(".cell-input"), "Editor did not close");
+
+    // 4c. Multi-select range (0,1)..(2,2): right-clicking INSIDE preserves selection; right-clicking OUTSIDE collapses to clicked cell!
+    clickCell(cellAt(0, 1));
+    clickCell(cellAt(2, 2), { shiftKey: true });
+    assert(document.querySelectorAll("tbody td.in-range:not(.rownum)").length === 6, "Expected 6 cells in 3x2 selection");
+
+    // Right-click inside (1, 1) -> preserves all 6 cells!
+    rightClick(cellAt(1, 1));
+    const ctxMenu = await waitFor(() => document.querySelector(".grid-context-menu"), "Right-click did not open context menu");
+    assert(document.querySelectorAll("tbody td.in-range:not(.rownum)").length === 6, "Right-click inside multi-select collapsed selection!");
+    assert(ctxMenu.getAttribute("role") === "menu", "Menu missing role=menu");
+    assert(ctxMenu.querySelectorAll('hr[role="separator"]').length === 3, "Expected 3 group separators for 4 groups");
+
+    // Verify first enabled item auto-focused, ArrowDown/Up wrap, Home/End, Escape preserves multi-select and returns focus to tbody!
+    const enabled = menuItems().filter((b) => !b.disabled);
+    assert(document.activeElement === enabled[0], `Expected first enabled item focused, got ${document.activeElement?.textContent}`);
+    press(document.activeElement, "ArrowUp");
+    assert(document.activeElement === enabled.at(-1), "ArrowUp from first item did not wrap to last enabled item");
+    press(document.activeElement, "ArrowDown");
+    assert(document.activeElement === enabled[0], "ArrowDown from last item did not wrap to first enabled item");
+    press(document.activeElement, "End");
+    assert(document.activeElement === enabled.at(-1), "End did not jump to last enabled item");
+    press(document.activeElement, "Home");
+    assert(document.activeElement === enabled[0], "Home did not jump to first enabled item");
+
+    // Open RowDetails first to verify Escape on context menu does NOT close RowDetails!
+    press(document.activeElement, "Escape");
+    await waitFor(() => !document.querySelector(".grid-context-menu"), "Escape did not close context menu");
+    assert(document.activeElement === document.querySelector("tbody"), "Escape did not return focus to tbody");
+    assert(document.querySelectorAll("tbody td.in-range:not(.rownum)").length === 6, "Escape cleared multi-selection!");
+
+    // Open RowDetails, reopen menu via Shift+F10, press Escape -> RowDetails MUST stay open!
+    const rowDetailsBtn = document.querySelector(".row-details-toggle");
+    flushSync(() => rowDetailsBtn.click());
+    await waitFor(() => document.querySelector(".row-details"), "RowDetails did not open");
+    const liveTbody = document.querySelector("tbody");
+    liveTbody.focus();
+    press(liveTbody, "F10", { shiftKey: true });
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Shift+F10 did not open context menu");
+    press(document.activeElement, "Escape");
+    await waitFor(() => !document.querySelector(".grid-context-menu"), "Escape did not close Shift+F10 menu");
+    assert(!!document.querySelector(".row-details"), "Menu Escape leaked and closed RowDetails drawer!");
+    assert(document.activeElement === liveTbody, "Focus did not return to tbody after Shift+F10 Escape");
+    // Close RowDetails so grid has full width
+    flushSync(() => rowDetailsBtn.click());
+    await waitFor(() => !document.querySelector(".row-details"), "RowDetails did not close");
+
+    // ===== 5. ALL 8 ACTIONS (COPY TSV/CSV/JSON, SET NULL, SET EMPTY, REVERT, DELETE ROW, FILTER BY VALUE) =====
+    // Still have 3x2 selection (0,1)..(2,2): first dirty cell (1,2) via Set empty string, then verify Copy TSV/CSV/JSON include dirty edit!
+    // Open via ContextMenu key
+    liveTbody.focus();
+    press(liveTbody, "ContextMenu");
+    await waitFor(() => document.querySelector(".grid-context-menu"), "ContextMenu key did not open menu");
+
+    // Check Revert cell is disabled when nothing is dirty
+    assert(menuItemByLabel("Revert cell").disabled && menuItemByLabel("Revert cell").getAttribute("aria-disabled") === "true", "Revert cell must be disabled when not dirty");
+
+    // Copy as TSV
+    flushSync(() => menuItemByLabel("Copy as TSV").click());
+    await waitFor(() => !document.querySelector(".grid-context-menu"), "Menu did not close after Copy as TSV");
+    assert(
+      copied.at(-1) === "O'Reilly\t\nAda, Lovelace\t\"say \"\"hi\"\"\"\n\"Grace\tHopper\"\t\"line1\nline2\"",
+      `Unexpected TSV payload: ${JSON.stringify(copied.at(-1))}`,
+    );
+
+    // Copy as CSV (using Enter key on focused menu item!)
+    liveTbody.focus();
+    press(liveTbody, "F10", { shiftKey: true });
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not open for CSV");
+    press(document.activeElement, "ArrowDown"); // Copy as CSV
+    assert(document.activeElement === menuItemByLabel("Copy as CSV"), "ArrowDown did not focus Copy as CSV");
+    press(document.activeElement, "Enter");
+    await waitFor(() => !document.querySelector(".grid-context-menu"), "Enter did not close menu on Copy as CSV");
+    assert(
+      copied.at(-1) === "O'Reilly,\n\"Ada, Lovelace\",\"say \"\"hi\"\"\"\nGrace\tHopper,\"line1\nline2\"",
+      `Unexpected CSV payload: ${JSON.stringify(copied.at(-1))}`,
+    );
+
+    // Copy as JSON
+    liveTbody.focus();
+    press(liveTbody, "F10", { shiftKey: true });
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not open for JSON");
+    flushSync(() => menuItemByLabel("Copy as JSON").click());
+    assert.deepEqual
+      ? assert.deepEqual(JSON.parse(copied.at(-1)), [
+          { name: "O'Reilly", note: null },
+          { name: "Ada, Lovelace", note: 'say "hi"' },
+          { name: "Grace\tHopper", note: "line1\nline2" },
+        ])
+      : assert(
+          JSON.stringify(JSON.parse(copied.at(-1))) ===
+            JSON.stringify([
+              { name: "O'Reilly", note: null },
+              { name: "Ada, Lovelace", note: 'say "hi"' },
+              { name: "Grace\tHopper", note: "line1\nline2" },
+            ]),
+          `Unexpected JSON payload: ${copied.at(-1)}`,
+        );
+
+    // Right-click OUTSIDE multi-select on non-nullable column (0, 0) ("id") -> collapses selection & disables Set NULL!
+    rightClick(cellAt(0, 0));
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not open on id cell");
+    assert(document.querySelectorAll("tbody td.in-range:not(.rownum)").length === 0, "Right-click outside multi-select did not collapse selection");
+    assert(menuItemByLabel("Set NULL").disabled, "Set NULL must be disabled on non-nullable column id");
+    assert(!menuItemByLabel("Set empty string").disabled, "Set empty string should be enabled on editable column");
+    press(document.activeElement, "Escape");
+
+    // Right-click nullable cell (1, 2) -> Set NULL -> becomes dirty -> Revert cell enabled -> Revert restores original!
+    rightClick(cellAt(1, 2));
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not open on (1,2)");
+    assert(!menuItemByLabel("Set NULL").disabled, "Set NULL should be enabled on nullable text column");
+    flushSync(() => menuItemByLabel("Set NULL").click());
+    await waitFor(() => cellAt(1, 2).classList.contains("dirty") && cellAt(1, 2).textContent === "NULL", "Set NULL did not stage NULL edit");
+
+    // Set empty string on (1, 2)
+    rightClick(cellAt(1, 2));
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not reopen on (1,2)");
+    assert(!menuItemByLabel("Revert cell").disabled, "Revert cell must be enabled on dirty cell");
+    flushSync(() => menuItemByLabel("Set empty string").click());
+    await waitFor(() => cellAt(1, 2).classList.contains("dirty") && cellAt(1, 2).textContent === "", "Set empty string did not stage empty string");
+
+    // Filter by value while dirty -> MUST trigger TableView Discard confirmation guard!
+    const callsBeforeGuardedFilter = tableDataCalls.length;
+    rightClick(cellAt(0, 1)); // "O'Reilly"
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not open for guarded Filter by value");
+    flushSync(() => menuItemByLabel("Filter by value").click());
+    const guardDlg = await waitFor(() => document.querySelector("dialog[open]"), "Filter by value bypassed unsaved-draft guard!");
+    const cancelBtn = [...guardDlg.querySelectorAll("button")].find((b) => b.textContent.trim() === "Cancel");
+    flushSync(() => cancelBtn.click());
+    await waitFor(() => !document.querySelector("dialog[open]"), "Guard dialog did not close");
+    assert(tableDataCalls.length === callsBeforeGuardedFilter, "Cancelled filter guard still triggered query reload");
+    assert(cellAt(1, 2).classList.contains("dirty"), "Cancelled filter guard lost dirty cell edit");
+
+    // Now Revert cell (1, 2) -> dirty state clears!
+    rightClick(cellAt(1, 2));
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not open for Revert cell");
+    flushSync(() => menuItemByLabel("Revert cell").click());
+    await waitFor(() => !cellAt(1, 2).classList.contains("dirty") && cellAt(1, 2).textContent === 'say "hi"', "Revert cell did not restore original value");
+
+    // Delete row on row 3 -> marks row deleted; reopening menu on deleted row disables Delete row, Set NULL, Set empty string!
+    rightClick(cellAt(3, 1));
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not open for Delete row");
+    const delItem = menuItemByLabel("Delete row");
+    assert(delItem.classList.contains("danger"), "Delete row missing .danger class");
+    flushSync(() => delItem.click());
+    await waitFor(() => cellAt(3, 1).closest("tr").classList.contains("row-deleted"), "Delete row did not mark row deleted");
+
+    rightClick(cellAt(3, 1));
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not open on deleted row");
+    assert(menuItemByLabel("Delete row").disabled, "Delete row must be disabled on already-deleted row");
+    assert(menuItemByLabel("Set NULL").disabled, "Set NULL must be disabled on deleted row");
+    assert(menuItemByLabel("Set empty string").disabled, "Set empty string must be disabled on deleted row");
+    press(document.activeElement, "Escape");
+
+    // Filter by value (confirming discard of the deleted row) for NULL -> `"note" IS NULL`
+    rightClick(cellAt(0, 2)); // NULL note
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not open for NULL filter");
+    flushSync(() => menuItemByLabel("Filter by value").click());
+    const guardDlg2 = await waitFor(() => document.querySelector("dialog[open]"), "Expected discard guard for pending delete");
+    const discardBtn = [...guardDlg2.querySelectorAll("button")].find((b) => b.textContent.trim() === "Discard");
+    flushSync(() => discardBtn.click());
+    await waitFor(
+      () => document.querySelector(".sql-line")?.textContent?.includes('WHERE "note" IS NULL'),
+      `Expected committed SQL filter '"note" IS NULL', got ${JSON.stringify(document.querySelector(".sql-line")?.textContent)}`,
+    );
+
+    // Filter by value for quote-escaped string `"name" = 'O''Reilly'`
+    rightClick(cellAt(0, 1));
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not open for O'Reilly filter");
+    flushSync(() => menuItemByLabel("Filter by value").click());
+    await waitFor(
+      () => document.querySelector(".sql-line")?.textContent?.includes(`WHERE "name" = 'O''Reilly'`),
+      `Expected committed SQL filter '"name" = \'O\'\'Reilly\'', got ${JSON.stringify(document.querySelector(".sql-line")?.textContent)}`,
+    );
+
+    // Outside mousedown & scroll close menu cleanly
+    rightClick(cellAt(0, 1));
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not open for outside-click test");
+    flushSync(() => document.querySelector(".table-toolbar").dispatchEvent(new MouseEvent("mousedown", { bubbles: true })));
+    await waitFor(() => !document.querySelector(".grid-context-menu"), "Outside mousedown did not close menu");
+
+    rightClick(cellAt(0, 1));
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not open for scroll-close test");
+    flushSync(() => document.querySelector(".grid-scroll").dispatchEvent(new Event("scroll")));
+    await waitFor(() => !document.querySelector(".grid-context-menu"), "Grid scroll did not close menu");
+
+    // ===== 6. READ-ONLY VIEW & AD-HOC GRID DISABLED STATES + UNMOUNT CLEANUP =====
+    flushSync(() => setHostState({ mode: "adhoc", table: "users", mountKey: 99, isView: false }));
+    await waitFor(() => document.querySelector("table.grid.data-grid tbody td"), "Ad-hoc grid did not mount");
+    rightClick(cellAt(0, 0));
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Menu did not open on ad-hoc grid");
+    assert(!menuItemByLabel("Copy as TSV").disabled, "Copy as TSV should be enabled on ad-hoc grid");
+    assert(menuItemByLabel("Set NULL").disabled, "Set NULL must be disabled on read-only ad-hoc grid");
+    assert(menuItemByLabel("Set empty string").disabled, "Set empty string must be disabled on read-only ad-hoc grid");
+    assert(menuItemByLabel("Revert cell").disabled, "Revert cell must be disabled on read-only ad-hoc grid");
+    assert(menuItemByLabel("Filter by value").disabled, "Filter by value must be disabled on ad-hoc grid");
+    assert(menuItemByLabel("Delete row").disabled, "Delete row must be disabled on read-only ad-hoc grid");
+    press(document.activeElement, "Escape");
+
+    // Start mouse drag on ad-hoc grid then unmount mid-drag -> global listeners cleanly removed!
+    const adHocHandle = headerAt(0).querySelector(".col-resize-handle");
+    flushSync(() => {
+      adHocHandle.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, clientX: 80, clientY: 10 }));
+    });
+    flushSync(() => setHostState({ mode: "none", table: "users", mountKey: 100, isView: false }));
+    window.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: 200, clientY: 10 }));
+    window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: 200, clientY: 10 }));
+    window.dispatchEvent(new Event("pointercancel"));
+
+    // Verify ad-hoc resize did not pollute localStorage
+    const storedAfter = JSON.parse(localStorage.getItem(GRID_COL_STORAGE_KEY) || "{}");
+    assert(Object.keys(storedAfter.tables || {}).length === 1, "Ad-hoc grid must not persist widths to localStorage");
+
+    window.webkit.messageHandlers.result.postMessage("ok");
+    }
+  } catch (error) {
+    window.webkit.messageHandlers.result.postMessage(
+      error instanceof Error ? `${error.message}\n${error.stack || ""}` : String(error),
+    );
+  }
+</script>
+</body>
+</html>
