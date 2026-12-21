@@ -913,3 +913,12 @@ Object.assign(extraMessages, {
   'Export failed: {error}': ['导出失败：{error}', '匯出失敗：{error}', 'エクスポートに失敗しました: {error}'],
   'Export failed. Try again.': ['导出失败，请重试。', '匯出失敗，請重試。', 'エクスポートできませんでした。もう一度お試しください。'],
 });
+
+// 1.6.0 Lane B: lazy window & workspace code splitting
+Object.assign(extraMessages, {
+  'Loading workspace…': ['正在加载工作区…', '載入工作區中…', 'ワークスペースを読み込み中…'],
+  'Could not load the workspace.': ['无法加载工作区。', '無法載入工作區。', 'ワークスペースを読み込めませんでした。'],
+  'Could not load settings.': ['无法加载设置。', '無法載入設定。', '設定を読み込めませんでした。'],
+  'Retry or close this tab. Other open tabs are unaffected.': ['请重试或关闭此标签页，其他已打开的标签页不受影响。', '請重試或關閉此分頁，其他已開啟的分頁不受影響。', '再試行するかこのタブを閉じてください。他のタブには影響しません。'],
+  'Retry loading settings or close the dialog.': ['请重试加载设置或关闭此窗口。', '請重試載入設定或關閉此視窗。', '設定の読み込みを再試行するか、このダイアログを閉じてください。'],
+});

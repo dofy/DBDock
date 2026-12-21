@@ -8,16 +8,6 @@ final class ResultReceiver: NSObject, WKScriptMessageHandler {
     }
 }
 
-final class UnthrottledTimer: NSObject, WKScriptMessageHandlerWithReply {
-    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
-                               replyHandler: @escaping (Any?, String?) -> Void) {
-        let ms = max(0, min(5_000, (message.body as? NSNumber)?.intValue ?? 0))
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms)) {
-            replyHandler(true, nil)
-        }
-    }
-}
-
 final class MarkedTextInput: NSObject, WKScriptMessageHandlerWithReply {
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
                                replyHandler: @escaping (Any?, String?) -> Void) {
@@ -101,36 +91,12 @@ configuration.websiteDataStore = .nonPersistent()
 if #available(macOS 14.0, *) {
     configuration.preferences.inactiveSchedulingPolicy = .none
 }
-// Windowless WebKit suspends animation frames and clamps hidden-page DOM timers
-// to 1000ms after a short grace window. Keep short timers and rAF faithful to a
-// visible window without making a window visible or altering the 12s test limit.
-configuration.userContentController.addScriptMessageHandler(UnthrottledTimer(), contentWorld: .page, name: "timer")
+// Windowless WebKit suspends animation frames. Let the fixtures and
+// CodeMirror schedule layout work without making a window visible.
 configuration.userContentController.addUserScript(WKUserScript(source: """
     if (document.hidden) {
-        const timer = window.webkit?.messageHandlers?.timer;
-        if (timer) {
-            const nativeSet = window.setTimeout.bind(window);
-            const nativeClear = window.clearTimeout.bind(window);
-            const active = new Map();
-            let nextId = 1000000;
-            window.setTimeout = (fn, delay = 0, ...args) => {
-                const ms = Math.max(0, Number(delay) || 0);
-                if (ms > 2500 || typeof fn !== "function") return nativeSet(fn, delay, ...args);
-                const id = nextId++;
-                active.set(id, () => fn(...args));
-                timer.postMessage(Math.ceil(ms)).then(() => {
-                    const cb = active.get(id);
-                    if (cb) { active.delete(id); cb(); }
-                }, () => { active.delete(id); });
-                return id;
-            };
-            window.clearTimeout = id => {
-                if (active.delete(id)) return;
-                nativeClear(id);
-            };
-        }
-        window.requestAnimationFrame = callback => window.setTimeout(() => callback(performance.now()), 16);
-        window.cancelAnimationFrame = id => window.clearTimeout(id);
+        window.requestAnimationFrame = callback => setTimeout(() => callback(performance.now()), 16);
+        window.cancelAnimationFrame = id => clearTimeout(id);
     }
     """, injectionTime: .atDocumentStart, forMainFrameOnly: false))
 configuration.userContentController.add(ResultReceiver(), name: "result")

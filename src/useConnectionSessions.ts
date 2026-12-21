@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { api, errText, type ConnectionConfig, type ConnectionStage, type SessionInfo } from "./api";
+import { api, errText, type ConnectionConfig, type ConnectionStage, type Kind, type SessionInfo } from "./api";
 import { useFeedbackDialog } from "./components/FeedbackDialog";
 import { useToast } from "./components/Toast";
 import { t, tf } from "./i18n";
@@ -16,7 +16,7 @@ interface OpenSession {
 interface PendingConnection {
   key: string;
   conn: ConnectionConfig;
-  stage: ConnectionStage;
+  stage: ConnectionStage | "workspace";
   database?: string;
 }
 
@@ -36,7 +36,7 @@ export function pendingConnectionTabId(key: string): string {
   return `${pendingTabPrefix}${key}`;
 }
 
-export function useConnectionSessions() {
+export function useConnectionSessions(loadWorkspace?: (kind: Kind) => Promise<unknown>) {
   const toast = useToast();
   const { ask, message } = useFeedbackDialog();
   const [opened, setOpened] = useState<OpenSession[]>([]);
@@ -85,6 +85,9 @@ export function useConnectionSessions() {
     setConnecting((items) => [...items, { key, conn, database, stage: "credentials" }]);
     setActive(pendingId);
     const stillPending = () => connectingIds.current.get(key) === attempt;
+    let workspaceLoaded = false;
+    const workspaceReady = loadWorkspace ? loadWorkspace(conn.kind) : Promise.resolve();
+    void workspaceReady.then(() => { workspaceLoaded = true; }, () => {});
     // The native deadline is 45 s. Also settle the UI if an IPC reply never arrives.
     const watchdog = window.setTimeout(() => {
       if (!stillPending()) return;
@@ -99,6 +102,23 @@ export function useConnectionSessions() {
         if (stillPending()) setConnecting((items) => items.map((item) => item.key === key ? { ...item, stage } : item));
       });
       if (!stillPending()) { await api.disconnect(session.sessionId); return; }
+      const requiredReady = loadWorkspace && session.kind !== conn.kind
+        ? loadWorkspace(session.kind)
+        : workspaceReady;
+      const alreadyReady = session.kind === conn.kind && workspaceLoaded;
+      if (!alreadyReady) {
+        setConnecting((items) => items.map((item) => item.key === key ? { ...item, stage: "workspace" } : item));
+      }
+      try {
+        await requiredReady;
+      } catch (loadError) {
+        await api.disconnect(session.sessionId).catch(() => {});
+        throw loadError;
+      }
+      if (!stillPending()) {
+        await api.disconnect(session.sessionId).catch(() => {});
+        return;
+      }
       const actual = sessionDatabase(conn.kind, database ?? conn.database, session.defaultSchema);
       const alternate = !!database && database !== sessionDatabase(conn.kind, conn.database, "");
       setOpened((items) => [...items, { conn, session, database: actual, destination: key, alternate }]);
@@ -145,6 +165,13 @@ export function useConnectionSessions() {
     }
   };
 
+  const forceClose = (sessionId: string) => {
+    dirtyTabs.current.delete(sessionId);
+    void api.disconnect(sessionId).catch(() => {});
+    setOpened((o) => o.filter((x) => x.session.sessionId !== sessionId));
+    setActive((current) => current === sessionId ? null : current);
+  };
+
   const closeActive = () => {
     if (!active) return;
     if (active.startsWith(pendingTabPrefix)) cancelPending(active.slice(pendingTabPrefix.length));
@@ -153,6 +180,6 @@ export function useConnectionSessions() {
 
   return {
     opened, active, setActive, connecting, navigationRequest, dirtyTabs,
-    connect, cancelPending, close, closeActive,
+    connect, cancelPending, close, forceClose, closeActive,
   };
 }

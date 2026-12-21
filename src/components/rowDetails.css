@@ -90,6 +90,7 @@
 .row-field textarea:focus, .row-field textarea:not([rows="1"]) { resize: vertical; }
 .row-field textarea::placeholder { font-style: italic; color: var(--text-null); }
 .row-field textarea:read-only { background: transparent; }
+.row-field textarea[aria-invalid="true"], .row-expand-textarea[aria-invalid="true"] { border-color: var(--danger); }
 .row-field[data-dirty="true"] textarea { border-color: var(--grid-dirty-border); }
 .row-field textarea:focus { outline: 2px solid var(--focus-ring); outline-offset: -1px; }
 .row-field-error { margin-top: var(--space-1); }

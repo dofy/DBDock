@@ -6,26 +6,73 @@
   import { createElement as h } from "react";
   import { createRoot } from "react-dom/client";
   import { flushSync } from "react-dom";
+  import { EditorView } from "@codemirror/view";
   import App from "../../src/App";
+  import { LazySlot, createRetryableLazy } from "../../src/lazy";
+  import { updateSettings } from "../../src/settings";
+
+  updateSettings({ language: "en", vim: false });
 
   const scenario = new URLSearchParams(location.search).get("case") || "workspaces";
   const assert = (ok, reason) => { if (!ok) throw Error(reason); };
-  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-  async function waitFor(read, reason) {
-    const deadline = performance.now() + 7000;
-    do {
-      const value = read();
-      if (value) return value;
-      await delay(15);
-    } while (performance.now() < deadline);
-    throw Error(reason);
+  const pageErrors = [];
+  window.addEventListener("error", (event) => {
+    pageErrors.push(String(event.error?.message || event.message || "window error"));
+  });
+  window.addEventListener("unhandledrejection", (event) => {
+    pageErrors.push("UnhandledRejection: " + String(event.reason?.message || event.reason || "unknown"));
+  });
+
+  function waitFor(read, reason, timeoutMs = 6000, observeDoc = document) {
+    const first = read();
+    if (first) return Promise.resolve(first);
+    return new Promise((resolve, reject) => {
+      const deadline = performance.now() + timeoutMs;
+      let timer = 0;
+      let hop = 0;
+      const ch = new MessageChannel();
+      const done = () => { observer.disconnect(); clearTimeout(timer); ch.port1.onmessage = null; };
+      const check = () => {
+        hop = 0;
+        const value = read();
+        if (value) { done(); resolve(value); return true; }
+        if (performance.now() >= deadline) { done(); reject(Error(reason)); return true; }
+        return false;
+      };
+      ch.port1.onmessage = () => {
+        if (hop === 1) { hop = 2; ch.port2.postMessage(0); return; }
+        check();
+      };
+      const observer = new MutationObserver(() => {
+        if (hop === 0) { hop = 1; ch.port2.postMessage(0); }
+      });
+      if (observeDoc?.documentElement) {
+        observer.observe(observeDoc.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
+      }
+      const tick = () => { if (!check()) timer = setTimeout(tick, 15); };
+      timer = setTimeout(tick, 15);
+    });
+  }
+
+  function flushMacrotask() {
+    return new Promise((resolve) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => resolve();
+      ch.port2.postMessage(0);
+    });
+  }
+
+  function deferred() {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
   }
 
   const conns = [
     {
       id: "c-sql", name: "PG Lazy", kind: "postgres", host: "127.0.0.1", port: 5432, user: "postgres",
       database: "app", file: "", redisDb: 0, cfAccountId: "", options: "", color: "#6b8afd", env: "local",
-      group: "", ssh: { enabled: false, host: "", port: 22, user: "", auth: "key", keyPath: "" },
+      mcpAccess: "read", group: "", ssh: { enabled: false, host: "", port: 22, user: "", auth: "key", keyPath: "" },
     },
     {
       id: "c-redis", name: "Redis Lazy", kind: "redis", host: "127.0.0.1", port: 6379, user: "",
@@ -39,29 +86,48 @@
     },
   ];
 
+  const callbacks = new Map();
+  const nativeListeners = new Map();
+  const calls = [];
+  let connectGate = null;
+  let mcpDraftPendingHandler = () => true;
+  let sessionSeq = 0;
+
   const handlers = {
     list_groups: () => [],
     list_connections: () => conns,
     set_menu_language: () => {},
-    "plugin:event|listen": () => 1,
+    "plugin:event|listen": (args) => {
+      nativeListeners.set(args.event, args.handler);
+      return args.handler;
+    },
     "plugin:event|unlisten": () => {},
     "plugin:app|version": () => "1.5.1",
     "plugin:window|set_title": () => {},
     "plugin:window|set_focus": () => {},
+    "plugin:window|close": () => {},
     supports_app_updates: () => false,
     has_ai_key: () => false,
     mcp_client_configurations: () => [],
+    mcp_draft_pending: (args) => mcpDraftPendingHandler(args),
+    finish_mcp_draft: () => {},
     debug_log_enabled: () => false,
     debug_log_read: () => ({ enabled: false, entries: [] }),
     begin_connect: () => {},
     cancel_connect: () => {},
     begin_browser_request: () => {},
     cancel_browser_request: () => {},
-    connect: ({ id }) => {
+    connect: async ({ id }) => {
       const conn = conns.find(item => item.id === id);
       assert(conn, "Unknown connection: " + id);
+      if (connectGate) {
+        const gate = connectGate;
+        connectGate = null;
+        await gate.promise;
+      }
+      sessionSeq++;
       return {
-        sessionId: "sess-" + conn.kind,
+        sessionId: `sess-${conn.kind}-${sessionSeq}`,
         kind: conn.kind,
         serverVersion: conn.kind === "postgres" ? "PostgreSQL 16" : conn.kind === "redis" ? "7.2" : "7.0",
         defaultSchema: conn.kind === "postgres" ? "public" : conn.database,
@@ -72,9 +138,35 @@
     disconnect: () => {},
     sql_databases: () => ["app"],
     sql_schemas: () => ["public"],
-    sql_tables: () => [{ name: "users", kind: "table" }],
+    sql_tables: () => [{ name: "notes", kind: "table" }],
     sql_completion_session: () => ({ searchPath: ["public"], schemas: ["public"] }),
-    sql_columns: () => ({ users: [{ name: "id", dataType: "integer", nullable: false }] }),
+    sql_columns: () => ({
+      notes: [
+        { name: "id", dataType: "integer", nullable: false },
+        { name: "payload", dataType: "text", nullable: true },
+        { name: "label", dataType: "text", nullable: true },
+      ],
+    }),
+    sql_structure: () => ({
+      columns: ["column", "type", "nullable", "default", "key"],
+      rows: [
+        ["id", "integer", "NO", null, "PRI"],
+        ["payload", "text", "YES", null, ""],
+        ["label", "text", "YES", null, ""],
+      ],
+      rowsAffected: null, truncated: false, elapsedMs: 1,
+    }),
+    sql_table_data: () => ({
+      sql: 'SELECT * FROM "public"."notes"',
+      result: {
+        columns: ["id", "payload", "label"],
+        rows: [[1, "{bad}", "plain text"]],
+        rowsAffected: null, truncated: false, elapsedMs: 1,
+      },
+      hasMore: false,
+      rowVersions: ["v1"],
+    }),
+    sql_table_count: () => "1",
     redis_scan: () => ({ cursor: 0, keys: [{ key: "session:1", id: "session:1", type: "string", ttl: -1 }] }),
     redis_select: () => ({ db: 0, dbsize: 1 }),
     mongo_databases: () => ["shop"],
@@ -88,8 +180,13 @@
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
   window.__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
-    transformCallback: () => 1,
+    transformCallback(callback) {
+      const id = callbacks.size + 1;
+      callbacks.set(id, callback);
+      return id;
+    },
     async invoke(command, args) {
+      calls.push({ command, args });
       if (!(command in handlers)) {
         unexpected.push(command);
         throw Error("Unexpected IPC: " + command);
@@ -98,23 +195,33 @@
     },
   };
 
+  const ipc = (command) => calls.filter(entry => entry.command === command);
+
   function hasGlobalTokens(win, doc) {
     const style = win.getComputedStyle(doc.documentElement);
-    return style.getPropertyValue("--bg").trim().length > 0 && style.getPropertyValue("--accent").trim().length > 0;
+    return (
+      style.getPropertyValue("--bg").trim().length > 0 &&
+      style.getPropertyValue("--accent").trim().length > 0 &&
+      style.getPropertyValue("--danger").trim().length > 0
+    );
   }
 
-  function mountWindow(label) {
+  function mountWindow(label, hookKey) {
     const frame = document.createElement("iframe");
     frame.style.cssText = "width:760px;height:480px;border:0;position:fixed;inset:0";
+    const hookSetup = hookKey ? `window.__dbdockLazyHook=parent.${hookKey};` : "";
     frame.srcdoc =
       '<!doctype html><div id="root"></div>' +
-      `<script>window.isTauri=true;window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener(){}};window.__TAURI_INTERNALS__={...parent.__TAURI_INTERNALS__,metadata:{currentWindow:{label:${JSON.stringify(label)}},currentWebview:{label:${JSON.stringify(label)}}}};<\/script>` +
+      `<script>window.isTauri=true;window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener(){}};window.__TAURI_INTERNALS__={...parent.__TAURI_INTERNALS__,metadata:{currentWindow:{label:${JSON.stringify(label)}},currentWebview:{label:${JSON.stringify(label)}}}};${hookSetup}window.addEventListener("error",e=>parent.__childError?.(e.error?.message||e.message));window.addEventListener("unhandledrejection",e=>parent.__childError?.("ChildUnhandled:"+String(e.reason?.message||e.reason)));<\/script>` +
       '<script type="module" src="/src/main.tsx"><\/script>';
     document.body.append(frame);
     return frame;
   }
 
+  window.__childError = (msg) => { pageErrors.push("IframeError: " + msg); };
+
   async function testWindows() {
+    // 1. All 3 unhooked window entry points via /src/main.tsx
     const mainFrame = mountWindow("main");
     const settingsFrame = mountWindow("settings");
     const debugFrame = mountWindow("debug-console");
@@ -132,9 +239,44 @@
     mainFrame.remove();
     settingsFrame.remove();
     debugFrame.remove();
+
+    // 2. Window entry failure isolation + Retry-fail-then-recover + Close window
+    let settingsAttempts = 0;
+    window.__settingsFailHook = (name, importer) => {
+      if (name === "SettingsDialog" && settingsAttempts < 2) {
+        settingsAttempts++;
+        return Promise.reject(new Error("Simulated settings chunk failure #" + settingsAttempts));
+      }
+      return importer();
+    };
+    const retryFrame = mountWindow("settings", "__settingsFailHook");
+    const alert1 = await waitFor(() => retryFrame.contentDocument?.querySelector('[role="alert"]'), "Window error boundary did not appear on 1st failure");
+    assert(alert1.textContent.includes("Could not load this window."), "Missing window error message");
+    const retryBtn1 = alert1.querySelector("button.primary");
+    assert(retryBtn1 && alert1.querySelectorAll("button").length === 2, "Expected Retry and Close window buttons");
+    // 1st Retry also fails -> boundary stays isolated
+    retryBtn1.click();
+    await waitFor(() => settingsAttempts === 2 && retryFrame.contentDocument?.querySelector('[role="alert"]'), "1st Retry should fail and keep error boundary");
+    // 2nd Retry succeeds -> SettingsDialog mounts cleanly
+    retryFrame.contentDocument.querySelector('[role="alert"] button.primary').click();
+    await waitFor(() => retryFrame.contentDocument?.querySelector(".preferences"), "2nd Retry did not recover SettingsDialog window");
+    retryFrame.remove();
+    delete window.__settingsFailHook;
+
+    // 3. Failed debug-console window Close invokes plugin:window|close
+    window.__debugFailHook = (name, importer) =>
+      name === "DebugConsole" ? Promise.reject(new Error("Simulated debug chunk failure")) : importer();
+    const closeCountBefore = ipc("plugin:window|close").length;
+    const debugFailFrame = mountWindow("debug-console", "__debugFailHook");
+    const debugAlert = await waitFor(() => debugFailFrame.contentDocument?.querySelector('[role="alert"]'), "Debug window error boundary missing");
+    debugAlert.querySelectorAll("button")[1].click();
+    await waitFor(() => ipc("plugin:window|close").length === closeCountBefore + 1, "Close window button did not invoke window.close()");
+    debugFailFrame.remove();
+    delete window.__debugFailHook;
   }
 
   async function testWorkspaces() {
+    window.isTauri = false; // also exercise inline lazy SettingsDialog
     const root = createRoot(document.querySelector("#root"));
     flushSync(() => root.render(h(App)));
 
@@ -177,16 +319,267 @@
 
     tabs().find(tab => tab.textContent.includes("Mongo Lazy")).click();
     await waitFor(() => !mongoEl.closest(".session").hidden && redisEl.closest(".session").hidden, "Failed to switch back to Mongo workspace");
+
+    // Inline lazy SettingsDialog opens and closes cleanly
+    window.dispatchEvent(new CustomEvent("dbdock:menu", { detail: "settings" }));
+    await waitFor(() => document.querySelector(".preferences"), "Lazy inline SettingsDialog did not open");
+    document.querySelector(".preference-close").click();
+    await waitFor(() => !document.querySelector(".preferences"), "Lazy inline SettingsDialog did not close");
   }
 
-  (scenario === "windows" ? testWindows() : testWorkspaces()).then(() => {
-    assert(unexpected.length === 0, "Unexpected IPC calls: " + unexpected.join(", "));
-    window.webkit.messageHandlers.result.postMessage("ok");
-  }, (error) => {
-    const extra = unexpected.length ? `\nUnexpected IPC: ${unexpected.join(", ")}` : "";
-    const msg = (error?.message ? `${error.message}\n${error.stack || ""}` : String(error?.stack || error)) + extra;
-    window.webkit.messageHandlers.result.postMessage(msg);
-  });
+  async function testIsolationAndParallel() {
+    window.isTauri = false;
+    let hookImpl = null;
+    window.__dbdockLazyHook = (name, importer) => hookImpl ? hookImpl(name, importer) : importer();
+
+    const root = createRoot(document.querySelector("#root"));
+    flushSync(() => root.render(h(App)));
+    await waitFor(() => document.querySelectorAll(".card").length === 3, "Home connections did not load");
+
+    const findCard = (name) => [...document.querySelectorAll(".card")].find(el => el.textContent.includes(name));
+    const goHome = () => document.querySelector(".topbar .top-tab.home").click();
+
+    // --- P2 Cold-start MCP draft cancel while SqlWorkspace chunk is truly cold -> immediate nack ---
+    const mcpListenerId = nativeListeners.get("mcp-draft");
+    assert(mcpListenerId, "Missing mcp-draft listener");
+    const mcpChunkGate = deferred();
+    hookImpl = (name, importer) => name === "SqlWorkspace" ? mcpChunkGate.promise.then(() => importer()) : importer();
+    const mcpDisconnectsBefore = ipc("disconnect").length;
+    callbacks.get(mcpListenerId)({ event: "mcp-draft", id: mcpListenerId, payload: { id: "draft-cancel", connectionId: "c-sql", sql: "SELECT 1" } });
+    await waitFor(() => document.querySelector(".connecting-content")?.textContent.includes("Loading workspace"), "Cold MCP connect did not reach workspace loading stage");
+    document.querySelector(".connecting-content button").click(); // Cancel while chunk pending
+    await waitFor(() => ipc("finish_mcp_draft").some(c => c.args.id === "draft-cancel" && c.args.opened === false), "Cancelled cold MCP draft was not negatively acknowledged");
+    // Reject the cancelled chunk so SqlWorkspace remains cold for Order 1 below
+    mcpChunkGate.reject(new Error("Aborted cold chunk"));
+    await waitFor(() => ipc("disconnect").length === mcpDisconnectsBefore + 1, "Cancelled cold MCP session was not disconnected");
+    assert(!document.querySelector(".sql-workspace"), "Cancelled cold MCP session unexpectedly opened");
+
+    // --- P2 Order 1: api.connect finishes BEFORE SqlWorkspace chunk, then Cancel ---
+    const sqlChunkGate1 = deferred();
+    hookImpl = (name, importer) => name === "SqlWorkspace" ? sqlChunkGate1.promise.then(() => importer()) : importer();
+    const disconnectsBeforeCancel = ipc("disconnect").length;
+    findCard("PG Lazy").querySelector(".card-connect").click();
+    await waitFor(() => document.querySelector(".connecting-content")?.textContent.includes("Loading workspace"), "Workspace loading stage did not appear while chunk pending");
+    // While in connecting/workspace-loading, Command Palette must NOT offer New query
+    window.dispatchEvent(new CustomEvent("dbdock:menu", { detail: "command-palette" }));
+    await waitFor(() => document.querySelector(".palette-item"), "Command palette did not open");
+    const hasNewQueryWhilePending = [...document.querySelectorAll(".palette-title")].some(el => el.textContent === "New query");
+    assert(!hasNewQueryWhilePending, "New query must not be offered before workspace is ready");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await waitFor(() => !document.querySelector(".palette"), "Command palette did not close");
+    // close-database-tab cancels cleanly without live-session confirmation dialog
+    window.dispatchEvent(new CustomEvent("dbdock:menu", { detail: "close-database-tab" }));
+    await waitFor(() => !document.querySelector(".connecting-workspace"), "close-database-tab did not cancel pending workspace load");
+    assert(!document.querySelector("dialog[open]"), "Cancelling pending workspace load must not trigger live-session close confirmation");
+    // Release chunk -> backend session from api.connect MUST be disconnected and never enter opened
+    sqlChunkGate1.resolve();
+    await waitFor(() => ipc("disconnect").length === disconnectsBeforeCancel + 1, "Cancelled session was not disconnected after chunk settled");
+    assert(!document.querySelector(".sql-workspace"), "Cancelled session unexpectedly entered opened");
+
+    // --- P2 Order 2: SqlWorkspace chunk resolves BEFORE api.connect ---
+    hookImpl = null;
+    const gate2 = deferred();
+    connectGate = gate2;
+    findCard("PG Lazy").querySelector(".card-connect").click();
+    await waitFor(() => document.querySelector(".connecting-workspace"), "Connecting state missing");
+    gate2.resolve();
+    const sqlEl = await waitFor(() => document.querySelector(".sql-workspace"), "SQL workspace did not open when chunk finished first");
+    const cmDom = await waitFor(() => sqlEl.querySelector(".cm-editor"), "SQL editor did not mount");
+    const view = EditorView.findFromDOM(cmDom);
+    const dirtyText = "SELECT 'unsaved dirty edit stays intact';";
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: dirtyText } });
+    assert(view.state.doc.toString() === dirtyText, "Failed to enter dirty SQL draft");
+
+    // --- P1 Connect-stage chunk rejection releases backend session & preserves SQL dirty edit ---
+    let redisFailCount = 0;
+    hookImpl = (name, importer) => {
+      if (name === "RedisWorkspace" && redisFailCount === 0) {
+        redisFailCount++;
+        return Promise.reject(new Error("Simulated Redis chunk error"));
+      }
+      return importer();
+    };
+    goHome();
+    const disconnectsBeforeRedisFail = ipc("disconnect").length;
+    findCard("Redis Lazy").querySelector(".card-connect").click();
+    await waitFor(() => ipc("disconnect").length === disconnectsBeforeRedisFail + 1, "Failed Redis chunk did not disconnect already-opened backend session");
+    await waitFor(() => document.querySelector(".toast-text"), "Error toast missing on Redis chunk failure");
+    assert(sqlEl.isConnected && view.state.doc.toString() === dirtyText, "Failed Redis chunk disturbed sibling SQL dirty edit");
+    // Retry connecting Redis now succeeds
+    findCard("Redis Lazy").querySelector(".card-connect").click();
+    const redisEl = await waitFor(() => document.querySelector(".redis-workspace"), "Redis retry connect did not succeed");
+    assert(sqlEl.isConnected && view.state.doc.toString() === dirtyText, "Redis recovery disturbed sibling SQL dirty edit");
+
+    // --- P1 Render-stage lazy rejection (inline SettingsDialog) + Retry-fail-then-recover ---
+    let settingsFailCount = 0;
+    let settingsDeferred = null;
+    hookImpl = (name, importer) => {
+      if (name === "SettingsDialog" && settingsFailCount < 2) {
+        settingsFailCount++;
+        settingsDeferred = deferred();
+        return settingsDeferred.promise;
+      }
+      return importer();
+    };
+    window.dispatchEvent(new CustomEvent("dbdock:menu", { detail: "settings" }));
+    // Yield two macrotasks so React renders <LazySlot> and reads the same in-flight promise
+    await flushMacrotask();
+    await flushMacrotask();
+    assert(settingsDeferred !== null && settingsFailCount === 1, "Settings lazy loader was not called once for shared preload + render");
+    settingsDeferred.reject(new Error("Render-time Settings rejection #1"));
+    const settingsAlert = await waitFor(() => document.querySelector('.settings-backdrop [role="alert"]'), "Inline Settings error boundary did not appear");
+    assert(sqlEl.isConnected && redisEl.isConnected && view.state.doc.toString() === dirtyText, "Inline Settings render rejection unmounted sibling workspaces");
+    // 1st Retry also fails -> stays inside boundary
+    settingsDeferred = null;
+    settingsAlert.querySelector("button.primary").click();
+    await flushMacrotask();
+    await flushMacrotask();
+    assert(settingsDeferred !== null && settingsFailCount === 2, "1st Settings retry did not invoke loader");
+    settingsDeferred.reject(new Error("Render-time Settings rejection #2"));
+    await waitFor(() => document.querySelector('.settings-backdrop [role="alert"]'), "Boundary disappeared after 2nd failure");
+    // 2nd Retry succeeds -> SettingsDialog mounts!
+    document.querySelector('.settings-backdrop [role="alert"] button.primary').click();
+    await waitFor(() => document.querySelector(".preferences"), "2nd Retry did not recover inline SettingsDialog");
+    document.querySelector(".preference-close").click();
+    await waitFor(() => !document.querySelector(".preferences"), "Inline SettingsDialog did not close");
+
+    // --- P1 Isolated LazySlot hidden-tab rejection + retry + close ---
+    const slotHost = document.createElement("div");
+    document.body.append(slotHost);
+    let slotAttempts = 0;
+    let slotClosed = false;
+    const slotGate = deferred();
+    const testEntry = createRetryableLazy("HiddenTabTest", () => {
+      slotAttempts++;
+      if (slotAttempts === 1) return slotGate.promise;
+      if (slotAttempts === 2) return Promise.reject(new Error("Retry failure"));
+      return Promise.resolve({ default: () => h("div", { className: "recovered-hidden-tab" }, "Recovered") });
+    });
+    const slotRoot = createRoot(slotHost);
+    flushSync(() => slotRoot.render(
+      h("div", { className: "session", hidden: true },
+        h(LazySlot, {
+          entry: testEntry,
+          componentProps: {},
+          title: "Could not load the workspace.",
+          description: "Retry or close this tab.",
+          retryLabel: "Retry",
+          closeLabel: "Close tab",
+          onClose: () => { slotClosed = true; },
+        }),
+      ),
+    ));
+    // Reject while hidden -> must NOT unmount App or disturb SQL dirty edit
+    slotGate.reject(new Error("Hidden tab rejection"));
+    await waitFor(() => slotHost.querySelector('[role="alert"]'), "Hidden LazySlot did not catch rejection in its own boundary");
+    assert(sqlEl.isConnected && view.state.doc.toString() === dirtyText, "Hidden tab rejection unmounted Shell or lost SQL dirty edit");
+    slotHost.querySelector('[role="alert"] button.primary').click();
+    await waitFor(() => slotAttempts === 2 && slotHost.querySelector('[role="alert"]'), "Hidden LazySlot retry #1 did not stay in boundary");
+    slotHost.querySelector('[role="alert"] button.primary').click();
+    await waitFor(() => slotHost.querySelector(".recovered-hidden-tab"), "Hidden LazySlot retry #2 did not recover");
+    slotRoot.unmount();
+    slotHost.remove();
+    assert(!slotClosed, "Unexpected close");
+
+    // --- P2 MCP draft expiry (mcp_draft_pending returns false) -> nack, no draft tab opened ---
+    hookImpl = null;
+    mcpDraftPendingHandler = ({ id }) => id !== "draft-expired";
+    callbacks.get(mcpListenerId)({ event: "mcp-draft", id: mcpListenerId, payload: { id: "draft-expired", connectionId: "c-sql", sql: "SELECT 2" } });
+    await waitFor(() => ipc("finish_mcp_draft").some(c => c.args.id === "draft-expired" && c.args.opened === false), "Expired MCP draft was not negatively acknowledged");
+    assert(!document.querySelector('.sql-tab-select[aria-label="MCP draft"]'), "Expired MCP draft unexpectedly opened a tab");
+
+    delete window.__dbdockLazyHook;
+  }
+
+  async function testRowDetailsInvalidJson() {
+    window.isTauri = false;
+    const root = createRoot(document.querySelector("#root"));
+    flushSync(() => root.render(h(App)));
+    await waitFor(() => document.querySelectorAll(".card").length === 3, "Home connections did not load");
+
+    // Enter through real App -> lazy SqlWorkspace (eager styles.css loaded BEFORE lazy rowDetails.css)
+    const pgCard = [...document.querySelectorAll(".card")].find(el => el.textContent.includes("PG Lazy"));
+    pgCard.querySelector(".card-connect").click();
+    await waitFor(() => document.querySelector(".sql-workspace"), "Lazy SqlWorkspace did not mount");
+    const tableBtn = await waitFor(() => document.querySelector('button.link[title="notes"]'), "Table notes did not appear");
+    tableBtn.click();
+    const rowCell = await waitFor(() => document.querySelector("tbody td.rownum"), "Table row did not render");
+    rowCell.click();
+    const detailsBtn = await waitFor(() => document.querySelector('button[aria-label="Row details"]'), "Row details toggle missing");
+    detailsBtn.click();
+    await waitFor(() => document.querySelector(".row-details"), "RowDetails panel did not open");
+
+    const fields = [...document.querySelectorAll(".row-field")];
+    const payloadField = fields.find(f => f.querySelector("label")?.textContent === "payload");
+    const labelField = fields.find(f => f.querySelector("label")?.textContent === "label");
+    assert(payloadField && labelField, "Missing payload or label field in RowDetails");
+
+    const payloadTextarea = payloadField.querySelector("textarea");
+    const labelTextarea = labelField.querySelector("textarea");
+    assert(payloadTextarea.value === "{bad}", "Expected unedited {bad} value");
+
+    // Measure resolved --danger and --grid-dirty-border via a probe element using exact CSS variables
+    const measureVar = (varName) => {
+      const probe = document.createElement("div");
+      probe.style.borderColor = `var(${varName})`;
+      document.body.append(probe);
+      const color = getComputedStyle(probe).borderTopColor;
+      probe.remove();
+      return color;
+    };
+    const dangerColor = measureVar("--danger");
+    const dirtyColor = measureVar("--grid-dirty-border");
+    const normalBorder = getComputedStyle(labelTextarea).borderTopColor;
+    assert(dangerColor !== normalBorder, `Expected --danger (${dangerColor}) to differ from normal border (${normalBorder})`);
+
+    // Click Format JSON directly WITHOUT editing first
+    const formatBtn = payloadField.querySelector('button[aria-label="Format JSON for payload"]');
+    assert(formatBtn, "Format JSON button missing for {bad} candidate");
+    formatBtn.click();
+
+    await waitFor(() => payloadTextarea.getAttribute("aria-invalid") === "true", "aria-invalid=true not set on Format JSON error");
+    assert(payloadField.getAttribute("data-dirty") === "false", "Unedited field must remain data-dirty=false");
+    const invalidStyle = getComputedStyle(payloadTextarea);
+    for (const side of ["borderTopColor", "borderRightColor", "borderBottomColor", "borderLeftColor"]) {
+      assert(
+        invalidStyle[side] === dangerColor,
+        `Unedited invalid JSON ${side} was ${invalidStyle[side]}, expected --danger (${dangerColor})`,
+      );
+    }
+
+    // Now edit the field so data-dirty="true", then trigger Format JSON again -> dirty border precedence preserved
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(payloadTextarea, "{still_bad}");
+    payloadTextarea.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitFor(() => payloadField.getAttribute("data-dirty") === "true", "Edited field did not become data-dirty=true");
+    payloadField.querySelector('button[aria-label="Format JSON for payload"]').click();
+    await waitFor(() => payloadTextarea.getAttribute("aria-invalid") === "true", "Edited invalid JSON missing aria-invalid=true");
+    const dirtyInvalidStyle = getComputedStyle(payloadTextarea);
+    assert(
+      dirtyInvalidStyle.borderTopColor === dirtyColor,
+      `Dirty invalid JSON border was ${dirtyInvalidStyle.borderTopColor}, expected --grid-dirty-border (${dirtyColor})`,
+    );
+  }
+
+  (async () => {
+    try {
+      if (scenario === "windows") await testWindows();
+      else if (scenario === "workspaces") await testWorkspaces();
+      else if (scenario === "isolation-and-parallel") await testIsolationAndParallel();
+      else if (scenario === "row-details-invalid-json") await testRowDetailsInvalidJson();
+      else throw Error("Unknown scenario: " + scenario);
+
+      assert(unexpected.length === 0, "Unexpected IPC calls: " + unexpected.join(", "));
+      assert(pageErrors.length === 0, "Uncaught page/iframe errors: " + pageErrors.join(" | "));
+      window.webkit.messageHandlers.result.postMessage("ok");
+    } catch (error) {
+      const extra = [
+        unexpected.length ? `Unexpected IPC: ${unexpected.join(", ")}` : "",
+        pageErrors.length ? `Page errors: ${pageErrors.join(" | ")}` : "",
+      ].filter(Boolean).join("\n");
+      const msg = (error?.message ? `${error.message}\n${error.stack || ""}` : String(error?.stack || error)) + (extra ? "\n" + extra : "");
+      window.webkit.messageHandlers.result.postMessage(msg);
+    }
+  })();
 </script>
 </body>
 </html>

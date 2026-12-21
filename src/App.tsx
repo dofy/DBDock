@@ -1,13 +1,12 @@
 import { t, tf } from "./i18n";
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ConnectionForm } from "./components/ConnectionForm";
 import { Home } from "./components/Home";
 import { listen } from "@tauri-apps/api/event";
-import { api } from "./api";
+import { api, type Kind } from "./api";
 import { invoke } from "./invoke";
 import { SessionTabs, sessionPanel } from "./components/SessionTabs";
 import { ToastProvider, useToast } from "./components/Toast";
-import { SettingsDialog } from "./components/SettingsDialog";
 import { CommandPalette } from "./components/CommandPalette";
 import { appPaletteCommands } from "./appPaletteCommands";
 import { AboutDialog } from "./components/AboutDialog";
@@ -26,38 +25,33 @@ import { useAppQuit } from "./useAppQuit";
 import { useAppUpdate } from "./useAppUpdate";
 import { useConnectionProfiles } from "./useConnectionProfiles";
 import { pendingConnectionTabId, useConnectionSessions } from "./useConnectionSessions";
+import { LazySlot, createRetryableLazy } from "./lazy";
 
-function createLazyLoader<T>(load: () => Promise<T>) {
-  let pending: Promise<T> | null = null;
-  return () => {
-    if (!pending) {
-      pending = load().catch((error) => {
-        pending = null;
-        throw error;
-      });
-    }
-    return pending;
-  };
-}
-
-const loadSqlWorkspace = createLazyLoader(() =>
+const sqlWorkspaceEntry = createRetryableLazy("SqlWorkspace", () =>
   import("./components/SqlWorkspace").then((module) => ({ default: module.SqlWorkspace })),
 );
-const loadRedisWorkspace = createLazyLoader(() =>
+const redisWorkspaceEntry = createRetryableLazy("RedisWorkspace", () =>
   import("./components/RedisWorkspace").then((module) => ({ default: module.RedisWorkspace })),
 );
-const loadMongoWorkspace = createLazyLoader(() =>
+const mongoWorkspaceEntry = createRetryableLazy("MongoWorkspace", () =>
   import("./components/MongoWorkspace").then((module) => ({ default: module.MongoWorkspace })),
 );
+const settingsDialogEntry = createRetryableLazy("SettingsDialog", () =>
+  import("./components/SettingsDialog").then((module) => ({ default: module.SettingsDialog })),
+);
 
-const SqlWorkspace = lazy(loadSqlWorkspace);
-const RedisWorkspace = lazy(loadRedisWorkspace);
-const MongoWorkspace = lazy(loadMongoWorkspace);
+function workspaceEntryFor(kind: Kind) {
+  if (kind === "redis") return redisWorkspaceEntry;
+  if (kind === "mongodb") return mongoWorkspaceEntry;
+  return sqlWorkspaceEntry;
+}
 
-function preloadWorkspace(kind: string) {
-  if (kind === "redis") void loadRedisWorkspace().catch(() => {});
-  else if (kind === "mongodb") void loadMongoWorkspace().catch(() => {});
-  else void loadSqlWorkspace().catch(() => {});
+function loadWorkspace(kind: Kind) {
+  const entry = workspaceEntryFor(kind);
+  return entry.load().catch((error) => {
+    entry.retry();
+    throw error;
+  });
 }
 
 function Shell() {
@@ -76,34 +70,53 @@ function Shell() {
     return () => window.removeEventListener("languagechange", changed);
   }, []);
   const toast = useToast();
-  const sessions = useConnectionSessions();
+  const sessions = useConnectionSessions(loadWorkspace);
   const {
     opened, active, connecting, navigationRequest, dirtyTabs,
-    connect: openSession, cancelPending,
+    connect, cancelPending, forceClose,
   } = sessions;
-  const connect = useCallback((...args: Parameters<typeof openSession>) => {
-    preloadWorkspace(args[0].kind);
-    return openSession(...args);
-  }, [openSession]);
   const connectRef = useRef(connect);
   connectRef.current = connect;
+  const openedRef = useRef(opened);
+  openedRef.current = opened;
   type IncomingDraft = { id: string; connectionId: string; sql: string };
   const [drafts, setDrafts] = useState<(IncomingDraft & { sid: string })[]>([]);
-  const finishDraft = useCallback((id: string, opened: boolean) => {
+  const draftsRef = useRef(drafts);
+  draftsRef.current = drafts;
+  const settledDraftsRef = useRef(new Set<string>());
+  const finishDraft = useCallback((id: string, wasOpened: boolean) => {
     setDrafts(items => items.filter(item => item.id !== id));
-    void invoke("finish_mcp_draft", { id, opened }).catch(() => {});
+    if (settledDraftsRef.current.has(id)) return;
+    settledDraftsRef.current.add(id);
+    void invoke("finish_mcp_draft", { id, opened: wasOpened }).catch(() => {});
   }, []);
+  const nackSessionDrafts = useCallback((sessionId: string) => {
+    for (const item of draftsRef.current) {
+      if (item.sid === sessionId) finishDraft(item.id, false);
+    }
+  }, [finishDraft]);
+  useEffect(() => {
+    const openIds = new Set(opened.map(item => item.session.sessionId));
+    for (const item of drafts) {
+      if (!openIds.has(item.sid)) finishDraft(item.id, false);
+    }
+  }, [opened, drafts, finishDraft]);
+  useEffect(() => () => {
+    for (const item of draftsRef.current) finishDraft(item.id, false);
+  }, [finishDraft]);
   useEffect(() => {
     let mounted = true;
     const subscription = listen<IncomingDraft>("mcp-draft", async ({ payload }) => {
       if (!mounted) return;
+      settledDraftsRef.current.delete(payload.id);
       try {
         const conn = (await api.listConnections()).find(item => item.id === payload.connectionId && item.mcpAccess && item.mcpAccess !== "off");
         if (!conn) { finishDraft(payload.id, false); return; }
         await connectRef.current(conn, undefined, sid => {
           if (!sid || !mounted) { finishDraft(payload.id, false); return; }
           void invoke<boolean>("mcp_draft_pending", { id: payload.id, connectionId: conn.id }).then(pending => {
-            if (mounted && pending) setDrafts(items => [...items, { ...payload, sid }]);
+            const stillOpen = openedRef.current.some(item => item.session.sessionId === sid);
+            if (mounted && pending && stillOpen) setDrafts(items => [...items, { ...payload, sid }]);
             else finishDraft(payload.id, false);
           }).catch(() => finishDraft(payload.id, false));
         });
@@ -125,6 +138,10 @@ function Shell() {
   const appUpdate = useAppUpdate(settings.automaticallyCheckForUpdates, () => quit(true));
 
   const { inline, openSettings, closeSettings } = useSettingsHost(appUpdate);
+  const openSettingsWithPreload = useCallback(() => {
+    settingsDialogEntry.preload();
+    openSettings();
+  }, [openSettings]);
 
   const { dispatchMenu, heldTabModifier, homeAction, consumeHomeAction } = useAppMenu({
     sessions,
@@ -133,7 +150,7 @@ function Shell() {
     openQuick,
     openNewConnection,
     openNewConnectionFromUrl,
-    openSettings,
+    openSettings: openSettingsWithPreload,
     openAbout: () => setShowAbout(true),
   });
 
@@ -175,6 +192,7 @@ function Shell() {
             credentials: "Reading saved settings and credentials. Check for a Keychain prompt.",
             ssh: "Establishing the SSH tunnel…",
             database: "Connecting to the database…",
+            workspace: "Loading workspace…",
           }[stage])}</span>
           <button onClick={() => cancelPending(key)}>{t("Cancel")}</button>
         </div>
@@ -185,26 +203,63 @@ function Shell() {
           session, connectionName: conn.name, env: conn.env, dirtyTabs,
           showTabNumbers: active === session.sessionId && heldTabModifier === "cmd",
         };
+        const closeFailed = () => {
+          nackSessionDrafts(session.sessionId);
+          forceClose(session.sessionId);
+        };
+        const onWorkspaceError = () => nackSessionDrafts(session.sessionId);
+        const errorLabels = {
+          title: t("Could not load the workspace."),
+          description: t("Retry or close this tab. Other open tabs are unaffected."),
+          retryLabel: t("Retry"),
+          closeLabel: t("Close tab"),
+          onClose: closeFailed,
+          onError: onWorkspaceError,
+        };
         return <div key={session.sessionId} {...sessionPanel(session.sessionId)} className="session" hidden={active !== session.sessionId}>
-          <Suspense fallback={null}>
-            {session.kind === "redis" ? (
-              <RedisWorkspace {...workspace} />
-            ) : session.kind === "mongodb" ? (
-              <MongoWorkspace {...workspace} dark={dark} />
-            ) : (
-              <SqlWorkspace draft={drafts.find(item => item.sid === session.sessionId)} onDraftOpened={finishDraft} {...workspace} connectionId={conn.id} database={database} history={sqlHistory}
-                visible={active === session.sessionId} showQuick={showQuick && active === session.sessionId} onCatalog={setCatalog}
-                navigationRequest={navigationRequest?.sessionId === session.sessionId ? navigationRequest : undefined}
-                onNavigate={navigate} onVisit={recordVisit} dark={dark} />
-            )}
-          </Suspense>
+          {session.kind === "redis" ? (
+            <LazySlot entry={redisWorkspaceEntry} componentProps={workspace} {...errorLabels} />
+          ) : session.kind === "mongodb" ? (
+            <LazySlot entry={mongoWorkspaceEntry} componentProps={{ ...workspace, dark }} {...errorLabels} />
+          ) : (
+            <LazySlot
+              entry={sqlWorkspaceEntry}
+              componentProps={{
+                draft: drafts.find(item => item.sid === session.sessionId),
+                onDraftOpened: finishDraft,
+                ...workspace,
+                connectionId: conn.id,
+                database,
+                history: sqlHistory,
+                visible: active === session.sessionId,
+                showQuick: showQuick && active === session.sessionId,
+                onCatalog: setCatalog,
+                navigationRequest: navigationRequest?.sessionId === session.sessionId ? navigationRequest : undefined,
+                onNavigate: navigate,
+                onVisit: recordVisit,
+                dark,
+              }}
+              {...errorLabels}
+            />
+          )}
         </div>;
       })}
 
       {showCommand && <CommandPalette commands={commands} onClose={closeCommands} onRun={runCommand} />}
       {showQuick && <QuickNavigation connections={conns} catalog={catalog?.sessionId === active ? catalog : undefined} history={navigation}
         onClose={closeQuick} onNavigate={navigate} onFavorite={toggleFavoriteTarget} />}
-      {inline !== null && <SettingsDialog aiRequest={inline} onClose={closeSettings} />}
+      {inline !== null && (
+        <LazySlot
+          entry={settingsDialogEntry}
+          componentProps={{ aiRequest: inline, onClose: closeSettings }}
+          title={t("Could not load settings.")}
+          description={t("Retry loading settings or close the dialog.")}
+          retryLabel={t("Retry")}
+          closeLabel={t("Close")}
+          className="modal-backdrop settings-backdrop"
+          onClose={closeSettings}
+        />
+      )}
       {showAbout && <AboutDialog onClose={() => setShowAbout(false)} />}
 
       {editing && (

@@ -20,13 +20,32 @@
   const assert = (ok, reason) => { if (!ok) throw Error(reason); };
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
   async function waitFor(read, reason) {
-    const deadline = performance.now() + 3500;
-    do {
-      const value = read();
-      if (value) return value;
-      await delay(15);
-    } while (performance.now() < deadline);
-    throw Error(reason);
+    const first = read();
+    if (first) return first;
+    return new Promise((resolve, reject) => {
+      const deadline = performance.now() + 3500;
+      let timer = 0;
+      let hop = 0;
+      const ch = new MessageChannel();
+      const done = () => { observer.disconnect(); clearTimeout(timer); ch.port1.onmessage = null; };
+      const check = () => {
+        hop = 0;
+        const value = read();
+        if (value) { done(); resolve(value); return true; }
+        if (performance.now() >= deadline) { done(); reject(Error(reason)); return true; }
+        return false;
+      };
+      ch.port1.onmessage = () => {
+        if (hop === 1) { hop = 2; ch.port2.postMessage(0); return; }
+        check();
+      };
+      const observer = new MutationObserver(() => {
+        if (hop === 0) { hop = 1; ch.port2.postMessage(0); }
+      });
+      observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
+      const tick = () => { if (!check()) timer = setTimeout(tick, 15); };
+      timer = setTimeout(tick, 15);
+    });
   }
   const click = element => {
     assert(element && !element.disabled, "Missing or disabled control");
@@ -136,7 +155,7 @@
     handlers.mcp_client_configurations = () => new Promise((resolve, reject) => { finish = { resolve, reject }; });
     render(h(App));
     menu("settings");
-    const pages = find(".preferences nav").querySelectorAll("button");
+    const pages = (await waitFor(() => find(".preferences nav"), "Settings nav missing")).querySelectorAll("button");
     press(pages[0], "Tab", { shiftKey: true });
     assert(document.activeElement === find('.preferences input[aria-label="Vim mode"]'), "Backward Tab escaped");
     press(document.activeElement, "Tab");
