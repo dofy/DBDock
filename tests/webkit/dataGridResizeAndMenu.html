@@ -647,7 +647,7 @@
     const ctxMenu = await waitFor(() => document.querySelector(".grid-context-menu"), "Right-click did not open context menu");
     assert(document.querySelectorAll("tbody td.in-range:not(.rownum)").length === 6, "Right-click inside multi-select collapsed selection!");
     assert(ctxMenu.getAttribute("role") === "menu", "Menu missing role=menu");
-    assert(ctxMenu.querySelectorAll('hr[role="separator"]').length === 3, "Expected 3 group separators for 4 groups");
+    assert(ctxMenu.querySelectorAll('hr[role="separator"]').length === 4, "Expected 4 group separators for 5 groups");
 
     // Verify first enabled item auto-focused, ArrowDown/Up wrap, Home/End, Escape preserves multi-select and returns focus to tbody!
     const enabled = menuItems().filter((b) => !b.disabled);

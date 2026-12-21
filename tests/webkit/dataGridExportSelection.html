@@ -1,0 +1,708 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>DataGrid export selection</title></head>
+<body style="margin:0;">
+<div id="root"></div>
+<script type="module">
+  import { createElement, useRef, useState } from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import { DataGrid } from "../../src/components/DataGrid";
+  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { QueryView } from "../../src/components/QueryView";
+  import { TableView } from "../../src/components/TableView";
+  import { ToastProvider } from "../../src/components/Toast";
+  import { EditorQueue } from "../../src/editorQueue";
+  import { createCompletionCatalog } from "../../src/sqlCompletionCatalog";
+  import { updateSettings } from "../../src/settings";
+  import "../../src/styles.css";
+
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+
+  function nextTick() {
+    return new Promise((resolve) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => resolve();
+      ch.port2.postMessage(null);
+    });
+  }
+
+  function nextFrame() {
+    return new Promise((resolve) => requestAnimationFrame(resolve));
+  }
+
+  async function waitFor(check, message, tries = 30) {
+    for (let i = 0; i < tries; i++) {
+      const value = check();
+      if (value) return value;
+      await nextTick();
+    }
+    for (let i = 0; i < 30; i++) {
+      const value = check();
+      if (value) return value;
+      await nextFrame();
+    }
+    throw new Error(message);
+  }
+
+  function press(target, key, opts = {}) {
+    const ev = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...opts });
+    flushSync(() => target.dispatchEvent(ev));
+    return ev;
+  }
+
+  function clickCell(td, opts = {}) {
+    const rect = td.getBoundingClientRect();
+    const init = {
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+      clientX: rect.left + Math.min(12, rect.width / 2),
+      clientY: rect.top + rect.height / 2,
+      ...opts,
+    };
+    flushSync(() => {
+      td.dispatchEvent(new MouseEvent("mousedown", init));
+      td.dispatchEvent(new MouseEvent("mouseup", init));
+      td.dispatchEvent(new MouseEvent("click", init));
+    });
+  }
+
+  function rightClick(el, x, y) {
+    const rect = el.getBoundingClientRect();
+    const cx = x ?? Math.round(rect.left + Math.min(16, rect.width / 2));
+    const cy = y ?? Math.round(rect.top + rect.height / 2);
+    const ev = new MouseEvent("contextmenu", {
+      bubbles: true,
+      cancelable: true,
+      button: 2,
+      clientX: cx,
+      clientY: cy,
+    });
+    flushSync(() => el.dispatchEvent(ev));
+    return ev;
+  }
+
+  function cellAt(rowIndex, colIndex) {
+    const tr = document.querySelector(`tbody tr[aria-rowindex="${rowIndex + 2}"]`);
+    assert(tr, `Missing row ${rowIndex}`);
+    const td = tr.querySelectorAll("td")[colIndex + 1];
+    assert(td, `Missing cell (${rowIndex}, ${colIndex})`);
+    return td;
+  }
+
+  function rowNumAt(rowIndex) {
+    const tr = document.querySelector(`tbody tr[aria-rowindex="${rowIndex + 2}"]`);
+    assert(tr, `Missing row ${rowIndex}`);
+    const td = tr.querySelector("td.rownum");
+    assert(td, `Missing rownum ${rowIndex}`);
+    return td;
+  }
+
+  function menuItems() {
+    return [...document.querySelectorAll('.grid-context-menu button[role="menuitem"]')];
+  }
+
+  function menuItemByLabel(label) {
+    return menuItems().find((b) => (b.querySelector(".grid-menu-label")?.textContent ?? b.textContent).trim() === label);
+  }
+
+  function toastTexts() {
+    return [...document.querySelectorAll(".toasts .toast .toast-text")].map((el) => el.textContent.trim());
+  }
+
+  const params = new URLSearchParams(location.search);
+  const viewportMode = params.get("viewport") || "1280x800";
+  const screenshotMode = params.get("screenshot") || "";
+
+  const isMac = /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || "");
+  const multiRowMod = isMac ? { metaKey: true } : { ctrlKey: true };
+
+  try {
+    localStorage.clear();
+    const isDarkShot = screenshotMode.endsWith("-dark");
+    updateSettings({ language: "en", theme: isDarkShot ? "dark" : "light" });
+    document.documentElement.dataset.theme = isDarkShot ? "dark" : "light";
+
+    const saveCalls = [];
+    const writeCalls = [];
+    let saveHandler = (opts) => Promise.resolve(`/tmp/${opts?.defaultPath ?? "out.csv"}`);
+    let writeHandler = () => Promise.resolve(null);
+
+    const usersStructure = {
+      columns: ["name", "type", "nullable", "key"],
+      rows: [
+        ["id", "integer", "NO", "PRI"],
+        ["name", "text", "YES", ""],
+        ["formula", "text", "YES", ""],
+        ["note", "text", "YES", ""],
+        ["amount", "integer", "YES", ""],
+      ],
+      elapsedMs: 1,
+    };
+
+    const usersRows = [
+      [1, "Alice", "=SUM(A1)", null, -5],
+      [2, "Bob", "+1+2", "second row", 42],
+      [3, "Cara", "@cmd", "line1\nline2", 100],
+      [4, "Dan", "\t=evil", "-1", 7],
+    ];
+
+    const queryResult = {
+      columns: ["order_id", "customer", "total", "status"],
+      rows: [
+        [1001, "Acme Corp", 4200, "paid"],
+        [1002, "Globex", 990, "pending"],
+        [1003, "Initech", 1500, "=HYPERLINK(\"x\")"],
+      ],
+      rowsAffected: null,
+      truncated: false,
+      elapsedMs: 4,
+    };
+
+    window.__TAURI_INTERNALS__ = {
+      invoke(cmd, args) {
+        if (cmd === "plugin:dialog|save") {
+          const opts = args?.options ?? args ?? {};
+          saveCalls.push({ defaultPath: opts.defaultPath, filters: opts.filters });
+          return saveHandler(opts);
+        }
+        if (cmd === "write_sql_file") {
+          writeCalls.push({ path: args.path, contents: args.contents });
+          return writeHandler(args);
+        }
+        if (cmd === "sql_structure") {
+          return Promise.resolve(usersStructure);
+        }
+        if (cmd === "sql_table_data") {
+          const cols = usersStructure.rows.map((r) => r[0]);
+          return Promise.resolve({
+            result: { columns: cols, rows: usersRows, elapsedMs: 2 },
+            sql: 'SELECT * FROM "public"."users"',
+            hasMore: false,
+            rowVersions: usersRows.map((_, i) => `v-${i}`),
+          });
+        }
+        if (cmd === "sql_table_count") {
+          return Promise.resolve(String(usersRows.length));
+        }
+        if (cmd === "sql_execute") {
+          return Promise.resolve({
+            canExportAll: false,
+            metadataChanged: false,
+            results: [queryResult],
+          });
+        }
+        if (cmd === "sql_completion_session") {
+          return Promise.resolve({ searchPath: ["public"], schemas: ["public"] });
+        }
+        if (cmd === "sql_columns" || cmd === "sql_completion_foreign_keys") {
+          return Promise.resolve(cmd === "sql_columns" ? {} : []);
+        }
+        return Promise.resolve(null);
+      },
+      transformCallback() { return 0; },
+    };
+
+    const root = createRoot(document.getElementById("root"));
+    const noop = () => {};
+
+    function TableShell({ dark = false }) {
+      return createElement(
+        ToastProvider,
+        null,
+        createElement(
+          FeedbackDialogProvider,
+          null,
+          createElement(
+            "div",
+            { className: "sql-workspace", style: { height: "100vh", display: "flex", flexDirection: "column" } },
+            createElement(TableView, {
+              sessionId: "s-export",
+              connectionId: "c-export",
+              database: "appdb",
+              kind: "postgres",
+              schema: "public",
+              table: "users",
+              isView: false,
+              sidePanelOpen: false,
+              onRowToggle: noop,
+              protection: "automatic",
+              connectionName: "Local PG",
+              env: "development",
+              dark,
+              onSchemaChanged: noop,
+              onReconnected: noop,
+              onDirtyChange: noop,
+            }),
+          ),
+        ),
+      );
+    }
+
+    // Screenshot helper mode (live WebKit render for Designer visual QA)
+    if (screenshotMode) {
+      flushSync(() => root.render(createElement(TableShell, { dark: isDarkShot })));
+      await waitFor(() => document.querySelectorAll("tbody tr").length === 4, "TableView rows did not load");
+      clickCell(cellAt(0, 1));
+      clickCell(cellAt(2, 3), { shiftKey: true });
+      await waitFor(() => document.querySelector(".grid-export-sel-btn"), "Footer Export selection button missing");
+
+      if (screenshotMode.startsWith("menu-")) {
+        rightClick(cellAt(1, 2));
+        await waitFor(() => document.querySelector(".grid-context-menu"), "Context menu did not open");
+      } else if (screenshotMode.startsWith("footer-")) {
+        flushSync(() => document.querySelector(".grid-export-sel-btn").click());
+        await waitFor(() => document.querySelector(".grid-context-menu"), "Footer dropdown did not open");
+      } else if (screenshotMode.startsWith("toast-")) {
+        flushSync(() => document.querySelector(".grid-export-sel-btn").click());
+        await waitFor(() => document.querySelector(".grid-context-menu"), "Footer dropdown did not open");
+        flushSync(() => menuItemByLabel("Export selection as CSV…").click());
+        await waitFor(() => toastTexts().some((m) => m.includes("Exported 3×3 cells as CSV")), "Success toast missing");
+      } else if (screenshotMode === "narrow-760x480") {
+        // Keep range selected so badge + icon-only collapsed Export selection button are visible cleanly in 760x480
+        await nextFrame();
+      }
+      await nextFrame();
+      await nextFrame();
+      window.webkit?.messageHandlers?.result?.postMessage("ready");
+      // Keep page alive for snapshot capture
+      await new Promise(() => {});
+    }
+
+    // ===== NARROW 760x480 VIEWPORT SUITE =====
+    if (viewportMode === "760x480") {
+      flushSync(() => root.render(createElement(TableShell)));
+      await waitFor(() => document.querySelectorAll("tbody tr").length === 4, "TableView rows did not load at 760x480");
+      assert(!document.querySelector(".grid-export-sel-btn"), "Footer export button must not render without selection");
+
+      // Select rectangular range (0,1)..(2,2)
+      clickCell(cellAt(0, 1));
+      clickCell(cellAt(2, 2), { shiftKey: true });
+      const footerBtn = await waitFor(() => document.querySelector(".grid-export-sel-btn"), "Footer export button missing at 760x480");
+
+      // Label collapses at <= 850px while aria-label & title stay intact
+      const labelEl = footerBtn.querySelector(".grid-export-sel-label");
+      assert(labelEl && getComputedStyle(labelEl).display === "none", "Footer export button label must collapse at 760x480");
+      assert(footerBtn.getAttribute("aria-label") === "Export selection", "Missing aria-label at 760x480");
+      assert(footerBtn.getAttribute("title") === "Export selection", "Missing title at 760x480");
+      assert(Math.round(footerBtn.getBoundingClientRect().height) === 24, `Expected 24px height, got ${footerBtn.getBoundingClientRect().height}`);
+
+      // Statusbar must not horizontally overflow
+      const statusbar = document.querySelector(".statusbar.table-status");
+      assert(statusbar.scrollWidth <= statusbar.clientWidth + 1, `Statusbar overflowed horizontally at 760x480: ${statusbar.scrollWidth} > ${statusbar.clientWidth}`);
+
+      // Opening dropdown flips upward above footer button and stays strictly within 760x480 viewport
+      flushSync(() => footerBtn.click());
+      const menu = await waitFor(() => document.querySelector(".grid-context-menu"), "Footer dropdown did not open at 760x480");
+      const mRect = menu.getBoundingClientRect();
+      const bRect = footerBtn.getBoundingClientRect();
+      assert(mRect.bottom <= bRect.top + 1, `Expected upward flip above footer button: menu bottom=${mRect.bottom}, btn top=${bRect.top}`);
+      assert(mRect.left >= 7 && mRect.right <= window.innerWidth - 7, `Menu clipped horizontally at 760x480: [${mRect.left}, ${mRect.right}]`);
+      assert(mRect.top >= 7 && mRect.bottom <= window.innerHeight - 7, `Menu clipped vertically at 760x480: [${mRect.top}, ${mRect.bottom}]`);
+
+      // Escape closes menu and returns focus to trigger button
+      press(document.activeElement, "Escape");
+      await waitFor(() => !document.querySelector(".grid-context-menu"), "Escape did not close footer dropdown");
+      assert(document.activeElement === footerBtn, "Escape did not restore focus to footer Export selection button");
+
+      window.webkit.messageHandlers.result.postMessage("ok");
+      throw new Error("__DONE__");
+    }
+
+    // ===== FULL 1280x800 SUITE =====
+    flushSync(() => root.render(createElement(TableShell)));
+    await waitFor(() => document.querySelectorAll("tbody tr").length === 4, "TableView rows did not load");
+
+    // 1. Zero footer footprint when unselected or single cell selected; never placed in top toolbar
+    assert(!document.querySelector(".grid-export-sel-btn"), "Footer export button must not exist when unselected");
+    assert(!document.querySelector(".table-toolbar .grid-export-sel-btn"), "Export selection must never be placed in top toolbar");
+    clickCell(cellAt(0, 1));
+    assert(!document.querySelector(".grid-export-sel-btn"), "Footer export button must not render for single cell selection");
+
+    // 2. Stage dirty edit on (1, 1) and add an inserted row (untouched DEFAULT = undefined)
+    flushSync(() => cellAt(1, 1).dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    const editor = await waitFor(() => document.querySelector(".cell-input"), "Editor did not open");
+    const nativeSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    nativeSetter.call(editor, 'Bob, "Edited"');
+    flushSync(() => editor.dispatchEvent(new Event("input", { bubbles: true })));
+    press(editor, "Enter");
+    await waitFor(() => !document.querySelector(".cell-input"), "Editor did not commit");
+    assert(cellAt(1, 1).classList.contains("dirty"), "Cell (1,1) should be dirty");
+
+    const addRowBtn = document.querySelector('button[aria-label="Add a row"]');
+    flushSync(() => addRowBtn.click());
+    await waitFor(() => document.querySelectorAll("tbody tr").length === 5, "Inserted row not added");
+
+    // 3. Rectangular range (0,1)..(2,3) -> 5-group context menu + CSV export with dirty edit & formula escaping
+    clickCell(cellAt(0, 1));
+    clickCell(cellAt(2, 3), { shiftKey: true });
+    const footerBtn = await waitFor(() => document.querySelector(".grid-export-sel-btn"), "Footer Export selection button missing for range");
+    assert(Math.round(footerBtn.getBoundingClientRect().height) === 24, `Expected 24px footer button height, got ${footerBtn.getBoundingClientRect().height}`);
+    assert(!document.querySelector(".table-toolbar .grid-export-sel-btn"), "Export selection must stay out of top toolbar");
+
+    rightClick(cellAt(1, 2));
+    const ctxMenu = await waitFor(() => document.querySelector(".grid-context-menu"), "Context menu did not open");
+    assert(ctxMenu.querySelectorAll('hr[role="separator"]').length === 4, "Expected 4 separators for 5 context menu groups");
+    const labels = menuItems().map((b) => (b.querySelector(".grid-menu-label")?.textContent ?? b.textContent).trim());
+    assert(
+      labels.indexOf("Copy as JSON") < labels.indexOf("Export selection as CSV…") &&
+      labels.indexOf("Export selection as CSV…") + 1 === labels.indexOf("Export selection as JSON…") &&
+      labels.indexOf("Export selection as JSON…") < labels.indexOf("Set NULL"),
+      `Unexpected context menu group order: ${JSON.stringify(labels)}`,
+    );
+
+    flushSync(() => menuItemByLabel("Export selection as CSV…").click());
+    await waitFor(() => writeCalls.length === 1, "CSV export did not call write_sql_file");
+    assert(saveCalls[0].defaultPath === "users-selection.csv", `Unexpected defaultPath: ${saveCalls[0].defaultPath}`);
+    assert(saveCalls[0].filters?.[0]?.extensions?.[0] === "csv", "Missing CSV filter");
+    assert(
+      writeCalls[0].contents === [
+        '"name","formula","note"',
+        '"Alice","\'=SUM(A1)",',
+        '"Bob, ""Edited""","\'+1+2","second row"',
+        '"Cara","\'@cmd","line1\nline2"',
+      ].join("\r\n") + "\r\n",
+      `Unexpected CSV contents:\n${JSON.stringify(writeCalls[0].contents)}`,
+    );
+    await waitFor(() => toastTexts().some((m) => m === "Exported 3×3 cells as CSV"), `Missing CSV range toast: ${JSON.stringify(toastTexts())}`);
+
+    // 4. Non-contiguous multi-row selection (row 4 inserted, then Cmd/Ctrl+Click row 0) via footer dropdown (upward flip + keyboard + JSON)
+    clickCell(rowNumAt(4));
+    clickCell(rowNumAt(0), multiRowMod);
+    await waitFor(() => document.querySelector(".table-selection-summary")?.textContent?.includes("2 rows selected"), "Multi-row summary missing");
+    const liveFooterBtn = document.querySelector(".grid-export-sel-btn");
+    assert(liveFooterBtn && liveFooterBtn.getAttribute("aria-expanded") === "false", "Expected aria-expanded=false before open");
+
+    // Click opens upward; Escape restores focus; ArrowDown reopens
+    flushSync(() => liveFooterBtn.click());
+    const footerMenu1 = await waitFor(() => document.querySelector(".grid-context-menu"), "Footer dropdown did not open");
+    assert(liveFooterBtn.getAttribute("aria-expanded") === "true", "Expected aria-expanded=true while open");
+    assert(footerMenu1.getBoundingClientRect().bottom <= liveFooterBtn.getBoundingClientRect().top + 1, "Footer menu did not flip upward");
+    press(document.activeElement, "Escape");
+    await waitFor(() => !document.querySelector(".grid-context-menu"), "Escape did not close footer dropdown");
+    assert(document.activeElement === liveFooterBtn, "Escape did not restore focus to footer button");
+
+    press(liveFooterBtn, "ArrowDown");
+    await waitFor(() => document.querySelector(".grid-context-menu"), "ArrowDown did not open footer dropdown");
+    press(document.activeElement, "ArrowDown"); // move to Export selection as JSON…
+    assert(document.activeElement === menuItemByLabel("Export selection as JSON…"), "ArrowDown did not focus JSON item");
+    press(document.activeElement, "Enter");
+
+    await waitFor(() => writeCalls.length === 2, "Footer JSON export did not call write_sql_file");
+    assert(saveCalls[1].defaultPath === "users-selection.json", `Unexpected JSON defaultPath: ${saveCalls[1].defaultPath}`);
+    const parsedMultiJson = JSON.parse(writeCalls[1].contents);
+    assert(
+      JSON.stringify(parsedMultiJson) === JSON.stringify({
+        columns: ["id", "name", "formula", "note", "amount"],
+        rows: [
+          [1, "Alice", "=SUM(A1)", null, -5],
+          [null, null, null, null, null], // untouched inserted DEFAULT -> null
+        ],
+      }),
+      `Unexpected non-contiguous JSON payload: ${writeCalls[1].contents}`,
+    );
+    await waitFor(() => toastTexts().some((m) => m === "Exported 2 rows as JSON"), `Missing rows JSON toast: ${JSON.stringify(toastTexts())}`);
+    await waitFor(() => document.activeElement === document.querySelector(".grid-export-sel-btn"), "Focus did not return to footer button after export");
+
+    // 5. Keyboard Shift+F10 single-cell export: Cancel (save -> null => 0 writes, 0 toasts), Write Error toast, then Success
+    clickCell(cellAt(0, 2)); // "=SUM(A1)"
+    const tbody = document.querySelector("tbody");
+    tbody.focus();
+    const writesBeforeCancel = writeCalls.length;
+    const toastsBeforeCancel = document.querySelectorAll(".toasts .toast").length;
+
+    // 5a. Cancel
+    saveHandler = () => Promise.resolve(null);
+    press(tbody, "F10", { shiftKey: true });
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Shift+F10 did not open menu for cancel test");
+    flushSync(() => menuItemByLabel("Export selection as CSV…").click());
+    await nextTick();
+    await nextTick();
+    assert(writeCalls.length === writesBeforeCancel, "Canceled save must not call write_sql_file");
+    assert(document.querySelectorAll(".toasts .toast").length === toastsBeforeCancel, "Canceled save must not emit a toast");
+
+    // 5b. Write failure -> localized error toast
+    saveHandler = (opts) => Promise.resolve(`/tmp/${opts.defaultPath}`);
+    writeHandler = () => Promise.reject("Permission denied");
+    tbody.focus();
+    press(tbody, "F10", { shiftKey: true });
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Shift+F10 did not open menu for error test");
+    flushSync(() => menuItemByLabel("Export selection as CSV…").click());
+    await waitFor(
+      () => [...document.querySelectorAll('.toasts .toast[data-feedback-kind="error"] .toast-text')].some((el) => el.textContent.includes("Export failed: Permission denied")),
+      `Missing error toast: ${JSON.stringify(toastTexts())}`,
+    );
+
+    // 5c. Single-cell success
+    writeHandler = () => Promise.resolve(null);
+    tbody.focus();
+    press(tbody, "F10", { shiftKey: true });
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Shift+F10 did not open menu for single-cell export");
+    flushSync(() => menuItemByLabel("Export selection as CSV…").click());
+    await waitFor(() => writeCalls.length === writesBeforeCancel + 2, "Single-cell export did not write");
+    assert(writeCalls.at(-1).contents === '"formula"\r\n"\'=SUM(A1)"\r\n', `Unexpected single-cell CSV: ${JSON.stringify(writeCalls.at(-1).contents)}`);
+    await waitFor(() => toastTexts().some((m) => m === "Exported 1 cell as CSV"), "Missing 1-cell toast");
+
+    // 6. Snapshot-before-await race + in-flight disabled guard + concurrent guard
+    clickCell(cellAt(0, 0));
+    clickCell(cellAt(1, 2), { shiftKey: true });
+    let resolvePendingSave = null;
+    saveHandler = () => new Promise((resolve) => { resolvePendingSave = resolve; });
+    const savesBeforeRace = saveCalls.length;
+    const writesBeforeRace = writeCalls.length;
+
+    const raceBtn = document.querySelector(".grid-export-sel-btn");
+    flushSync(() => raceBtn.click());
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Footer dropdown did not open for race test");
+    flushSync(() => menuItemByLabel("Export selection as CSV…").click());
+    await waitFor(() => resolvePendingSave !== null, "Pending save dialog was not invoked");
+
+    // While dialog is open: footer button is disabled + spinner shown; context menu export items are disabled!
+    await waitFor(() => document.querySelector(".grid-export-sel-btn")?.disabled === true, "Footer button must be disabled while exporting");
+    assert(!!document.querySelector(".grid-export-sel-btn .grid-export-sel-spinner"), "Expected spinner while exporting");
+    rightClick(cellAt(0, 0));
+    await waitFor(() => document.querySelector(".grid-context-menu"), "Context menu did not open while exporting");
+    assert(menuItemByLabel("Export selection as CSV…").disabled, "CSV menu item must be disabled while exporting");
+    assert(menuItemByLabel("Export selection as JSON…").disabled, "JSON menu item must be disabled while exporting");
+    press(document.activeElement, "Escape");
+    await waitFor(() => !document.querySelector(".grid-context-menu"), "Context menu did not close");
+    assert(saveCalls.length === savesBeforeRace + 1, "Concurrent export call should not invoke save twice");
+
+    // Mutate cell (0,1) AND change selection to single cell (3, 4) WHILE save promise is still pending!
+    flushSync(() => cellAt(0, 1).dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    const raceEditor = await waitFor(() => document.querySelector(".cell-input"), "Editor did not open during pending save");
+    nativeSetter.call(raceEditor, "MUTATED_AFTER_OPEN");
+    flushSync(() => raceEditor.dispatchEvent(new Event("input", { bubbles: true })));
+    press(raceEditor, "Enter");
+    await waitFor(() => !document.querySelector(".cell-input"), "Race editor did not commit");
+    clickCell(cellAt(3, 4));
+
+    // Resolve pending save -> written file MUST contain pre-dialog snapshot (Alice, Bob Edited, 2x3 range)!
+    resolvePendingSave("/tmp/snapshot-race.csv");
+    await waitFor(() => writeCalls.length === writesBeforeRace + 1, "Snapshot race write did not finish");
+    assert(
+      writeCalls.at(-1).contents === [
+        '"id","name","formula"',
+        '"1","Alice","\'=SUM(A1)"',
+        '"2","Bob, ""Edited""","\'+1+2"',
+      ].join("\r\n") + "\r\n",
+      `Snapshot race corrupted exported payload:\n${writeCalls.at(-1).contents}`,
+    );
+    assert(!writeCalls.at(-1).contents.includes("MUTATED_AFTER_OPEN"), "Post-dialog mutation leaked into export!");
+    await waitFor(() => toastTexts().some((m) => m === "Exported 2×3 cells as CSV"), "Missing pre-dialog summary toast");
+
+    // 7. Standalone DataGrid: duplicate & __proto__ columns JSON + sanitizeExportFileName + GridRow React.memo isolation + unmount mid-dialog + empty rows guard
+    let pendingSpyCalls = 0;
+    const protoResult = {
+      columns: ["constructor", "toString", "__proto__", "prototype", "valueOf", "id", "id"],
+      rows: Array.from({ length: 12 }, (_, i) => [
+        `ctor-${i}`,
+        `str-${i}`,
+        i === 0 ? "proto-val" : null,
+        `p-${i}`,
+        `v-${i}`,
+        i * 10 + 1,
+        i * 10 + 2,
+      ]),
+      rowsAffected: null,
+      truncated: false,
+      elapsedMs: 1,
+    };
+    const emptyResult = { columns: ["id", "name"], rows: [], rowsAffected: null, truncated: false, elapsedMs: 1 };
+    let gridExportCtrl = null;
+    let unmountGridNow = null;
+    let switchToEmpty = null;
+
+    function StandaloneHarness() {
+      const [mounted, setMounted] = useState(true);
+      const [isEmpty, setIsEmpty] = useState(false);
+      const ctrlRef = useRef(null);
+      unmountGridNow = () => setMounted(false);
+      switchToEmpty = () => setIsEmpty(true);
+      const editingStub = {
+        canEdit: () => false,
+        pending: (r) => {
+          // Rows 0..1 are read by extractSelectionResult/selected; any call on r >= 2 can only come from GridRow re-rendering.
+          if (r >= 2) pendingSpyCalls += 1;
+          return undefined;
+        },
+        rowState: () => undefined,
+        onChange: noop,
+      };
+      const exportCfg = {
+        fileNameBase: "../evil/tbl\0:*.csv",
+        controllerRef: ctrlRef,
+      };
+      gridExportCtrl = ctrlRef;
+      return createElement(
+        ToastProvider,
+        null,
+        createElement(
+          "div",
+          { style: { height: "100vh", display: "flex", flexDirection: "column" } },
+          mounted
+            ? createElement(DataGrid, {
+                result: isEmpty ? emptyResult : protoResult,
+                editing: editingStub,
+                exportSelection: exportCfg,
+              })
+            : createElement("div", { id: "unmounted-marker" }, "unmounted"),
+        ),
+      );
+    }
+
+    flushSync(() => root.render(createElement(StandaloneHarness)));
+    await waitFor(() => document.querySelectorAll("tbody tr").length === 12, "Standalone proto grid did not render");
+
+    // Select rows 0..1 across all 7 columns (constructor, toString, __proto__, prototype, valueOf, id, id)
+    clickCell(cellAt(0, 0));
+    clickCell(cellAt(1, 6), { shiftKey: true });
+
+    // Measure GridRow React.memo isolation during exportingSelection false -> true -> false!
+    let resolveMemoSave = null;
+    saveHandler = () => new Promise((resolve) => { resolveMemoSave = resolve; });
+    const writesBeforeProto = writeCalls.length;
+    const spyBeforeExport = pendingSpyCalls;
+
+    void gridExportCtrl.current.exportSelection("json");
+    await waitFor(() => resolveMemoSave !== null, "Proto save dialog not opened");
+    resolveMemoSave("/tmp/proto.json");
+    await waitFor(() => writeCalls.length === writesBeforeProto + 1, "Proto JSON write did not complete");
+    await nextTick();
+    await nextTick();
+    assert(
+      pendingSpyCalls === spyBeforeExport,
+      `GridRow React.memo regression: pendingFn was invoked ${pendingSpyCalls - spyBeforeExport} times during exportSelection toggle!`,
+    );
+
+    assert(saveCalls.at(-1).defaultPath === "evil-tbl-selection.json", `Unsafe filename leaked: ${saveCalls.at(-1).defaultPath}`);
+    const protoParsed = JSON.parse(writeCalls.at(-1).contents);
+    assert(
+      JSON.stringify(protoParsed) === JSON.stringify({
+        columns: ["constructor", "toString", "__proto__", "prototype", "valueOf", "id", "id"],
+        rows: [
+          ["ctor-0", "str-0", "proto-val", "p-0", "v-0", 1, 2],
+          ["ctor-1", "str-1", null, "p-1", "v-1", 11, 12],
+        ],
+      }),
+      `Unexpected proto/duplicate JSON output: ${writeCalls.at(-1).contents}`,
+    );
+    assert(Object.getPrototypeOf({}) === Object.prototype && ({}).constructor === Object, "Object.prototype was polluted!");
+
+    // Empty rows guard: 0 save calls when rows are empty
+    flushSync(() => switchToEmpty());
+    await waitFor(() => document.querySelectorAll("tbody tr").length === 0, "Empty grid did not mount");
+    const savesBeforeEmpty = saveCalls.length;
+    await gridExportCtrl.current.exportSelection("csv");
+    assert(saveCalls.length === savesBeforeEmpty, "Empty grid must not open save dialog");
+
+    // Unmount mid-dialog safety
+    flushSync(() => root.render(createElement(StandaloneHarness, { key: "unmount-test" })));
+    await waitFor(() => document.querySelectorAll("tbody tr").length === 12, "Standalone grid remount failed");
+    clickCell(cellAt(0, 0));
+    let resolveUnmountSave = null;
+    saveHandler = () => new Promise((resolve) => { resolveUnmountSave = resolve; });
+    const writesBeforeUnmount = writeCalls.length;
+    const exportPromise = gridExportCtrl.current.exportSelection("csv");
+    await waitFor(() => resolveUnmountSave !== null, "Unmount test save not invoked");
+    flushSync(() => unmountGridNow());
+    await waitFor(() => document.getElementById("unmounted-marker"), "Grid did not unmount");
+    resolveUnmountSave("/tmp/late-after-unmount.csv");
+    await exportPromise;
+    await nextTick();
+    assert(writeCalls.length === writesBeforeUnmount, "Unmounted grid must not execute late write_sql_file");
+
+    // 8. QueryView (SqlWorkspace SQL query result DataGrid): context menu + footer dropdown + Chart switch cleanup
+    saveHandler = (opts) => Promise.resolve(`/tmp/${opts.defaultPath}`);
+    writeHandler = () => Promise.resolve(null);
+    const queue = new EditorQueue();
+    const completionCatalog = createCompletionCatalog(
+      () => Promise.resolve({}),
+      () => Promise.resolve({ searchPath: ["public"], schemas: ["public"] }),
+      () => Promise.resolve([]),
+    );
+
+    function QueryShell() {
+      const [sql, setSql] = useState("SELECT order_id, customer, total, status FROM orders;");
+      return createElement(
+        ToastProvider,
+        null,
+        createElement(
+          FeedbackDialogProvider,
+          null,
+          createElement(
+            "div",
+            { className: "sql-workspace", style: { height: "100vh", display: "flex", flexDirection: "column" } },
+            createElement(QueryView, {
+              queue,
+              onBusy: noop,
+              sessionId: "s-q",
+              canCancelQuery: true,
+              protection: "automatic",
+              connectionName: "Local PG",
+              database: "appdb",
+              env: "development",
+              kind: "postgres",
+              history: [],
+              visible: true,
+              focusRequest: 0,
+              assistant: null,
+              onExecuted: noop,
+              value: sql,
+              onChange: setSql,
+              completionCatalog,
+              completionRevision: 0,
+              onCompletionChanged: noop,
+              dark: false,
+            }),
+          ),
+        ),
+      );
+    }
+
+    flushSync(() => root.render(createElement(QueryShell)));
+    const runBtn = await waitFor(() => document.querySelector(".query-toolbar button.primary"), "QueryView Run button missing");
+    flushSync(() => runBtn.click());
+    await waitFor(() => document.querySelectorAll(".query-output-body tbody tr").length === 3, "QueryView result rows did not load");
+
+    // Select range (0,1)..(2,3) in QueryView DataGrid
+    clickCell(cellAt(0, 1));
+    clickCell(cellAt(2, 3), { shiftKey: true });
+    const qFooterBtn = await waitFor(() => document.querySelector(".query-result-status .grid-export-sel-btn"), "QueryView footer Export selection button missing");
+
+    // Export via context menu as CSV -> result-1-selection.csv
+    const writesBeforeQuery = writeCalls.length;
+    rightClick(cellAt(1, 2));
+    await waitFor(() => document.querySelector(".grid-context-menu"), "QueryView context menu did not open");
+    flushSync(() => menuItemByLabel("Export selection as CSV…").click());
+    await waitFor(() => writeCalls.length === writesBeforeQuery + 1, "QueryView CSV export did not write");
+    assert(saveCalls.at(-1).defaultPath === "result-1-selection.csv", `Unexpected QueryView defaultPath: ${saveCalls.at(-1).defaultPath}`);
+    assert(writeCalls.at(-1).contents.includes('"\'=HYPERLINK(""x"")"'), `QueryView CSV did not neutralize formula:\n${writeCalls.at(-1).contents}`);
+
+    // Export via QueryView footer dropdown as JSON -> result-1-selection.json
+    flushSync(() => qFooterBtn.click());
+    await waitFor(() => document.querySelector(".grid-context-menu"), "QueryView footer dropdown did not open");
+    flushSync(() => menuItemByLabel("Export selection as JSON…").click());
+    await waitFor(() => writeCalls.length === writesBeforeQuery + 2, "QueryView JSON export did not write");
+    assert(saveCalls.at(-1).defaultPath === "result-1-selection.json", `Unexpected QueryView JSON defaultPath: ${saveCalls.at(-1).defaultPath}`);
+    const qJson = JSON.parse(writeCalls.at(-1).contents);
+    assert(qJson.columns.join(",") === "customer,total,status" && qJson.rows.length === 3, `Unexpected QueryView JSON: ${writeCalls.at(-1).contents}`);
+
+    // Switching QueryOutput to Chart hides the selection badge and footer export button
+    const chartBtn = [...document.querySelectorAll(".result-switch button")].find((b) => b.textContent.includes("Chart"));
+    assert(chartBtn, "Chart button missing in QueryOutput");
+    flushSync(() => chartBtn.click());
+    await waitFor(() => !document.querySelector(".query-result-status .grid-export-sel-btn"), "Selection export button leaked into Chart view");
+
+    window.webkit.messageHandlers.result.postMessage("ok");
+  } catch (err) {
+    if (err?.message !== "__DONE__") {
+      window.webkit?.messageHandlers?.result?.postMessage(`FAIL: ${err?.message ?? err}\n${err?.stack ?? ""}`);
+    }
+  }
+</script>
+</body>
+</html>

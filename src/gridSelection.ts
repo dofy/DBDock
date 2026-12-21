@@ -1,4 +1,5 @@
-import type { Cell } from "./api";
+import type { Cell, QueryResult } from "./api";
+import { serializeResult, type ExportFormat } from "./sqlResultExport";
 
 export interface CellCoord {
   r: number;
@@ -557,4 +558,92 @@ export function serializeSelectionToJson(
     return obj;
   });
   return JSON.stringify(records, null, 2);
+}
+
+const EXPORT_CONTROL_CHARS = /[\u0000-\u001f\u007f]/g;
+const EXPORT_RESERVED_CHARS = /[/\\<>:"|?*]+/g;
+const EXPORT_REDUNDANT_EXT = /\.(?:csv|json)$/i;
+const EXPORT_BASE_MAX_CHARS = 64;
+
+/**
+ * Extracts selected columns and rows in visual ascending order for single cell,
+ * rectangular range, and non-contiguous multi-row selections.
+ * Reads staged dirty edits via `valueAt`, normalizes `undefined` (untouched DEFAULT)
+ * to `null`, and keeps positional arrays so duplicate and prototype-named columns
+ * (`constructor`, `toString`, `__proto__`, `prototype`, `valueOf`) are always safe.
+ */
+export function extractSelectionResult(
+  state: GridSelectionState,
+  columns: readonly string[],
+  valueAt: (r: number, c: number) => Cell | undefined,
+): Pick<QueryResult, "columns" | "rows"> {
+  const colCount = columns.length;
+  if (state.kind === "none" || colCount <= 0) {
+    return { columns: [], rows: [] };
+  }
+  const rowIndexes = getSelectedRowsAscending(state).filter((r) => Number.isInteger(r) && r >= 0);
+  if (!rowIndexes.length) {
+    return { columns: [], rows: [] };
+  }
+
+  let startCol = 0;
+  let endCol = colCount - 1;
+  if (state.kind === "range") {
+    const range = getSelectionRange(state, colCount);
+    if (!range) return { columns: [], rows: [] };
+    startCol = Math.max(0, Math.min(colCount - 1, range.minC));
+    endCol = Math.max(startCol, Math.min(colCount - 1, range.maxC));
+  }
+
+  const selectedColumns = columns.slice(startCol, endCol + 1);
+  const rows: Cell[][] = rowIndexes.map((r) => {
+    const row: Cell[] = [];
+    for (let c = startCol; c <= endCol; c++) {
+      row.push(normalizeJsonCellValue(valueAt(r, c)));
+    }
+    return row;
+  });
+
+  return { columns: selectedColumns, rows };
+}
+
+/**
+ * Produces a cross-platform safe default filename (`<base>-selection.<ext>` or
+ * `selection.<ext>` when sanitized base is empty) by stripping path separators,
+ * NUL/control characters, path traversal dots, and reserved filename characters.
+ */
+export function sanitizeExportFileName(
+  baseName: string | null | undefined,
+  format: ExportFormat,
+): string {
+  const ext: ExportFormat = format === "json" ? "json" : "csv";
+  let base = String(baseName ?? "")
+    .replace(EXPORT_CONTROL_CHARS, "")
+    .replace(EXPORT_RESERVED_CHARS, "-")
+    .replace(/\.{2,}/g, "")
+    .replace(EXPORT_REDUNDANT_EXT, "")
+    .replace(/\s+/g, " ")
+    .replace(/-{2,}/g, "-")
+    .replace(/^[\s.-]+|[\s.-]+$/g, "");
+  if (base.length > EXPORT_BASE_MAX_CHARS) {
+    base = Array.from(base).slice(0, EXPORT_BASE_MAX_CHARS).join("").replace(/[\s.-]+$/g, "");
+  }
+  if (!base) return `selection.${ext}`;
+  return `${base}-selection.${ext}`;
+}
+
+/**
+ * Serializes the active grid selection by delegating directly to `serializeResult`
+ * in `src/sqlResultExport.ts` (preserving CSV formula neutralization and positional
+ * JSON `{ columns, rows }` output without duplicating serialization logic).
+ */
+export function serializeSelectionExport(
+  state: GridSelectionState,
+  columns: readonly string[],
+  valueAt: (r: number, c: number) => Cell | undefined,
+  format: ExportFormat,
+): string {
+  const extracted = extractSelectionResult(state, columns, valueAt);
+  if (!extracted.columns.length || !extracted.rows.length) return "";
+  return serializeResult(extracted, format);
 }

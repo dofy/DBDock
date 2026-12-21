@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChartNoAxesColumn, CheckCircle2, Table2 } from "lucide-react";
 import { t, tf, tfPlural } from "../i18n";
 import type { QueryResult } from "../api";
 import { CHART_LIMIT, chartBars, chartColumns } from "../resultChart";
-import { DataGrid } from "./DataGrid";
+import { DataGrid, type DataGridExportSelection, type GridSelectionSummary } from "./DataGrid";
 
 interface ChartState {
   result: QueryResult;
@@ -49,7 +49,7 @@ function ResultChart({ state, metrics, onChange }: {
   </section>;
 }
 
-export function QueryOutput({ result, elapsed, emptyState, leading, exportAllAction, banner, dimmed }: {
+export function QueryOutput({ result, elapsed, emptyState, leading, exportAllAction, banner, dimmed, exportSelection, onSelectionSummaryChange }: {
   result: QueryResult;
   elapsed: number | null;
   emptyState?: ReactNode;
@@ -57,6 +57,8 @@ export function QueryOutput({ result, elapsed, emptyState, leading, exportAllAct
   exportAllAction?: ReactNode;
   banner?: ReactNode;
   dimmed?: boolean;
+  exportSelection?: DataGridExportSelection;
+  onSelectionSummaryChange?: (summary: GridSelectionSummary) => void;
 }) {
   const { metrics, label } = useMemo(() => chartColumns(result), [result]);
   const [chart, setChart] = useState<ChartState>();
@@ -65,6 +67,19 @@ export function QueryOutput({ result, elapsed, emptyState, leading, exportAllAct
     if (chart && chart.result !== result) setChart(undefined);
   }, [chart, result]);
   const current = chart?.result === result ? chart : undefined;
+  const onSelectionSummaryChangeRef = useRef(onSelectionSummaryChange);
+  onSelectionSummaryChangeRef.current = onSelectionSummaryChange;
+  useEffect(() => {
+    if (current) {
+      onSelectionSummaryChangeRef.current?.({
+        mode: "none",
+        rowCount: 0,
+        colCount: 0,
+        cellCount: 0,
+        selectedRows: [],
+      });
+    }
+  }, [current]);
   return <>
     <header className="result-heading">
       {leading ? (
@@ -92,7 +107,12 @@ export function QueryOutput({ result, elapsed, emptyState, leading, exportAllAct
     {banner}
     <div className={`query-output-body${dimmed ? " results-stale-running" : ""}`}>
       {current ? <ResultChart state={current} metrics={metrics} onChange={setChart} />
-        : <DataGrid result={result} emptyState={emptyState} />}
+        : <DataGrid
+            result={result}
+            emptyState={emptyState}
+            exportSelection={exportSelection}
+            onSelectionSummaryChange={onSelectionSummaryChange}
+          />}
     </div>
   </>;
 }

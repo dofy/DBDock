@@ -5,7 +5,8 @@ import { useToast } from "./Toast";
 import { Modal } from "./Modal";
 import { isImeKey, topLayer } from "../layers";
 import { api, cancellableBrowserRequest, errorDiagnostic, errText, type Cell, type Change, type Kind, type MetadataKind, type QueryResult, type SqlProtection, type TableData, type TableFilter } from "../api";
-import { DataGrid, ResultEmpty, type GridEditing, type GridSelectionSummary, type RowState, type Selection } from "./DataGrid";
+import { DataGrid, ResultEmpty, type DataGridExportSelection, type DataGridExportSelectionHandle, type GridEditing, type GridSelectionSummary, type RowState, type Selection } from "./DataGrid";
+import { SelectionExportButton } from "./SelectionExportButton";
 import { RowDetails } from "./RowDetails";
 import { SqlInput } from "./SqlInput";
 import { describeVisualFilter, VisualFilter } from "./VisualFilter";
@@ -88,6 +89,8 @@ export function TableView({ sessionId, connectionId, database, kind, schema, tab
     cellCount: 0,
     selectedRows: [],
   });
+  const [exportingSelection, setExportingSelection] = useState(false);
+  const exportSelectionRef = useRef<DataGridExportSelectionHandle | null>(null);
   const [showRow, setShowRow] = useState(() => readStoredBool(ROW_DETAILS_OPEN_KEY, false));
   const [preview, setPreview] = useState<string[] | null>(null);
   const [copiedPreview, setCopiedPreview] = useState(false);
@@ -624,6 +627,18 @@ export function TableView({ sessionId, connectionId, database, kind, schema, tab
     () => buildTableColumnWidthScope(connectionId ?? sessionId, database ?? "", schema, table),
     [connectionId, sessionId, database, schema, table],
   );
+  const exportSelection = useMemo<DataGridExportSelection>(
+    () => ({
+      fileNameBase: table,
+      disabled: loading || busy,
+      controllerRef: exportSelectionRef,
+      onExportingChange: setExportingSelection,
+    }),
+    [table, loading, busy],
+  );
+  const handleFooterExportSelection = useCallback((format: "csv" | "json") => {
+    void exportSelectionRef.current?.exportSelection(format);
+  }, []);
   const addRow = () => {
     const id = nextInsertId.current++;
     setInserted((rows) => [...rows, { id, cells: columns.map(() => undefined) }]);
@@ -844,6 +859,7 @@ export function TableView({ sessionId, connectionId, database, kind, schema, tab
             onFilterByValue={filterByValue}
             canFilterByValue={canFilterByValue}
             filterByValueDisabled={loading || busy}
+            exportSelection={exportSelection}
           />
           {rowOpen && rowSelected && <RowDetails
             columns={columns} types={colTypes} primaryKeys={pk}
@@ -925,16 +941,23 @@ export function TableView({ sessionId, connectionId, database, kind, schema, tab
           {tf("Enter a whole number from 1 to {max}.", { max: MAX_PAGE_SIZE })}
         </span>}
         {!loading && data && (selectionSummary.mode === "range" || selectionSummary.mode === "rows") && (
-          <span className="table-selection-summary" role="status" aria-live="polite">
-            {selectionSummary.mode === "rows"
-              ? tfPlural(selectionSummary.rowCount, "{count} row selected", "{count} rows selected", { count: selectionSummary.rowCount })
-              : <>
-                  {tfPlural(selectionSummary.cellCount, "{count} cell selected", "{count} cells selected", { count: selectionSummary.cellCount })}
-                  {selectionSummary.rowCount > 1 && selectionSummary.colCount > 1 && (
-                    <span className="table-selection-dims">({selectionSummary.rowCount}×{selectionSummary.colCount})</span>
-                  )}
-                </>}
-          </span>
+          <div className="grid-selection-actions">
+            <span className="table-selection-summary" role="status" aria-live="polite">
+              {selectionSummary.mode === "rows"
+                ? tfPlural(selectionSummary.rowCount, "{count} row selected", "{count} rows selected", { count: selectionSummary.rowCount })
+                : <>
+                    {tfPlural(selectionSummary.cellCount, "{count} cell selected", "{count} cells selected", { count: selectionSummary.cellCount })}
+                    {selectionSummary.rowCount > 1 && selectionSummary.colCount > 1 && (
+                      <span className="table-selection-dims">({selectionSummary.rowCount}×{selectionSummary.colCount})</span>
+                    )}
+                  </>}
+            </span>
+            <SelectionExportButton
+              disabled={loading || busy || !display?.rows.length}
+              exporting={exportingSelection}
+              onExport={handleFooterExportSelection}
+            />
+          </div>
         )}
         {loading ? <span className="loading-status" role="status"><span className="loading-spinner" aria-hidden="true" />{t("Loading rows…")}</span> : data && <>
           {(kind === "postgres" || kind === "mysql") && <span className="muted table-info" title={t("Table browsing uses a separate connection and shows committed data.")} aria-label={t("Table browsing uses a separate connection and shows committed data.")}><Info size={14} /></span>}

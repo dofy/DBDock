@@ -20,6 +20,8 @@ interface Props {
   y: number;
   label: string;
   groups: readonly GridContextMenuGroup[];
+  placement?: "below" | "above";
+  triggerRef?: RefObject<HTMLElement | null>;
   scrollContainerRef?: RefObject<HTMLElement | null>;
   onClose: (restoreFocus: boolean) => void;
 }
@@ -32,18 +34,20 @@ export function clampMenuPosition(
   viewportWidth: number,
   viewportHeight: number,
   margin = 8,
+  placement: "below" | "above" = "below",
 ): { left: number; top: number } {
   const safeW = Number.isFinite(menuWidth) && menuWidth > 0 ? menuWidth : 0;
   const safeH = Number.isFinite(menuHeight) && menuHeight > 0 ? menuHeight : 0;
   const maxLeft = Math.max(margin, viewportWidth - safeW - margin);
   const maxTop = Math.max(margin, viewportHeight - safeH - margin);
+  const rawTop = placement === "above" ? y - safeH : y;
   return {
     left: Math.round(Math.max(margin, Math.min(x, maxLeft))),
-    top: Math.round(Math.max(margin, Math.min(y, maxTop))),
+    top: Math.round(Math.max(margin, Math.min(rawTop, maxTop))),
   };
 }
 
-export function GridContextMenu({ x, y, label, groups, scrollContainerRef, onClose }: Props) {
+export function GridContextMenu({ x, y, label, groups, placement = "below", triggerRef, scrollContainerRef, onClose }: Props) {
   const menuRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
@@ -63,6 +67,7 @@ export function GridContextMenu({ x, y, label, groups, scrollContainerRef, onClo
         window.innerWidth,
         window.innerHeight,
         8,
+        placement,
       );
       menu.style.left = `${pos.left}px`;
       menu.style.top = `${pos.top}px`;
@@ -128,6 +133,7 @@ export function GridContextMenu({ x, y, label, groups, scrollContainerRef, onClo
 
     const onOutside = (event: Event) => {
       if (topLayer() !== menu || !(event.target instanceof Node)) return;
+      if (triggerRef?.current?.contains(event.target)) return;
       if (!menu.contains(event.target)) {
         closeRef.current(false);
       }
@@ -184,7 +190,7 @@ export function GridContextMenu({ x, y, label, groups, scrollContainerRef, onClo
       window.removeEventListener("resize", onResize);
       window.removeEventListener("blur", onBlur);
     };
-  }, [x, y, scrollContainerRef]);
+  }, [x, y, placement, triggerRef, scrollContainerRef]);
 
   const visibleGroups = groups.filter((group) => group.items.length > 0);
 

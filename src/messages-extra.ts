@@ -894,3 +894,22 @@ Object.assign(extraMessages, {
   'Copied {count} row as JSON': ['已复制 {count} 行为 JSON', '已複製 {count} 列為 JSON', '{count} 行を JSON としてコピーしました'],
   'Copied {count} rows as JSON': ['已复制 {count} 行为 JSON', '已複製 {count} 列為 JSON', '{count} 行を JSON としてコピーしました'],
 });
+
+// 1.6.0 Lane B PR-B4: DataGrid export selection
+Object.assign(extraMessages, {
+  'Export selection': ['导出选区', '匯出選取範圍', '選択範囲をエクスポート'],
+  'Export selection as CSV…': ['导出选区为 CSV…', '將選取範圍匯出為 CSV…', '選択範囲を CSV でエクスポート…'],
+  'Export selection as JSON…': ['导出选区为 JSON…', '將選取範圍匯出為 JSON…', '選択範囲を JSON でエクスポート…'],
+  'Exported {count} cell as CSV': ['已导出 {count} 个单元格为 CSV', '已將 {count} 個儲存格匯出為 CSV', '{count} セルを CSV にエクスポートしました'],
+  'Exported {count} cells as CSV': ['已导出 {count} 个单元格为 CSV', '已將 {count} 個儲存格匯出為 CSV', '{count} セルを CSV にエクスポートしました'],
+  'Exported {count} cell as JSON': ['已导出 {count} 个单元格为 JSON', '已將 {count} 個儲存格匯出為 JSON', '{count} セルを JSON にエクスポートしました'],
+  'Exported {count} cells as JSON': ['已导出 {count} 个单元格为 JSON', '已將 {count} 個儲存格匯出為 JSON', '{count} セルを JSON にエクスポートしました'],
+  'Exported {rows}×{cols} cells as CSV': ['已导出 {rows}×{cols} 单元格为 CSV', '已將 {rows}×{cols} 儲存格匯出為 CSV', '{rows}×{cols} セルを CSV にエクスポートしました'],
+  'Exported {rows}×{cols} cells as JSON': ['已导出 {rows}×{cols} 单元格为 JSON', '已將 {rows}×{cols} 儲存格匯出為 JSON', '{rows}×{cols} セルを JSON にエクスポートしました'],
+  'Exported {count} row as CSV': ['已导出 {count} 行为 CSV', '已將 {count} 列匯出為 CSV', '{count} 行を CSV にエクスポートしました'],
+  'Exported {count} rows as CSV': ['已导出 {count} 行为 CSV', '已將 {count} 列匯出為 CSV', '{count} 行を CSV にエクスポートしました'],
+  'Exported {count} row as JSON': ['已导出 {count} 行为 JSON', '已將 {count} 列匯出為 JSON', '{count} 行を JSON にエクスポートしました'],
+  'Exported {count} rows as JSON': ['已导出 {count} 行为 JSON', '已將 {count} 列匯出為 JSON', '{count} 行を JSON にエクスポートしました'],
+  'Export failed: {error}': ['导出失败：{error}', '匯出失敗：{error}', 'エクスポートに失敗しました: {error}'],
+  'Export failed. Try again.': ['导出失败，请重试。', '匯出失敗，請重試。', 'エクスポートできませんでした。もう一度お試しください。'],
+});
