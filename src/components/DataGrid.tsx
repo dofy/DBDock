@@ -673,18 +673,7 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
         role="region"
         aria-label={t("Data grid")}
       >
-        <table
-          className={windowed ? "grid data-grid grid-windowed" : "grid data-grid"}
-          aria-rowcount={result.rows.length + 1}
-          onMouseDown={(e) => {
-            if (e.button !== 0) return;
-            const target = e.target instanceof Element ? e.target : null;
-            if (target?.closest(".cell-input, input, textarea")) return;
-            if (e.shiftKey) e.preventDefault();
-            const docSel = window.getSelection();
-            if (docSel && !docSel.isCollapsed) docSel.removeAllRanges();
-          }}
-        >
+        <table className={windowed ? "grid data-grid grid-windowed" : "grid data-grid"} aria-rowcount={result.rows.length + 1}>
           <thead>
             <tr>
               <th className="rownum">#</th>
@@ -702,6 +691,14 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
           <tbody
             ref={attachGridBody}
             tabIndex={result.rows.length ? 0 : undefined}
+            onMouseDown={(e) => {
+              if (e.button !== 0) return;
+              const target = e.target instanceof Element ? e.target : null;
+              if (!target?.closest("tbody td") || target.closest(".cell-input, input, textarea, button, a")) return;
+              if (e.shiftKey) e.preventDefault();
+              const docSel = window.getSelection();
+              if (docSel && !docSel.isCollapsed) docSel.removeAllRanges();
+            }}
             onFocus={(e) => {
               if (e.target === e.currentTarget && !sel && result.rows.length && e.currentTarget.matches(":focus-visible")) {
                 revealCell.current = true;

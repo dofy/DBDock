@@ -44,7 +44,7 @@
       if (value) return value;
       await nextFrame();
     }
-    throw new Error(message);
+    throw new Error(typeof message === "function" ? message() : message);
   }
 
   async function nativeMouse(action, x, y, opts = {}) {
@@ -115,6 +115,19 @@
     return ev;
   }
 
+  function fillTextarea(node, value) {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(node, value);
+    flushSync(() => node.dispatchEvent(new Event("input", { bubbles: true })));
+  }
+
+  function sortButton(colName) {
+    const btn = [...document.querySelectorAll("thead th button.grid-sort")].find(
+      (b) => b.querySelector("span")?.textContent?.trim() === colName,
+    );
+    assert(btn, `Missing sort header button for "${colName}"`);
+    return btn;
+  }
+
   try {
     updateSettings({ language: "en", theme: "light" });
     document.documentElement.dataset.theme = "light";
@@ -139,8 +152,9 @@
       ["2026-12-13T18:04:11.120Z", "2026-12-13T18:04:11.120Z", "10.0.0.42", "Safari/605.1.15", "user-row-5-identifier"],
     ];
 
+    const tableDataCalls = [];
     window.__TAURI_INTERNALS__ = {
-      invoke(cmd) {
+      invoke(cmd, args) {
         if (cmd === "sql_structure") {
           return Promise.resolve({
             columns: ["name", "type", "key"],
@@ -155,6 +169,7 @@
           });
         }
         if (cmd === "sql_table_data") {
+          tableDataCalls.push(args ?? {});
           return Promise.resolve({
             result: { columns, rows, elapsedMs: 1 },
             sql: 'SELECT * FROM "session" ORDER BY "updatedAt" DESC LIMIT 100 OFFSET 0',
@@ -298,20 +313,143 @@
     assertNoNativeSelection("after mouse drag starting from # rownum column");
 
     // -------------------------------------------------------------------------
-    // 4. Cmd+C / Ctrl+C copy after normal click and after Shift-Click
+    // 4. Cmd+C / Ctrl+C copy dispatched directly to document.activeElement
     // -------------------------------------------------------------------------
     await nativeClick(cellAt(0, 2));
     await waitFor(() => selectedCoords()?.r === 0 && selectedCoords()?.c === 2, "Click (0, 2) failed");
-    press(tbody, "c", { metaKey: true });
-    assert(copied.at(-1) === "178.173.230.11", `Cmd+C after click copied "${copied.at(-1)}" instead of "178.173.230.11"`);
+    assert(document.activeElement === tbody, "Expected tbody active before Cmd+C");
+    let beforeCopy = copied.length;
+    press(document.activeElement, "c", { metaKey: true });
+    assert(
+      copied.length === beforeCopy + 1 && copied.at(-1) === "178.173.230.11",
+      `Cmd+C after click expected +1 copy "178.173.230.11", got len=${copied.length} (before=${beforeCopy}) val="${copied.at(-1)}"`,
+    );
 
     await nativeClick(cellAt(2, 2), { shift: true });
     await waitFor(() => selectedCoords()?.r === 2 && selectedCoords()?.c === 2, "Shift-Click (2, 2) failed");
+    assert(document.activeElement === tbody, "Expected tbody active after Shift-Click");
     assertNoNativeSelection("after Shift-Click before copy");
-    press(tbody, "c", { metaKey: true });
-    assert(copied.at(-1) === "103.160.180.50", `Cmd+C after Shift-Click copied "${copied.at(-1)}" instead of "103.160.180.50"`);
-    press(tbody, "c", { ctrlKey: true });
-    assert(copied.at(-1) === "103.160.180.50", `Ctrl+C after Shift-Click copied "${copied.at(-1)}" instead of "103.160.180.50"`);
+    beforeCopy = copied.length;
+    press(document.activeElement, "c", { metaKey: true });
+    assert(
+      copied.length === beforeCopy + 1 && copied.at(-1) === "103.160.180.50",
+      `Cmd+C after Shift-Click expected +1 copy "103.160.180.50", got len=${copied.length} (before=${beforeCopy}) val="${copied.at(-1)}"`,
+    );
+    beforeCopy = copied.length;
+    press(document.activeElement, "c", { ctrlKey: true });
+    assert(
+      copied.length === beforeCopy + 1 && copied.at(-1) === "103.160.180.50",
+      `Ctrl+C after Shift-Click expected +1 copy "103.160.180.50", got len=${copied.length} (before=${beforeCopy}) val="${copied.at(-1)}"`,
+    );
+
+    // -------------------------------------------------------------------------
+    // 4b. Round 2 P1: Editing draft + Shift-Click sort header preserves draft
+    // -------------------------------------------------------------------------
+    assert(!document.querySelector(".pending-bar"), "Expected pendingCount === 0 before edit-then-sort test");
+    assert(tableDataCalls.length === 1, `Expected initial 1 sql_table_data call, got ${tableDataCalls.length}`);
+    flushSync(() => cellAt(0, 2).dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    const draftEditor = await waitFor(() => document.querySelector("textarea.cell-input"), "Row 0 ipAddress editor did not open");
+    assert(document.activeElement === draftEditor, "Row 0 ipAddress editor not focused");
+    fillTextarea(draftEditor, "DRAFT-unique-701");
+
+    // Shift-Click updatedAt sort button in thead without pressing Enter first:
+    // editor must blur & stage draft immediately, and sql_table_data must NOT reload!
+    await nativeClick(sortButton("updatedAt"), { shift: true });
+    await waitFor(
+      () => document.querySelector(".pending-summary")?.textContent?.trim() === "1 pending change",
+      "Shift-Click sort header did not blur & stage DRAFT-unique-701 into pending bar",
+    );
+    assert(
+      tableDataCalls.length === 1,
+      `Shift-Click sort during edit reloaded sql_table_data prematurely (count=${tableDataCalls.length})`,
+    );
+    assert(
+      cellAt(0, 2).textContent === "DRAFT-unique-701",
+      `Expected draft "DRAFT-unique-701" staged in cell (0,2), got "${cellAt(0, 2).textContent}"`,
+    );
+    assertNoNativeSelection("after Shift-Click on sort header while editing (0 -> 1 pending)");
+
+    // Because mounting .pending-bar shifts thead down between mousedown and mouseup when pendingCount was 0,
+    // also test Shift-Click on sort header when .pending-bar is already mounted (no layout shift):
+    // single Shift-Click must stage the 2nd draft AND open the unsaved confirmation dialog directly!
+    if (!document.querySelector(".feedback-dialog[open]")) {
+      flushSync(() => cellAt(1, 2).dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+      const draftEditor2 = await waitFor(() => document.querySelector("textarea.cell-input"), "Row 1 ipAddress editor did not open");
+      fillTextarea(draftEditor2, "DRAFT-unique-702");
+      await nativeClick(sortButton("updatedAt"), { shift: true });
+    }
+    const unsavedDlg = await waitFor(
+      () => document.querySelector(".feedback-dialog[open]"),
+      () => `Expected unsaved changes confirm dialog on Shift-Click sort (calls=${tableDataCalls.length}, pending=${document.querySelector(".pending-summary")?.textContent})`,
+    );
+    assert(
+      tableDataCalls.length === 1,
+      `Shift-Click sort before confirming reloaded sql_table_data (count=${tableDataCalls.length})`,
+    );
+    assertNoNativeSelection("after Shift-Click on sort header opening confirm dialog");
+
+    // Cancel confirmation dialog: staged drafts and pending summary must remain intact
+    const cancelBtn = [...unsavedDlg.querySelectorAll("button")].find((b) => b.textContent.trim() === "Cancel");
+    assert(cancelBtn, "Cancel button missing in unsaved confirm dialog");
+    flushSync(() => cancelBtn.click());
+    await waitFor(() => !document.querySelector(".feedback-dialog[open]"), "Unsaved confirm dialog did not close");
+    assert(tableDataCalls.length === 1, `Cancel unsaved sort must not trigger reload (count=${tableDataCalls.length})`);
+    assert(
+      cellAt(0, 2).textContent === "DRAFT-unique-701",
+      `Expected draft "DRAFT-unique-701" preserved after cancel, got "${cellAt(0, 2).textContent}"`,
+    );
+    assert(
+      cellAt(1, 2).textContent === "DRAFT-unique-702",
+      `Expected draft "DRAFT-unique-702" preserved after cancel, got "${cellAt(1, 2).textContent}"`,
+    );
+    assert(
+      document.querySelector(".pending-summary")?.textContent?.trim() === "2 pending changes",
+      `Expected "2 pending changes" preserved after cancel, got "${document.querySelector(".pending-summary")?.textContent}"`,
+    );
+
+    // Discard staged edit cleanly
+    const discardBtn = [...document.querySelectorAll(".pending-bar button")].find((b) => b.textContent.includes("Discard"));
+    assert(discardBtn, "Pending bar Discard button missing");
+    flushSync(() => discardBtn.click());
+    const discardDlg = await waitFor(() => document.querySelector(".feedback-dialog[open]"), "Discard confirm dialog missing");
+    const confirmDiscardBtn = [...discardDlg.querySelectorAll("button")].find((b) => b.textContent.trim() === "Discard");
+    assert(confirmDiscardBtn, "Confirm Discard button missing");
+    flushSync(() => confirmDiscardBtn.click());
+    await waitFor(() => !document.querySelector(".pending-bar"), "Pending bar did not clear");
+
+    // -------------------------------------------------------------------------
+    // 4c. Clean table: both normal click and Shift-Click on sort headers work
+    // -------------------------------------------------------------------------
+    const callsBeforeCleanSort = tableDataCalls.length;
+    await nativeClick(sortButton("updatedAt"));
+    await waitFor(
+      () => tableDataCalls.length === callsBeforeCleanSort + 1 && tableDataCalls.at(-1)?.orderBy === "updatedAt",
+      "Normal click on updatedAt sort header did not trigger sql_table_data with orderBy=updatedAt",
+    );
+    await nativeClick(sortButton("createdAt"), { shift: true });
+    await waitFor(
+      () => tableDataCalls.length === callsBeforeCleanSort + 2 && tableDataCalls.at(-1)?.orderBy === "createdAt",
+      "Shift-Click on createdAt sort header did not trigger sql_table_data with orderBy=createdAt",
+    );
+    assertNoNativeSelection("after clean Shift-Click on sort header");
+
+    // -------------------------------------------------------------------------
+    // 4d. Shift-Click tbody cell from external WHERE filter input moves focus
+    //     to tbody without native selection and ArrowDown advances immediately
+    // -------------------------------------------------------------------------
+    const whereInput = await waitFor(() => document.querySelector(".table-filter-bar .filter .cm-content"), "WHERE filter input missing");
+    whereInput.focus();
+    await nextFrame();
+    assert(
+      document.activeElement === whereInput || whereInput.contains(document.activeElement),
+      `Expected WHERE filter focused, got ${document.activeElement?.tagName}.${document.activeElement?.className}`,
+    );
+    await nativeClick(cellAt(1, 1), { shift: true });
+    await waitFor(() => selectedCoords()?.r === 1 && selectedCoords()?.c === 1, "Shift-Click from WHERE input did not select (1, 1)");
+    assert(document.activeElement === tbody, "Shift-Click from WHERE input did not move focus to tbody");
+    assertNoNativeSelection("after Shift-Click from WHERE filter input");
+    press(document.activeElement, "ArrowDown");
+    await waitFor(() => selectedCoords()?.r === 2 && selectedCoords()?.c === 1, "ArrowDown after Shift-Click from WHERE input did not move to (2, 1)");
 
     // -------------------------------------------------------------------------
     // 5a. Double-click & Enter open inline .cell-input editor with text selection

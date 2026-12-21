@@ -29,6 +29,9 @@ final class MouseInput: NSObject, WKScriptMessageHandlerWithReply {
     private var nextEventNumber = 1
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
                                replyHandler: @escaping (Any?, String?) -> Void) {
+        guard message.frameInfo.isMainFrame else {
+            replyHandler(nil, "Mouse input is restricted to the main frame"); return
+        }
         guard let web = message.webView, let args = message.body as? [String: Any],
               let action = args["action"] as? String,
               let x = (args["x"] as? NSNumber)?.doubleValue,
@@ -95,7 +98,10 @@ configuration.userContentController.add(ResultReceiver(), name: "result")
 if CommandLine.arguments[1].hasSuffix("/vimInput.html") || CommandLine.arguments[1].hasSuffix("?case=group-ime") {
     configuration.userContentController.addScriptMessageHandler(MarkedTextInput(), contentWorld: .page, name: "ime")
 }
-if CommandLine.arguments[1].hasSuffix("/dataGridShiftSelect.html") {
+if let url = URL(string: CommandLine.arguments[1]),
+   let host = url.host,
+   (host == "127.0.0.1" || host == "localhost"),
+   (url.path == "/tests/webkit/dataGridShiftSelect.html" || url.path == "/dataGridShiftSelect.html") {
     configuration.userContentController.addScriptMessageHandler(MouseInput(), contentWorld: .page, name: "mouse")
 }
 var width: Double = 800
