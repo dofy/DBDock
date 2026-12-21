@@ -2,7 +2,7 @@
 
 <h1 align="center">DBDock</h1>
 
-<p align="center"><strong>データベースのための使いやすい作業空間。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.4.1</p>
+<p align="center"><strong>データベースのための使いやすい作業空間。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.5.1</p>
 
 <p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · 日本語<br />
 <a href="https://dbdock.phpz.org/">公式サイト</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/releases">ダウンロードとリリースノート</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
@@ -16,6 +16,9 @@
 </p>
 
 DBDock は **MySQL、PostgreSQL、SQLite、Redis、MongoDB、Cloudflare D1** に対応するデスクトップデータベースクライアントです。SSH トンネル、接続グループ、環境タグ、Vim 対応エディターを備えています。
+
+> [!WARNING]
+> **DBDock 1.5.1 では、名前が `$` で始まるフィールドを含む MongoDB ドキュメントの編集は避けてください。** 保存すると同じ階層のフィールドが失われることがあります。修正版はまだリリースされていません。
 
 <p align="center"><img src="docs/images/connections.png" alt="DBDock connection groups and environment tags" width="900" /></p>
 

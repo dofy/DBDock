@@ -2,17 +2,23 @@
 
 ## 1.5.1
 
+> [!WARNING]
+> **Avoid editing MongoDB documents with field names starting with `$` in DBDock 1.5.1.** Saving these documents can still drop sibling fields. A fix has not yet been released.
+
 ### Data grid
 
 - Fixed `Shift+Click` and mouse dragging across cells or row numbers (`#`) in `DataGrid` triggering native WebKit cross-cell text selection highlights. Grid focus stays on the active single cell while preserving text selection in cell details, Row Details, inline cell editors, and the SQL editor, as well as `Cmd+C` / `Ctrl+C` cell copying.
 
 ### 简体中文
 
+> [!WARNING]
+> **请避免在 DBDock 1.5.1 中编辑包含 `$` 前缀字段的 MongoDB 文档。** 保存这类文档仍可能丢失同级字段，修复尚未发布。
+
 #### 数据网格
 
 - 修复在数据网格（`DataGrid`）中对单元格或行号列（`#`）执行 `Shift+Click` 或跨格拖拽时，WebKit 触发原生跨行跨列文字选中高亮的问题。网格保持单格焦点选区，同时完整保留单元格详情、行详情（RowDetails）、行内编辑器与 SQL 编辑器的文字选中能力，以及 `Cmd+C` / `Ctrl+C` 单元格复制。
 
-## 1.5.0 (Unreleased)
+## 1.5.0
 
 > [!WARNING]
 > **Avoid editing MongoDB documents with field names starting with `$` in DBDock 1.5.0.** Opening and saving them again can drop sibling fields. For example, `{"x":{"$date":0,"s":1}}` may be read as a single date at `x`, losing `s`. This is a pre-existing issue and a high priority for 1.6.0.
