@@ -488,14 +488,14 @@ pub(crate) fn compute_token(
 pub(crate) fn parse_token_db(token: &str) -> Result<u32, RedisEditError> {
     let rest = token
         .strip_prefix("v1:")
-        .ok_or_else(|| RedisEditError::db_mismatch("invalid edit token format"))?;
+        .ok_or_else(|| RedisEditError::invalid_input("invalid edit token format"))?;
     let (db_str, digest) = rest
         .split_once(':')
-        .ok_or_else(|| RedisEditError::db_mismatch("invalid edit token format"))?;
+        .ok_or_else(|| RedisEditError::invalid_input("invalid edit token format"))?;
     if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
-        return Err(RedisEditError::db_mismatch("invalid edit token digest"));
+        return Err(RedisEditError::invalid_input("invalid edit token digest"));
     }
-    parse_ascii_u32(db_str).ok_or_else(|| RedisEditError::db_mismatch("invalid db in edit token"))
+    parse_ascii_u32(db_str).ok_or_else(|| RedisEditError::invalid_input("invalid db in edit token"))
 }
 
 pub(crate) fn validate_token_db(token: &str, requested_db: u32) -> Result<(), RedisEditError> {
@@ -961,6 +961,14 @@ pub(crate) async fn update(
         return Err(RedisEditError::not_found("key no longer exists"));
     }
 
+    if state.token != req.token {
+        unwatch_best_effort(&mut conn).await;
+        return Err(RedisEditError::conflict(
+            "key was modified since snapshot was loaded",
+            Some(state.meta.to_remote_summary()),
+        ));
+    }
+
     if matches!(req.op, RedisWriteOp::StringSet { .. }) {
         if state.meta.key_type != "string" {
             unwatch_best_effort(&mut conn).await;
@@ -986,14 +994,6 @@ pub(crate) async fn update(
                 ));
             }
         }
-    }
-
-    if state.token != req.token {
-        unwatch_best_effort(&mut conn).await;
-        return Err(RedisEditError::conflict(
-            "key was modified since snapshot was loaded",
-            Some(state.meta.to_remote_summary()),
-        ));
     }
 
     // 8. Execute atomic MULTI + single typed command + EXEC.
@@ -1288,10 +1288,20 @@ mod tests {
             validate_token_db(&t7_a, 1),
             Err(RedisEditError::DbMismatch { .. })
         ));
-        assert!(matches!(
-            validate_token_db("garbage", 0),
-            Err(RedisEditError::DbMismatch { .. })
-        ));
+        let valid_hex = "a".repeat(64);
+        let upper_hex = "A".repeat(64);
+        for malformed in [
+            "".to_string(),
+            "bad".to_string(),
+            "v1:0:short".to_string(),
+            format!("v1:abc:{valid_hex}"),
+            format!("v1:0:{upper_hex}"),
+        ] {
+            assert!(
+                matches!(validate_token_db(&malformed, 0), Err(RedisEditError::InvalidInput { .. })),
+                "expected InvalidInput for malformed token {malformed:?}"
+            );
+        }
     }
 
     #[test]

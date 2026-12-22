@@ -505,6 +505,31 @@ async fn redis_edit_b1_real_server() {
     let current: String = redis::cmd("GET").arg("race_k").query_async(&mut other).await.unwrap();
     assert_eq!(current, "v2");
 
+    // 1b. Two-client type replacement (string -> hash) returns conflict with remote hash summary
+    // instead of unsupported.
+    let retype_id = STANDARD.encode("retype_k");
+    let _: () = redis::cmd("SET").arg("retype_k").arg("orig").query_async(&mut admin).await.unwrap();
+    let rsnap = redis_edit::snapshot(r, 0, &retype_id).await.unwrap();
+    assert!(rsnap.editable);
+    let _: i64 = redis::cmd("DEL").arg("retype_k").query_async(&mut other).await.unwrap();
+    let _: () = redis::cmd("HSET").arg("retype_k").arg("field").arg("val").query_async(&mut other).await.unwrap();
+    let retype_err = redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+        db: 0,
+        key_id: retype_id,
+        token: rsnap.token,
+        op: RedisWriteOp::StringSet { text: "stale".into() },
+        confirm_nonce: None,
+    }).await.unwrap_err();
+    match retype_err {
+        RedisEditError::Conflict { remote: Some(remote), .. } => {
+            assert!(remote.exists);
+            assert_eq!(remote.key_type, "hash");
+        }
+        other => panic!("expected Conflict with remote hash summary, got {other:?}"),
+    }
+    let hval: String = redis::cmd("HGET").arg("retype_k").arg("field").query_async(&mut other).await.unwrap();
+    assert_eq!(hval, "val");
+
     // 2. string_set preserves TTL (KEEPTTL).
     let keep_id = STANDARD.encode("ttl_keep");
     let _: () = redis::cmd("SET").arg("ttl_keep").arg("old").arg("PX").arg(60_000).query_async(&mut admin).await.unwrap();
