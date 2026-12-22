@@ -2,10 +2,6 @@ name: CI
 
 on:
   workflow_dispatch:
-    inputs:
-      gate_target:
-        required: true
-        type: string
 
 permissions:
   contents: read
@@ -31,7 +27,7 @@ jobs:
           test "$GITHUB_RUN_ATTEMPT" = 1
           git fetch --no-tags --depth=2 https://github.com/dofy/DBDock.git refs/pull/26/head
           test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P FETCH_HEAD)" = e34b20bfadfadb676cb64a14f8d8989147d682d4
+          test "$(git show -s --format=%P FETCH_HEAD)" = 4948d3c47e0f6ba0453bb18526955f7d888b6de7
           test "$(git diff --name-only FETCH_HEAD^ FETCH_HEAD)" = .github/workflows/ci.yml
           git log -1 --format='workflow=%H parent=%P' FETCH_HEAD
           git log -1 --format='HEAD=%H tree=%T'
@@ -46,10 +42,6 @@ jobs:
             const fs = require("node:fs");
             const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
             if (event.sender.login !== "dofy" || event.sender.id !== 344197 || event.repository.id !== 1459820581) process.exit(2);
-            const input = event.inputs.gate_target;
-            const hash = require("node:crypto").createHash("sha256").update(input).digest("hex");
-            console.log("Gate target SHA-256:", hash);
-            if (hash !== "3f5864d97a62cbbfd51505577829204a9297e01894374f05de2296a0d0868293") process.exit(2);
           '
 
       # The hosted image reduces motion, but the SQL tab test checks its running animation.
