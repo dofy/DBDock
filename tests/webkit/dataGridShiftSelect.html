@@ -329,17 +329,22 @@
     await waitFor(() => selectedCoords()?.r === 2 && selectedCoords()?.c === 2, "Shift-Click (2, 2) failed");
     assert(document.activeElement === tbody, "Expected tbody active after Shift-Click");
     assertNoNativeSelection("after Shift-Click before copy");
+    assert(
+      document.querySelectorAll("tbody td.in-range:not(.rownum)").length === 3,
+      `Expected 3 in-range cells after Shift-Click (0,2)->(2,2), got ${document.querySelectorAll("tbody td.in-range:not(.rownum)").length}`,
+    );
+    const expectedRangeTsv = "178.173.230.11\n178.173.230.11\n103.160.180.50";
     beforeCopy = copied.length;
     press(document.activeElement, "c", { metaKey: true });
     assert(
-      copied.length === beforeCopy + 1 && copied.at(-1) === "103.160.180.50",
-      `Cmd+C after Shift-Click expected +1 copy "103.160.180.50", got len=${copied.length} (before=${beforeCopy}) val="${copied.at(-1)}"`,
+      copied.length === beforeCopy + 1 && copied.at(-1) === expectedRangeTsv,
+      `Cmd+C after Shift-Click expected +1 copy ${JSON.stringify(expectedRangeTsv)}, got len=${copied.length} (before=${beforeCopy}) val=${JSON.stringify(copied.at(-1))}`,
     );
     beforeCopy = copied.length;
     press(document.activeElement, "c", { ctrlKey: true });
     assert(
-      copied.length === beforeCopy + 1 && copied.at(-1) === "103.160.180.50",
-      `Ctrl+C after Shift-Click expected +1 copy "103.160.180.50", got len=${copied.length} (before=${beforeCopy}) val="${copied.at(-1)}"`,
+      copied.length === beforeCopy + 1 && copied.at(-1) === expectedRangeTsv,
+      `Ctrl+C after Shift-Click expected +1 copy ${JSON.stringify(expectedRangeTsv)}, got len=${copied.length} (before=${beforeCopy}) val=${JSON.stringify(copied.at(-1))}`,
     );
 
     // -------------------------------------------------------------------------

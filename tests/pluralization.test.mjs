@@ -106,6 +106,24 @@ const SINGLE_COUNT_CASES = [
     values: (n) => ({ count: n }),
     en: { 0: " · truncated to 0 rows", 1: " · truncated to 1 row", 2: " · truncated to 2 rows" },
   },
+  {
+    singular: "{count} cell selected",
+    plural: "{count} cells selected",
+    values: (n) => ({ count: n }),
+    en: { 0: "0 cells selected", 1: "1 cell selected", 2: "2 cells selected" },
+  },
+  {
+    singular: "{count} row selected",
+    plural: "{count} rows selected",
+    values: (n) => ({ count: n }),
+    en: { 0: "0 rows selected", 1: "1 row selected", 2: "2 rows selected" },
+  },
+  {
+    singular: "Copied {count} row as TSV",
+    plural: "Copied {count} rows as TSV",
+    values: (n) => ({ count: n }),
+    en: { 0: "Copied 0 rows as TSV", 1: "Copied 1 row as TSV", 2: "Copied 2 rows as TSV" },
+  },
 ];
 
 test("tfPlural formats count 0, 1, 2 across all 4 locales without English '1 ...s' grammar bugs", () => {

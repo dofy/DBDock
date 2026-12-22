@@ -1,8 +1,9 @@
-import { t, tf } from "../i18n";
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { t, tf, tfPlural } from "../i18n";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from "react";
 import type { Cell, QueryResult } from "../api";
 import { isImeKey } from "../layers";
 import { useSettings } from "../settings";
+import { useToast } from "./Toast";
 import { ChevronDown, ChevronUp, Copy, X } from "lucide-react";
 import emptyResultsArt from "../assets/empty-results.webp";
 import {
@@ -14,6 +15,28 @@ import {
   type GridWindow,
   type RafThrottle,
 } from "../gridVirtual";
+import {
+  EMPTY_SELECTION,
+  extendRangeSelection,
+  getRowSelectionSlice,
+  getSelectionFocus,
+  isMultiCellSelection,
+  isMultiRowModifier,
+  RANGE_EDGE_BOTTOM,
+  RANGE_EDGE_TOP,
+  reconcileSelection,
+  selectionsEqual,
+  selectSingleCell,
+  selectWholeRow,
+  serializeSelectionToTsv,
+  shouldPreserveFullRows,
+  summarizeSelection,
+  toggleRowSelection,
+  type GridSelectionState,
+  type GridSelectionSummary,
+} from "../gridSelection";
+
+export type { GridSelectionSummary };
 
 export type RowState = "deleted" | "inserted" | undefined;
 export type RowPending = Readonly<Record<number, Cell | undefined>> | readonly (Cell | undefined)[];
@@ -64,6 +87,7 @@ interface Props {
   rowOffset?: number;
   editing?: GridEditing;
   selection?: { current: Selection | null; onChange: (sel: Selection | null) => void };
+  onSelectionSummaryChange?: (summary: GridSelectionSummary) => void;
   hideCellDetails?: boolean;
   /** Selection resets when this changes (defaults to `result`). */
   resetKey?: unknown;
@@ -232,12 +256,17 @@ interface GridRowProps {
   rowPending: RowPending | undefined;
   pendingFn: ((row: number, col: number) => Cell | undefined) | undefined;
   selectedCol: number;
+  rangeStartCol: number;
+  rangeEndCol: number;
+  rangeEdges: number;
+  rowSelected: boolean;
   editingCol: number;
   editorDatasetKey: unknown;
   editorDatasetGen: number;
   editorRowKey: string | number | undefined;
   selectedCellRef: RefObject<HTMLTableCellElement | null>;
-  onSelectCell: (r: number, c: number) => void;
+  onCellClick: (r: number, c: number, e: ReactMouseEvent<HTMLTableCellElement>) => void;
+  onRowNumClick: (r: number, e: ReactMouseEvent<HTMLTableCellElement>) => void;
   onStartEdit: (r: number, c: number) => void;
   onFinishEdit: (datasetKey: unknown, datasetGen: number, rowKey: string | number, r: number, c: number, value: Cell | undefined, focusGrid: boolean) => void;
   onTabEdit: (datasetKey: unknown, datasetGen: number, rowKey: string | number, r: number, c: number, value: Cell | undefined, direction: 1 | -1) => void;
@@ -253,33 +282,54 @@ const GridRow = memo(function GridRow({
   rowPending,
   pendingFn,
   selectedCol,
+  rangeStartCol,
+  rangeEndCol,
+  rangeEdges,
+  rowSelected,
   editingCol,
   editorDatasetKey,
   editorDatasetGen,
   editorRowKey,
   selectedCellRef,
-  onSelectCell,
+  onCellClick,
+  onRowNumClick,
   onStartEdit,
   onFinishEdit,
   onTabEdit,
   registerEditor,
 }: GridRowProps) {
+  const rowHasRange = rowSelected || rangeStartCol >= 0;
   return (
-    <tr aria-rowindex={r + 2} className={`${selectedCol >= 0 ? "sel-row" : ""} ${rowState ? `row-${rowState}` : ""}`}>
-      <td className="rownum" onClick={() => onSelectCell(r, 0)}>{rowNumber}</td>
+    <tr
+      aria-rowindex={r + 2}
+      aria-selected={rowSelected || undefined}
+      className={`${selectedCol >= 0 ? "sel-row" : ""} ${rowSelected ? "row-selected" : ""} ${rowState ? `row-${rowState}` : ""}`}
+    >
+      <td
+        className={`rownum${rowHasRange ? " in-range" : ""}`}
+        onClick={(e) => onRowNumClick(r, e)}
+      >
+        {rowNumber}
+      </td>
       {row.map((stored, c) => {
         const pendingVal = rowPending !== undefined ? rowPending[c] : pendingFn?.(r, c);
         const dirty = pendingVal !== undefined;
         const v = dirty ? pendingVal : stored;
         const isEditing = editingCol === c;
         const isSelected = selectedCol === c;
+        const isInRange = !rowSelected && rangeStartCol >= 0 && c >= rangeStartCol && c <= rangeEndCol;
+        const isRangeTop = isInRange && (rangeEdges & RANGE_EDGE_TOP) !== 0;
+        const isRangeBottom = isInRange && (rangeEdges & RANGE_EDGE_BOTTOM) !== 0;
+        const isRangeLeft = isInRange && c === rangeStartCol;
+        const isRangeRight = isInRange && c === rangeEndCol;
         const rk = editorRowKey ?? r;
         return (
           <td
             key={c}
             ref={isSelected ? selectedCellRef : undefined}
-            className={`${v == null ? "null" : typeof v === "number" ? "num" : typeof v === "boolean" ? "bool" : ""} ${isSelected ? "sel" : ""} ${dirty ? "dirty" : ""} ${isEditing ? "editing" : ""}`}
-            onClick={() => { if (!isEditing) onSelectCell(r, c); }}
+            aria-selected={isSelected || isInRange || rowSelected || undefined}
+            className={`${v == null ? "null" : typeof v === "number" ? "num" : typeof v === "boolean" ? "bool" : ""} ${isSelected ? "sel" : ""} ${isInRange ? "in-range" : ""} ${isRangeTop ? "range-top" : ""} ${isRangeBottom ? "range-bottom" : ""} ${isRangeLeft ? "range-left" : ""} ${isRangeRight ? "range-right" : ""} ${dirty ? "dirty" : ""} ${isEditing ? "editing" : ""}`}
+            onClick={(e) => { if (!isEditing) onCellClick(r, c, e); }}
             onDoubleClick={() => onStartEdit(r, c)}
             title={typeof v === "string" && v.length > 60 ? v.slice(0, 500) : undefined}
           >
@@ -309,11 +359,30 @@ const GridRow = memo(function GridRow({
   );
 });
 
-export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, rowOffset = 0, editing, selection, hideCellDetails, resetKey, emptyState, bodyRef }: Props) {
+function clearNativeSelection(): void {
+  const docSel = window.getSelection();
+  if (docSel && !docSel.isCollapsed) docSel.removeAllRanges();
+}
+
+export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, rowOffset = 0, editing, selection, onSelectionSummaryChange, hideCellDetails, resetKey, emptyState, bodyRef }: Props) {
   // Subscribe to settings so language changes update localized labels and controls immediately.
   useSettings();
+  const toast = useToast();
   const [localSelection, setLocalSelection] = useState<Selection | null>(null);
-  const sel = selection ? selection.current : localSelection;
+  const [multiSel, setMultiSel] = useState<GridSelectionState>(EMPTY_SELECTION);
+  const columns = result.columns.length ? result.columns : (fallbackColumns ?? EMPTY_COLUMNS);
+  const rawSel = selection ? selection.current : localSelection;
+  const rawSelRef = useRef(rawSel);
+  rawSelRef.current = rawSel;
+  const selfEmittedRef = useRef<{ focus: Selection | null; prevRaw: Selection | null } | null>(null);
+  const effectiveSel = useMemo(
+    () => reconcileSelection(multiSel, !!selection, rawSel, result.rows.length, columns.length),
+    [multiSel, selection, rawSel, result.rows.length, columns.length],
+  );
+  const effectiveSelRef = useRef(effectiveSel);
+  effectiveSelRef.current = effectiveSel;
+
+  const sel = getSelectionFocus(effectiveSel);
   const selRef = useRef(sel);
   selRef.current = sel;
   const setSel = selection?.onChange ?? setLocalSelection;
@@ -321,13 +390,73 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
   setSelRef.current = setSel;
   const editingRef = useRef(editing);
   editingRef.current = editing;
-  const columns = result.columns.length ? result.columns : (fallbackColumns ?? EMPTY_COLUMNS);
   const datasetKey = resetKey ?? result;
   const currentDatasetKeyRef = useRef(datasetKey);
   currentDatasetKeyRef.current = datasetKey;
   const datasetGenRef = useRef(0);
   const rowCountRef = useRef(result.rows.length);
   rowCountRef.current = result.rows.length;
+  const colCountRef = useRef(columns.length);
+  colCountRef.current = columns.length;
+  const pointerFocusingRef = useRef(false);
+
+  const applySelection = useCallback((next: GridSelectionState) => {
+    const focus = getSelectionFocus(next);
+    selfEmittedRef.current = { focus, prevRaw: rawSelRef.current };
+    effectiveSelRef.current = next;
+    setMultiSel(next);
+    selRef.current = focus;
+    setSelRef.current(focus);
+  }, []);
+
+  // Persist clearing/clamping of internal multiSel whenever external controlled focus clears/diverges
+  // or row/column bounds shrink, so stale ranges or rows can never resurrect on coordinate reuse.
+  useLayoutEffect(() => {
+    const pending = selfEmittedRef.current;
+    if (pending) {
+      const sameCoord = (a: Selection | null, b: Selection | null) =>
+        (!a && !b) || (!!a && !!b && a.r === b.r && a.c === b.c);
+      const rawMatchesEmitted = sameCoord(pending.focus, rawSel);
+      const rawStillPrev = sameCoord(pending.prevRaw, rawSel);
+      if (rawMatchesEmitted) {
+        selfEmittedRef.current = null;
+      } else if (selection && !rawStillPrev) {
+        selfEmittedRef.current = null;
+      } else if (selection && rawStillPrev) {
+        return;
+      } else {
+        selfEmittedRef.current = null;
+      }
+    }
+    if (!selectionsEqual(multiSel, effectiveSel)) {
+      effectiveSelRef.current = effectiveSel;
+      setMultiSel(effectiveSel);
+      if (!selection) {
+        const nextFocus = getSelectionFocus(effectiveSel);
+        selRef.current = nextFocus;
+        setLocalSelection(nextFocus);
+      }
+    }
+  }, [multiSel, effectiveSel, rawSel, selection]);
+
+  const selectionSummary = useMemo(
+    () => summarizeSelection(effectiveSel, columns.length),
+    [effectiveSel, columns.length],
+  );
+  const onSelectionSummaryChangeRef = useRef(onSelectionSummaryChange);
+  onSelectionSummaryChangeRef.current = onSelectionSummaryChange;
+  const lastSummarySigRef = useRef("");
+  useLayoutEffect(() => {
+    const cb = onSelectionSummaryChangeRef.current;
+    if (!cb) return;
+    const colRangeSig = selectionSummary.colRange
+      ? `${selectionSummary.colRange.start}-${selectionSummary.colRange.end}`
+      : "";
+    const sig = `${selectionSummary.mode}:${selectionSummary.rowCount}:${selectionSummary.colCount}:${selectionSummary.cellCount}:${colRangeSig}:${selectionSummary.selectedRows.join(",")}`;
+    if (sig === lastSummarySigRef.current) return;
+    lastSummarySigRef.current = sig;
+    cb(selectionSummary);
+  }, [selectionSummary]);
 
   const rowKeyAt = (r: number): string | number => (editing?.rowKey ? editing.rowKey(r) : r);
   const [editCell, setEditCell] = useState<EditTarget | null>(null);
@@ -407,6 +536,7 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
   // before measuring the new window, so a stale editor can never write into the replacement dataset.
   useLayoutEffect(() => {
     datasetGenRef.current += 1;
+    selfEmittedRef.current = null;
     activeEditorRef.current = null;
     editCellRef.current = null;
     restoreFocus.current = false;
@@ -417,8 +547,15 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
       if (windowed) measure(el, false);
     }
     if (!selection) {
-      setLocalSelection(gridBody.current === document.activeElement && result.rows.length && columns.length
-        ? { r: 0, c: 0 } : null);
+      const next = gridBody.current === document.activeElement && result.rows.length && columns.length
+        ? selectSingleCell(0, 0, result.rows.length, columns.length)
+        : EMPTY_SELECTION;
+      effectiveSelRef.current = next;
+      setMultiSel(next);
+      setLocalSelection(getSelectionFocus(next));
+    } else {
+      effectiveSelRef.current = EMPTY_SELECTION;
+      setMultiSel(EMPTY_SELECTION);
     }
     setEditCell(null);
     // Reset only when dataset identity changes, not when toggling windowed via row inserts.
@@ -486,16 +623,55 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
     </tr>
   );
 
-  const selectCell = useCallback((r: number, c: number) => {
-    gridBody.current?.focus({ preventScroll: true });
-    setSelRef.current({ r, c });
+  const focusGridBodyFromPointer = useCallback(() => {
+    pointerFocusingRef.current = true;
+    try {
+      gridBody.current?.focus({ preventScroll: true });
+    } finally {
+      pointerFocusingRef.current = false;
+    }
   }, []);
+
+  const handleCellClick = useCallback((r: number, c: number, e: ReactMouseEvent<HTMLTableCellElement>) => {
+    focusGridBodyFromPointer();
+    clearNativeSelection();
+    const totalRows = rowCountRef.current;
+    const totalCols = colCountRef.current;
+    if (e.shiftKey) {
+      applySelection(extendRangeSelection(effectiveSelRef.current, r, c, totalRows, totalCols, false));
+    } else if (isMultiRowModifier(e)) {
+      const next = toggleRowSelection(effectiveSelRef.current, r, c, totalRows, totalCols);
+      const nextFocus = getSelectionFocus(next);
+      // One-shot reveal when deselecting the clicked row falls focus back to another (possibly offscreen) row.
+      if (nextFocus && nextFocus.r !== r) revealCell.current = true;
+      applySelection(next);
+    } else {
+      applySelection(selectSingleCell(r, c, totalRows, totalCols));
+    }
+  }, [focusGridBodyFromPointer, applySelection]);
+
+  const handleRowNumClick = useCallback((r: number, e: ReactMouseEvent<HTMLTableCellElement>) => {
+    focusGridBodyFromPointer();
+    clearNativeSelection();
+    const totalRows = rowCountRef.current;
+    const totalCols = colCountRef.current;
+    if (e.shiftKey) {
+      applySelection(extendRangeSelection(effectiveSelRef.current, r, 0, totalRows, totalCols, true));
+    } else if (isMultiRowModifier(e)) {
+      const next = toggleRowSelection(effectiveSelRef.current, r, 0, totalRows, totalCols);
+      const nextFocus = getSelectionFocus(next);
+      if (nextFocus && nextFocus.r !== r) revealCell.current = true;
+      applySelection(next);
+    } else {
+      applySelection(selectWholeRow(r, totalRows, totalCols));
+    }
+  }, [focusGridBodyFromPointer, applySelection]);
 
   const startEdit = useCallback((r: number, c: number) => {
     const ed = editingRef.current;
     if (!ed || !ed.canEdit(c) || ed.rowState(r) === "deleted") return;
     revealCell.current = true;
-    setSelRef.current({ r, c });
+    applySelection(selectSingleCell(r, c, rowCountRef.current, colCountRef.current));
     const target: EditTarget = {
       r,
       c,
@@ -505,7 +681,7 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
     };
     editCellRef.current = target;
     setEditCell(target);
-  }, []);
+  }, [applySelection]);
 
   const finishEdit = useCallback((editorDatasetKey: unknown, editorDatasetGen: number, editorRowKey: string | number, r: number, c: number, nv: Cell | undefined, focusGrid: boolean) => {
     const latestRowKey = editingRef.current?.rowKey ? editingRef.current.rowKey(r) : r;
@@ -523,9 +699,6 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
     setEditCell(null);
     if (nv !== undefined && editingRef.current) editingRef.current.onChange(r, c, nv);
   }, []);
-
-  const colCountRef = useRef(columns.length);
-  colCountRef.current = columns.length;
 
   const findAdjacentEditableCell = useCallback((r: number, c: number, direction: 1 | -1): Selection | null => {
     const ed = editingRef.current;
@@ -579,9 +752,9 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
       rowKey: ed.rowKey ? ed.rowKey(next.r) : next.r,
     };
     editCellRef.current = target;
-    setSelRef.current(next);
+    applySelection(selectSingleCell(next.r, next.c, rowCountRef.current, colCountRef.current));
     setEditCell(target);
-  }, [findAdjacentEditableCell]);
+  }, [findAdjacentEditableCell, applySelection]);
 
   const registerEditor = useCallback((handle: ActiveEditorHandle | null, previous?: ActiveEditorHandle) => {
     if (handle) {
@@ -697,48 +870,81 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
               if (e.button !== 0) return;
               const target = e.target instanceof Element ? e.target : null;
               if (!target?.closest("tbody td") || target.closest(".cell-input, input, textarea, button, a")) return;
-              if (e.shiftKey) e.preventDefault();
-              const docSel = window.getSelection();
-              if (docSel && !docSel.isCollapsed) docSel.removeAllRanges();
+              if (e.shiftKey || isMultiRowModifier(e)) e.preventDefault();
+              clearNativeSelection();
             }}
             onFocus={(e) => {
-              if (e.target === e.currentTarget && !sel && result.rows.length && e.currentTarget.matches(":focus-visible")) {
+              if (
+                !pointerFocusingRef.current &&
+                e.target === e.currentTarget &&
+                !selRef.current &&
+                result.rows.length &&
+                e.currentTarget.matches(":focus-visible")
+              ) {
                 revealCell.current = true;
-                setSel({ r: 0, c: 0 });
+                applySelection(selectSingleCell(0, 0, result.rows.length, columns.length));
               }
             }}
             onKeyDown={(e) => {
               if (e.target !== e.currentTarget || activeEdit || !result.rows.length || isImeKey(e.nativeEvent)) return;
-              const moveTo = (targetRow: number, targetCol: number) => {
+              const moveTo = (targetRow: number, targetCol: number, verticalOnly = false) => {
                 e.preventDefault();
                 revealCell.current = true;
+                clearNativeSelection();
                 const r = Math.max(0, Math.min(result.rows.length - 1, targetRow));
                 const c = Math.max(0, Math.min(columns.length - 1, targetCol));
-                setSel({ r, c });
+                if (e.shiftKey) {
+                  const cur = effectiveSelRef.current;
+                  const keepFullRows = shouldPreserveFullRows(cur, verticalOnly);
+                  applySelection(extendRangeSelection(cur, r, c, result.rows.length, columns.length, keepFullRows));
+                } else {
+                  applySelection(selectSingleCell(r, c, result.rows.length, columns.length));
+                }
               };
               const curR = sel ? sel.r : 0;
               const curC = sel ? sel.c : 0;
-              const move = (dr: number, dc: number) => moveTo(sel ? curR + dr : 0, sel ? curC + dc : 0);
+              const move = (dr: number, dc: number) => moveTo(sel ? curR + dr : 0, sel ? curC + dc : 0, dc === 0);
               if (e.key === "ArrowDown") move(1, 0);
               else if (e.key === "ArrowUp") move(-1, 0);
               else if (e.key === "ArrowLeft") move(0, -1);
               else if (e.key === "ArrowRight") move(0, 1);
               else if (e.key === "Home") {
-                moveTo(e.ctrlKey || e.metaKey ? 0 : curR, 0);
+                moveTo(e.ctrlKey || e.metaKey ? 0 : curR, 0, false);
               } else if (e.key === "End") {
-                moveTo(e.ctrlKey || e.metaKey ? result.rows.length - 1 : curR, columns.length - 1);
+                moveTo(e.ctrlKey || e.metaKey ? result.rows.length - 1 : curR, columns.length - 1, false);
               } else if (e.key === "PageUp" || e.key === "PageDown") {
                 const vp = viewport.current;
                 const thRect = vp ? stickyHeaderRect(vp) : null;
                 const headerHeight = thRect && thRect.height > 0 ? thRect.height : GRID_ROW_HEIGHT;
                 const visibleBodyHeight = vp ? Math.max(GRID_ROW_HEIGHT, vp.clientHeight - headerHeight) : GRID_ROW_HEIGHT;
                 const pageStep = Math.max(1, Math.floor(visibleBodyHeight / GRID_ROW_HEIGHT));
-                moveTo(e.key === "PageDown" ? curR + pageStep : curR - pageStep, curC);
+                moveTo(e.key === "PageDown" ? curR + pageStep : curR - pageStep, curC, true);
               } else if (e.key === "Enter" && hasSel && sel && editing?.canEdit(sel.c) && editing.rowState(sel.r) !== "deleted") {
                 e.preventDefault();
                 startEdit(sel.r, sel.c);
-              } else if (hasSel && (e.metaKey || e.ctrlKey) && e.key === "c") {
-                void navigator.clipboard.writeText(show(selected));
+              } else if (hasSel && (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "c") {
+                const nativeText = window.getSelection()?.toString() ?? "";
+                if (nativeText) return;
+                e.preventDefault();
+                const currentSelection = effectiveSelRef.current;
+                const multi = isMultiCellSelection(currentSelection, columns.length);
+                const payload = multi
+                  ? serializeSelectionToTsv(currentSelection, columns.length, valueAt)
+                  : show(selected);
+                const summary = summarizeSelection(currentSelection, columns.length);
+                void navigator.clipboard.writeText(payload).then(
+                  () => {
+                    if (!multi) return;
+                    if (summary.mode === "rows") {
+                      toast("ok", tfPlural(summary.rowCount, "Copied {count} row as TSV", "Copied {count} rows as TSV", { count: summary.rowCount }));
+                    } else {
+                      toast("ok", tf("Copied {rows}×{cols} cells as TSV", { rows: summary.rowCount, cols: summary.colCount }));
+                    }
+                  },
+                  () => {
+                    toast("error", t("Copy failed. Try again."));
+                  },
+                );
               }
             }}
           >
@@ -748,6 +954,7 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
               const state = editing?.rowState(r);
               const rk = rowKeyAt(r);
               const isEditingRow = activeEdit?.r === r;
+              const slice = getRowSelectionSlice(effectiveSel, r, columns.length);
               return (
                 <GridRow
                   key={rk}
@@ -758,13 +965,18 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
                   rowState={state}
                   rowPending={editing?.pendingRow ? editing.pendingRow(r) : undefined}
                   pendingFn={fallbackPendingFn}
-                  selectedCol={sel?.r === r ? sel.c : -1}
+                  selectedCol={slice.selectedCol}
+                  rangeStartCol={slice.rangeStartCol}
+                  rangeEndCol={slice.rangeEndCol}
+                  rangeEdges={slice.rangeEdges}
+                  rowSelected={slice.rowSelected}
                   editingCol={isEditingRow ? activeEdit.c : -1}
                   editorDatasetKey={isEditingRow ? activeEdit.datasetKey : undefined}
                   editorDatasetGen={isEditingRow ? activeEdit.datasetGen : -1}
                   editorRowKey={isEditingRow ? activeEdit.rowKey : undefined}
                   selectedCellRef={selectedCell}
-                  onSelectCell={selectCell}
+                  onCellClick={handleCellClick}
+                  onRowNumClick={handleRowNumClick}
                   onStartEdit={startEdit}
                   onFinishEdit={finishEdit}
                   onTabEdit={tabEdit}
@@ -781,11 +993,18 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
         <div className="cell-detail">
           <div className="cell-detail-head">
             <b title={columns[sel.c]}>{columns[sel.c]}</b>
+            {!onSelectionSummaryChange && (selectionSummary.mode === "range" || selectionSummary.mode === "rows") && (
+              <span className="grid-selection-badge" role="status" aria-live="polite">
+                {selectionSummary.mode === "rows"
+                  ? tfPlural(selectionSummary.rowCount, "{count} row selected", "{count} rows selected", { count: selectionSummary.rowCount })
+                  : tfPlural(selectionSummary.cellCount, "{count} cell selected", "{count} cells selected", { count: selectionSummary.cellCount })}
+              </span>
+            )}
             <button className="link" onClick={() => navigator.clipboard.writeText(show(selected))}>
               <Copy size={14} />{t("Copy")}</button>
             <button className="link" aria-label={t("Close cell details")} onClick={() => {
-              gridBody.current?.focus({ preventScroll: true });
-              setSel(null);
+              focusGridBodyFromPointer();
+              applySelection(EMPTY_SELECTION);
             }}>
               <X size={14} aria-hidden="true" />
             </button>
