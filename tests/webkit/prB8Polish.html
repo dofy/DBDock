@@ -809,7 +809,7 @@
         invoke(cmd) {
           if (cmd === "has_ai_key") return Promise.resolve(false);
           if (cmd === "plugin:app|version") return Promise.resolve("1.5.0");
-          if (cmd === "supports_app_updates") return Promise.resolve(false);
+          if (cmd === "app_update_policy") return Promise.resolve("unsupported");
           return Promise.resolve(null);
         },
         transformCallback() { return 0; },
@@ -870,7 +870,7 @@
       };
 
       let setViewportRef;
-      const noopUpdater = { supported: false, label: "", busy: false, notice: "", run: async () => {} };
+      const noopUpdater = { policy: "unsupported", label: "", busy: false, notice: "", run: async () => {} };
 
       function Host() {
         const settings = useSettings();

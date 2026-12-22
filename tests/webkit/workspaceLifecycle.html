@@ -71,11 +71,17 @@
   let groupPaths = ["Imported", "Imported / Child", "Team", "Team / Other", "Archive", "Archive / Imported"];
   if (scenario === "drag-group") connection.group = "Imported / Child";
   if (scenario === "settings-layout") window.isTauri = true;
-  if (scenario === "app-update") {
+  const updateTimers = [];
+  if (scenario === "app-update" || scenario === "app-update-local") {
     window.BroadcastChannel = undefined;
     window.isTauri = true;
-    const schedule = window.setTimeout.bind(window);
-    window.setTimeout = (callback, delay, ...args) => schedule(callback, delay === 10_000 ? 50 : delay, ...args);
+    for (const [timer, interval] of [["setTimeout", 10_000], ["setInterval", 86_400_000]]) {
+      const schedule = window[timer].bind(window);
+      window[timer] = (callback, delay, ...args) => {
+        if (delay === interval) updateTimers.push(timer);
+        return schedule(callback, timer === "setTimeout" && delay === interval ? 50 : delay, ...args);
+      };
+    }
     updateSettings({ automaticallyCheckForUpdates: true });
   }
   window.__TAURI_INTERNALS__ = {
@@ -244,7 +250,8 @@
           return Promise.resolve(draft);
         }
         case "confirm_quit": return new Promise(resolve => { finishQuit = resolve; });
-        case "supports_app_updates": return Promise.resolve(scenario === "app-update");
+        case "app_update_policy": return Promise.resolve(scenario === "app-update" ? "supported"
+          : scenario === "app-update-local" ? "local" : "unsupported");
         case "plugin:app|version": return Promise.resolve("1.1.1");
         case "plugin:updater|check": return new Promise(resolve => { finishUpdateCheck = resolve; });
         case "plugin:updater|download_and_install":
@@ -889,6 +896,7 @@
     const back = prefs.querySelector('button[aria-label="Back"]');
     const forward = prefs.querySelector('button[aria-label="Forward"]');
     assert(nav.querySelectorAll("button").length === 4 && page() === "General" && back.disabled && forward.disabled, "Initial sidebar or history is incorrect");
+    assert(!prefs.textContent.includes("Updates") && !prefs.textContent.includes("pnpm install:local"), "Unsupported builds must hide updates");
     assert(!buttonWithText(nav, "Appearance") && !buttonWithText(nav, "Editor"), "Sparse settings pages remain");
     const rows = [...nav.querySelectorAll("button")];
     const selected = () => nav.querySelector('[aria-current="page"]');
@@ -1041,10 +1049,48 @@
     assert(document.querySelectorAll("#settings-fixture").length === 1, "Repeated settings actions opened a duplicate window");
   }
 
+  function runPaletteCheck(query, label = "Check for Updates") {
+    menuAction("command-palette");
+    const input = find(".command-palette input");
+    flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, query);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    assert(find('.palette-item[aria-selected="true"] .palette-title')?.textContent === label, "Missing update command for " + query);
+    flushSync(() => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+  }
+
+  async function localAppUpdate() {
+    menuAction("settings");
+    const prefs = await waitFor(() => find("#settings-fixture")?.contentDocument?.querySelector(".preferences"), "No settings window");
+    const language = prefs.querySelector('select[aria-label="Language"]');
+    const panel = await waitFor(() => [...prefs.querySelectorAll("section.preference-group")]
+      .find(section => section.querySelector("h3").textContent === "Updates"), "Missing local update guidance");
+    assert(!panel.querySelector("button,input") && !find(".toast"), "Local builds must not prompt or offer install controls");
+    for (const [locale, action, signature] of [
+      ["en", "Check for Updates", "local signature"],
+      ["zh-CN", "检查更新", "本地签名"],
+      ["zh-TW", "檢查更新", "本機簽章"],
+      ["ja", "アップデートを確認", "ローカル署名"],
+    ]) {
+      language.value = locale;
+      language.dispatchEvent(new language.ownerDocument.defaultView.Event("change", { bubbles: true }));
+      await waitFor(() => panel.textContent.includes(signature) && panel.textContent.includes("pnpm install:local"),
+        "Missing local instructions in settings for " + locale);
+      runPaletteCheck("check update", action);
+      await waitFor(() => find(".toasts .toast:last-child .toast-text")?.textContent === panel.querySelector("p").textContent,
+        "Missing manual update instructions for " + locale);
+    }
+    assert(!updateTimers.length && !calls.some(call => call.command.startsWith("plugin:updater|")), "Local build scheduled or invoked the updater");
+    assert(!find(".topbar > button:not(.quick-switch)") && !ipc("confirm_quit").length, "Local build offered installation or restarted");
+    assert(JSON.parse(localStorage.getItem("dbdock.settings")).automaticallyCheckForUpdates, "Local build overwrote the update preference");
+  }
+
   async function appUpdate() {
     const update = { rid: 71, currentVersion: "1.1.1", version: "1.2.0", rawJson: {} };
     menuAction("settings");
     await waitFor(() => finishUpdateCheck, "The automatic check did not run");
+    assert(updateTimers.includes("setInterval"), "Daily checks should be scheduled for releases");
     const panel = await waitFor(() => [...(find("#settings-fixture")?.contentDocument?.querySelectorAll("section.preference-group") ?? [])]
       .find(section => section.querySelector("h3").textContent.trim() === "Updates"), "The settings window did not receive update status");
     const toggle = panel.querySelector('input[type="checkbox"]');
@@ -1061,16 +1107,6 @@
     finishUpdateCheck(null);
     await waitFor(() => panel.textContent.includes("DBDock is up to date."), "Missing manual check result");
 
-    function runPaletteCheck(query) {
-      menuAction("command-palette");
-      const input = find(".command-palette input");
-      flushSync(() => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, query);
-        input.dispatchEvent(new Event("input", { bubbles: true }));
-      });
-      assert(find('.palette-item[aria-selected="true"] .palette-title')?.textContent === "Check for Updates", "Missing update command for " + query);
-      flushSync(() => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
-    }
     runPaletteCheck("check update");
     await waitFor(() => ipc("plugin:updater|check").length === 3, "The palette did not check for updates");
     finishUpdateCheck(update);
@@ -3024,7 +3060,7 @@
     const cases = { "assist-chat": assistantChat, "assist-closed-loop": assistClosedLoop, "assist-draft-regressions": assistDraftRegressions, "assist-chat-regressions": assistChatRegressions, "assist-pin": assistantTabs, "assist-background": assistantTabs, "assist-review": assistantTabs, workbench, "toolbar-geometry": toolbarGeometry, "catalog-pages": catalogPages, "sql-preferences": sqlPreferences, "query-ownership": queryOwnership, "settings-layout": settingsLayout, "draft-shortcuts": draftShortcuts, "request-log": requestLog, "statement-highlight": statementHighlight, "external-drafts": externalDrafts, "card-badge": cardBadge, reconnect, "reconnect-table": reconnectAfterTableReadFailure, "table-pagination": tablePagination, "row-details": rowDetails, "close-table": closeTable, "switch-tabs": switchTabs, "menu-shortcuts": menuAndShortcuts,
       "edit-group": editGroup, "drag-group": dragGroup, "drag-multiple": dragMultiple, "group-tip": groupTip, "group-ime": groupIme, "vim-insert-cursor": vimInsertCursor,
       "connection-scope": connectionScope, "shell-layers": shellLayers, "session-tabs": sessionTabs,
-      "transaction-pooler": transactionPooler, "palettes-focus": palettesAndFocus, "save-reload": saveConnectionAndReload, "quit-guard": quitGuard, "app-update": appUpdate,
+      "transaction-pooler": transactionPooler, "palettes-focus": palettesAndFocus, "save-reload": saveConnectionAndReload, "quit-guard": quitGuard, "app-update": appUpdate, "app-update-local": localAppUpdate,
       "no-import-replay": failureDoesNotReopenImport, "new-url": newConnectionFromUrl, "assist-document-snapshot": assistantDocumentSnapshot };
     await cases[scenario](root);
     assert(unexpected.length === 0, `Unexpected IPC commands: ${unexpected.join(", ")}`);
