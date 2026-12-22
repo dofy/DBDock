@@ -294,6 +294,9 @@ pub async fn connect(cfg: &ConnectionConfig, host: &str, port: u16, password: Op
                 .create_if_missing(false);
             let pool = SqlitePoolOptions::new()
                 .max_connections(1)
+                // Recycling this connection would discard editor transactions and TEMP objects.
+                .idle_timeout(None)
+                .max_lifetime(None)
                 .acquire_timeout(timeout)
                 .connect_with(o)
                 .await
@@ -512,9 +515,19 @@ macro_rules! run_many {
 }
 
 // Dropping a cancelled or timed-out read must discard the underlying connection.
-struct BrowserLease<DB: sqlx::Database> {
-    conn: sqlx::pool::PoolConnection<DB>,
+pub(crate) struct BrowserLease<DB: sqlx::Database> {
+    pub(crate) conn: sqlx::pool::PoolConnection<DB>,
     finished: bool,
+}
+
+impl<DB: sqlx::Database> BrowserLease<DB> {
+    pub(crate) fn new(conn: sqlx::pool::PoolConnection<DB>) -> Self {
+        Self { conn, finished: false }
+    }
+
+    pub(crate) fn finish(mut self) {
+        self.finished = true;
+    }
 }
 
 impl<DB: sqlx::Database> Drop for BrowserLease<DB> {
@@ -533,9 +546,9 @@ macro_rules! run_browser {
             sqlx::Error::PoolTimedOut => anyhow::anyhow!("Database connection wait timed out: connections are busy or a new connection could not be established"),
             other => other.into(),
         })?;
-        let mut lease = BrowserLease { conn, finished: false };
+        let mut lease = BrowserLease::new(conn);
         match tokio::time::timeout($timeout, async { run_many!(&mut *lease.conn, $sql, $decode, $row_limit) }).await {
-            Ok(result) => { lease.finished = true; result },
+            Ok(result) => { lease.finish(); result },
             Err(_) => Err(anyhow::anyhow!("Database browsing query timed out after 30 seconds")),
         }
     }};

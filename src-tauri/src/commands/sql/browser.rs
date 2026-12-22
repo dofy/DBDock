@@ -487,6 +487,9 @@ async fn run_table_export<F: Future<Output = Result<PendingExport, InvokeError>>
     let legacy = TableExportRequest::legacy_body(body);
     let invalid = || {
         if legacy {
+            if let Err(error) = ExportFormat::deserialize(&body["format"]) {
+                return tauri::Error::InvalidArgs("sql_export_table", "format", error).into();
+            }
             InvokeError::from("Invalid table export arguments")
         } else {
             export_error(ExportFailure::FilterRejected)
@@ -717,12 +720,9 @@ mod tests {
         let valid = export_request(json!({"path":path,"source":"filtered",
             "filtered":{"filter":"id>0","orderDesc":false}}));
         let bad_format = export_request(json!({"path":path,"format":"invalid"}));
-        assert!(
-            run(&db, &bad_format, Automatic)
-                .await
-                .unwrap_err()
-                .0
-                .is_string()
+        assert_eq!(
+            run(&db, &bad_format, Automatic).await.unwrap_err().0,
+            "invalid args `format` for command `sql_export_table`: unknown variant `invalid`, expected `csv` or `json`"
         );
         let mut bad_filtered = valid.clone();
         bad_filtered["format"] = json!("invalid");
@@ -776,6 +776,58 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         assert_eq!(run(&db, &valid, Automatic).await.unwrap(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn filtered_prepare_reports_busy_and_missing_table_as_other() {
+        use sqlx::{Connection, sqlite::SqliteConnectOptions};
+        let dir = std::env::temp_dir().join(format!("dbdock-busy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let options = SqliteConnectOptions::new()
+            .filename(dir.join("fixture.db"))
+            .create_if_missing(true)
+            .busy_timeout(std::time::Duration::ZERO);
+        let mut writer = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        sqlx::raw_sql("CREATE TABLE sample(id INTEGER)")
+            .execute(&mut writer)
+            .await
+            .unwrap();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let db = SqlPool::Lite(pool.clone());
+        sqlx::raw_sql("BEGIN EXCLUSIVE")
+            .execute(&mut writer)
+            .await
+            .unwrap();
+        let path = dir.join("result.csv");
+        std::fs::write(&path, "previous").unwrap();
+        for table in ["sample", "missing_table"] {
+            let body = export_request(json!({"table":table,"path":path,"source":"filtered",
+                "filtered":{"filter":"id > 0","orderDesc":false}}));
+            let error = TableExportRequest::parse(&body)
+                .unwrap()
+                .stage(Some(&db), SqlProtection::Automatic, |_| {})
+                .await
+                .err()
+                .expect("prepare must fail");
+            assert_eq!(error.0["message"], "Cannot export matching rows.");
+            assert_rejection(error, "other");
+            if table == "sample" {
+                sqlx::raw_sql("ROLLBACK")
+                    .execute(&mut writer)
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "previous");
+        pool.close().await;
+        writer.close().await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

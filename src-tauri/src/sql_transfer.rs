@@ -8,11 +8,13 @@ use anyhow::{Context, Result, ensure};
 use futures::TryStreamExt;
 use serde::Deserialize;
 use serde_json::Value;
-use sqlx::{AssertSqlSafe, Column, Executor, Row, SqlSafeStr, Statement, TypeInfo, ValueRef};
+use sqlx::{
+    AssertSqlSafe, Column, Connection, Executor, Row, SqlSafeStr, Statement, TypeInfo, ValueRef,
+};
 use tokio::io::{AsyncWriteExt, BufWriter};
 
 use crate::{
-    sql::{MAX_ROWS, SqlPool, decode_lite, decode_my, decode_pg},
+    sql::{BrowserLease, MAX_ROWS, SqlPool, decode_lite, decode_my, decode_pg},
     sql_browser::TableFilter,
     sql_protection::{Token, is_single_read, table_predicate_tokens},
     sql_schema::identifier,
@@ -81,6 +83,36 @@ async fn check_sqlite_export(conn: &mut sqlx::SqliteConnection) -> Result<()> {
     let autocommit = unsafe { libsqlite3_sys::sqlite3_get_autocommit(ptr) };
     ensure!(autocommit != 0, ExportFailure::TransactionActive);
     Ok(())
+}
+
+async fn filtered_prepare_error(
+    error: sqlx::Error,
+    sqlite: Option<&mut sqlx::SqliteConnection>,
+) -> anyhow::Error {
+    let Some(db) = error.as_database_error() else {
+        return error.into();
+    };
+    let rejected = if let Some(conn) = sqlite {
+        // SQLITE_ERROR alone also covers missing tables. Require a specific SQL token.
+        if db.code().as_deref() == Some("1")
+            && let Ok(mut handle) = conn.lock_handle().await
+        {
+            // SAFETY: the same lease and handle lock exclude other SQLite calls after prepare.
+            unsafe { libsqlite3_sys::sqlite3_error_offset(handle.as_raw_handle().as_ptr()) >= 0 }
+        } else {
+            false
+        }
+    } else if let Some(mysql) = db.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>() {
+        // MySQL uses SQLSTATE 42000 for both syntax errors and access denial.
+        matches!(mysql.number(), 1052 | 1054 | 1064)
+    } else {
+        matches!(db.code().as_deref(), Some("42601" | "42702" | "42703"))
+    };
+    anyhow::Error::new(error).context(if rejected {
+        ExportFailure::FilterRejected
+    } else {
+        ExportFailure::Other
+    })
 }
 
 impl SqlPool {
@@ -360,18 +392,17 @@ impl SqlPool {
         } = select;
         let mut output = TableWriter::new(path, format).await?;
         macro_rules! stream {
-            ($connection:expr, $decode:ident) => {{
-                let mut conn = $connection;
-                // SQLite describe can step a read to infer column types.
-                let statement = (&mut *conn)
+            ($conn:ident, $decode:ident, $sqlite:expr) => {{
+                // Cached prepare metadata can predate DDL, even when the stream is empty.
+                $conn.clear_cached_statements().await?;
+                let statement = match (&mut *$conn)
                     .prepare(AssertSqlSafe(sql.as_str()).into_sql_str())
                     .await
-                    .map_err(|e| match e {
-                        sqlx::Error::Database(_) if filtered => {
-                            anyhow::Error::new(e).context(ExportFailure::FilterRejected)
-                        }
-                        _ => anyhow::Error::new(e),
-                    })?;
+                {
+                    Ok(statement) => statement,
+                    Err(e) if filtered => return Err(filtered_prepare_error(e, $sqlite).await),
+                    Err(e) => return Err(e.into()),
+                };
                 let columns = statement
                     .columns()
                     .iter()
@@ -387,7 +418,7 @@ impl SqlPool {
                     ExportFailure::FilterRejected
                 );
                 output.header(&columns).await?;
-                let mut rows = sqlx::raw_sql(AssertSqlSafe(sql.as_str())).fetch(&mut *conn);
+                let mut rows = sqlx::raw_sql(AssertSqlSafe(sql.as_str())).fetch(&mut *$conn);
                 while let Some(row) = rows.try_next().await? {
                     if output.rows == 0 {
                         ensure!(
@@ -429,11 +460,28 @@ impl SqlPool {
                 }
             }};
         }
+        macro_rules! browse {
+            ($pool:expr, $decode:ident) => {{
+                let mut lease = BrowserLease::new($pool.acquire().await?);
+                let conn = &mut *lease.conn;
+                stream!(conn, $decode, None);
+                lease.finish();
+            }};
+        }
         match self {
-            Self::My(p) | Self::BrowserMy(p) => stream!(p.acquire().await?, decode_my),
-            Self::Pg(p) | Self::BrowserPg(p) => stream!(p.acquire().await?, decode_pg),
+            Self::BrowserMy(p) => browse!(p, decode_my),
+            Self::BrowserPg(p) => browse!(p, decode_pg),
+            // Query exports use the editor session, which may own an open transaction.
+            Self::My(p) => {
+                let mut conn = p.acquire().await?;
+                stream!(conn, decode_my, None);
+            }
+            Self::Pg(p) => {
+                let mut conn = p.acquire().await?;
+                stream!(conn, decode_pg, None);
+            }
             Self::Lite(p) => {
-                let conn = if filtered {
+                let mut conn = if filtered {
                     // Cancelling SQLx acquire mid-ping can discard the editor's only connection.
                     let mut conn = tokio::spawn(p.acquire()).await??;
                     check_sqlite_export(&mut conn).await?;
@@ -441,7 +489,7 @@ impl SqlPool {
                 } else {
                     p.acquire().await?
                 };
-                stream!(conn, decode_lite);
+                stream!(conn, decode_lite, Some(&mut *conn));
             }
             Self::D1(c) => {
                 let (schema, table) = table.context("Streaming export is unavailable for D1")?;
@@ -612,13 +660,16 @@ fn csv_cell(value: &Value) -> String {
 }
 
 #[cfg(test)]
+mod network_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::sql_schema::SchemaChange;
     use serde_json::json;
     use sqlx::{mysql::MySqlPoolOptions, postgres::PgPoolOptions, sqlite::SqlitePoolOptions};
 
-    fn temp_dir() -> PathBuf {
+    pub(super) fn temp_dir() -> PathBuf {
         let path = std::env::temp_dir().join(format!("dbdock-transfer-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&path).unwrap();
         path
@@ -748,8 +799,103 @@ mod tests {
         exercise(SqlPool::Lite(pool), "main").await;
     }
 
-    fn filtered(scope: Value) -> Option<FilteredExport> {
+    pub(super) fn filtered(scope: Value) -> Option<FilteredExport> {
         Some(serde_json::from_value(scope).unwrap())
+    }
+
+    async fn check_export_after_alter(matches: bool) {
+        for use_filter in [true, false] {
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .unwrap();
+            let db = SqlPool::Lite(pool.clone());
+            let dir = temp_dir();
+            let path = dir.join("rows.json");
+            let scope = || {
+                use_filter.then(|| {
+                    serde_json::from_value(json!({"filter":"id > 0","orderDesc":false})).unwrap()
+                })
+            };
+            let mut conn = pool.acquire().await.unwrap();
+            sqlx::raw_sql("CREATE TABLE sample(id INTEGER)")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            if matches {
+                sqlx::raw_sql("INSERT INTO sample VALUES (7)")
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+            }
+            if use_filter {
+                sqlx::raw_sql("INSERT INTO sample VALUES (-1)")
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+            }
+            let sql = db
+                .table_export_select("main", "sample", scope())
+                .unwrap()
+                .sql;
+            let old = (&mut *conn)
+                .prepare(AssertSqlSafe(sql).into_sql_str())
+                .await
+                .unwrap();
+            assert_eq!(old.columns().len(), 1);
+            sqlx::raw_sql("ALTER TABLE sample ADD COLUMN label TEXT DEFAULT 'new'")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            drop(conn);
+            let result = db
+                .stage_table_export("main", "sample", &path, ExportFormat::Json, scope(), |_| {})
+                .await
+                .unwrap();
+            assert_eq!(result.publish().await.unwrap(), u64::from(matches));
+            let data: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(data["columns"], json!(["id", "label"]));
+            assert_eq!(
+                data["rows"],
+                if matches {
+                    json!([[7, "new"]])
+                } else {
+                    json!([])
+                }
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_export_refreshes_cached_columns_after_alter_with_rows() {
+        check_export_after_alter(true).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_export_refreshes_cached_columns_after_alter_without_rows() {
+        check_export_after_alter(false).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_editor_pool_keeps_its_only_connection_until_disconnect() {
+        let dir = temp_dir();
+        let path = dir.join("editor.sqlite");
+        std::fs::File::create(&path).unwrap();
+        let cfg =
+            serde_json::from_value(json!({"name":"fixture", "kind":"sqlite","file":path})).unwrap();
+        let session = crate::sql::connect(&cfg, "", 0, None, false).await.unwrap();
+        assert!(session.browser.is_none());
+        let SqlPool::Lite(pool) = session.pool else {
+            panic!("expected SQLite")
+        };
+        assert_eq!(pool.options().get_max_connections(), 1);
+        assert_eq!(pool.options().get_idle_timeout(), None);
+        assert_eq!(pool.options().get_max_lifetime(), None);
+        pool.close().await;
+        assert!(pool.is_closed());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
