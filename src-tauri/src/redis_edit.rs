@@ -8,7 +8,7 @@
 //! not a security boundary against a compromised frontend. Redis ACLs and roles remain
 //! the actual authorization boundary.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -25,6 +25,18 @@ use crate::redis_db::RedisConn;
 
 /// Maximum editable string size in bytes (1 MiB).
 pub(crate) const MAX_EDITABLE_BYTES: usize = 1_048_576;
+
+/// Maximum UTF-8 key name length in bytes (1 MiB sanity bound).
+pub(crate) const MAX_KEY_BYTES: usize = MAX_EDITABLE_BYTES;
+
+/// Maximum number of entries/items/members accepted when creating a collection key.
+pub(crate) const MAX_CREATE_ITEMS: usize = 10_000;
+
+/// Fixed per-entry overhead charged against `MAX_EDITABLE_BYTES` when creating collections.
+pub(crate) const ENTRY_OVERHEAD_BYTES: usize = 16;
+
+/// Fixed score byte overhead charged per sorted-set entry against `MAX_EDITABLE_BYTES`.
+pub(crate) const SCORE_OVERHEAD_BYTES: usize = 8;
 
 /// Upper bound for `ttlMs` (2^53 - 1) to avoid Redis 6.0.9 `now + ttl_ms` overflow deletion.
 pub(crate) const MAX_TTL_MS: i64 = 9_007_199_254_740_991;
@@ -194,6 +206,71 @@ pub(crate) struct RedisUpdateRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct RedisHashEntry {
+    pub(crate) field: String,
+    pub(crate) value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RedisZsetEntry {
+    pub(crate) member: String,
+    pub(crate) score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum RedisCreateValue {
+    String { text: String },
+    Hash { entries: Vec<RedisHashEntry> },
+    Set { members: Vec<String> },
+    Zset { entries: Vec<RedisZsetEntry> },
+    List { items: Vec<String> },
+}
+
+impl RedisCreateValue {
+    pub(crate) fn key_type(&self) -> &'static str {
+        match self {
+            Self::String { .. } => "string",
+            Self::Hash { .. } => "hash",
+            Self::Set { .. } => "set",
+            Self::Zset { .. } => "zset",
+            Self::List { .. } => "list",
+        }
+    }
+}
+
+/// Request for atomic NX key creation.
+///
+/// When `key_id` is `Some`, it takes precedence over `key` so callers (such as
+/// deleted-key Recreate) can create non-UTF-8 raw-byte keys losslessly.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RedisCreateKeyRequest {
+    pub(crate) db: u32,
+    pub(crate) key: String,
+    pub(crate) key_id: Option<String>,
+    pub(crate) value: RedisCreateValue,
+    pub(crate) ttl_ms: Option<u64>,
+    pub(crate) confirm_nonce: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValidatedCreateKey {
+    pub(crate) key_bytes: Vec<u8>,
+    pub(crate) key_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RedisCreateKeyResult {
+    pub(crate) db: u32,
+    pub(crate) key_id: String,
+    pub(crate) key: String,
+    pub(crate) key_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct RedisUpdateResponse {
     pub(crate) token: String,
 }
@@ -216,6 +293,9 @@ pub(crate) enum RedisEditError {
         remote: Option<RedisConflictRemoteSummary>,
     },
     NotFound {
+        message: String,
+    },
+    AlreadyExists {
         message: String,
     },
     ConfirmationRequired {
@@ -258,6 +338,7 @@ impl RedisEditError {
         match self {
             Self::Conflict { message, .. }
             | Self::NotFound { message }
+            | Self::AlreadyExists { message }
             | Self::ConfirmationRequired { message }
             | Self::DbMismatch { message }
             | Self::TooLarge { message }
@@ -278,6 +359,10 @@ impl RedisEditError {
 
     pub(crate) fn not_found(message: impl Into<String>) -> Self {
         Self::NotFound { message: message.into() }
+    }
+
+    pub(crate) fn already_exists(message: impl Into<String>) -> Self {
+        Self::AlreadyExists { message: message.into() }
     }
 
     pub(crate) fn confirmation_required(message: impl Into<String>) -> Self {
@@ -578,6 +663,181 @@ pub(crate) fn validate_update_request(req: &RedisUpdateRequest) -> Result<Vec<u8
     let key = decode_key_id(&req.key_id)?;
     validate_token_db(&req.token, req.db)?;
     Ok(key)
+}
+
+/// Validates a `redis_create_key` request before consuming any production nonce
+/// or touching Redis.
+///
+/// When `req.key_id` is `Some`, it takes precedence over `req.key`, is strictly
+/// decoded as base64, and must decode to `1..=MAX_KEY_BYTES` raw bytes.
+pub(crate) fn validate_create_request(
+    req: &RedisCreateKeyRequest,
+) -> Result<ValidatedCreateKey, RedisEditError> {
+    let (key_bytes, key_id) = match &req.key_id {
+        Some(raw_key_id) => {
+            let decoded = decode_key_id(raw_key_id)?;
+            if decoded.is_empty() {
+                return Err(RedisEditError::invalid_input("decoded keyId cannot be empty"));
+            }
+            if decoded.len() > MAX_KEY_BYTES {
+                return Err(RedisEditError::invalid_input(format!(
+                    "key name exceeds {MAX_KEY_BYTES} bytes limit"
+                )));
+            }
+            let canonical_id = STANDARD.encode(&decoded);
+            (decoded, canonical_id)
+        }
+        None => {
+            if req.key.is_empty() {
+                return Err(RedisEditError::invalid_input("key name cannot be empty"));
+            }
+            if req.key.len() > MAX_KEY_BYTES {
+                return Err(RedisEditError::invalid_input(format!(
+                    "key name exceeds {MAX_KEY_BYTES} bytes limit"
+                )));
+            }
+            let bytes = req.key.as_bytes().to_vec();
+            let id = STANDARD.encode(&bytes);
+            (bytes, id)
+        }
+    };
+    if let Some(ms) = req.ttl_ms {
+        let max_ttl = MAX_TTL_MS as u64;
+        if ms == 0 || ms > max_ttl {
+            return Err(RedisEditError::invalid_input(format!(
+                "ttlMs must be between 1 and {MAX_TTL_MS}"
+            )));
+        }
+    }
+
+    match &req.value {
+        RedisCreateValue::String { text } => {
+            if text.len() > MAX_EDITABLE_BYTES {
+                return Err(RedisEditError::too_large(format!(
+                    "string value exceeds {MAX_EDITABLE_BYTES} bytes limit"
+                )));
+            }
+        }
+        RedisCreateValue::Hash { entries } => {
+            if entries.is_empty() {
+                return Err(RedisEditError::invalid_input("hash requires at least one field"));
+            }
+            if entries.len() > MAX_CREATE_ITEMS {
+                return Err(RedisEditError::too_large(format!(
+                    "hash exceeds {MAX_CREATE_ITEMS} entries limit"
+                )));
+            }
+            let mut seen = HashSet::with_capacity(entries.len());
+            let mut total_bytes: usize = 0;
+            for entry in entries {
+                if entry.field.is_empty() {
+                    return Err(RedisEditError::invalid_input("hash field cannot be empty"));
+                }
+                if !seen.insert(entry.field.as_str()) {
+                    return Err(RedisEditError::invalid_input(format!(
+                        "duplicate hash field: {}",
+                        entry.field
+                    )));
+                }
+                total_bytes = total_bytes
+                    .saturating_add(ENTRY_OVERHEAD_BYTES)
+                    .saturating_add(entry.field.len())
+                    .saturating_add(entry.value.len());
+            }
+            if total_bytes > MAX_EDITABLE_BYTES {
+                return Err(RedisEditError::too_large(format!(
+                    "hash value exceeds {MAX_EDITABLE_BYTES} bytes limit"
+                )));
+            }
+        }
+        RedisCreateValue::List { items } => {
+            if items.is_empty() {
+                return Err(RedisEditError::invalid_input("list requires at least one item"));
+            }
+            if items.len() > MAX_CREATE_ITEMS {
+                return Err(RedisEditError::too_large(format!(
+                    "list exceeds {MAX_CREATE_ITEMS} items limit"
+                )));
+            }
+            let mut total_bytes: usize = 0;
+            for item in items {
+                total_bytes = total_bytes
+                    .saturating_add(ENTRY_OVERHEAD_BYTES)
+                    .saturating_add(item.len());
+            }
+            if total_bytes > MAX_EDITABLE_BYTES {
+                return Err(RedisEditError::too_large(format!(
+                    "list value exceeds {MAX_EDITABLE_BYTES} bytes limit"
+                )));
+            }
+        }
+        RedisCreateValue::Set { members } => {
+            if members.is_empty() {
+                return Err(RedisEditError::invalid_input("set requires at least one member"));
+            }
+            if members.len() > MAX_CREATE_ITEMS {
+                return Err(RedisEditError::too_large(format!(
+                    "set exceeds {MAX_CREATE_ITEMS} members limit"
+                )));
+            }
+            let mut seen = HashSet::with_capacity(members.len());
+            let mut total_bytes: usize = 0;
+            for member in members {
+                if !seen.insert(member.as_str()) {
+                    return Err(RedisEditError::invalid_input(format!(
+                        "duplicate set member: {member}"
+                    )));
+                }
+                total_bytes = total_bytes
+                    .saturating_add(ENTRY_OVERHEAD_BYTES)
+                    .saturating_add(member.len());
+            }
+            if total_bytes > MAX_EDITABLE_BYTES {
+                return Err(RedisEditError::too_large(format!(
+                    "set value exceeds {MAX_EDITABLE_BYTES} bytes limit"
+                )));
+            }
+        }
+        RedisCreateValue::Zset { entries } => {
+            if entries.is_empty() {
+                return Err(RedisEditError::invalid_input(
+                    "sorted set requires at least one member",
+                ));
+            }
+            if entries.len() > MAX_CREATE_ITEMS {
+                return Err(RedisEditError::too_large(format!(
+                    "sorted set exceeds {MAX_CREATE_ITEMS} members limit"
+                )));
+            }
+            let mut seen = HashSet::with_capacity(entries.len());
+            let mut total_bytes: usize = 0;
+            for entry in entries {
+                if !seen.insert(entry.member.as_str()) {
+                    return Err(RedisEditError::invalid_input(format!(
+                        "duplicate sorted set member: {}",
+                        entry.member
+                    )));
+                }
+                if !entry.score.is_finite() {
+                    return Err(RedisEditError::invalid_input(format!(
+                        "sorted set score must be finite for member: {}",
+                        entry.member
+                    )));
+                }
+                total_bytes = total_bytes
+                    .saturating_add(ENTRY_OVERHEAD_BYTES)
+                    .saturating_add(SCORE_OVERHEAD_BYTES)
+                    .saturating_add(entry.member.len());
+            }
+            if total_bytes > MAX_EDITABLE_BYTES {
+                return Err(RedisEditError::too_large(format!(
+                    "sorted set value exceeds {MAX_EDITABLE_BYTES} bytes limit"
+                )));
+            }
+        }
+    }
+
+    Ok(ValidatedCreateKey { key_bytes, key_id })
 }
 
 // ---------------------------------------------------------------------------
@@ -1057,6 +1317,285 @@ pub(crate) fn write_intent(
 ) -> Result<WriteIntent, RedisEditError> {
     let _ = decode_key_id(key_id)?;
     Ok(nonces.issue(sid.to_string(), db, key_id.to_string(), op_kind))
+}
+
+fn parse_create_string_reply(reply: RValue) -> Result<(), RedisEditError> {
+    match reply {
+        RValue::Okay => Ok(()),
+        RValue::SimpleString(s) if s == "OK" => Ok(()),
+        RValue::Nil => Err(RedisEditError::already_exists("key already exists")),
+        other => Err(RedisEditError::other(format!(
+            "unexpected SET response: {other:?}"
+        ))),
+    }
+}
+
+fn validate_create_exec_reply(
+    items: Vec<RValue>,
+    expected_count: i64,
+    has_ttl: bool,
+) -> Result<(), RedisEditError> {
+    let expected_len = if has_ttl { 2 } else { 1 };
+    if items.len() != expected_len {
+        return Err(RedisEditError::other(format!(
+            "unexpected EXEC response length: expected {expected_len}, got {}",
+            items.len()
+        )));
+    }
+    let mut iter = items.into_iter();
+    match iter.next() {
+        Some(RValue::Int(n)) if n == expected_count => {}
+        other => {
+            return Err(RedisEditError::other(format!(
+                "unexpected create command response: expected {expected_count}, got {other:?}"
+            )));
+        }
+    }
+    if has_ttl {
+        match iter.next() {
+            Some(RValue::Int(1)) => {}
+            Some(RValue::ServerError(server_err)) => {
+                let detail = match server_err.details() {
+                    Some(d) => format!("{} {d}", server_err.code()),
+                    None => server_err.code().to_string(),
+                };
+                return Err(RedisEditError::other(format!(
+                    "Key was created, but setting expiration failed: {detail}"
+                )));
+            }
+            other => {
+                return Err(RedisEditError::other(format!(
+                    "Key was created, but setting expiration failed: unexpected PEXPIRE response: expected 1, got {other:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn create_key(
+    redis_conn: &RedisConn,
+    nonces: &NonceStore,
+    sid: &str,
+    req: RedisCreateKeyRequest,
+) -> Result<RedisCreateKeyResult, RedisEditError> {
+    create_key_inner(
+        redis_conn,
+        nonces,
+        sid,
+        req,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn create_key_with_hooks(
+    redis_conn: &RedisConn,
+    nonces: &NonceStore,
+    sid: &str,
+    req: RedisCreateKeyRequest,
+    hooks: UpdateHooks,
+) -> Result<RedisCreateKeyResult, RedisEditError> {
+    create_key_inner(redis_conn, nonces, sid, req, Some(hooks)).await
+}
+
+async fn create_key_inner(
+    redis_conn: &RedisConn,
+    nonces: &NonceStore,
+    sid: &str,
+    req: RedisCreateKeyRequest,
+    #[cfg(test)] mut hooks: Option<UpdateHooks>,
+) -> Result<RedisCreateKeyResult, RedisEditError> {
+    // 1. Validate key, ttlMs, and value bounds before consuming nonce or touching Redis.
+    let ValidatedCreateKey { key_bytes, key_id } = validate_create_request(&req)?;
+
+    // 2. Active session DB must match requested DB before consuming nonce or writing.
+    let active_db = redis_conn.db().await;
+    if active_db < 0 || active_db != i64::from(req.db) {
+        return Err(RedisEditError::db_mismatch(format!(
+            "active session db {active_db} does not match requested db {}",
+            req.db
+        )));
+    }
+
+    // 3. Ensure server version is cached and >= 6.0.9. Reuse dedicated connection if opened.
+    let (version, mut conn) = if let Some(cached) = redis_conn.cached_edit_version().await {
+        (cached, None)
+    } else {
+        let mut dedicated = redis_conn
+            .open_dedicated()
+            .await
+            .map_err(map_anyhow_error)?;
+        select_db(&mut dedicated, req.db).await?;
+        let fetched = ensure_server_version(redis_conn, &mut dedicated).await?;
+        (fetched, Some(dedicated))
+    };
+
+    if !version.is_supported() {
+        return Err(RedisEditError::server_too_old(format!(
+            "Redis {} is older than required 6.0.9 for safe editing",
+            version.raw
+        )));
+    }
+
+    // 4. Production confirmation check (before any write command).
+    check_production_confirmation(
+        redis_conn.is_production(),
+        nonces,
+        req.confirm_nonce.as_deref(),
+        sid,
+        req.db,
+        &key_id,
+        RedisWriteOpKind::CreateKey,
+    )?;
+
+    // 5. Fresh dedicated connection + explicit SELECT db.
+    let mut conn = match conn.take() {
+        Some(existing) => existing,
+        None => {
+            let mut dedicated = redis_conn
+                .open_dedicated()
+                .await
+                .map_err(map_anyhow_error)?;
+            select_db(&mut dedicated, req.db).await?;
+            dedicated
+        }
+    };
+
+    let key_raw = key_bytes;
+    let key_bytes = key_raw.as_slice();
+    let key_type = req.value.key_type().to_string();
+
+    // 6. Atomic NX creation with optional initial TTL (zero retries, zero cluster routing).
+    match &req.value {
+        RedisCreateValue::String { text } => {
+            let mut set_cmd = redis::cmd("SET");
+            set_cmd.arg(key_bytes).arg(text.as_bytes());
+            if let Some(ms) = req.ttl_ms {
+                set_cmd.arg("PX").arg(ms);
+            }
+            set_cmd.arg("NX");
+            let reply: RValue = set_cmd
+                .query_async(&mut conn)
+                .await
+                .map_err(map_redis_error)?;
+            parse_create_string_reply(reply)?;
+        }
+        collection => {
+            let _: () = redis::cmd("WATCH")
+                .arg(key_bytes)
+                .query_async(&mut conn)
+                .await
+                .map_err(map_redis_error)?;
+
+            let exists: i64 = match redis::cmd("EXISTS")
+                .arg(key_bytes)
+                .query_async(&mut conn)
+                .await
+            {
+                Ok(n) => n,
+                Err(e) => {
+                    unwatch_best_effort(&mut conn).await;
+                    return Err(map_redis_error(e));
+                }
+            };
+            if exists != 0 {
+                unwatch_best_effort(&mut conn).await;
+                return Err(RedisEditError::already_exists("key already exists"));
+            }
+
+            #[cfg(test)]
+            if let Some(barrier) = hooks.as_mut().and_then(|h| h.after_watch.take()) {
+                let _ = barrier.reached.send(());
+                let _ = barrier.proceed.await;
+            }
+
+            let (write_cmd, expected_count) = match collection {
+                RedisCreateValue::Hash { entries } => {
+                    let mut cmd = redis::cmd("HSET");
+                    cmd.arg(key_bytes);
+                    for entry in entries {
+                        cmd.arg(entry.field.as_bytes()).arg(entry.value.as_bytes());
+                    }
+                    (cmd, entries.len() as i64)
+                }
+                RedisCreateValue::Set { members } => {
+                    let mut cmd = redis::cmd("SADD");
+                    cmd.arg(key_bytes);
+                    for member in members {
+                        cmd.arg(member.as_bytes());
+                    }
+                    (cmd, members.len() as i64)
+                }
+                RedisCreateValue::Zset { entries } => {
+                    let mut cmd = redis::cmd("ZADD");
+                    cmd.arg(key_bytes);
+                    for entry in entries {
+                        cmd.arg(entry.score).arg(entry.member.as_bytes());
+                    }
+                    (cmd, entries.len() as i64)
+                }
+                RedisCreateValue::List { items } => {
+                    let mut cmd = redis::cmd("RPUSH");
+                    cmd.arg(key_bytes);
+                    for item in items {
+                        cmd.arg(item.as_bytes());
+                    }
+                    (cmd, items.len() as i64)
+                }
+                RedisCreateValue::String { .. } => unreachable!("handled above"),
+            };
+
+            let mut tx_cmds = Vec::with_capacity(if req.ttl_ms.is_some() { 2 } else { 1 });
+            tx_cmds.push(write_cmd);
+            if let Some(ms) = req.ttl_ms {
+                let mut pexpire_cmd = redis::cmd("PEXPIRE");
+                pexpire_cmd.arg(key_bytes).arg(ms);
+                tx_cmds.push(pexpire_cmd);
+            }
+
+            begin_multi(&mut conn).await?;
+            for cmd in &tx_cmds {
+                queue_tx_cmd(&mut conn, cmd).await?;
+            }
+
+            let exec_result: RValue = redis::cmd("EXEC")
+                .query_async(&mut conn)
+                .await
+                .map_err(map_redis_error)?;
+
+            #[cfg(test)]
+            if let Some(barrier) = hooks.as_mut().and_then(|h| h.after_exec.take()) {
+                let _ = barrier.reached.send(());
+                let _ = barrier.proceed.await;
+            }
+
+            match exec_result {
+                RValue::Nil => {
+                    return Err(RedisEditError::already_exists(
+                        "key already exists (created concurrently)",
+                    ));
+                }
+                RValue::Array(items) => {
+                    validate_create_exec_reply(items, expected_count, req.ttl_ms.is_some())?;
+                }
+                other => {
+                    return Err(RedisEditError::other(format!(
+                        "unexpected EXEC response: {other:?}"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(RedisCreateKeyResult {
+        db: req.db,
+        key_id,
+        key: String::from_utf8_lossy(key_bytes).into_owned(),
+        key_type,
+    })
 }
 
 pub(crate) async fn update(
@@ -1894,6 +2433,7 @@ mod tests {
 
         let cases = [
             (RedisEditError::not_found("m"), "not_found"),
+            (RedisEditError::already_exists("m"), "already_exists"),
             (RedisEditError::confirmation_required("m"), "confirmation_required"),
             (RedisEditError::db_mismatch("m"), "db_mismatch"),
             (RedisEditError::too_large("m"), "too_large"),
@@ -2242,5 +2782,296 @@ mod tests {
             .unwrap(),
             compute_token(0, &key_id, "string", val, TtlTokenMode::ExpireAtMs(-1))
         );
+    }
+
+    #[test]
+    fn create_key_validation_all_five_types() {
+        let mk = |key: &str, value: RedisCreateValue, ttl_ms: Option<u64>| RedisCreateKeyRequest {
+            db: 0,
+            key: key.to_string(),
+            key_id: None,
+            value,
+            ttl_ms,
+            confirm_nonce: None,
+        };
+
+        // Empty key or oversized key rejected.
+        assert!(matches!(
+            validate_create_request(&mk("", RedisCreateValue::String { text: "v".into() }, None)),
+            Err(RedisEditError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            validate_create_request(&mk(&"k".repeat(MAX_KEY_BYTES + 1), RedisCreateValue::String { text: "v".into() }, None)),
+            Err(RedisEditError::InvalidInput { .. })
+        ));
+        // Spaces, colons, UTF-8 allowed.
+        let special = validate_create_request(&mk("user profile:1 / 你好", RedisCreateValue::String { text: "".into() }, None)).unwrap();
+        assert_eq!(special.key_id, STANDARD.encode("user profile:1 / 你好"));
+        assert_eq!(special.key_bytes, "user profile:1 / 你好".as_bytes());
+
+        // P1-1: key_id takes precedence over lossy key and preserves exact raw bytes (e.g. 0xFF).
+        let bin_id = STANDARD.encode([0xffu8]);
+        let bin_req = RedisCreateKeyRequest {
+            db: 0,
+            key: "\u{FFFD}".into(),
+            key_id: Some(bin_id.clone()),
+            value: RedisCreateValue::String { text: "raw".into() },
+            ttl_ms: None,
+            confirm_nonce: None,
+        };
+        let validated_bin = validate_create_request(&bin_req).unwrap();
+        assert_eq!(validated_bin.key_bytes, vec![0xffu8]);
+        assert_eq!(validated_bin.key_id, bin_id);
+        for bad_id in ["", "!!!not-base64!!!"] {
+            let req = RedisCreateKeyRequest {
+                db: 0,
+                key: "ignored".into(),
+                key_id: Some(bad_id.into()),
+                value: RedisCreateValue::String { text: "v".into() },
+                ttl_ms: None,
+                confirm_nonce: None,
+            };
+            assert!(
+                matches!(validate_create_request(&req), Err(RedisEditError::InvalidInput { .. })),
+                "expected InvalidInput for key_id={bad_id:?}"
+            );
+        }
+        let oversized_id = STANDARD.encode(vec![0xffu8; MAX_KEY_BYTES + 1]);
+        assert!(matches!(
+            validate_create_request(&RedisCreateKeyRequest {
+                db: 0,
+                key: "ignored".into(),
+                key_id: Some(oversized_id),
+                value: RedisCreateValue::String { text: "v".into() },
+                ttl_ms: None,
+                confirm_nonce: None,
+            }),
+            Err(RedisEditError::InvalidInput { .. })
+        ));
+
+        // ttlMs bounds checked (including 0 and MAX_TTL_MS + 1).
+        for bad_ttl in [0, (MAX_TTL_MS as u64) + 1, u64::MAX] {
+            assert!(matches!(
+                validate_create_request(&mk("k", RedisCreateValue::String { text: "v".into() }, Some(bad_ttl))),
+                Err(RedisEditError::InvalidInput { .. })
+            ));
+        }
+        assert!(validate_create_request(&mk("k", RedisCreateValue::String { text: "v".into() }, Some(1))).is_ok());
+        assert!(validate_create_request(&mk("k", RedisCreateValue::String { text: "v".into() }, Some(MAX_TTL_MS as u64))).is_ok());
+
+        // Validation failure occurs before nonce consumption.
+        let store = NonceStore::default();
+        let key_id = STANDARD.encode("k");
+        let intent = store.issue("s1".into(), 0, key_id.clone(), RedisWriteOpKind::CreateKey);
+        let bad_req = RedisCreateKeyRequest {
+            db: 0,
+            key: "k".into(),
+            key_id: None,
+            value: RedisCreateValue::String { text: "v".into() },
+            ttl_ms: Some(0),
+            confirm_nonce: Some(intent.nonce.clone()),
+        };
+        assert!(matches!(validate_create_request(&bad_req), Err(RedisEditError::InvalidInput { .. })));
+        // Valid nonce must still be unconsumed after validation failure.
+        store.consume(Some(&intent.nonce), "s1", 0, &key_id, RedisWriteOpKind::CreateKey).unwrap();
+
+        // String boundaries ("" allowed, exact 1 MiB allowed, > 1 MiB too_large).
+        assert!(validate_create_request(&mk("k", RedisCreateValue::String { text: "".into() }, None)).is_ok());
+        assert!(validate_create_request(&mk("k", RedisCreateValue::String { text: "a".repeat(MAX_EDITABLE_BYTES) }, None)).is_ok());
+        assert!(matches!(
+            validate_create_request(&mk("k", RedisCreateValue::String { text: "a".repeat(MAX_EDITABLE_BYTES + 1) }, None)),
+            Err(RedisEditError::TooLarge { .. })
+        ));
+
+        // Hash rules: >= 1 entry, no empty field, no duplicate field, <= 1 MiB total.
+        assert!(matches!(
+            validate_create_request(&mk("h", RedisCreateValue::Hash { entries: vec![] }, None)),
+            Err(RedisEditError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            validate_create_request(&mk("h", RedisCreateValue::Hash { entries: vec![RedisHashEntry { field: "".into(), value: "v".into() }] }, None)),
+            Err(RedisEditError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            validate_create_request(&mk("h", RedisCreateValue::Hash { entries: vec![
+                RedisHashEntry { field: "a".into(), value: "1".into() },
+                RedisHashEntry { field: "a".into(), value: "2".into() },
+            ] }, None)),
+            Err(RedisEditError::InvalidInput { .. })
+        ));
+        assert!(validate_create_request(&mk("h", RedisCreateValue::Hash { entries: vec![
+            RedisHashEntry { field: "a".into(), value: "".into() },
+            RedisHashEntry { field: "b".into(), value: "2".into() },
+        ] }, None)).is_ok());
+        assert!(matches!(
+            validate_create_request(&mk("h", RedisCreateValue::Hash { entries: vec![
+                RedisHashEntry { field: "f".into(), value: "x".repeat(MAX_EDITABLE_BYTES) },
+            ] }, None)),
+            Err(RedisEditError::TooLarge { .. })
+        ));
+
+        // List rules: >= 1 item, empty string & duplicates allowed, <= 1 MiB total.
+        assert!(matches!(
+            validate_create_request(&mk("l", RedisCreateValue::List { items: vec![] }, None)),
+            Err(RedisEditError::InvalidInput { .. })
+        ));
+        assert!(validate_create_request(&mk("l", RedisCreateValue::List { items: vec!["".into(), "".into()] }, None)).is_ok());
+        assert!(matches!(
+            validate_create_request(&mk("l", RedisCreateValue::List { items: vec!["x".repeat(MAX_EDITABLE_BYTES), "y".into()] }, None)),
+            Err(RedisEditError::TooLarge { .. })
+        ));
+
+        // Set rules: >= 1 member, no duplicates, empty string allowed, <= 1 MiB total.
+        assert!(matches!(
+            validate_create_request(&mk("s", RedisCreateValue::Set { members: vec![] }, None)),
+            Err(RedisEditError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            validate_create_request(&mk("s", RedisCreateValue::Set { members: vec!["a".into(), "a".into()] }, None)),
+            Err(RedisEditError::InvalidInput { .. })
+        ));
+        assert!(validate_create_request(&mk("s", RedisCreateValue::Set { members: vec!["".into(), "a".into()] }, None)).is_ok());
+        assert!(matches!(
+            validate_create_request(&mk("s", RedisCreateValue::Set { members: vec!["x".repeat(MAX_EDITABLE_BYTES + 1)] }, None)),
+            Err(RedisEditError::TooLarge { .. })
+        ));
+
+        // Zset rules: >= 1 entry, no duplicates, finite score only, <= 1 MiB total.
+        assert!(matches!(
+            validate_create_request(&mk("z", RedisCreateValue::Zset { entries: vec![] }, None)),
+            Err(RedisEditError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            validate_create_request(&mk("z", RedisCreateValue::Zset { entries: vec![
+                RedisZsetEntry { member: "m".into(), score: 1.0 },
+                RedisZsetEntry { member: "m".into(), score: 2.0 },
+            ] }, None)),
+            Err(RedisEditError::InvalidInput { .. })
+        ));
+        for bad_score in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                validate_create_request(&mk("z", RedisCreateValue::Zset { entries: vec![
+                    RedisZsetEntry { member: "m".into(), score: bad_score },
+                ] }, None)),
+                Err(RedisEditError::InvalidInput { .. })
+            ));
+        }
+        assert!(validate_create_request(&mk("z", RedisCreateValue::Zset { entries: vec![
+            RedisZsetEntry { member: "".into(), score: -0.5 },
+            RedisZsetEntry { member: "b".into(), score: 0.0 },
+        ] }, None)).is_ok());
+        assert!(matches!(
+            validate_create_request(&mk("z", RedisCreateValue::Zset { entries: vec![
+                RedisZsetEntry { member: "x".repeat(MAX_EDITABLE_BYTES + 1), score: 1.0 },
+            ] }, None)),
+            Err(RedisEditError::TooLarge { .. })
+        ));
+
+        // P2-4: synchronized MAX_CREATE_ITEMS cap and per-entry/score overhead byte accounting.
+        assert!(matches!(
+            validate_create_request(&mk("l", RedisCreateValue::List {
+                items: vec!["".into(); MAX_CREATE_ITEMS + 1],
+            }, None)),
+            Err(RedisEditError::TooLarge { .. })
+        ));
+        assert!(validate_create_request(&mk("l", RedisCreateValue::List {
+            items: vec!["".into(); MAX_CREATE_ITEMS],
+        }, None)).is_ok());
+        assert!(validate_create_request(&mk("h", RedisCreateValue::Hash {
+            entries: vec![RedisHashEntry { field: "f".into(), value: "x".repeat(MAX_EDITABLE_BYTES - ENTRY_OVERHEAD_BYTES - 1) }],
+        }, None)).is_ok());
+        assert!(matches!(
+            validate_create_request(&mk("h", RedisCreateValue::Hash {
+                entries: vec![RedisHashEntry { field: "f".into(), value: "x".repeat(MAX_EDITABLE_BYTES - ENTRY_OVERHEAD_BYTES) }],
+            }, None)),
+            Err(RedisEditError::TooLarge { .. })
+        ));
+        assert!(validate_create_request(&mk("z", RedisCreateValue::Zset {
+            entries: vec![RedisZsetEntry { member: "x".repeat(MAX_EDITABLE_BYTES - ENTRY_OVERHEAD_BYTES - SCORE_OVERHEAD_BYTES), score: 1.0 }],
+        }, None)).is_ok());
+        assert!(matches!(
+            validate_create_request(&mk("z", RedisCreateValue::Zset {
+                entries: vec![RedisZsetEntry { member: "x".repeat(MAX_EDITABLE_BYTES - ENTRY_OVERHEAD_BYTES - SCORE_OVERHEAD_BYTES + 1), score: 1.0 }],
+            }, None)),
+            Err(RedisEditError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn create_key_reply_parsing_and_serde() {
+        assert!(parse_create_string_reply(RValue::Okay).is_ok());
+        assert!(parse_create_string_reply(RValue::SimpleString("OK".into())).is_ok());
+        assert!(matches!(
+            parse_create_string_reply(RValue::Nil),
+            Err(RedisEditError::AlreadyExists { .. })
+        ));
+        for bad in [RValue::SimpleString("ok".into()), RValue::SimpleString("ERR".into()), RValue::Int(1)] {
+            assert!(matches!(parse_create_string_reply(bad), Err(RedisEditError::Other { .. })));
+        }
+
+        assert!(validate_create_exec_reply(vec![RValue::Int(2)], 2, false).is_ok());
+        assert!(validate_create_exec_reply(vec![RValue::Int(2), RValue::Int(1)], 2, true).is_ok());
+        assert!(matches!(
+            validate_create_exec_reply(vec![RValue::Int(1)], 2, false),
+            Err(RedisEditError::Other { .. })
+        ));
+        assert!(matches!(
+            validate_create_exec_reply(vec![RValue::Int(2)], 2, true),
+            Err(RedisEditError::Other { .. })
+        ));
+        assert!(matches!(
+            validate_create_exec_reply(vec![RValue::Int(2), RValue::Int(0)], 2, true),
+            Err(RedisEditError::Other { .. })
+        ));
+        assert!(matches!(
+            validate_create_exec_reply(vec![RValue::Int(2), RValue::Int(1)], 2, false),
+            Err(RedisEditError::Other { .. })
+        ));
+        // P2-1: PEXPIRE ServerError after write succeeded returns explicit partial-success message.
+        let pexpire_err = redis::ServerError::try_from(redis::make_extension_error(
+            "NOPERM".into(),
+            Some("no permissions to run 'pexpire'".into()),
+        ))
+        .unwrap();
+        let err = validate_create_exec_reply(
+            vec![RValue::Int(2), RValue::ServerError(pexpire_err)],
+            2,
+            true,
+        )
+        .unwrap_err();
+        match err {
+            RedisEditError::Other { message } => {
+                assert!(
+                    message.starts_with("Key was created, but setting expiration failed: "),
+                    "unexpected message: {message}"
+                );
+                assert!(message.contains("NOPERM"), "missing code in {message}");
+                assert!(message.contains("no permissions to run 'pexpire'"), "missing detail in {message}");
+            }
+            other => panic!("expected Other with explicit expiration failure, got {other:?}"),
+        }
+
+        let res = RedisCreateKeyResult {
+            db: 2,
+            key_id: STANDARD.encode("k"),
+            key: "k".into(),
+            key_type: "hash".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&res).unwrap(),
+            serde_json::json!({ "db": 2, "keyId": STANDARD.encode("k"), "key": "k", "keyType": "hash" })
+        );
+
+        let variants = [
+            serde_json::json!({ "kind": "string", "text": "hi" }),
+            serde_json::json!({ "kind": "hash", "entries": [{ "field": "f", "value": "v" }] }),
+            serde_json::json!({ "kind": "set", "members": ["a", "b"] }),
+            serde_json::json!({ "kind": "zset", "entries": [{ "member": "m", "score": 1.5 }] }),
+            serde_json::json!({ "kind": "list", "items": ["x", ""] }),
+        ];
+        for v in variants {
+            let parsed: RedisCreateValue = serde_json::from_value(v.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), v);
+        }
     }
 }

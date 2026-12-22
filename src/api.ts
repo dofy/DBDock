@@ -353,7 +353,45 @@ export const api = {
     invoke<RedisWriteIntent>("redis_write_intent", { sid, db, keyId, opKind }),
   redisUpdate: (sid: string, req: RedisUpdateRequest) =>
     invoke<RedisUpdateResponse>("redis_update", { sid, req }),
+  redisCreateKey: (args: RedisCreateKeyArgs) =>
+    invoke<RedisCreateKeyResult>("redis_create_key", { ...args }),
 };
+
+export type RedisCreateKeyType = "string" | "hash" | "set" | "zset" | "list";
+
+export interface RedisHashEntry {
+  field: string;
+  value: string;
+}
+
+export interface RedisZsetEntry {
+  member: string;
+  score: number;
+}
+
+export type RedisCreateValue =
+  | { kind: "string"; text: string }
+  | { kind: "hash"; entries: RedisHashEntry[] }
+  | { kind: "set"; members: string[] }
+  | { kind: "zset"; entries: RedisZsetEntry[] }
+  | { kind: "list"; items: string[] };
+
+export interface RedisCreateKeyArgs {
+  sid: string;
+  db: number;
+  key: string;
+  keyId?: string | null;
+  value: RedisCreateValue;
+  ttlMs?: number | null;
+  confirmNonce?: string | null;
+}
+
+export interface RedisCreateKeyResult {
+  db: number;
+  keyId: string;
+  key: string;
+  keyType: RedisCreateKeyType;
+}
 
 export type RedisEditReason =
   | "binary"
@@ -431,6 +469,7 @@ export interface RedisConflictRemoteSummary {
 export type RedisEditErrorKind =
   | "conflict"
   | "not_found"
+  | "already_exists"
   | "confirmation_required"
   | "db_mismatch"
   | "too_large"

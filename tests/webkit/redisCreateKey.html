@@ -1,0 +1,627 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>1.6.1 B3 Redis Create Key &amp; Recreate</title></head>
+<body>
+<div id="root"></div>
+<script type="module">
+  import { createElement } from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { ToastProvider } from "../../src/components/Toast";
+  import { RedisWorkspace } from "../../src/components/RedisWorkspace";
+  import { encodeUtf8Base64 } from "../../src/redisEditHelpers";
+  import { updateSettings } from "../../src/settings";
+  import "../../src/styles.css";
+
+  const params = new URLSearchParams(location.search);
+  const viewport = params.get("viewport") || "1280x800";
+  const [vw, vh] = viewport.split("x").map(Number);
+
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+
+  function nextTick() {
+    return new Promise((resolve) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => resolve();
+      ch.port2.postMessage(null);
+    });
+  }
+
+  function nextFrame() {
+    return new Promise((resolve) => requestAnimationFrame(resolve));
+  }
+
+  async function flushFrames(count = 2) {
+    for (let i = 0; i < count; i++) {
+      await nextFrame();
+      await nextTick();
+    }
+  }
+
+  async function waitFor(predicate, label, tries = 120) {
+    for (let i = 0; i < tries; i++) {
+      const value = predicate();
+      if (value) return value;
+      await nextTick();
+    }
+    for (let i = 0; i < 20; i++) {
+      const value = predicate();
+      if (value) return value;
+      await nextFrame();
+    }
+    throw new Error(`Timed out waiting for: ${label}`);
+  }
+
+  function setNativeInputValue(input, value) {
+    const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+    desc.set.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  function setNativeTextareaValue(el, value) {
+    const desc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value");
+    desc.set.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  function setNativeSelectValue(select, value) {
+    const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+    desc.set.call(select, value);
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  function pressKey(target, key, opts = {}) {
+    const ev = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...opts });
+    flushSync(() => target.dispatchEvent(ev));
+    return ev;
+  }
+
+  function assertRowAligned(els, label, expectedHeight) {
+    assert(els.length > 0, `${label}: expected elements`);
+    const rects = els.map((el) => ({ el, r: el.getBoundingClientRect() }));
+    for (const { el, r } of rects) {
+      assert(r.width > 0 && r.height > 0, `${label}: element "${el.textContent || el.title || el.tagName}" not visible`);
+      assert(
+        Math.abs(r.height - expectedHeight) <= 1.05,
+        `${label}: "${el.textContent || el.title || el.tagName}" height ${r.height.toFixed(2)} != ${expectedHeight}`,
+      );
+      assert(r.right <= vw + 1, `${label}: "${el.textContent || el.title || el.tagName}" right ${r.right.toFixed(2)} > viewport ${vw}`);
+    }
+    const rows = [];
+    for (const item of rects) {
+      const row = rows.find((g) => Math.abs(g[0].r.top - item.r.top) <= 8);
+      if (row) row.push(item);
+      else rows.push([item]);
+    }
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const dTop = Math.max(...row.map((x) => x.r.top)) - Math.min(...row.map((x) => x.r.top));
+      const dBottom = Math.max(...row.map((x) => x.r.bottom)) - Math.min(...row.map((x) => x.r.bottom));
+      const dHeight = Math.max(...row.map((x) => x.r.height)) - Math.min(...row.map((x) => x.r.height));
+      assert(dTop <= 1.05, `${label} row ${i}: top delta ${dTop.toFixed(2)} > 1px`);
+      assert(dBottom <= 1.05, `${label} row ${i}: bottom delta ${dBottom.toFixed(2)} > 1px`);
+      assert(dHeight <= 1.05, `${label} row ${i}: height delta ${dHeight.toFixed(2)} > 1px`);
+    }
+  }
+
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: () => Promise.resolve() },
+  });
+
+  let currentDb = 0;
+  let ipcLog = [];
+  let keyRecords = new Map();
+  let createHandler = null;
+  let snapshotHandler = null;
+  let updateHandler = null;
+  let getHandler = null;
+  let selectHandler = null;
+  let intentCounter = 0;
+
+  function seedKeys(entries = null) {
+    keyRecords = new Map(
+      entries ?? [
+        [encodeUtf8Base64("k:a"), { id: encodeUtf8Base64("k:a"), key: "k:a", type: "string", ttl: 60_000, size: 5, value: "val-a", fullText: "val-a\r\nline2", truncated: false, token: "v1:0:" + "1".repeat(64) }],
+        [encodeUtf8Base64("k:b"), { id: encodeUtf8Base64("k:b"), key: "k:b", type: "string", ttl: -1, size: 5, value: "val-b", fullText: "val-b", truncated: false, token: "v1:0:" + "2".repeat(64) }],
+      ],
+    );
+  }
+
+  window.__TAURI_INTERNALS__ = {
+    invoke: (command, args = {}) => {
+      ipcLog.push({ command, args });
+      switch (command) {
+        case "redis_select": {
+          if (selectHandler) return selectHandler(args);
+          const targetDb = typeof args.db === "number" ? args.db : currentDb;
+          currentDb = targetDb;
+          return Promise.resolve({ db: currentDb, dbsize: keyRecords.size });
+        }
+        case "redis_scan":
+          return Promise.resolve({
+            cursor: 0,
+            keys: [...keyRecords.values()].map((k) => ({ id: k.id, key: k.key, type: k.type, ttl: k.ttl })),
+          });
+        case "redis_get": {
+          if (getHandler) return getHandler(args);
+          const rec = keyRecords.get(args.key);
+          if (!rec || rec.missing) return Promise.reject(`key ${args.key} does not exist`);
+          return Promise.resolve({
+            id: rec.id,
+            key: rec.key,
+            type: rec.type,
+            ttl: rec.ttl,
+            size: rec.size,
+            value: rec.value,
+            truncated: rec.truncated,
+          });
+        }
+        case "redis_edit_snapshot": {
+          if (snapshotHandler) return snapshotHandler(args);
+          const rec = keyRecords.get(args.keyId);
+          if (!rec || rec.missing) {
+            return Promise.resolve({
+              db: args.db,
+              keyId: args.keyId,
+              keyType: "none",
+              ttlMs: -2,
+              expireAtMs: null,
+              serverVersion: "7.2.4",
+              editable: false,
+              reason: "not_found",
+              token: "v1:0:" + "0".repeat(64),
+            });
+          }
+          return Promise.resolve({
+            db: args.db,
+            keyId: rec.id,
+            keyType: rec.type,
+            ttlMs: rec.ttl,
+            expireAtMs: rec.ttl >= 0 ? Date.now() + rec.ttl : -1,
+            serverVersion: "7.2.4",
+            editable: rec.type === "string",
+            value: rec.type === "string" ? { kind: "string", text: rec.fullText ?? rec.value } : undefined,
+            token: rec.token,
+          });
+        }
+        case "redis_write_intent":
+          return Promise.resolve({ nonce: `nonce-${++intentCounter}` });
+        case "redis_update": {
+          if (updateHandler) return updateHandler(args);
+          const rec = keyRecords.get(args.req.keyId);
+          if (!rec || rec.missing) return Promise.reject({ kind: "not_found", message: "key no longer exists" });
+          if (args.req.op.kind === "string_set") {
+            rec.fullText = args.req.op.text;
+            rec.value = args.req.op.text;
+            rec.size = new TextEncoder().encode(args.req.op.text).length;
+            rec.token = "v1:0:" + "a".repeat(64);
+          }
+          return Promise.resolve({ token: rec.token });
+        }
+        case "redis_create_key": {
+          if (createHandler) return createHandler(args);
+          const id = args.keyId ?? encodeUtf8Base64(args.key);
+          if (keyRecords.has(id) && !keyRecords.get(id).missing) {
+            return Promise.reject({ kind: "already_exists", message: "key already exists" });
+          }
+          const ttl = typeof args.ttlMs === "number" ? args.ttlMs : -1;
+          const v = args.value;
+          const val = v.kind === "string"
+            ? v.text
+            : v.kind === "hash"
+              ? v.entries.map((e) => [e.field, e.value])
+              : v.kind === "list"
+                ? v.items
+                : v.kind === "set"
+                  ? v.members
+                  : v.entries.map((e) => [e.member, String(e.score)]);
+          const size = v.kind === "string"
+            ? new TextEncoder().encode(v.text).length
+            : val.length;
+          keyRecords.set(id, {
+            id,
+            key: args.key,
+            type: v.kind,
+            ttl,
+            size,
+            value: val,
+            fullText: v.kind === "string" ? v.text : undefined,
+            truncated: false,
+            token: "v1:0:" + "c".repeat(64),
+          });
+          return Promise.resolve({ db: args.db, keyId: id, key: args.key, keyType: v.kind });
+        }
+        default:
+          return Promise.resolve(null);
+      }
+    },
+  };
+
+  const root = createRoot(document.getElementById("root"));
+  function mountWorkspace({ env = "local", serverVersion = "Redis 7.2.4", connectionName = "Local Redis" } = {}) {
+    currentDb = 0;
+    ipcLog = [];
+    createHandler = null;
+    snapshotHandler = null;
+    updateHandler = null;
+    getHandler = null;
+    selectHandler = null;
+    flushSync(() => {
+      root.render(
+        createElement(
+          ToastProvider,
+          null,
+          createElement(
+            FeedbackDialogProvider,
+            null,
+            createElement(RedisWorkspace, {
+              key: `${env}-${serverVersion}-${Math.random()}`,
+              session: {
+                sessionId: "sid-b3",
+                kind: "redis",
+                serverVersion,
+                defaultSchema: "0",
+                sqlProtection: "automatic",
+                canCancelQuery: false,
+              },
+              connectionName,
+              env,
+            }),
+          ),
+        ),
+      );
+    });
+  }
+
+  async function runSuite() {
+    updateSettings({ language: "en", theme: "light", vim: false });
+
+    // 1. Empty-DB fallback + top sidebar DB select / + New key strict <=1px alignment
+    seedKeys([]);
+    mountWorkspace();
+    const topNewBtn = await waitFor(() => document.querySelector(".redis-new-key-btn"), "top New key button");
+    const dbSelect = document.querySelector(".redis-sidebar-top > select");
+    const emptyNewBtn = await waitFor(() => document.querySelector(".redis-empty-new-key-btn"), "empty New key button");
+    await flushFrames(2);
+    assertRowAligned([dbSelect, topNewBtn], `sidebar-top-${viewport}`, 28);
+    assert(dbSelect.getBoundingClientRect().width >= 72, `db select squeezed < 72px: ${dbSelect.getBoundingClientRect().width}`);
+    assertRowAligned([emptyNewBtn], `empty-new-key-${viewport}`, 30);
+
+    // 2. Disabled state on old Redis (< 6.0.9) for BOTH top + empty fallback
+    mountWorkspace({ serverVersion: "Redis 6.0.8" });
+    const oldEmptyBtn = await waitFor(() => document.querySelector(".redis-empty-new-key-btn"), "old empty New key");
+    await flushFrames(1);
+    const oldTopBtn = document.querySelector(".redis-new-key-btn");
+    assert(oldTopBtn.disabled && oldTopBtn.title === "Requires Redis 6.0.9+", "old top New key disabled + title");
+    assert(oldEmptyBtn.disabled && oldEmptyBtn.title === "Requires Redis 6.0.9+", "old empty New key disabled + title");
+
+    // 3. Disabled state during dbUnknown
+    selectHandler = () => Promise.reject("SELECT failed");
+    flushSync(() => {
+      root.render(
+        createElement(ToastProvider, null, createElement(FeedbackDialogProvider, null, createElement(RedisWorkspace, {
+          key: `unk-${Math.random()}`,
+          session: { sessionId: "sid-unk", kind: "redis", serverVersion: "Redis 7.2.4", defaultSchema: "0", sqlProtection: "automatic", canCancelQuery: false },
+          connectionName: "Local",
+          env: "local",
+        }))),
+      );
+    });
+    const unkBtn = await waitFor(() => document.querySelector(".redis-new-key-btn"), "dbUnknown New key");
+    assert(unkBtn.disabled, "New key must be disabled when dbUnknown");
+    selectHandler = null;
+
+    // 4. Full Create Key modal: 5-type radio picker, draft preservation, TTL controls, validation & footer visibility
+    seedKeys();
+    mountWorkspace();
+    const newBtn = await waitFor(() => {
+      const b = document.querySelector(".redis-new-key-btn");
+      return b && !b.disabled ? b : null;
+    }, "enabled New key button");
+    flushSync(() => newBtn.click());
+    const modal = await waitFor(() => document.querySelector(".redis-edit-modal"), "Create Key modal");
+    await flushFrames(2);
+
+    const keyInput = modal.querySelector(".redis-create-key-input");
+    assert(document.activeElement === keyInput, "Key name input must auto-focus");
+    const footerBtns = [...modal.querySelectorAll(".redis-edit-footer button")];
+    assertRowAligned(footerBtns, `create-footer-${viewport}`, 30);
+    const footerRect = modal.querySelector(".redis-edit-footer").getBoundingClientRect();
+    assert(footerRect.bottom <= vh + 1 && footerRect.top >= 0, `Footer hidden at ${viewport}: bottom=${footerRect.bottom}`);
+
+    const typeBtns = [...modal.querySelectorAll(".redis-type-picker > button")];
+    assert(typeBtns.length === 5, "Expected 5 type radio buttons");
+    assertRowAligned(typeBtns, `type-picker-${viewport}`, 30);
+
+    // TTL row alignment
+    const ttlModes = [...modal.querySelectorAll(".redis-create-ttl-modes > button")];
+    assertRowAligned(ttlModes, `create-ttl-modes-${viewport}`, 28);
+    flushSync(() => ttlModes[1].click());
+    await waitFor(() => modal.querySelector(".redis-create-ttl-input"), "TTL input visible");
+    const presets = [...modal.querySelectorAll(".redis-ttl-presets > button")];
+    assert(presets.length === 4, "Expected 4 create TTL presets (60s/1h/24h/7d)");
+    assertRowAligned(presets, `create-ttl-presets-${viewport}`, 24);
+    flushSync(() => presets[1].click());
+    assert(modal.querySelector(".redis-create-ttl-input").value === "3600", "1h preset sets 3600");
+
+    // Keyboard switching ArrowRight/ArrowLeft on type picker + per-type draft preservation
+    setNativeTextareaValue(modal.querySelector('[data-value-editor="string"] textarea'), "draft-str");
+    typeBtns[0].focus();
+    pressKey(typeBtns[0], "ArrowRight");
+    assert(typeBtns[1].getAttribute("aria-checked") === "true" && document.activeElement === typeBtns[1], "ArrowRight switches to hash");
+
+    // Hash editor validation: empty field & duplicate field
+    const hEditor = await waitFor(() => modal.querySelector('[data-value-editor="hash"]'), "hash editor");
+    assertRowAligned(
+      [...hEditor.querySelectorAll("tr[data-hash-row='0'] input, tr[data-hash-row='0'] button")],
+      `hash-row-0-${viewport}`,
+      28,
+    );
+    const hField0 = hEditor.querySelector("tr[data-hash-row='0'] input[placeholder='Field']");
+    setNativeInputValue(hField0, "f1");
+    flushSync(() => hEditor.querySelector(".redis-collection-add-btn").click());
+    const hField1 = hEditor.querySelector("tr[data-hash-row='1'] input[placeholder='Field']");
+    setNativeInputValue(hField1, "f1");
+    await flushFrames(1);
+    assert(hField0.getAttribute("aria-invalid") === "true" && hField1.getAttribute("aria-invalid") === "true", "dup hash field invalid");
+    setNativeInputValue(hField1, "f2");
+
+    // Switch to set -> duplicate check
+    pressKey(typeBtns[1], "ArrowRight");
+    const sEditor = await waitFor(() => modal.querySelector('[data-value-editor="set"]'), "set editor");
+    setNativeInputValue(sEditor.querySelector("tr[data-set-row='0'] input"), "m1");
+    flushSync(() => sEditor.querySelector(".redis-collection-add-btn").click());
+    setNativeInputValue(sEditor.querySelector("tr[data-set-row='1'] input"), "m1");
+    await flushFrames(1);
+    assert(sEditor.querySelector("tr[data-set-row='0'] input").getAttribute("aria-invalid") === "true", "dup set member invalid");
+    setNativeInputValue(sEditor.querySelector("tr[data-set-row='1'] input"), "m2");
+
+    // Switch to zset -> duplicate + NaN score check
+    pressKey(typeBtns[2], "ArrowRight");
+    const zEditor = await waitFor(() => modal.querySelector('[data-value-editor="zset"]'), "zset editor");
+    setNativeInputValue(zEditor.querySelector("tr[data-zset-row='0'] input[placeholder='Member']"), "z1");
+    const zScore0 = zEditor.querySelector("tr[data-zset-row='0'] input.is-score");
+    setNativeInputValue(zScore0, "NaN");
+    await flushFrames(1);
+    assert(zScore0.getAttribute("aria-invalid") === "true", "NaN zset score invalid");
+    assert(footerBtns[1].disabled, "Create key disabled on NaN score");
+    setNativeInputValue(zScore0, "2.5");
+
+    // Switch to list -> add + move up reorder
+    pressKey(typeBtns[3], "ArrowRight");
+    const lEditor = await waitFor(() => modal.querySelector('[data-value-editor="list"]'), "list editor");
+    setNativeInputValue(lEditor.querySelector("tr[data-list-row='0'] input"), "first");
+    flushSync(() => lEditor.querySelector(".redis-collection-add-btn").click());
+    setNativeInputValue(lEditor.querySelector("tr[data-list-row='1'] input"), "second");
+    const moveUpBtn = lEditor.querySelectorAll("tr[data-list-row='1'] .redis-collection-icon-btn")[0];
+    flushSync(() => moveUpBtn.click());
+    assert(lEditor.querySelector("tr[data-list-row='0'] input").value === "second", "list reorder moved second to index 0");
+
+    // Verify footer remains visible with collection editor open at narrow viewport
+    const lFooterRect = modal.querySelector(".redis-edit-footer").getBoundingClientRect();
+    assert(lFooterRect.bottom <= vh + 1 && lFooterRect.top >= 0, `Footer hidden with list editor at ${viewport}: bottom=${lFooterRect.bottom}`);
+
+    // Verify string draft preserved when switching back
+    pressKey(typeBtns[4], "ArrowRight");
+    assert(modal.querySelector('[data-value-editor="string"] textarea').value === "draft-str", "string draft preserved");
+
+    // already_exists keeps draft open
+    setNativeInputValue(keyInput, "k:a");
+    await flushFrames(1);
+    flushSync(() => footerBtns[1].click());
+    await waitFor(() => modal.querySelector(".redis-edit-error-banner")?.textContent?.includes("already exists"), "already_exists error");
+    assert(modal.querySelector('[data-value-editor="string"] textarea').value === "draft-str", "draft preserved on already_exists");
+
+    // Successful create refreshes list, selects new key, closes modal, restores focus cleanly
+    setNativeInputValue(keyInput, "new:list");
+    flushSync(() => typeBtns[4].click());
+    await flushFrames(1);
+    flushSync(() => footerBtns[1].click());
+    await waitFor(() => !document.querySelector(".redis-edit-modal"), "create modal closed");
+    const lastCreate = [...ipcLog].reverse().find((x) => x.command === "redis_create_key");
+    assert(lastCreate.args.key === "new:list" && lastCreate.args.ttlMs === 3_600_000, "create IPC args");
+    assert(JSON.stringify(lastCreate.args.value) === JSON.stringify({ kind: "list", items: ["second", "first"] }), "list order persisted");
+    await waitFor(() => document.querySelector(".redis-key-title")?.textContent === "new:list", "new key selected");
+    await waitFor(() => document.activeElement !== document.body && document.activeElement !== null, "Focus must not strand on BODY after create");
+
+    // 5. Production confirmation (all 4 items + Cancel 0 IPCs + DB-switch during confirm aborts)
+    seedKeys();
+    mountWorkspace({ env: "production", connectionName: "Prod Redis" });
+    const pNewBtn = await waitFor(() => {
+      const b = document.querySelector(".redis-new-key-btn");
+      return b && !b.disabled ? b : null;
+    }, "prod New key");
+    flushSync(() => pNewBtn.click());
+    const pModal = await waitFor(() => document.querySelector(".redis-edit-modal"), "prod Create Key modal");
+    assert(pModal.querySelector(".env-badge, [data-env='production']") || pModal.textContent.includes("PROD"), "prod badge in modal head");
+    setNativeInputValue(pModal.querySelector(".redis-create-key-input"), "prod:new");
+    await flushFrames(1);
+    ipcLog = [];
+    flushSync(() => [...pModal.querySelectorAll(".redis-edit-footer button")][1].click());
+    const prodDlg = await waitFor(() => document.querySelector("[role='alertdialog']"), "prod create confirm");
+    assert(prodDlg.textContent.includes("Production · Create key"), "prod confirm title");
+    assert(prodDlg.textContent.includes("Prod Redis · db0 · prod:new"), "prod confirm target");
+    assert(document.activeElement?.textContent?.trim() === "Cancel", "prod confirm focuses Cancel");
+    flushSync(() => [...prodDlg.querySelectorAll("button")].find((b) => b.textContent.trim() === "Cancel").click());
+    await flushFrames(2);
+    assert(!ipcLog.some((x) => x.command === "redis_create_key"), "Cancel must send 0 create IPCs");
+
+    // DB-switch during confirm aborts with 0 write IPCs
+    ipcLog = [];
+    flushSync(() => [...pModal.querySelectorAll(".redis-edit-footer button")][1].click());
+    const prodDlgDrift = await waitFor(() => document.querySelector("[role='alertdialog']"), "prod create confirm drift");
+    const prodDbSelect = document.querySelector(".redis-sidebar-top > select");
+    setNativeSelectValue(prodDbSelect, "1");
+    await waitFor(() => currentDb === 1, "switched to db1 while confirm open");
+    flushSync(() => [...prodDlgDrift.querySelectorAll("button")].find((b) => b.textContent.trim() === "Create key").click());
+    await waitFor(() => pModal.querySelector(".redis-edit-error-banner")?.textContent?.includes("Database changed"), "db drift abort error");
+    assert(!ipcLog.some((x) => x.command === "redis_write_intent" || x.command === "redis_create_key"), "DB drift must send 0 write IPCs");
+    // Re-open cleanly on db1 for successful prod confirm
+    flushSync(() => [...pModal.querySelectorAll(".redis-edit-footer button")][0].click());
+    const discardProd = await waitFor(() => document.querySelector("[role='alertdialog']"), "discard prod draft");
+    flushSync(() => [...discardProd.querySelectorAll("button")].find((b) => b.textContent.trim() === "Discard").click());
+    await waitFor(() => !document.querySelector(".redis-edit-modal"), "prod modal discarded");
+    currentDb = 0;
+    mountWorkspace({ env: "production", connectionName: "Prod Redis" });
+    const pNewBtn2 = await waitFor(() => {
+      const b = document.querySelector(".redis-new-key-btn");
+      return b && !b.disabled ? b : null;
+    }, "prod New key 2");
+    flushSync(() => pNewBtn2.click());
+    const pModal2 = await waitFor(() => document.querySelector(".redis-edit-modal"), "prod Create Key modal 2");
+    setNativeInputValue(pModal2.querySelector(".redis-create-key-input"), "prod:new");
+    await flushFrames(1);
+    ipcLog = [];
+    // Confirm sends write intent + create_key with nonce
+    flushSync(() => [...pModal2.querySelectorAll(".redis-edit-footer button")][1].click());
+    const prodDlg2 = await waitFor(() => document.querySelector("[role='alertdialog']"), "prod create confirm 2");
+    flushSync(() => [...prodDlg2.querySelectorAll("button")].find((b) => b.textContent.trim() === "Create key").click());
+    await waitFor(() => !document.querySelector(".redis-edit-modal"), "prod modal closed");
+    const intentCall = ipcLog.find((x) => x.command === "redis_write_intent");
+    const createCall = ipcLog.find((x) => x.command === "redis_create_key");
+    assert(intentCall?.args?.opKind === "create_key", "prod intent opKind=create_key");
+    assert(Boolean(createCall?.args?.confirmNonce), "prod create includes confirmNonce");
+
+    // 6. Deleted-key Recreate key in Edit String modal (preserves CRLF, ttlMs: null, keyId, and dbsize symmetry)
+    seedKeys();
+    mountWorkspace();
+    const kABtn = await waitFor(() => document.querySelector(`button[data-key-id="${encodeUtf8Base64("k:a")}"]`), "k:a button");
+    assert(document.querySelector(".redis-db-count")?.textContent === "2 keys", "initial dbsize 2 keys");
+    flushSync(() => kABtn.click());
+    const editBtn = await waitFor(() => [...document.querySelectorAll(".redis-key-actions > button")][0], "Edit button");
+    await flushFrames(2);
+    flushSync(() => editBtn.click());
+    const eModal = await waitFor(() => document.querySelector(".redis-edit-modal"), "Edit String modal");
+    const ta = await waitFor(() => eModal.querySelector("textarea"), "Edit textarea");
+    setNativeTextareaValue(ta, "recreated\nline2");
+    updateHandler = () => {
+      keyRecords.get(encodeUtf8Base64("k:a")).missing = true;
+      return Promise.reject({ kind: "not_found", message: "key no longer exists" });
+    };
+    flushSync(() => [...eModal.querySelectorAll(".redis-edit-footer-right button")][1].click());
+    const delBanner = await waitFor(() => eModal.querySelector(".redis-edit-conflict.is-deleted"), "deleted banner");
+    await waitFor(() => document.querySelector(".redis-db-count")?.textContent === "1 key", "dbsize decremented on remote delete");
+    assertRowAligned([...delBanner.querySelectorAll(".redis-edit-conflict-actions > button")], `deleted-actions-${viewport}`, 28);
+    const recreateBtn = [...delBanner.querySelectorAll(".redis-edit-conflict-actions > button")].find((b) => b.textContent.includes("Recreate key"));
+    assert(Boolean(recreateBtn), "Recreate key button shown");
+    // First verify already_exists preserves draft & deleted banner on recreate
+    createHandler = () => Promise.reject({ kind: "already_exists", message: "key already exists" });
+    flushSync(() => recreateBtn.click());
+    const rDlgExists = await waitFor(() => document.querySelector("[role='alertdialog']"), "recreate confirm exists");
+    assert(rDlgExists.textContent.includes("Original TTL will not be restored automatically."), "must warn about original TTL");
+    flushSync(() => [...rDlgExists.querySelectorAll("button")].find((b) => b.textContent.trim() === "Recreate key").click());
+    await waitFor(() => eModal.querySelector(".redis-edit-error-banner")?.textContent?.includes("already exists"), "recreate already_exists error");
+    assert(eModal.querySelector("textarea").value === "recreated\nline2", "recreate draft preserved on already_exists");
+    createHandler = null;
+
+    // Now succeed and verify ttlMs: null + exact keyId + preserved CRLF bytes + dbsize symmetry
+    flushSync(() => recreateBtn.click());
+    const rDlg = await waitFor(() => document.querySelector("[role='alertdialog']"), "recreate confirm");
+    assert(rDlg.textContent.includes("Original TTL will not be restored automatically."), "must warn about original TTL");
+    ipcLog = [];
+    flushSync(() => [...rDlg.querySelectorAll("button")].find((b) => b.textContent.trim() === "Recreate key").click());
+    await waitFor(() => !document.querySelector(".redis-edit-modal"), "recreate closed modal");
+    const recCall = ipcLog.find((x) => x.command === "redis_create_key");
+    assert(recCall?.args?.keyId === encodeUtf8Base64("k:a"), "recreate must pass exact keyId");
+    assert(recCall?.args?.ttlMs === null, "recreate must send ttlMs: null");
+    assert(recCall?.args?.value?.text === "recreated\r\nline2", "recreate must preserve CRLF bytes");
+    await waitFor(() => document.querySelector(".redis-db-count")?.textContent === "2 keys", "dbsize restored to 2 keys after recreate");
+
+    // 6b & 6c. P1-1: Binary (0xFF) key Recreate in BOTH non-production and production passes exact keyId ("/w==")
+    for (const isProdCase of [false, true]) {
+      const binKeyId = "/w==";
+      seedKeys([
+        [binKeyId, { id: binKeyId, key: "\uFFFD", type: "string", ttl: 60_000, size: 3, value: "old", fullText: "old", truncated: false, token: "v1:0:" + "9".repeat(64) }],
+      ]);
+      mountWorkspace({ env: isProdCase ? "production" : "local", connectionName: isProdCase ? "Prod Redis" : "Local Redis" });
+      const binBtn = await waitFor(() => document.querySelector(`button[data-key-id="${binKeyId}"]`), `bin key btn (${isProdCase})`);
+      flushSync(() => binBtn.click());
+      const binEditBtn = await waitFor(() => [...document.querySelectorAll(".redis-key-actions > button")][0], `bin edit btn (${isProdCase})`);
+      await flushFrames(2);
+      flushSync(() => binEditBtn.click());
+      const binModal = await waitFor(() => document.querySelector(".redis-edit-modal"), `bin edit modal (${isProdCase})`);
+      const binTa = await waitFor(() => binModal.querySelector("textarea"), `bin textarea (${isProdCase})`);
+      setNativeTextareaValue(binTa, isProdCase ? "prod-bin" : "dev-bin");
+      updateHandler = () => {
+        keyRecords.get(binKeyId).missing = true;
+        return Promise.reject({ kind: "not_found", message: "key no longer exists" });
+      };
+      if (isProdCase) {
+        flushSync(() => [...binModal.querySelectorAll(".redis-edit-footer-right button")][1].click());
+        const binSaveDlg = await waitFor(() => document.querySelector("[role='alertdialog']"), "bin prod save confirm");
+        flushSync(() => [...binSaveDlg.querySelectorAll("button")].find((b) => b.textContent.trim() === "Save changes").click());
+      } else {
+        flushSync(() => [...binModal.querySelectorAll(".redis-edit-footer-right button")][1].click());
+      }
+      const binDelBanner = await waitFor(() => binModal.querySelector(".redis-edit-conflict.is-deleted"), `bin deleted banner (${isProdCase})`);
+      const binRecreateBtn = [...binDelBanner.querySelectorAll(".redis-edit-conflict-actions > button")].find((b) => b.textContent.includes("Recreate key"));
+      assert(Boolean(binRecreateBtn), `bin recreate btn (${isProdCase})`);
+      ipcLog = [];
+      flushSync(() => binRecreateBtn.click());
+      const binDlg = await waitFor(() => document.querySelector("[role='alertdialog']"), `bin recreate confirm (${isProdCase})`);
+      if (isProdCase) {
+        assert(binDlg.textContent.includes("[0xff]"), "prod binary recreate confirm must include [0xff] hex disambiguation");
+      } else {
+        assert(!binDlg.textContent.includes("[0xff]"), "non-prod binary recreate confirm stays clean without [0xff]");
+      }
+      flushSync(() => [...binDlg.querySelectorAll("button")].find((b) => b.textContent.trim() === "Recreate key").click());
+      await waitFor(() => !document.querySelector(".redis-edit-modal"), `bin recreate closed (${isProdCase})`);
+      const binCreateCall = ipcLog.find((x) => x.command === "redis_create_key");
+      assert(binCreateCall?.args?.keyId === binKeyId, `binary recreate must pass exact keyId /w== (${isProdCase})`);
+      assert(binCreateCall?.args?.ttlMs === null, `binary recreate must send ttlMs: null (${isProdCase})`);
+      if (isProdCase) {
+        const binIntentCall = ipcLog.find((x) => x.command === "redis_write_intent");
+        assert(binIntentCall?.args?.keyId === binKeyId && binIntentCall?.args?.opKind === "create_key", "prod binary intent must bind exact keyId");
+        assert(Boolean(binCreateCall?.args?.confirmNonce), "prod binary recreate must include confirmNonce");
+      }
+      assert(keyRecords.has(binKeyId) && !keyRecords.get(binKeyId).missing, `binary key restored under /w== (${isProdCase})`);
+    }
+
+    // 7. B2 P2-1 regression: saving key A then switching to key B does NOT steal focus onto B's Edit button
+    seedKeys();
+    mountWorkspace();
+    const aBtn2 = await waitFor(() => document.querySelector(`button[data-key-id="${encodeUtf8Base64("k:a")}"]`), "k:a button 2");
+    flushSync(() => aBtn2.click());
+    const editBtn2 = await waitFor(() => [...document.querySelectorAll(".redis-key-actions > button")][0], "Edit button 2");
+    await flushFrames(2);
+    flushSync(() => editBtn2.click());
+    const eModal2 = await waitFor(() => document.querySelector(".redis-edit-modal"), "Edit modal 2");
+    const ta2 = await waitFor(() => eModal2.querySelector("textarea"), "textarea 2");
+    setNativeTextareaValue(ta2, "saved-a\nline2");
+    let resolveAGet;
+    getHandler = (args) => {
+      if (args.key === encodeUtf8Base64("k:a")) {
+        return new Promise((resolve) => {
+          resolveAGet = () => resolve({
+            id: args.key, key: "k:a", type: "string", ttl: 60_000, size: 13, value: "saved-a\r\nline2", truncated: false,
+          });
+        });
+      }
+      const rec = keyRecords.get(args.key);
+      return Promise.resolve({ id: rec.id, key: rec.key, type: rec.type, ttl: rec.ttl, size: rec.size, value: rec.value, truncated: false });
+    };
+    flushSync(() => [...eModal2.querySelectorAll(".redis-edit-footer-right button")][1].click());
+    await waitFor(() => !document.querySelector(".redis-edit-modal"), "modal 2 closed");
+    const bBtn = document.querySelector(`button[data-key-id="${encodeUtf8Base64("k:b")}"]`);
+    bBtn.focus();
+    flushSync(() => bBtn.click());
+    await waitFor(() => document.querySelector(".redis-key-title")?.textContent === "k:b", "switched to k:b");
+    if (resolveAGet) resolveAGet();
+    await flushFrames(3);
+    const editBtnOnB = [...document.querySelectorAll(".redis-key-actions > button")][0];
+    assert(document.activeElement !== editBtnOnB, "Delayed save of k:a must NOT steal focus onto k:b Edit button");
+  }
+
+  try {
+    await runSuite();
+    window.webkit.messageHandlers.result.postMessage("ok");
+  } catch (error) {
+    window.webkit.messageHandlers.result.postMessage(`${error?.message || error}\n${error?.stack || ""}`);
+  }
+</script>
+</body>
+</html>

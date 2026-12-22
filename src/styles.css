@@ -5456,8 +5456,359 @@ button.grid-export-sel-btn:disabled:hover {
   outline-offset: -2px;
 }
 
+/* --- B3: Sidebar + New key entry points --- */
+.redis-sidebar-top {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+.redis-sidebar-top > select {
+  flex: 1 1 80px;
+  min-width: 72px;
+  height: var(--tool-size);
+  min-height: var(--tool-size);
+  box-sizing: border-box;
+}
+.redis-new-key-btn {
+  flex: none;
+  height: var(--tool-size);
+  min-height: var(--tool-size);
+  padding: 0 var(--space-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  background: var(--surface-0);
+  border: 1px solid var(--border-default);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  line-height: 1;
+  white-space: nowrap;
+  box-sizing: border-box;
+}
+.redis-new-key-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+.redis-new-key-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.redis-new-key-btn:disabled:hover {
+  background: var(--surface-0);
+}
+.redis-new-key-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+.redis-db-count {
+  margin-inline-start: auto;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.redis-view-bar .redis-db-count + .redis-tree-toggle {
+  margin-left: 0;
+}
+.redis-empty-keys {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+}
+.redis-empty-new-key-btn {
+  height: 30px;
+  min-height: 30px;
+  padding: 0 var(--space-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: var(--surface-0);
+  border: 1px solid var(--border-default);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  line-height: 1;
+  white-space: nowrap;
+  box-sizing: border-box;
+}
+.redis-empty-new-key-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+.redis-empty-new-key-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.redis-empty-new-key-btn:disabled:hover {
+  background: var(--surface-0);
+}
+.redis-empty-new-key-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+/* --- B3: Create Key modal & reusable 5-type editors --- */
+.redis-create-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.redis-create-label {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.redis-create-key-input {
+  width: 100%;
+  height: 30px;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  box-sizing: border-box;
+}
+.redis-create-key-input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+.redis-create-key-input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+.redis-type-picker {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: var(--space-1);
+}
+@media (max-width: 560px) {
+  .redis-type-picker {
+    grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+  }
+}
+.redis-type-picker > button {
+  height: 30px;
+  min-height: 30px;
+  padding: 0 var(--space-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--surface-0);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 1;
+  box-sizing: border-box;
+  white-space: nowrap;
+}
+.redis-type-picker > button[aria-checked="true"] {
+  background: var(--sel);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+.redis-type-picker > button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+.redis-type-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+.redis-type-dot.is-string {
+  background: var(--badge-redis-string-bg);
+}
+.redis-type-dot.is-hash {
+  background: var(--badge-redis-hash-bg);
+}
+.redis-type-dot.is-set {
+  background: var(--badge-redis-set-bg);
+}
+.redis-type-dot.is-zset {
+  background: var(--badge-redis-zset-bg);
+}
+.redis-type-dot.is-list {
+  background: var(--badge-redis-list-bg);
+}
+.redis-create-ttl-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.redis-create-ttl-modes {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+.redis-create-ttl-modes > button {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 var(--space-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--text-sm);
+  line-height: 1;
+  box-sizing: border-box;
+  white-space: nowrap;
+}
+.redis-create-ttl-modes > button[aria-checked="true"] {
+  background: var(--sel);
+  border-color: var(--accent);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.redis-create-ttl-modes > button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+.redis-create-ttl-input {
+  width: 112px;
+  height: 28px;
+  min-height: 28px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  box-sizing: border-box;
+}
+.redis-create-ttl-input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+.redis-create-ttl-input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+.redis-collection-editor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.redis-collection-scroll {
+  max-height: 38vh;
+  overflow-y: auto;
+  overflow-x: hidden;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--surface-0);
+}
+.redis-collection-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+.redis-collection-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--grid-header-bg);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  text-align: left;
+  padding: 4px var(--space-2);
+  border-bottom: 1px solid var(--border-default);
+}
+.redis-collection-table thead th.is-score {
+  width: 128px;
+  text-align: right;
+}
+.redis-collection-table thead th.is-index {
+  width: 44px;
+  text-align: right;
+}
+.redis-collection-table thead th.is-actions {
+  width: 36px;
+}
+.redis-collection-table thead th.is-list-actions {
+  width: 96px;
+}
+.redis-collection-table tbody td {
+  padding: var(--space-1);
+  vertical-align: top;
+}
+.redis-collection-table tbody td.is-index {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  padding-top: 9px;
+}
+.redis-collection-input {
+  width: 100%;
+  height: 28px;
+  min-height: 28px;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  box-sizing: border-box;
+}
+.redis-collection-input.is-score {
+  width: 120px;
+  max-width: 100%;
+  margin-inline-start: auto;
+  display: block;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.redis-collection-input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+.redis-collection-input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+.redis-collection-row-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-1);
+}
+.redis-collection-icon-btn {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+}
+.redis-collection-icon-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.redis-collection-icon-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+.redis-collection-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-top: 2px;
+}
+.redis-collection-add-btn {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 var(--space-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: var(--text-sm);
+  line-height: 1;
+  box-sizing: border-box;
+}
+.redis-collection-add-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .redis-key-actions > button,
+  .redis-new-key-btn,
+  .redis-empty-new-key-btn,
   .redis-edit-modal *,
   .redis-ttl-modal * {
     transition-duration: 0.01ms !important;

@@ -1,13 +1,26 @@
 import type {
   KeyValue,
   RedisConflictRemoteSummary,
+  RedisCreateKeyType,
+  RedisCreateValue,
   RedisEditError,
   RedisEditErrorKind,
+  RedisHashEntry,
+  RedisZsetEntry,
 } from "./api";
 import { tryFormatJson } from "./tableViewHelpers";
 
 /** Maximum editable string size in bytes (1 MiB), matching Rust backend. */
 export const MAX_EDITABLE_BYTES = 1_048_576;
+
+/** Maximum number of entries/items/members when creating a collection key, matching Rust backend. */
+export const MAX_CREATE_ITEMS = 10_000;
+
+/** Fixed per-entry overhead charged against `MAX_EDITABLE_BYTES`, matching Rust backend. */
+export const ENTRY_OVERHEAD_BYTES = 16;
+
+/** Fixed score byte overhead charged per sorted-set entry, matching Rust backend. */
+export const SCORE_OVERHEAD_BYTES = 8;
 
 /** Upper bound for TTL in milliseconds (2^53 - 1), matching Rust backend. */
 export const MAX_TTL_MS = 9_007_199_254_740_991;
@@ -23,6 +36,21 @@ export const REDIS_TTL_PRESETS = [
   { label: "7d", seconds: 604_800 },
 ] as const;
 
+export const REDIS_CREATE_TTL_PRESETS = [
+  { label: "60s", seconds: 60 },
+  { label: "1h", seconds: 3600 },
+  { label: "24h", seconds: 86_400 },
+  { label: "7d", seconds: 604_800 },
+] as const;
+
+export const REDIS_CREATE_KEY_TYPES: readonly RedisCreateKeyType[] = [
+  "string",
+  "hash",
+  "set",
+  "zset",
+  "list",
+];
+
 export const REDIS_EDITABLE_COMPOUND_TYPES = new Set(["hash", "set", "zset", "list"]);
 
 export interface ParsedRedisVersion {
@@ -36,6 +64,7 @@ const MIN_REDIS_VERSION: ParsedRedisVersion = { major: 6, minor: 0, patch: 9 };
 const KNOWN_ERROR_KINDS = new Set<RedisEditErrorKind>([
   "conflict",
   "not_found",
+  "already_exists",
   "confirmation_required",
   "db_mismatch",
   "too_large",
@@ -334,18 +363,387 @@ export function isLossyRedisKey(keyName: string, keyId?: string): boolean {
   }
 }
 
-/** Build the production confirmation target string: `connection · dbN · key` (with exact hex bytes for lossy/binary keys). */
+/** Build the confirmation target string: `connection · dbN · key` (with exact hex bytes for lossy/binary keys when `includeHexForLossy` is true). */
 export function formatWriteTarget(
   connectionName: string | undefined,
   db: number,
   keyName: string,
   keyId?: string,
+  includeHexForLossy = true,
 ): string {
   const name = connectionName?.trim() || "Redis";
-  if (keyId && isLossyRedisKey(keyName, keyId)) {
+  if (includeHexForLossy && keyId && isLossyRedisKey(keyName, keyId)) {
     const bytes = decodeBase64Bytes(keyId);
     const exactId = bytes ? `0x${bytesToHex(bytes)}` : `b64:${keyId}`;
     return `${name} · db${db} · ${keyName} [${exactId}]`;
   }
   return `${name} · db${db} · ${keyName}`;
+}
+
+/** Standard base64 encoding of a UTF-8 string, matching Rust `STANDARD.encode(s.as_bytes())`. */
+export function encodeUtf8Base64(text: string): string {
+  const bytes = textEncoder.encode(text);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin);
+}
+
+export type CreateKeyDisableReason = "busy" | "server_too_old";
+
+export interface RedisCreateKeyButtonState {
+  disabled: boolean;
+  reason: CreateKeyDisableReason | null;
+}
+
+/** Compute enabled/disabled state for both top sidebar and empty-DB `+ New key` buttons. */
+export function getRedisCreateKeyState(params: {
+  serverVersion: string;
+  switchingDb: boolean;
+  dbUnknown: boolean;
+  keyLoading: boolean;
+  cmdExecuting: boolean;
+  scanLoading?: boolean;
+}): RedisCreateKeyButtonState {
+  const { serverVersion, switchingDb, dbUnknown, keyLoading, cmdExecuting, scanLoading = false } = params;
+  if (switchingDb || dbUnknown || keyLoading || cmdExecuting || scanLoading) {
+    return { disabled: true, reason: "busy" };
+  }
+  if (!isRedisEditServerSupported(serverVersion)) {
+    return { disabled: true, reason: "server_too_old" };
+  }
+  return { disabled: false, reason: null };
+}
+
+export interface RedisHashDraftRow {
+  id: string;
+  field: string;
+  value: string;
+}
+
+export interface RedisListDraftRow {
+  id: string;
+  value: string;
+}
+
+export interface RedisSetDraftRow {
+  id: string;
+  member: string;
+}
+
+export interface RedisZsetDraftRow {
+  id: string;
+  member: string;
+  score: string;
+}
+
+export interface RedisCreateDrafts {
+  string: string;
+  hash: RedisHashDraftRow[];
+  list: RedisListDraftRow[];
+  set: RedisSetDraftRow[];
+  zset: RedisZsetDraftRow[];
+}
+
+let draftRowCounter = 0;
+export function nextRedisDraftRowId(prefix: string): string {
+  draftRowCounter += 1;
+  return `${prefix}-${draftRowCounter}`;
+}
+
+export function createEmptyRedisDrafts(): RedisCreateDrafts {
+  return {
+    string: "",
+    hash: [{ id: nextRedisDraftRowId("h"), field: "", value: "" }],
+    list: [{ id: nextRedisDraftRowId("l"), value: "" }],
+    set: [{ id: nextRedisDraftRowId("s"), member: "" }],
+    zset: [{ id: nextRedisDraftRowId("z"), member: "", score: "0" }],
+  };
+}
+
+export function isRedisCreateDraftDirty(params: {
+  keyName: string;
+  ttlMode: "none" | "set";
+  ttlSeconds: string;
+  drafts: RedisCreateDrafts;
+}): boolean {
+  const { keyName, ttlMode, ttlSeconds, drafts } = params;
+  if (keyName.length > 0) return true;
+  if (ttlMode === "set" || ttlSeconds.trim().length > 0) return true;
+  if (drafts.string.length > 0) return true;
+  if (drafts.hash.length !== 1 || drafts.hash[0].field.length > 0 || drafts.hash[0].value.length > 0) {
+    return true;
+  }
+  if (drafts.list.length !== 1 || drafts.list[0].value.length > 0) return true;
+  if (drafts.set.length !== 1 || drafts.set[0].member.length > 0) return true;
+  if (drafts.zset.length !== 1 || drafts.zset[0].member.length > 0 || drafts.zset[0].score !== "0") {
+    return true;
+  }
+  return false;
+}
+
+export type ZsetScoreParseResult =
+  | { ok: true; score: number }
+  | { ok: false; reason: "empty" | "invalid" };
+
+export function parseZsetScore(raw: string): ZsetScoreParseResult {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, reason: "empty" };
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)) {
+    return { ok: false, reason: "invalid" };
+  }
+  const n = Number(trimmed);
+  if (!Number.isFinite(n)) return { ok: false, reason: "invalid" };
+  return { ok: true, score: n };
+}
+
+export type RedisCollectionFormError = "empty_collection" | "too_many_items" | "too_large" | null;
+
+export interface RedisHashValidation {
+  ok: boolean;
+  totalBytes: number;
+  emptyFieldIds: Set<string>;
+  duplicateFieldIds: Set<string>;
+  formError: RedisCollectionFormError;
+  entries: RedisHashEntry[];
+}
+
+export function validateRedisHashDraft(rows: RedisHashDraftRow[]): RedisHashValidation {
+  const emptyFieldIds = new Set<string>();
+  const duplicateFieldIds = new Set<string>();
+  const counts = new Map<string, number>();
+  let totalBytes = 0;
+
+  for (const row of rows) {
+    totalBytes += ENTRY_OVERHEAD_BYTES + utf8ByteLength(row.field) + utf8ByteLength(row.value);
+    if (row.field.length === 0) {
+      emptyFieldIds.add(row.id);
+    } else {
+      counts.set(row.field, (counts.get(row.field) ?? 0) + 1);
+    }
+  }
+  for (const row of rows) {
+    if (row.field.length > 0 && (counts.get(row.field) ?? 0) > 1) {
+      duplicateFieldIds.add(row.id);
+    }
+  }
+
+  let formError: RedisCollectionFormError = null;
+  if (rows.length === 0) formError = "empty_collection";
+  else if (rows.length > MAX_CREATE_ITEMS) formError = "too_many_items";
+  else if (totalBytes > MAX_EDITABLE_BYTES) formError = "too_large";
+
+  const ok = formError === null && emptyFieldIds.size === 0 && duplicateFieldIds.size === 0;
+  return {
+    ok,
+    totalBytes,
+    emptyFieldIds,
+    duplicateFieldIds,
+    formError,
+    entries: rows.map(({ field, value }) => ({ field, value })),
+  };
+}
+
+export interface RedisListValidation {
+  ok: boolean;
+  totalBytes: number;
+  formError: RedisCollectionFormError;
+  items: string[];
+}
+
+export function validateRedisListDraft(rows: RedisListDraftRow[]): RedisListValidation {
+  let totalBytes = 0;
+  for (const row of rows) {
+    totalBytes += ENTRY_OVERHEAD_BYTES + utf8ByteLength(row.value);
+  }
+  let formError: RedisCollectionFormError = null;
+  if (rows.length === 0) formError = "empty_collection";
+  else if (rows.length > MAX_CREATE_ITEMS) formError = "too_many_items";
+  else if (totalBytes > MAX_EDITABLE_BYTES) formError = "too_large";
+  return {
+    ok: formError === null,
+    totalBytes,
+    formError,
+    items: rows.map((r) => r.value),
+  };
+}
+
+export interface RedisSetValidation {
+  ok: boolean;
+  totalBytes: number;
+  duplicateMemberIds: Set<string>;
+  formError: RedisCollectionFormError;
+  members: string[];
+}
+
+export function validateRedisSetDraft(rows: RedisSetDraftRow[]): RedisSetValidation {
+  const duplicateMemberIds = new Set<string>();
+  const counts = new Map<string, number>();
+  let totalBytes = 0;
+
+  for (const row of rows) {
+    totalBytes += ENTRY_OVERHEAD_BYTES + utf8ByteLength(row.member);
+    counts.set(row.member, (counts.get(row.member) ?? 0) + 1);
+  }
+  for (const row of rows) {
+    if ((counts.get(row.member) ?? 0) > 1) {
+      duplicateMemberIds.add(row.id);
+    }
+  }
+
+  let formError: RedisCollectionFormError = null;
+  if (rows.length === 0) formError = "empty_collection";
+  else if (rows.length > MAX_CREATE_ITEMS) formError = "too_many_items";
+  else if (totalBytes > MAX_EDITABLE_BYTES) formError = "too_large";
+
+  return {
+    ok: formError === null && duplicateMemberIds.size === 0,
+    totalBytes,
+    duplicateMemberIds,
+    formError,
+    members: rows.map((r) => r.member),
+  };
+}
+
+export interface RedisZsetValidation {
+  ok: boolean;
+  totalBytes: number;
+  duplicateMemberIds: Set<string>;
+  scoreErrors: Map<string, "empty" | "invalid">;
+  formError: RedisCollectionFormError;
+  entries: RedisZsetEntry[];
+}
+
+export function validateRedisZsetDraft(rows: RedisZsetDraftRow[]): RedisZsetValidation {
+  const duplicateMemberIds = new Set<string>();
+  const scoreErrors = new Map<string, "empty" | "invalid">();
+  const counts = new Map<string, number>();
+  const entries: RedisZsetEntry[] = [];
+  let totalBytes = 0;
+
+  for (const row of rows) {
+    totalBytes += ENTRY_OVERHEAD_BYTES + SCORE_OVERHEAD_BYTES + utf8ByteLength(row.member);
+    counts.set(row.member, (counts.get(row.member) ?? 0) + 1);
+    const parsed = parseZsetScore(row.score);
+    if (parsed.ok) {
+      entries.push({ member: row.member, score: parsed.score });
+    } else {
+      scoreErrors.set(row.id, parsed.reason);
+      entries.push({ member: row.member, score: NaN });
+    }
+  }
+  for (const row of rows) {
+    if ((counts.get(row.member) ?? 0) > 1) {
+      duplicateMemberIds.add(row.id);
+    }
+  }
+
+  let formError: RedisCollectionFormError = null;
+  if (rows.length === 0) formError = "empty_collection";
+  else if (rows.length > MAX_CREATE_ITEMS) formError = "too_many_items";
+  else if (totalBytes > MAX_EDITABLE_BYTES) formError = "too_large";
+
+  return {
+    ok: formError === null && duplicateMemberIds.size === 0 && scoreErrors.size === 0,
+    totalBytes,
+    duplicateMemberIds,
+    scoreErrors,
+    formError,
+    entries,
+  };
+}
+
+export interface RedisCreateKeyValidation {
+  ok: boolean;
+  value: RedisCreateValue;
+  ttlMs: number | null;
+  ttlSeconds: number | null;
+  byteCount: number;
+  keyError: "empty" | "too_large" | null;
+  ttlError: TtlParseErrorReason | null;
+  stringTooLarge: boolean;
+  hashValidation: RedisHashValidation;
+  listValidation: RedisListValidation;
+  setValidation: RedisSetValidation;
+  zsetValidation: RedisZsetValidation;
+}
+
+export function validateRedisCreateKeyDraft(params: {
+  keyName: string;
+  activeType: RedisCreateKeyType;
+  drafts: RedisCreateDrafts;
+  ttlMode: "none" | "set";
+  ttlSeconds: string;
+}): RedisCreateKeyValidation {
+  const { keyName, activeType, drafts, ttlMode, ttlSeconds } = params;
+  let keyError: RedisCreateKeyValidation["keyError"] = null;
+  if (keyName.length === 0) keyError = "empty";
+  else if (utf8ByteLength(keyName) > MAX_EDITABLE_BYTES) keyError = "too_large";
+
+  let ttlError: TtlParseErrorReason | null = null;
+  let ttlMs: number | null = null;
+  let parsedSeconds: number | null = null;
+  if (ttlMode === "set") {
+    const res = parseTtlSeconds(ttlSeconds);
+    if (res.ok) {
+      ttlMs = res.ttlMs;
+      parsedSeconds = res.seconds;
+    } else {
+      ttlError = res.reason;
+    }
+  }
+
+  const stringBytes = utf8ByteLength(drafts.string);
+  const stringTooLarge = stringBytes > MAX_EDITABLE_BYTES;
+  const hashValidation = validateRedisHashDraft(drafts.hash);
+  const listValidation = validateRedisListDraft(drafts.list);
+  const setValidation = validateRedisSetDraft(drafts.set);
+  const zsetValidation = validateRedisZsetDraft(drafts.zset);
+
+  let value: RedisCreateValue;
+  let byteCount: number;
+  let valueOk: boolean;
+  switch (activeType) {
+    case "string":
+      value = { kind: "string", text: drafts.string };
+      byteCount = stringBytes;
+      valueOk = !stringTooLarge;
+      break;
+    case "hash":
+      value = { kind: "hash", entries: hashValidation.entries };
+      byteCount = hashValidation.totalBytes;
+      valueOk = hashValidation.ok;
+      break;
+    case "list":
+      value = { kind: "list", items: listValidation.items };
+      byteCount = listValidation.totalBytes;
+      valueOk = listValidation.ok;
+      break;
+    case "set":
+      value = { kind: "set", members: setValidation.members };
+      byteCount = setValidation.totalBytes;
+      valueOk = setValidation.ok;
+      break;
+    case "zset":
+      value = { kind: "zset", entries: zsetValidation.entries };
+      byteCount = zsetValidation.totalBytes;
+      valueOk = zsetValidation.ok;
+      break;
+  }
+
+  return {
+    ok: keyError === null && ttlError === null && valueOk,
+    value,
+    ttlMs,
+    ttlSeconds: parsedSeconds,
+    byteCount,
+    keyError,
+    ttlError,
+    stringTooLarge,
+    hashValidation,
+    listValidation,
+    setValidation,
+    zsetValidation,
+  };
 }

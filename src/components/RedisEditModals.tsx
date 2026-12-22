@@ -56,7 +56,7 @@ interface CommonProps {
   connectionName?: string;
   isProduction: boolean;
   getDbGuard: () => RedisDbGuard;
-  onSaved: (info: { keyId: string; keyName: string; kind: "string" | "ttl"; gen: number }) => void;
+  onSaved: (info: { keyId: string; keyName: string; kind: "string" | "ttl"; gen: number; recreated?: boolean }) => void;
   onDeletedRemotely: (keyId: string, gen: number) => void;
   onClose: () => void;
 }
@@ -130,18 +130,22 @@ function ConflictBanner({
   deletedRemotely,
   remote,
   busy,
+  recreateDisabled,
   copiedDraft,
   onReloadLatest,
   onCopyDraft,
   onOverwrite,
+  onRecreate,
 }: {
   deletedRemotely: boolean;
   remote?: RedisConflictRemoteSummary;
   busy: boolean;
+  recreateDisabled?: boolean;
   copiedDraft: boolean;
   onReloadLatest: () => void;
   onCopyDraft: () => void;
   onOverwrite: () => void;
+  onRecreate?: () => void;
 }) {
   return (
     <div
@@ -157,7 +161,9 @@ function ConflictBanner({
           </strong>
           <span>
             {deletedRemotely
-              ? t("Your draft is preserved below. Close to discard it, or copy your draft first.")
+              ? onRecreate
+                ? t("Your draft is preserved below. Close to discard, or recreate the key with your draft.")
+                : t("Your draft is preserved below. Close to discard it, or copy your draft first.")
               : t("Your draft is preserved below. Reload the latest value to review changes, or overwrite with your draft.")}
           </span>
           {!deletedRemotely && remote && (
@@ -184,6 +190,16 @@ function ConflictBanner({
         {!deletedRemotely && (
           <button type="button" className="danger" disabled={busy} onClick={onOverwrite}>
             <span>{t("Overwrite")}</span>
+          </button>
+        )}
+        {deletedRemotely && onRecreate && (
+          <button
+            type="button"
+            className="danger"
+            disabled={busy || recreateDisabled}
+            onClick={onRecreate}
+          >
+            <span>{t("Recreate key")}</span>
           </button>
         )}
       </div>
@@ -474,7 +490,7 @@ export function RedisEditStringModal({
       }
 
       const pendingConfirm = { snapshot: lockedSnap, expectedDb: db };
-      const target = formatWriteTarget(connectionName, pendingConfirm.snapshot.db, keyName, keyId);
+      const target = formatWriteTarget(connectionName, pendingConfirm.snapshot.db, keyName, keyId, isProduction);
       if (isOverwrite || isProduction) {
         const title = isOverwrite
           ? isProduction
@@ -568,6 +584,90 @@ export function RedisEditStringModal({
     ],
   );
 
+  const recreateKey = useCallback(async () => {
+    if (saving || loading || isOverLimit || lineEndingBlocked) return;
+    if (!isDbStillValid(getDbGuard(), db, gen)) {
+      setErrorMsg(t("Database changed while editing. Review the target database and reopen this key to save."));
+      return;
+    }
+
+    const target = formatWriteTarget(connectionName, db, keyName, keyId, isProduction);
+    const title = isProduction
+      ? tf("Production · {action}", { action: t("Recreate key") })
+      : t("Recreate key");
+    const summary = tf(
+      "Recreate this key with your draft ({count} bytes)? Original TTL will not be restored automatically.",
+      { count: byteLength },
+    );
+    const accepted = await ask(summary, {
+      title,
+      kind: "danger",
+      okLabel: t("Recreate key"),
+      target,
+      production: isProduction,
+    });
+    if (!accepted || !mountedRef.current) return;
+
+    if (!isDbStillValid(getDbGuard(), db, gen)) {
+      setErrorMsg(t("Database changed while editing. Review the target database and reopen this key to save."));
+      return;
+    }
+
+    setSaving(true);
+    setErrorMsg(null);
+    try {
+      let confirmNonce: string | undefined;
+      if (isProduction) {
+        const intent = await api.redisWriteIntent(sid, db, keyId, "create_key");
+        if (!mountedRef.current) return;
+        confirmNonce = intent.nonce;
+      }
+      if (!isDbStillValid(getDbGuard(), db, gen)) {
+        setErrorMsg(t("Database changed while editing. Review the target database and reopen this key to save."));
+        return;
+      }
+
+      await api.redisCreateKey({
+        sid,
+        db,
+        key: keyName,
+        keyId,
+        value: { kind: "string", text: restoredValue },
+        ttlMs: null,
+        confirmNonce,
+      });
+      if (!mountedRef.current) return;
+      onSaved({ keyId, keyName, kind: "string", gen, recreated: true });
+    } catch (e) {
+      if (!mountedRef.current) return;
+      const parsed = parseRedisEditError(e);
+      if (parsed.kind === "already_exists") {
+        setErrorMsg(t("Key already exists. Your draft is preserved below."));
+      } else {
+        setErrorMsg(parsed.message);
+      }
+    } finally {
+      if (mountedRef.current) setSaving(false);
+    }
+  }, [
+    saving,
+    loading,
+    isOverLimit,
+    lineEndingBlocked,
+    getDbGuard,
+    db,
+    gen,
+    connectionName,
+    keyName,
+    keyId,
+    isProduction,
+    byteLength,
+    ask,
+    sid,
+    restoredValue,
+    onSaved,
+  ]);
+
   const handleFormatJson = () => {
     if (lineEndingBlocked) return;
     const res = formatJsonText(draft);
@@ -644,10 +744,12 @@ export function RedisEditStringModal({
           deletedRemotely={deletedRemotely}
           remote={conflict?.remote}
           busy={saving}
+          recreateDisabled={isOverLimit || lineEndingBlocked}
           copiedDraft={copiedDraft}
           onReloadLatest={() => void loadSnapshot("reload")}
           onCopyDraft={() => copyDraft(restoredValue)}
           onOverwrite={() => void submitWrite(true)}
+          onRecreate={deletedRemotely ? () => void recreateKey() : undefined}
         />
       )}
 
@@ -985,7 +1087,7 @@ export function RedisTtlModal({
 
       const pendingConfirm = { snapshot: lockedSnap, expectedDb: db };
       const targetTypeChanged = pendingConfirm.snapshot.keyType !== keyType;
-      const target = formatWriteTarget(connectionName, pendingConfirm.snapshot.db, keyName, keyId);
+      const target = formatWriteTarget(connectionName, pendingConfirm.snapshot.db, keyName, keyId, isProduction);
       if (isOverwrite || isProduction || targetTypeChanged) {
         const title = isOverwrite
           ? isProduction
