@@ -8,9 +8,9 @@ permissions:
 
 jobs:
   gate:
-    name: Authoritative gate for PR 25 head 5a0568a8 via PR 26
+    name: Authoritative gate for PR 32 head 2bf55d44 (stacked on PR 25) via PR 26
     if: >-
-      github.event_name == 'workflow_dispatch' && github.run_number == '8' && github.run_attempt == '1' &&
+      github.event_name == 'workflow_dispatch' && github.run_number == '9' && github.run_attempt == '1' &&
       github.repository == 'dofy/DBDock' && github.repository_id == '1459820581' &&
       github.ref == 'refs/heads/dofy/dbdock-pr-ci' && github.actor == 'dofy' &&
       github.actor_id == '344197' && github.triggering_actor == 'dofy'
@@ -20,19 +20,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: '5a0568a87f7f29ea2fac1ab38bb9f6eaa4c228d2'
+          ref: '2bf55d4405fe3f08fb8f11c03e2780a09d5442e0'
       - name: Require the single PR 26 fast-forward and verify target SHA/tree
         run: |
           set -euo pipefail
           test "$GITHUB_RUN_ATTEMPT" = 1
           git fetch --no-tags --depth=2 https://github.com/dofy/DBDock.git refs/pull/26/head
           test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P FETCH_HEAD)" = f2add05671f3c283870cb8219d06d74b688a60cf
+          test "$(git show -s --format=%P FETCH_HEAD)" = 7005c2392bb18582738acb9be6216f2c836b4a36
           test "$(git diff --name-only FETCH_HEAD^ FETCH_HEAD)" = .github/workflows/ci.yml
           git log -1 --format='workflow=%H parent=%P' FETCH_HEAD
           git log -1 --format='HEAD=%H tree=%T'
-          test "$(git rev-parse HEAD)" = 5a0568a87f7f29ea2fac1ab38bb9f6eaa4c228d2
-          test "$(git rev-parse 'HEAD^{tree}')" = dd39f8349d7216f969e05ce97ee9cd460b370f3c
+          test "$(git rev-parse HEAD)" = 2bf55d4405fe3f08fb8f11c03e2780a09d5442e0
+          test "$(git rev-parse 'HEAD^{tree}')" = 6a7505e22e476f0025d06f9edcbc9e03b47e283e
           test -z "$(git status --porcelain)"
 
       - name: Authenticate workflow_dispatch gate input
