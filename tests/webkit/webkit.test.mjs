@@ -161,6 +161,8 @@ for (const [fixture, name, opts] of [
   ["redisStringAndTtlEdit.html?viewport=760x480", "supports Redis string editing, independent TTL, narrow layout and geometry at 760x480", { width: 760, height: 480 }],
   ["redisCreateKey.html?viewport=1280x800", "supports Redis Create Key (5 types NX + TTL), Recreate key, and B2 P2 focus restore at 1280x800", { width: 1280, height: 800 }],
   ["redisCreateKey.html?viewport=760x480", "supports Redis Create Key (5 types NX + TTL), Recreate key, and narrow geometry at 760x480", { width: 760, height: 480 }],
+  ["redisCollectionEdit.html?viewport=1280x800", "supports Redis hash/set/zset/list editing, multiline/CRLF safety, conflicts, Recreate and B3 P2-2 dbsize symmetry at 1280x800", { width: 1280, height: 800 }],
+  ["redisCollectionEdit.html?viewport=760x480", "supports Redis hash/set/zset/list editing, narrow geometry and B3 P2-2 dbsize symmetry at 760x480", { width: 760, height: 480 }],
 ]) {
   test("WebKit " + name, { skip: !macOS }, async () => {
     const path = fixture.includes(".html") ? fixture : "workspaceLifecycle.html?case=" + fixture;

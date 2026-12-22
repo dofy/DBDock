@@ -187,12 +187,12 @@ test("getRedisToolbarState matches B2 disabled-state matrix", () => {
   const moduleKey = { ...strKey, type: "ReJSON-RL", value: "" };
   assert.equal(helpers.getRedisToolbarState({ ...base, selected: moduleKey }).showReadOnlyPill, true);
 
-  // Hash -> no Read-only pill, Edit disabled, TTL enabled
+  // Hash -> no Read-only pill, Edit enabled (B4), TTL enabled
   const hashKey = { ...strKey, type: "hash", value: [] };
   const hashState = helpers.getRedisToolbarState({ ...base, selected: hashKey });
   assert.equal(hashState.showReadOnlyPill, false);
-  assert.equal(hashState.editDisabled, true);
-  assert.equal(hashState.editReason, "unsupported_type");
+  assert.equal(hashState.editDisabled, false);
+  assert.equal(hashState.editReason, null);
   assert.equal(hashState.ttlDisabled, false);
 
   // Binary string -> Edit disabled, TTL enabled

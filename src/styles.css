@@ -5756,6 +5756,15 @@ button.grid-export-sel-btn:disabled:hover {
 .redis-collection-input[aria-invalid="true"] {
   border-color: var(--danger);
 }
+.redis-cell-textarea {
+  height: auto;
+  min-height: 28px;
+  max-height: 112px;
+  padding: 4px 6px;
+  line-height: 1.4;
+  resize: vertical;
+  display: block;
+}
 .redis-collection-row-actions {
   display: flex;
   align-items: center;

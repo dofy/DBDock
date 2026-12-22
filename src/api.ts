@@ -400,7 +400,12 @@ export type RedisEditReason =
   | "server_too_old"
   | "not_found";
 
-export type RedisEditValue = { kind: "string"; text: string };
+export type RedisEditValue =
+  | { kind: "string"; text: string }
+  | { kind: "hash"; entries: RedisHashEntry[] }
+  | { kind: "set"; members: string[] }
+  | { kind: "zset"; entries: RedisZsetEntry[] }
+  | { kind: "list"; items: string[] };
 
 export interface RedisEditSnapshot {
   db: number;
@@ -434,14 +439,14 @@ export type RedisWriteOp =
   | { kind: "ttl_set"; ttlMs: number }
   | { kind: "ttl_persist" }
   | { kind: "create_key"; keyType?: string; ttlMs?: number | null }
-  | { kind: "hash_set" }
+  | { kind: "hash_set"; entries: RedisHashEntry[] }
   | { kind: "hash_del" }
-  | { kind: "set_add" }
+  | { kind: "set_add"; members: string[] }
   | { kind: "set_rem" }
-  | { kind: "zset_add" }
+  | { kind: "zset_add"; entries: RedisZsetEntry[] }
   | { kind: "zset_rem" }
   | { kind: "list_push" }
-  | { kind: "list_set" };
+  | { kind: "list_set"; items: string[] };
 
 export interface RedisWriteIntent {
   nonce: string;

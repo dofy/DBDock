@@ -13,11 +13,19 @@ import {
 import { flushSync } from "react-dom";
 import { useFeedbackDialog } from "./FeedbackDialog";
 import { RedisCreateKeyModal } from "./RedisCreateKeyModal";
-import { RedisEditStringModal, RedisTtlModal, type RedisDbGuard } from "./RedisEditModals";
+import {
+  RedisEditCollectionModal,
+  RedisEditStringModal,
+  RedisTtlModal,
+  type RedisDbGuard,
+  type RedisEditModalKind,
+} from "./RedisEditModals";
 import { useToast } from "./Toast";
 import {
   getRedisCreateKeyState,
   getRedisToolbarState,
+  MAX_CREATE_ITEMS,
+  REDIS_EDITABLE_COMPOUND_TYPES,
   type EditDisableReason,
   type TtlDisableReason,
 } from "../redisEditHelpers";
@@ -389,6 +397,9 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
   const [keys, setKeys] = useState<KeyInfo[]>([]);
   const keysRef = useRef<KeyInfo[]>(keys);
   keysRef.current = keys;
+  // Tracks keyIds whose remote deletion actually decremented `dbsize` (so filtered-out
+  // keys never inflate `dbsize` on subsequent Recreate).
+  const decrementedKeyIdsRef = useRef<Set<string>>(new Set());
   const [cursor, setCursor] = useState<number | null>(0);
   const [viewMode, setViewMode] = useState<"flat" | "tree">("flat");
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
@@ -406,7 +417,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
   const [memberFilter, setMemberFilter] = useState("");
   const [copiedField, setCopiedField] = useState<"key" | "value" | null>(null);
   const [activeEditModal, setActiveEditModal] = useState<{
-    kind: "string" | "ttl";
+    kind: RedisEditModalKind;
     keyId: string;
     keyName: string;
     keyType: string;
@@ -574,6 +585,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
     pendingFocusIdRef.current = null;
     pendingFocusRestoreRef.current = null;
     keysRef.current = [];
+    decrementedKeyIdsRef.current.clear();
     setKeys([]);
     setCursor(null);
     setActiveKey(null);
@@ -829,7 +841,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
   );
 
   const pendingFocusRestoreRef = useRef<{
-    kind: "string" | "ttl" | "create";
+    kind: RedisEditModalKind | "create";
     keyId: string | null;
     gen: number;
     trigger?: "top" | "empty";
@@ -888,7 +900,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
       pendingFocusRestoreRef.current = null;
       return;
     }
-    const target = pending.kind === "string" ? editBtnRef.current : ttlBtnRef.current;
+    const target = pending.kind === "ttl" ? ttlBtnRef.current : editBtnRef.current;
     if (!target || !target.isConnected || target.disabled) return;
     if (canRestore || ae === target) {
       target.focus({ preventScroll: true });
@@ -944,6 +956,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
         keyId: result.keyId,
         gen: createdGen,
       };
+      decrementedKeyIdsRef.current.delete(result.keyId);
       const existed = keysRef.current.some((k) => k.id === result.keyId);
       if (!existed) {
         keysRef.current = mergeRedisKeys(
@@ -969,14 +982,14 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
   );
 
   const handleEditSaved = useCallback(
-    ({ keyId, kind, gen: savedGen, recreated }: { keyId: string; keyName: string; kind: "string" | "ttl"; gen: number; recreated?: boolean }) => {
+    ({ keyId, kind, gen: savedGen, recreated }: { keyId: string; keyName: string; kind: RedisEditModalKind; gen: number; recreated?: boolean }) => {
       if (selected?.id === keyId || activeKey?.id === keyId) {
         pendingFocusRestoreRef.current = { kind, keyId, gen: savedGen };
       } else {
         pendingFocusRestoreRef.current = null;
       }
       setActiveEditModal(null);
-      toast("ok", recreated ? t("Key recreated") : kind === "string" ? t("Key saved") : t("TTL updated"));
+      toast("ok", recreated ? t("Key recreated") : kind === "ttl" ? t("TTL updated") : t("Key saved"));
       if (dbGenRef.current !== savedGen || !dbKnownRef.current || switchingDbRef.current) {
         pendingFocusRestoreRef.current = null;
         return;
@@ -989,14 +1002,19 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
           if (!mountedRef.current || openSeqRef.current !== seqId || dbGenRef.current !== savedGen || switchingDbRef.current || !dbKnownRef.current) {
             return;
           }
+          const wasDecremented = decrementedKeyIdsRef.current.delete(kv.id);
           const existed = keysRef.current.some((k) => k.id === kv.id);
-          if (recreated && !existed) {
-            keysRef.current = mergeRedisKeys(
-              keysRef.current,
-              [{ key: kv.key, id: kv.id, type: kv.type, ttl: kv.ttl }],
-              false,
-            );
-            setDbsize((n) => (n == null ? n : n + 1));
+          if (recreated) {
+            if (!existed) {
+              keysRef.current = mergeRedisKeys(
+                keysRef.current,
+                [{ key: kv.key, id: kv.id, type: kv.type, ttl: kv.ttl }],
+                false,
+              );
+            }
+            if (wasDecremented) {
+              setDbsize((n) => (n == null ? n : n + 1));
+            }
           }
           setKeys((prev) => {
             const exists = prev.some((k) => k.id === kv.id);
@@ -1023,6 +1041,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
             const existed = keysRef.current.some((k) => k.id === keyId);
             if (existed) {
               keysRef.current = keysRef.current.filter((k) => k.id !== keyId);
+              decrementedKeyIdsRef.current.add(keyId);
               setDbsize((n) => (n == null ? n : Math.max(0, n - 1)));
             }
             setKeys((prev) => prev.filter((k) => k.id !== keyId));
@@ -1050,6 +1069,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
     const existed = keysRef.current.some((k) => k.id === keyId);
     if (existed) {
       keysRef.current = keysRef.current.filter((k) => k.id !== keyId);
+      decrementedKeyIdsRef.current.add(keyId);
       setDbsize((n) => (n == null ? n : Math.max(0, n - 1)));
     }
     setKeys((prev) => prev.filter((k) => k.id !== keyId));
@@ -1071,7 +1091,9 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
         case "binary":
           return t("Binary values cannot be edited");
         case "too_large":
-          return t("Values over 1 MiB cannot be edited");
+          return keyType === "string"
+            ? t("Values over 1 MiB cannot be edited")
+            : tf("Collections over {max} items cannot be edited", { max: MAX_CREATE_ITEMS });
         case "gone":
         case "busy":
         case null:
@@ -1081,12 +1103,14 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
     [],
   );
 
-  const ttlDisableTitle = useCallback((reason: TtlDisableReason | null): string => {
+  const ttlDisableTitle = useCallback((reason: TtlDisableReason | null, keyType: string): string => {
     switch (reason) {
       case "server_too_old":
         return t("Requires Redis 6.0.9+");
       case "too_large":
-        return t("Values over 1 MiB cannot update TTL");
+        return keyType === "string"
+          ? t("Values over 1 MiB cannot update TTL")
+          : tf("Collections over {max} items cannot update TTL", { max: MAX_CREATE_ITEMS });
       case "gone":
       case "busy":
       case null:
@@ -1859,8 +1883,11 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
                         aria-label={editDisableTitle(toolbarState.editReason, selected.type)}
                         onClick={() => {
                           if (!dbKnownRef.current || switchingDbRef.current || cmdExecutingRef.current) return;
+                          const modalKind: RedisEditModalKind = REDIS_EDITABLE_COMPOUND_TYPES.has(selected.type)
+                            ? (selected.type as "hash" | "set" | "zset" | "list")
+                            : "string";
                           setActiveEditModal({
-                            kind: "string",
+                            kind: modalKind,
                             keyId: selected.id,
                             keyName: selected.key,
                             keyType: selected.type,
@@ -1876,8 +1903,8 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
                         ref={ttlBtnRef}
                         type="button"
                         disabled={toolbarState.ttlDisabled}
-                        title={ttlDisableTitle(toolbarState.ttlReason)}
-                        aria-label={ttlDisableTitle(toolbarState.ttlReason)}
+                        title={ttlDisableTitle(toolbarState.ttlReason, selected.type)}
+                        aria-label={ttlDisableTitle(toolbarState.ttlReason, selected.type)}
                         onClick={() => {
                           if (!dbKnownRef.current || switchingDbRef.current || cmdExecutingRef.current) return;
                           setActiveEditModal({
@@ -2160,6 +2187,26 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
           onClose={closeEditModal}
         />
       )}
+      {activeEditModal &&
+        (activeEditModal.kind === "hash" ||
+          activeEditModal.kind === "set" ||
+          activeEditModal.kind === "zset" ||
+          activeEditModal.kind === "list") && (
+          <RedisEditCollectionModal
+            sid={sid}
+            db={activeEditModal.db}
+            gen={activeEditModal.gen}
+            keyId={activeEditModal.keyId}
+            keyName={activeEditModal.keyName}
+            keyType={activeEditModal.kind}
+            connectionName={displayConnectionName}
+            isProduction={isProd}
+            getDbGuard={getDbGuard}
+            onSaved={handleEditSaved}
+            onDeletedRemotely={handleDeletedRemotely}
+            onClose={closeEditModal}
+          />
+        )}
       {activeEditModal?.kind === "ttl" && (
         <RedisTtlModal
           sid={sid}

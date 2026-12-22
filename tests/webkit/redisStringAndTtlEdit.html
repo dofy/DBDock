@@ -312,7 +312,7 @@
 
     await selectKey("hash:1");
     btns = toolbarButtons();
-    assert(btns[0].disabled && btns[0].title.includes("hash"), "hash Edit must explain unsupported type");
+    assert(!btns[0].disabled, "hash Edit must be enabled in B4");
     assert(!btns[1].disabled, "hash TTL must stay enabled");
     assert(!document.querySelector('[data-readonly-pill="true"]'), "hash must not show Read-only pill");
 

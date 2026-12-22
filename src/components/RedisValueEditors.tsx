@@ -4,6 +4,7 @@ import { t, tf } from "../i18n";
 import { isImeKey } from "../layers";
 import {
   formatJsonText,
+  isMultilineCell,
   MAX_CREATE_ITEMS,
   MAX_EDITABLE_BYTES,
   nextRedisDraftRowId,
@@ -16,7 +17,64 @@ import {
   type RedisSetValidation,
   type RedisZsetDraftRow,
   type RedisZsetValidation,
+  type SafeLineEndingStyle,
 } from "../redisEditHelpers";
+
+function CellInput({
+  value,
+  lineEnding,
+  disabled,
+  readOnly,
+  placeholder,
+  ariaLabel,
+  ariaInvalid,
+  onChange,
+  onSubmitShortcut,
+}: {
+  value: string;
+  lineEnding?: SafeLineEndingStyle;
+  disabled: boolean;
+  readOnly?: boolean;
+  placeholder: string;
+  ariaLabel: string;
+  ariaInvalid?: boolean;
+  onChange: (next: string) => void;
+  onSubmitShortcut?: () => void;
+}) {
+  if (isMultilineCell(value) || lineEnding === "crlf") {
+    return (
+      <textarea
+        rows={1}
+        className="redis-collection-input redis-cell-textarea"
+        value={value}
+        disabled={disabled}
+        readOnly={readOnly}
+        spellCheck={false}
+        placeholder={placeholder}
+        aria-label={ariaLabel}
+        aria-invalid={ariaInvalid ? "true" : undefined}
+        data-multiline="true"
+        data-line-ending={lineEnding ?? "lf"}
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => handleSaveShortcut(e, onSubmitShortcut)}
+      />
+    );
+  }
+  return (
+    <input
+      className="redis-collection-input"
+      value={value}
+      disabled={disabled}
+      readOnly={readOnly}
+      spellCheck={false}
+      placeholder={placeholder}
+      aria-label={ariaLabel}
+      aria-invalid={ariaInvalid ? "true" : undefined}
+      onChange={(e) => onChange(e.target.value)}
+      onKeyDown={(e) => handleSaveShortcut(e, onSubmitShortcut)}
+    />
+  );
+}
 
 function handleSaveShortcut(
   e: ReactKeyboardEvent<HTMLElement>,
@@ -152,18 +210,17 @@ export function RedisHashValueEditor({
               return (
                 <tr key={row.id} data-hash-row={idx}>
                   <td>
-                    <input
-                      className="redis-collection-input"
+                    <CellInput
                       value={row.field}
+                      lineEnding={row.fieldLineEnding}
                       disabled={disabled}
-                      spellCheck={false}
                       placeholder={t("Field")}
-                      aria-label={`${t("Field")} ${idx + 1}`}
-                      aria-invalid={fieldInvalid ? "true" : undefined}
-                      onChange={(e) =>
-                        onChange(rows.map((r) => (r.id === row.id ? { ...r, field: e.target.value } : r)))
+                      ariaLabel={`${t("Field")} ${idx + 1}`}
+                      ariaInvalid={fieldInvalid}
+                      onChange={(next) =>
+                        onChange(rows.map((r) => (r.id === row.id ? { ...r, field: next } : r)))
                       }
-                      onKeyDown={(e) => handleSaveShortcut(e, onSubmitShortcut)}
+                      onSubmitShortcut={onSubmitShortcut}
                     />
                     {fieldErr && (
                       <p className="redis-edit-inline-err" role="alert">
@@ -172,17 +229,16 @@ export function RedisHashValueEditor({
                     )}
                   </td>
                   <td>
-                    <input
-                      className="redis-collection-input"
+                    <CellInput
                       value={row.value}
+                      lineEnding={row.valueLineEnding}
                       disabled={disabled}
-                      spellCheck={false}
                       placeholder={t("Value")}
-                      aria-label={`${t("Value")} ${idx + 1}`}
-                      onChange={(e) =>
-                        onChange(rows.map((r) => (r.id === row.id ? { ...r, value: e.target.value } : r)))
+                      ariaLabel={`${t("Value")} ${idx + 1}`}
+                      onChange={(next) =>
+                        onChange(rows.map((r) => (r.id === row.id ? { ...r, value: next } : r)))
                       }
-                      onKeyDown={(e) => handleSaveShortcut(e, onSubmitShortcut)}
+                      onSubmitShortcut={onSubmitShortcut}
                     />
                   </td>
                   <td>
@@ -277,17 +333,16 @@ export function RedisListValueEditor({
               <tr key={row.id} data-list-row={idx}>
                 <td className="is-index">{idx}</td>
                 <td>
-                  <input
-                    className="redis-collection-input"
+                  <CellInput
                     value={row.value}
+                    lineEnding={row.valueLineEnding}
                     disabled={disabled}
-                    spellCheck={false}
                     placeholder={t("Value")}
-                    aria-label={`${t("Value")} ${idx}`}
-                    onChange={(e) =>
-                      onChange(rows.map((r) => (r.id === row.id ? { ...r, value: e.target.value } : r)))
+                    ariaLabel={`${t("Value")} ${idx}`}
+                    onChange={(next) =>
+                      onChange(rows.map((r) => (r.id === row.id ? { ...r, value: next } : r)))
                     }
-                    onKeyDown={(e) => handleSaveShortcut(e, onSubmitShortcut)}
+                    onSubmitShortcut={onSubmitShortcut}
                   />
                 </td>
                 <td>
@@ -393,18 +448,17 @@ export function RedisSetValueEditor({
               return (
                 <tr key={row.id} data-set-row={idx}>
                   <td>
-                    <input
-                      className="redis-collection-input"
+                    <CellInput
                       value={row.member}
+                      lineEnding={row.memberLineEnding}
                       disabled={disabled}
-                      spellCheck={false}
                       placeholder={t("Member")}
-                      aria-label={`${t("Member")} ${idx + 1}`}
-                      aria-invalid={isDup ? "true" : undefined}
-                      onChange={(e) =>
-                        onChange(rows.map((r) => (r.id === row.id ? { ...r, member: e.target.value } : r)))
+                      ariaLabel={`${t("Member")} ${idx + 1}`}
+                      ariaInvalid={isDup}
+                      onChange={(next) =>
+                        onChange(rows.map((r) => (r.id === row.id ? { ...r, member: next } : r)))
                       }
-                      onKeyDown={(e) => handleSaveShortcut(e, onSubmitShortcut)}
+                      onSubmitShortcut={onSubmitShortcut}
                     />
                     {isDup && (
                       <p className="redis-edit-inline-err" role="alert">
@@ -498,18 +552,17 @@ export function RedisZsetValueEditor({
               return (
                 <tr key={row.id} data-zset-row={idx}>
                   <td>
-                    <input
-                      className="redis-collection-input"
+                    <CellInput
                       value={row.member}
+                      lineEnding={row.memberLineEnding}
                       disabled={disabled}
-                      spellCheck={false}
                       placeholder={t("Member")}
-                      aria-label={`${t("Member")} ${idx + 1}`}
-                      aria-invalid={isDup ? "true" : undefined}
-                      onChange={(e) =>
-                        onChange(rows.map((r) => (r.id === row.id ? { ...r, member: e.target.value } : r)))
+                      ariaLabel={`${t("Member")} ${idx + 1}`}
+                      ariaInvalid={isDup}
+                      onChange={(next) =>
+                        onChange(rows.map((r) => (r.id === row.id ? { ...r, member: next } : r)))
                       }
-                      onKeyDown={(e) => handleSaveShortcut(e, onSubmitShortcut)}
+                      onSubmitShortcut={onSubmitShortcut}
                     />
                     {isDup && (
                       <p className="redis-edit-inline-err" role="alert">
