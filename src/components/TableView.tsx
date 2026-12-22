@@ -115,7 +115,7 @@ export function TableView({ sessionId, connectionId, database, kind, schema, tab
   const queryScope = useMemo(() => ({ ...countScope, orderBy, orderDesc }), [countScope, orderBy, orderDesc]);
   const [loadedScope, setLoadedScope] = useState<typeof queryScope>();
   const currentCount = useRef<{ scope: typeof countScope; cancel?: () => void } | null>(null);
-  const [total, setTotal] = useState<{ scope: typeof countScope; result: string; error?: string }>();
+  const [total, setTotal] = useState<{ scope: typeof countScope; id: symbol; value?: { result: string; error?: string } }>();
 
   const resetTotal = useCallback(() => {
     currentCount.current?.cancel?.();
@@ -161,17 +161,19 @@ export function TableView({ sessionId, connectionId, database, kind, schema, tab
       setLoadedOffset(offset);
       clearPending();
       if (!currentCount.current) {
+        const pending = { scope: countScope, id: Symbol() };
         if (offset === 0 && !d.hasMore) {
           currentCount.current = { scope: countScope };
-          setTotal({ scope: countScope, result: String(d.result.rows.length) });
+          setTotal({ ...pending, value: { result: String(d.result.rows.length) } });
         } else {
           const count = cancellableBrowserRequest((requestId) => api.tableCount({ ...countScope, requestId }));
           const tracked = { scope: countScope, cancel: count.cancel };
           currentCount.current = tracked;
+          setTotal(pending);
           void count.promise.then((result) => {
-            if (currentCount.current === tracked) setTotal({ scope: countScope, result });
+            if (currentCount.current === tracked) setTotal({ ...pending, value: { result } });
           }).catch((e) => {
-            if (currentCount.current === tracked) setTotal({ scope: countScope, result: "", error: errText(e) });
+            if (currentCount.current === tracked) setTotal({ ...pending, value: { result: "", error: errText(e) } });
           });
         }
       }
@@ -674,7 +676,8 @@ export function TableView({ sessionId, connectionId, database, kind, schema, tab
     }
   };
 
-  const count = total?.scope === countScope ? total : undefined;
+  const scopedTotal = total?.scope === countScope ? total : undefined;
+  const count = scopedTotal?.value;
   const locale = document.documentElement.lang || undefined;
   const range = baseRows
     ? `${(loadedOffset + 1).toLocaleString(locale)}–${(loadedOffset + baseRows).toLocaleString(locale)}`
@@ -1027,7 +1030,8 @@ export function TableView({ sessionId, connectionId, database, kind, schema, tab
       {(operation === "import" || operation === "export") && <TableTransfer sessionId={sessionId} schema={schema} table={table}
         connectionName={connectionName} env={env} columns={colNames} mode={operation} onBusy={setBusy} onClose={() => setOperation(undefined)}
         matching={allowMatchingExport ? {
-          scope: exportScope, total: totalText === undefined ? t(unknownTotal) : tf("Matching rows: {count}", { count: totalText }),
+          scope: exportScope, countId: scopedTotal?.id,
+          total: count && (totalText === undefined ? t(unknownTotal) : tf("Matching rows: {count}", { count: totalText })),
         } : undefined}
         onImported={() => { setOperation(undefined); void load(true); }} />}
 

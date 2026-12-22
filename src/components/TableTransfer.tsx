@@ -17,7 +17,7 @@ interface Props extends TableActionTarget {
   table: string;
   columns: string[];
   mode: "import" | "export";
-  matching?: { scope?: FilteredExport; total: string };
+  matching?: { scope?: FilteredExport; countId?: symbol; total?: string };
   onClose: () => void;
   onBusy: (busy: boolean) => void;
   onImported: () => void;
@@ -48,6 +48,12 @@ export function TableTransfer(props: Props) {
   const [snapshot, setSnapshot] = useState<TableActionTarget & Pick<Props, "table" | "matching">>();
   const { sessionId, connectionName, env, schema, table, matching } = snapshot ?? props;
   const { columns, mode, onClose, onBusy, onImported } = props;
+  useLayoutEffect(() => {
+    // Only the original count may settle while the picker or export owns this snapshot.
+    if (!snapshot?.matching?.countId || snapshot.matching.total !== undefined) return;
+    const total = props.matching?.countId === snapshot.matching.countId ? props.matching.total : t("Total unavailable");
+    if (total !== undefined) setSnapshot({ ...snapshot, matching: { ...snapshot.matching, total } });
+  }, [snapshot, props.matching]);
   const importing = mode === "import";
   const action = t(importing ? "Import table data" : "Export table data");
   const [format, setFormat] = useState<ExportFormat>("csv");
@@ -196,7 +202,7 @@ export function TableTransfer(props: Props) {
             <button disabled={busy || !matching.scope} aria-pressed={matchingOnly} aria-describedby={id + "-total"}
               onClick={() => { setMatchingOnly(true); setError(""); }}>{t("All matching rows")}</button>
           </div>
-          <span className="muted" id={id + "-total"} role="status">{matching.scope ? matching.total : t("Apply a filter to export matching rows.")}</span>
+          <span className="muted" id={id + "-total"} role="status">{matching.scope ? matching.total ?? t("Counting…") : t("Apply a filter to export matching rows.")}</span>
         </div>}
         <p className="muted">{t(matchingOnly
           ? "Reads the database again and excludes unsaved grid edits."
@@ -207,7 +213,7 @@ export function TableTransfer(props: Props) {
             <option value="csv">CSV</option><option value="json">JSON</option>
           </select>
           <span className="spacer" />
-          {progress !== undefined && <span role="status">{tf("Rows processed: {count}", { count: progress.toLocaleString(document.documentElement.lang || undefined) })}</span>}
+          {phase === "running" && progress !== undefined && <span role="status">{tf("Rows processed: {count}", { count: progress.toLocaleString(document.documentElement.lang || undefined) })}</span>}
         </div>
       </>}
   </Modal>;

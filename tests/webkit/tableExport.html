@@ -9,6 +9,7 @@
   import { createRoot } from "react-dom/client";
   import { EditorView } from "@codemirror/view";
   import { Channel } from "@tauri-apps/api/core";
+  import { api } from "../../src/api";
   import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
   import { ToastProvider } from "../../src/components/Toast";
   import { TableView } from "../../src/components/TableView";
@@ -17,7 +18,18 @@
 
   const find = selector => document.querySelector(selector);
   const assert = (ok, message) => { if (!ok) throw Error(message); };
+  function tick() {
+    return new Promise(resolve => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => { channel.port1.close(); channel.port2.close(); resolve(); };
+      channel.port2.postMessage(null);
+    });
+  }
   async function wait(check, message) {
+    for (let i = 0; i < 30; i++) {
+      if (check()) return;
+      await tick();
+    }
     for (let i = 0; i < 150; i++) {
       if (check()) return;
       await new Promise(resolve => setTimeout(resolve, 10));
@@ -61,12 +73,36 @@
 
   const reads = [], counts = [], saves = [], writes = [], starts = [], cancels = [], unexpected = [];
   const defer = (list, args) => new Promise((resolve, reject) => list.push({ args, resolve, reject }));
-  let heldRead;
-  window.__TAURI_INTERNALS__ = {
-    transformCallback() { return 1; },
-    async invoke(name, args) {
+  const callbacks = new Map(), registrations = [], attempts = [], removed = [];
+  let heldRead, holdStart, sendFailure, reuseId, sequence = 0;
+  const runtime = window.__TAURI_INTERNALS__ = {
+    callbacks,
+    transformCallback(fn, once = false) {
+      const id = reuseId ?? ++sequence;
+      reuseId = undefined;
+      assert(!callbacks.has(id), "Live callback overwritten");
+      callbacks.set(id, data => {
+        if (once) runtime.unregisterCallback(id);
+        fn(data);
+      });
+      return id;
+    },
+    unregisterCallback(id) {
+      if (!callbacks.delete(id)) unexpected.push("duplicate unregister " + id);
+      removed.push(id);
+    },
+    runCallback(id, data) {
+      const callback = callbacks.get(id);
+      if (!callback) return false;
+      callback(data);
+      return true;
+    },
+    invoke(name, args) {
       switch (name) {
-        case "begin_browser_request": return starts.push(args.requestId);
+        case "begin_browser_request":
+          starts.push(args.requestId);
+          if (holdStart) { holdStart = false; return defer(registrations, args); }
+          return;
         case "cancel_browser_request": return cancels.push(args.requestId);
         case "sql_structure": return { columns: ["column", "type", "key"], rows: [["id", "integer", "PRI"], ["name", "text", ""]] };
         case "sql_table_data": {
@@ -78,11 +114,28 @@
         }
         case "sql_table_count": return defer(counts, args);
         case "plugin:dialog|save": return defer(saves, args);
-        case "sql_export_table": return defer(writes, args);
+        case "sql_export_table":
+          attempts.push(args);
+          if (sendFailure) {
+            const { sync, reason } = sendFailure;
+            sendFailure = undefined;
+            if (sync) throw reason;
+            return Promise.reject(reason);
+          }
+          return defer(writes, args);
         default: unexpected.push(name); throw Error("Unexpected IPC: " + name);
       }
     },
   };
+  const unrelatedRows = [];
+  const unrelated = new Channel(n => unrelatedRows.push(n));
+  const baseline = new Map(callbacks);
+  const unchanged = label => assert(callbacks.size === baseline.size &&
+    [...baseline].every(([id, fn]) => callbacks.get(id) === fn), "Callback leak or wrong owner: " + label);
+  const emit = (channel, index, message) =>
+    assert(runtime.runCallback(channel.id, { index, message }), "Progress callback missing: " + channel.id);
+  const end = (channel, index) =>
+    assert(runtime.runCallback(channel.id, { index, end: true }), "Channel released before end: " + channel.id);
   async function load(action) {
     const n = reads.length;
     action();
@@ -106,6 +159,7 @@
     assert(writes.length === n + 1 && args.path === path && args.requestId && starts.at(-1) === args.requestId, "Wrong request registration");
     if (args.source === "filtered") {
       assert(keys(args) === "filtered,format,path,progress,requestId,schema,sessionId,source,table" && args.progress instanceof Channel, "Invalid filtered IPC");
+      assert(callbacks.has(args.progress.id) && args.progress.toJSON() === "__CHANNEL__:" + args.progress.id, "Progress not registered");
     } else {
       assert(keys(args) === "format,path,requestId,schema,sessionId,table", "Legacy IPC changed");
     }
@@ -154,11 +208,12 @@
     click(matching());
     assert(status().includes("Matching rows: 0") && counts.length === 1, "Empty result did not reuse exact zero");
     const job = await write(await pick());
-    job.args.progress.onmessage(0);
+    emit(job.args.progress, 0, 0);
     await wait(() => status().includes("Rows processed: 0"), "Missing zero progress");
     assert(!success(), "Zero progress announced success");
     job.resolve(0);
     await wait(() => !find(".table-tool") && success()?.includes("Exported 0"), "Zero-row publication not reported");
+    end(job.args.progress, 1);
   }
 
   async function raw() {
@@ -197,9 +252,12 @@
     const { filtered, requestId, progress, format } = job.args;
     assert(format === "json" && keys(filtered) === "filter,orderBy,orderDesc" && filtered.filter === "id > 10"
       && filtered.orderBy === "id" && filtered.orderDesc === true, "Sent draft, paging data or wrong sort");
-    progress.onmessage(1000);
+    emit(progress, 0, 1000);
     await wait(() => status().includes("Rows processed: 1,000"), "Progress missing");
     click(button("Cancel export"));
+    assert(button("Stopping…")?.disabled && !status().includes("Rows processed:"), "Stopping kept the last progress count");
+    flushSync(() => emit(progress, 1, 2000));
+    assert(!status().includes("Rows processed:"), "Late progress reappeared while stopping");
     await wait(() => cancels.includes(requestId), "Cancelled wrong request");
     assert(primary().disabled && !button("Cancel export"), "Cancellation allowed a concurrent retry");
     job.reject({ kind: "cancelled", message: "Table export cancelled." });
@@ -207,14 +265,17 @@
     assert(!success() && !error() && selected(matching()) && draftsIntact(), "Cancellation lost drafts or reported success");
 
     const retry = await write(await pick(), "retry.json");
-    retry.args.progress.onmessage(12345);
-    progress.onmessage(77777);
+    emit(retry.args.progress, 0, 12345);
+    emit(progress, 2, 77777);
+    end(progress, 3);
     await wait(() => status().includes("Rows processed: 12,345"), "Old progress overwrote retry");
     assert(!success() && primary().disabled, "Final progress published early");
+    end(retry.args.progress, 1);
     await reject(retry, { kind: "io", message: "rename failed" }, "rename failed");
     assert(selected(matching()) && !status().includes("Rows processed:"), "Publication failure reset scope or retained progress");
     const final = await write(await pick(), "final.json");
-    final.args.progress.onmessage(12000);
+    emit(final.args.progress, 0, 12000);
+    end(final.args.progress, 1);
     final.resolve(12001);
     await wait(() => !find(".table-tool") && success()?.includes("12001"), "Success ignored command result");
     assert(reads.length === pages && counts.length === 1 && writes.length === 4 && draftsIntact(), "Export paged, recounted or discarded drafts");
@@ -241,6 +302,7 @@
     ]) {
       const job = await write(await pick());
       assert(job.args.source === "filtered" && job.args.filtered.visualFilter.conditions[0].value === "11", "Visual draft leaked");
+      end(job.args.progress, 0);
       await reject(job, { kind, message: "fixture detail" }, hint);
       assert(selected(matching()) && error().includes("fixture detail") && find(".visual-filter input").value === "draft", "Rejection lost scope, detail or draft");
     }
@@ -259,6 +321,7 @@
       "Visual scope was not frozen before save");
     resolve(1);
     await wait(() => success()?.includes("Exported 1"), "Visual export never completed");
+    end(args.progress, 0);
   }
 
   async function stale() {
@@ -277,15 +340,160 @@
     await load(() => render("sqlite"));
     assert(cancels.includes(job.args.requestId), "Unmount did not cancel its own export");
     open();
-    job.args.progress.onmessage(99);
+    emit(job.args.progress, 0, 99);
+    end(job.args.progress, 1);
     job.resolve(99);
     await new Promise(resolve => requestAnimationFrame(resolve));
     assert(idle() && !success() && !status().includes("99"), "Old export affected a new dialog");
   }
 
+  async function registration() {
+    await load(() => render("postgres"));
+    await apply("id < 0");
+    open();
+    click(matching());
+    const before = sequence;
+    for (const action of ["fail", "cancel", "unmount"]) {
+      const picker = await pick();
+      const n = registrations.length;
+      holdStart = true;
+      picker.resolve("deferred.csv");
+      await wait(() => registrations.length > n && button("Cancel export"), "Missing pending registration");
+      const pending = registrations[n];
+      assert(sequence === before && !attempts.length, "Channel allocated or export sent before registration");
+      unchanged("pending " + action);
+      if (action === "fail") {
+        await reject(pending, "cannot register", "cannot register");
+      } else {
+        if (action === "cancel") click(button("Cancel export"));
+        else await load(() => render("mysql"));
+        pending.resolve();
+        await wait(() => cancels.includes(pending.args.requestId), "Pending request was not cancelled");
+        if (action === "cancel") await wait(idle, "Startup cancellation stayed busy");
+      }
+      await tick();
+      assert(sequence === before && !attempts.length && !success(), "Abandoned registration started export: " + action);
+      unchanged(action);
+    }
+  }
+
+  async function channels() {
+    const seen = [];
+    const start = () => api.exportFilteredTable("session", "main", "items", "test.csv", "csv",
+      { filter: "id > 10", orderDesc: false }, value => seen.push(value));
+    for (const [sync, reason] of [[true, new Error("bridge threw")], [false, new Error("send rejected")],
+      [false, { kind: "filter_rejected", message: "rejected before stage" }]]) {
+      sendFailure = { sync, reason };
+      const count = attempts.length;
+      const failure = await start().promise.catch(error => error);
+      const id = attempts[count]?.progress.id;
+      assert(failure === reason && id !== undefined && attempts.length === count + 1 && !writes.length, "Send failure was replaced or retried");
+      assert(removed.at(-1) === id && !runtime.runCallback(id, { index: 0, message: 88 }), "Unowned channel left registered");
+      unchanged("failed send");
+    }
+    const live = start();
+    await wait(() => writes.length === 1, "Missing live request");
+    const progress = writes[0].args.progress;
+    emit(progress, 1, 2000);
+    end(progress, 2);
+    assert(callbacks.has(progress.id) && !seen.length, "Out-of-order end dropped outstanding data");
+    emit(progress, 0, 1000);
+    assert(seen.join(",") === "1000,2000" && !callbacks.has(progress.id), "Ordered delivery/end cleanup failed");
+    writes[0].resolve(2000);
+    assert(await live.promise === 2000, "Publication result lost");
+    unchanged("normal end");
+
+    const rejected = start();
+    await wait(() => writes.length === 2, "Missing rejected request");
+    const previous = writes[1].args.progress;
+    end(previous, 0);
+    reuseId = previous.id;
+    const replacement = new Channel(value => seen.push(value));
+    const refusal = { kind: "filter_rejected", message: "check filter" };
+    writes[1].reject(refusal);
+    assert(await rejected.promise.catch(error => error) === refusal, "Original rejection lost");
+    emit(replacement, 0, 3000);
+    assert(seen.at(-1) === 3000, "Old rejection unregistered a new owner");
+    end(replacement, 1);
+  }
+
+  async function expectCount(expected) {
+    await wait(() => !find(".table-row-count").textContent.includes("Counting…"), "Grid count never settled");
+    assert(status().includes(expected), `Grid count settled but picker did not show ${expected}: ${status()}`);
+  }
+
+  async function liveCount() {
+    await load(() => render("postgres"));
+    const totals = [["12345", "Matching rows: 12,345"], ["0", "Matching rows: 0"], [null, "Total unavailable"]];
+    for (const [i, [result, expected]] of totals.entries()) {
+      await apply("id > " + (10 + i));
+      await wait(() => counts.length === i + 1, "Missing initial count");
+      open();
+      click(matching());
+      const picker = await pick();
+      assert(status().includes("Counting…"), "Expected pending count in picker");
+      if (result === null) counts[i].reject("count failed");
+      else counts[i].resolve(result);
+      await expectCount(expected);
+      assert(selected(matching()) && primary().disabled && !attempts.length && counts.length === i + 1, "Count changed picker or queried twice");
+      picker.resolve(null);
+      await wait(idle, "Cancelled picker did not unlock");
+      click(button("Close"));
+    }
+  }
+
+  async function countOwner() {
+    await load(() => render("postgres"));
+    await apply("id > 10");
+    await sort();
+    await sort();
+    open();
+    click(matching());
+    fill(find(".table-tool select"), "json");
+    const picker = await pick();
+    counts[0].resolve("12345");
+    await expectCount("Matching rows: 12,345");
+    await load(() => render("postgres", { sessionId: "next", table: "other" }));
+    await wait(() => counts.length === 2, "Missing different count scope");
+    counts[1].resolve("4321");
+    await wait(() => find(".table-row-count").textContent.includes("4,321"), "Different table count missing");
+    assert(status().includes("main.items") && status().includes("Matching rows: 12,345") && !status().includes("4,321"), "New target replaced original total");
+    const job = await write(picker, "old.json");
+    const { args } = job;
+    assert(args.sessionId === "session" && args.schema === "main" && args.table === "items" && args.format === "json"
+      && args.filtered.filter === "id > 10" && args.filtered.orderBy === "id" && args.filtered.orderDesc, "Live count replaced frozen export parameters");
+    end(args.progress, 0);
+    job.resolve(12340);
+    await wait(() => !find(".table-tool"), "Export did not close");
+
+    await apply("id > 20");
+    await wait(() => counts.length === 3, "Missing replacement filter count");
+    open();
+    click(matching());
+    const pending = await pick();
+    await load(() => render("postgres"));
+    await wait(() => counts.length === 4, "Missing intermediate target count");
+    await load(() => render("postgres", { sessionId: "next", table: "other" }));
+    await wait(() => counts.length === 5, "Missing count after target round trip");
+    counts[4].resolve("7654");
+    counts[3].resolve("8888");
+    counts[2].resolve("9999");
+    await wait(() => find(".table-row-count").textContent.includes("7,654"), "Latest grid count lost");
+    await tick();
+    assert(status().includes("Total unavailable") && !/7,654|8,888|9,999/.test(status()) && counts.length === 5,
+      "Replacement request or stale response changed the frozen count");
+    pending.resolve(null);
+    await wait(idle, "Second picker did not unlock");
+  }
+
   try {
     updateSettings({ language: "en", theme: "light", vim: false });
-    await ({ scopes, raw, visual, stale })[new URLSearchParams(location.search).get("case")]();
+    await ({ scopes, raw, visual, stale, registration, channels, liveCount, countOwner })[new URLSearchParams(location.search).get("case")]();
+    unchanged("finished");
+    emit(unrelated, 0, 42);
+    assert(unrelatedRows.join(",") === "42", "Unrelated channel was affected");
+    end(unrelated, 1);
+    assert(!callbacks.size, "Leftover callbacks");
     assert(!unexpected.length, "Unexpected IPC: " + unexpected.join(", "));
     window.webkit.messageHandlers.result.postMessage("ok");
   } catch (e) {

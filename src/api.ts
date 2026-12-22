@@ -298,12 +298,29 @@ export const api = {
   exportTable: (sessionId: string, schema: string, table: string, path: string, format: "csv" | "json", requestId: string) =>
     invoke<number>("sql_export_table", { sessionId, schema, table, path, format, requestId }),
   exportFilteredTable: (sessionId: string, schema: string, table: string, path: string, format: "csv" | "json",
-    filtered: FilteredExport, onProgress: (rows: number) => void) => {
-    const progress = new Channel<number>(onProgress);
-    return cancellableBrowserRequest(requestId => invoke<number>("sql_export_table", {
-      sessionId, schema, table, path, format, requestId, source: "filtered", filtered, progress,
-    }));
-  },
+    filtered: FilteredExport, onProgress: (rows: number) => void) => cancellableBrowserRequest(async requestId => {
+      const bridge = (window as typeof window & {
+        __TAURI_INTERNALS__: { callbacks?: ReadonlyMap<number, unknown>; unregisterCallback(id: number): void };
+      }).__TAURI_INTERNALS__;
+      let received = false;
+      const progress = new Channel<number>(rows => {
+        received = true;
+        onProgress(rows);
+      });
+      const { id } = progress;
+      const owner = bridge.callbacks?.get(id);
+      try {
+        return await invoke<number>("sql_export_table", {
+          sessionId, schema, table, path, format, requestId, source: "filtered", filtered, progress,
+        });
+      } catch (error) {
+        // A rejected send may never reach channel_on. Leave active channels to Tauri's ordered end.
+        try {
+          if (!received && (!bridge.callbacks || bridge.callbacks.get(id) === owner)) bridge.unregisterCallback(id);
+        } catch { /* Preserve the original IPC error. */ }
+        throw error;
+      }
+    }),
 
   mongoDatabases: (sessionId: string) => invoke<string[]>("mongo_databases", { sessionId }),
   mongoCollections: (sessionId: string, db: string) => invoke<string[]>("mongo_collections", { sessionId, db }),
