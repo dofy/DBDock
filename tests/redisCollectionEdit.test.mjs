@@ -294,3 +294,60 @@ test("parseZsetScore rejects non-zero underflow and accepts valid zero spellings
     assert.equal(validation.entries[0].score, "0");
   }
 });
+
+test("ZSet canonical score budget matches Rust and enforces MAX_ZSET_SCORE_STR_LEN before zero norm", () => {
+  assert.equal(helpers.MAX_ZSET_SCORE_STR_LEN, 64);
+
+  // Overlong zero string rejected before zero normalization; exact 64 zeros accepted.
+  const zero64 = "0".repeat(64);
+  const zero65 = "0".repeat(65);
+  assert.deepEqual(helpers.parseZsetScore(zero64), { ok: true, score: 0 });
+  assert.equal(helpers.validateRedisZsetDraft([{ id: "r1", member: "m", score: zero64 }]).ok, true);
+  assert.deepEqual(helpers.parseZsetScore(zero65), { ok: false, reason: "invalid" });
+  const overlong = helpers.validateRedisZsetDraft([{ id: "r1", member: "m", score: zero65 }]);
+  assert.equal(overlong.ok, false);
+  assert.equal(overlong.scoreErrors.get("r1"), "invalid");
+
+  // Canonical equivalence matrix.
+  assert.equal(
+    helpers.canonicalZsetScoreBudgetBytes(0.1),
+    helpers.canonicalZsetScoreBudgetBytes(0.10000000000000001),
+  );
+  assert.equal(helpers.canonicalZsetScoreBudgetBytes(-0), helpers.SCORE_OVERHEAD_BYTES + 1);
+  assert.equal(helpers.canonicalZsetScoreBudgetBytes(0), helpers.SCORE_OVERHEAD_BYTES + 1);
+  assert.equal(helpers.canonicalZsetScoreBudgetBytes(1e-300), helpers.SCORE_OVERHEAD_BYTES + 6);
+  assert.equal(helpers.canonicalZsetScoreBudgetBytes(1e300), helpers.SCORE_OVERHEAD_BYTES + 6);
+  assert.equal(helpers.canonicalZsetScoreBudgetBytes(1e20), helpers.SCORE_OVERHEAD_BYTES + 21);
+  assert.equal(helpers.canonicalZsetScoreBudgetBytes(1e21), helpers.SCORE_OVERHEAD_BYTES + 5);
+
+  // Exact 1_048_576-byte boundary matrix with 1_048_548-byte ASCII member.
+  const member548 = "a".repeat(1_048_548);
+  for (const [score, expectedBytes] of [
+    ["1e-7", 1_048_576],
+    ["0.0000001", 1_048_576],
+    ["1.0000000000000000", 1_048_573],
+    ["1", 1_048_573],
+  ]) {
+    const res = helpers.validateRedisZsetDraft([{ id: "r1", member: member548, score }]);
+    assert.equal(res.totalBytes, expectedBytes, `totalBytes for ${score}`);
+    assert.equal(res.ok, true, `expected ALLOW for ${score}`);
+    assert.equal(res.formError, null);
+  }
+  for (const [score, expectedBytes] of [
+    ["1e-6", 1_048_580],
+    ["1.0000000000000007", 1_048_590],
+  ]) {
+    const res = helpers.validateRedisZsetDraft([{ id: "r1", member: member548, score }]);
+    assert.equal(res.totalBytes, expectedBytes, `totalBytes for ${score}`);
+    assert.equal(res.ok, false, `expected REJECT for ${score}`);
+    assert.equal(res.formError, "too_large");
+  }
+  const over549 = helpers.validateRedisZsetDraft([{ id: "r1", member: "a".repeat(1_048_549), score: "1e-7" }]);
+  assert.equal(over549.totalBytes, 1_048_577);
+  assert.equal(over549.ok, false);
+  assert.equal(over549.formError, "too_large");
+
+  // Untouched exact score spelling preserved in validated entries.
+  const kept = helpers.validateRedisZsetDraft([{ id: "r1", member: "m", score: "1.0000000000000007" }]);
+  assert.equal(kept.entries[0].score, "1.0000000000000007");
+});

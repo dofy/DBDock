@@ -542,9 +542,32 @@
     flushSync(() => toolbarButtons()[0].click());
     modal = await waitFor(() => document.querySelector(".redis-edit-modal"), "zset edit modal");
     await waitFor(() => modal.querySelector("[data-zset-row='0']"), "zset rows loaded");
-    const zRow0Score = modal.querySelector("[data-zset-row='0'] input.is-score");
+    await flushFrames(2);
+    const zRow0 = modal.querySelector("[data-zset-row='0']");
+    const zRow0Score = zRow0.querySelector("input.is-score");
     const zRow1Score = modal.querySelector("[data-zset-row='1'] input.is-score");
     assert(zRow0Score.value === "1.0000000000000007", "exact decimal score loaded verbatim");
+    const zScoreRect = zRow0Score.getBoundingClientRect();
+    assert(
+      zScoreRect.width >= 150 && zScoreRect.width <= 160,
+      `zset-score-${viewport}: expected width in [150, 160], got ${zScoreRect.width.toFixed(2)}`,
+    );
+    assert(
+      zRow0Score.scrollWidth <= zRow0Score.clientWidth,
+      `zset-score-${viewport}: clipped score input (scrollWidth=${zRow0Score.scrollWidth} > clientWidth=${zRow0Score.clientWidth})`,
+    );
+    assertRowAligned([...zRow0.querySelectorAll("textarea, input, button")], `zset-row0-${viewport}`, 28);
+    assert(
+      modal.scrollWidth <= modal.clientWidth,
+      `zset-modal-${viewport}: horizontal overflow (${modal.scrollWidth} > ${modal.clientWidth})`,
+    );
+    const zTableWrap = modal.querySelector(".redis-collection-table-wrap") || modal.querySelector(".redis-collection-table")?.parentElement;
+    if (zTableWrap) {
+      assert(
+        zTableWrap.scrollWidth <= zTableWrap.clientWidth,
+        `zset-table-wrap-${viewport}: horizontal overflow (${zTableWrap.scrollWidth} > ${zTableWrap.clientWidth})`,
+      );
+    }
     flushSync(() => setNativeInputValue(zRow1Score, "NaN"));
     assert(saveBtn().disabled && modal.textContent.includes("Score must be a finite number."), "NaN score must block Save");
     flushSync(() => setNativeInputValue(zRow1Score, "9.25"));

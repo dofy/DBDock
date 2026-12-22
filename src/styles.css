@@ -5708,7 +5708,7 @@ button.grid-export-sel-btn:disabled:hover {
   border-bottom: 1px solid var(--border-default);
 }
 .redis-collection-table thead th.is-score {
-  width: 128px;
+  width: 168px;
   text-align: right;
 }
 .redis-collection-table thead th.is-index {
@@ -5742,7 +5742,7 @@ button.grid-export-sel-btn:disabled:hover {
   box-sizing: border-box;
 }
 .redis-collection-input.is-score {
-  width: 120px;
+  width: 160px;
   max-width: 100%;
   margin-inline-start: auto;
   display: block;

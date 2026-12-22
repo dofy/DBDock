@@ -68,9 +68,23 @@ pub(crate) const COLLECTION_EXPIRY_SAFETY_MARGIN_MS: i64 = 2_000;
 /// Batch size for incremental collection scanning (`HSCAN`/`SSCAN`/`ZSCAN`/`LRANGE`).
 const SCAN_BATCH_SIZE: usize = 256;
 
-/// Conservative `MEMORY USAGE key` high-water mark (16 MiB).
-/// Any key exceeding this cannot fit within the 1 MiB editable collection budget.
-const MAX_MEMORY_USAGE_HIGH_WATER: u64 = 16 * 1024 * 1024;
+/// Reduced batch size when `MEMORY USAGE` estimate exceeds `MAX_EDITABLE_BYTES` (1 MiB)
+/// up to `4 * MAX_EDITABLE_BYTES` (4 MiB).
+const SCAN_MEDIUM_BATCH_SIZE: usize = 64;
+
+/// Small batch size when `MEMORY USAGE` estimate exceeds `4 * MAX_EDITABLE_BYTES` (4 MiB).
+const SCAN_SMALL_BATCH_SIZE: usize = 16;
+
+/// Maps an optional sampled `MEMORY USAGE` byte estimate to an incremental scan batch size.
+/// The estimate only shrinks batch size; it never refuses a key as `TooLarge` on its own.
+pub(crate) fn choose_scan_batch_size(estimated_bytes: Option<u64>) -> usize {
+    let max_bytes = MAX_EDITABLE_BYTES as u64;
+    match estimated_bytes {
+        Some(bytes) if bytes > 4 * max_bytes => SCAN_SMALL_BATCH_SIZE,
+        Some(bytes) if bytes > max_bytes => SCAN_MEDIUM_BATCH_SIZE,
+        _ => SCAN_BATCH_SIZE,
+    }
+}
 
 /// Returns true if the Redis server aborts `EXEC` when a `WATCH`ed key expires
 /// (`redis/redis#9194`, `src/multi.c`: `isWatchedKeyExpired(c)`).
@@ -711,11 +725,70 @@ fn is_zero_decimal_mantissa(trimmed: &str) -> bool {
     saw_digit
 }
 
+/// Formats a finite `f64` using the exact ECMA-262 §6.1.6.1.20 shortest decimal
+/// representation (`Number.prototype.toString(10)`), normalizing `-0.0` to `"0"`.
+fn canonical_zset_score_str(score: f64) -> String {
+    let normalized = normalize_score(score);
+    if normalized == 0.0 {
+        return "0".to_string();
+    }
+    let abs = normalized.abs();
+    let sci = format!("{abs:e}");
+    let (mantissa, exp_str) = sci
+        .split_once('e')
+        .expect("scientific notation contains 'e'");
+    let exp: i32 = exp_str.parse().expect("valid decimal exponent");
+    let mut digits = mantissa.replace('.', "");
+    while digits.ends_with('0') {
+        digits.pop();
+    }
+    let k = digits.len() as i32;
+    let n = exp + 1;
+    let mut out = String::new();
+    if normalized.is_sign_negative() {
+        out.push('-');
+    }
+    if k <= n && n <= 21 {
+        out.push_str(&digits);
+        for _ in 0..(n - k) {
+            out.push('0');
+        }
+    } else if 0 < n && n <= 21 {
+        let split = n as usize;
+        out.push_str(&digits[..split]);
+        out.push('.');
+        out.push_str(&digits[split..]);
+    } else if -6 < n && n <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-n) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else {
+        out.push_str(&digits[..1]);
+        if k > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        let e = n - 1;
+        out.push('e');
+        if e >= 0 {
+            out.push('+');
+            out.push_str(&e.to_string());
+        } else {
+            out.push('-');
+            out.push_str(&(-e).to_string());
+        }
+    }
+    out
+}
+
 /// Canonical byte budget charged for a sorted-set score across both write validation
-/// and `ZSCAN` snapshot reads so equivalent spellings (e.g. `"0.1"` vs `"0.10000000000000001"`)
-/// produce the exact same budget.
+/// and `ZSCAN` snapshot reads so equivalent spellings (e.g. `"0.1"` vs `"0.10000000000000001"`,
+/// `"1e-7"` vs `"0.0000001"`, `"1.0000000000000000"` vs `"1"`) produce the exact same budget
+/// in Rust and TypeScript.
 fn canonical_score_budget_bytes(score: f64) -> usize {
-    SCORE_OVERHEAD_BYTES.saturating_add(normalize_score(score).to_string().len())
+    SCORE_OVERHEAD_BYTES.saturating_add(canonical_zset_score_str(score).len())
 }
 
 fn zset_score_bytes_budget(s_bytes: &[u8]) -> usize {
@@ -1867,15 +1940,20 @@ fn parse_set_scan_page(raw: RValue) -> Result<(u64, Vec<Vec<u8>>), RedisEditErro
     Ok((cursor, members))
 }
 
-/// Optional conservative `MEMORY USAGE key` probe (default sampling).
+/// Optional `MEMORY USAGE key` probe (default sampling).
 /// Gracefully ignores `NOPERM`, unsupported command errors, and `Nil`.
-async fn probe_memory_usage_too_large(conn: &mut MultiplexedConnection, key: &[u8]) -> bool {
+/// The sampled estimate only shrinks scan batch size and never hard-refuses a key as `TooLarge`.
+async fn probe_scan_batch_size(conn: &mut MultiplexedConnection, key: &[u8]) -> usize {
     let res: Result<RValue, RedisError> = redis::cmd("MEMORY")
         .arg("USAGE")
         .arg(key)
         .query_async(conn)
         .await;
-    matches!(res, Ok(RValue::Int(bytes)) if bytes > 0 && (bytes as u64) > MAX_MEMORY_USAGE_HIGH_WATER)
+    let estimated = match res {
+        Ok(RValue::Int(bytes)) if bytes > 0 => Some(bytes as u64),
+        _ => None,
+    };
+    choose_scan_batch_size(estimated)
 }
 
 async fn read_collection_state(
@@ -1922,10 +2000,8 @@ async fn read_collection_state(
         return Ok(Some(CollectionState::TooLargeCardinality { key_type, count }));
     }
 
-    // Fast-fail huge keys without transferring elements or hashing (default sampling).
-    if probe_memory_usage_too_large(conn, key).await {
-        return Ok(Some(CollectionState::TooLargeEarly { key_type }));
-    }
+    // Sampled memory estimate only shrinks batch size; actual refusal happens during scan.
+    let batch_size = probe_scan_batch_size(conn, key).await;
 
     #[cfg(test)]
     if let Some(barrier) = hooks.as_mut().and_then(|h| h.after_cardinality.take()) {
@@ -1944,7 +2020,7 @@ async fn read_collection_state(
                     .arg(key)
                     .arg(cursor)
                     .arg("COUNT")
-                    .arg(SCAN_BATCH_SIZE)
+                    .arg(batch_size)
                     .query_async(conn)
                     .await;
                 let raw = match res {
@@ -2013,7 +2089,7 @@ async fn read_collection_state(
                     .arg(key)
                     .arg(cursor)
                     .arg("COUNT")
-                    .arg(SCAN_BATCH_SIZE)
+                    .arg(batch_size)
                     .query_async(conn)
                     .await;
                 let raw = match res {
@@ -2071,7 +2147,7 @@ async fn read_collection_state(
                     .arg(key)
                     .arg(cursor)
                     .arg("COUNT")
-                    .arg(SCAN_BATCH_SIZE)
+                    .arg(batch_size)
                     .query_async(conn)
                     .await;
                 let raw = match res {
@@ -2139,7 +2215,7 @@ async fn read_collection_state(
             let mut budgeted_bytes: usize = 0;
             let mut offset: isize = 0;
             loop {
-                let end = offset + (SCAN_BATCH_SIZE as isize) - 1;
+                let end = offset + (batch_size as isize) - 1;
                 let res: Result<Vec<Vec<u8>>, RedisError> = redis::cmd("LRANGE")
                     .arg(key)
                     .arg(offset)
@@ -2172,7 +2248,7 @@ async fn read_collection_state(
                         return Ok(Some(CollectionState::TooLargeEarly { key_type }));
                     }
                 }
-                if batch_len < SCAN_BATCH_SIZE {
+                if batch_len < batch_size {
                     break;
                 }
                 offset += batch_len as isize;
@@ -5015,6 +5091,24 @@ mod tests {
         }])
         .is_ok());
 
+        let padded_zero_64 = "0".repeat(MAX_ZSET_SCORE_STR_LEN);
+        assert!(parse_finite_zset_score(&padded_zero_64).is_ok());
+        assert!(validate_zset_entries(&[RedisZsetEntry {
+            member: "m".into(),
+            score: padded_zero_64,
+        }])
+        .is_ok());
+
+        let padded_zero_65 = "0".repeat(MAX_ZSET_SCORE_STR_LEN + 1);
+        assert!(matches!(
+            parse_finite_zset_score(&padded_zero_65),
+            Err(RedisEditError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            validate_zset_entries(&[RedisZsetEntry { member: "m".into(), score: padded_zero_65 }]),
+            Err(RedisEditError::InvalidInput { .. })
+        ));
+
         let padded_zero = "0".repeat(100);
         assert!(matches!(
             parse_finite_zset_score(&padded_zero),
@@ -5024,6 +5118,68 @@ mod tests {
             validate_zset_entries(&[RedisZsetEntry { member: "m".into(), score: padded_zero }]),
             Err(RedisEditError::InvalidInput { .. })
         ));
+    }
+
+    #[test]
+    fn zset_score_canonical_ecma262_matrix() {
+        assert_eq!(canonical_zset_score_str(0.0), "0");
+        assert_eq!(canonical_zset_score_str(-0.0), "0");
+        assert_eq!(canonical_zset_score_str(1e-7), "1e-7");
+        assert_eq!(canonical_zset_score_str(0.0000001), "1e-7");
+        assert_eq!(canonical_zset_score_str(0.000001), "0.000001");
+        assert_eq!(canonical_zset_score_str(1.0000000000000000), "1");
+        assert_eq!(canonical_zset_score_str(0.1), "0.1");
+        assert_eq!(canonical_zset_score_str(0.10000000000000001), "0.1");
+        assert_eq!(canonical_zset_score_str(1.0000000000000007), "1.0000000000000007");
+        assert_eq!(canonical_zset_score_str(1e-300), "1e-300");
+        assert_eq!(canonical_zset_score_str(1e300), "1e+300");
+        assert_eq!(canonical_zset_score_str(1e20), "100000000000000000000");
+        assert_eq!(canonical_zset_score_str(1e21), "1e+21");
+        assert_eq!(canonical_zset_score_str(-1e-7), "-1e-7");
+
+        // Exact 1_048_576-byte boundary matrix with 1_048_548-byte ASCII member.
+        let m_548 = "a".repeat(1_048_548);
+        for score in ["1e-7", "0.0000001", "1.0000000000000000", "1"] {
+            assert!(
+                validate_zset_entries(&[RedisZsetEntry {
+                    member: m_548.clone(),
+                    score: score.into(),
+                }])
+                .is_ok(),
+                "expected ALLOW for 1_048_548-byte member with score {score}"
+            );
+        }
+        for score in ["1e-6", "1.0000000000000007"] {
+            assert!(
+                matches!(
+                    validate_zset_entries(&[RedisZsetEntry {
+                        member: m_548.clone(),
+                        score: score.into(),
+                    }]),
+                    Err(RedisEditError::TooLarge { .. })
+                ),
+                "expected REJECT TooLarge for 1_048_548-byte member with score {score}"
+            );
+        }
+        let m_549 = "a".repeat(1_048_549);
+        assert!(matches!(
+            validate_zset_entries(&[RedisZsetEntry {
+                member: m_549,
+                score: "1e-7".into(),
+            }]),
+            Err(RedisEditError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn choose_scan_batch_size_matrix() {
+        assert_eq!(choose_scan_batch_size(None), 256);
+        assert_eq!(choose_scan_batch_size(Some(0)), 256);
+        assert_eq!(choose_scan_batch_size(Some(1_048_576)), 256);
+        assert_eq!(choose_scan_batch_size(Some(1_048_577)), 64);
+        assert_eq!(choose_scan_batch_size(Some(4_194_304)), 64);
+        assert_eq!(choose_scan_batch_size(Some(4_194_305)), 16);
+        assert_eq!(choose_scan_batch_size(Some(44_272_920)), 16);
     }
 
     #[test]

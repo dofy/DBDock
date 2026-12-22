@@ -399,6 +399,10 @@ struct TempRedisServer {
 
 impl TempRedisServer {
     async fn start() -> Self {
+        Self::start_with_args(&[]).await
+    }
+
+    async fn start_with_args(extra_args: &[&str]) -> Self {
         use std::process::{Command, Stdio};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
@@ -408,23 +412,23 @@ impl TempRedisServer {
         let dir = std::env::temp_dir().join(format!("dbdock-redis-it-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).expect("create temp redis dir");
 
-        let child = Command::new("redis-server")
-            .args([
-                "--port",
-                &port.to_string(),
-                "--bind",
-                "127.0.0.1",
-                "--save",
-                "",
-                "--appendonly",
-                "no",
-                "--dir",
-                dir.to_str().expect("utf8 temp dir"),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn redis-server from PATH");
+        let mut cmd = Command::new("redis-server");
+        cmd.args([
+            "--port",
+            &port.to_string(),
+            "--bind",
+            "127.0.0.1",
+            "--save",
+            "",
+            "--appendonly",
+            "no",
+            "--dir",
+            dir.to_str().expect("utf8 temp dir"),
+        ])
+        .args(extra_args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        let child = cmd.spawn().expect("spawn redis-server from PATH");
 
         let server = Self { port, dir, child };
         let client = redis::Client::open(format!("redis://127.0.0.1:{port}/")).expect("redis client");
@@ -2250,4 +2254,123 @@ async fn redis_edit_b4_real_server() {
         matches!(bc_reached_rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed)),
         "after_cardinality must not fire when O(1) SCARD exceeds MAX_CREATE_ITEMS"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires redis-server in PATH or DBDOCK_TEST_REDIS_ADDR"]
+async fn redis_edit_skewed_list_real_server() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use crate::redis_edit::{
+        self, EditValue, NonceStore, RedisUpdateRequest, RedisWriteOp,
+    };
+
+    let (host, port, _owned_server) = match std::env::var("DBDOCK_TEST_REDIS_ADDR") {
+        Ok(addr) if !addr.trim().is_empty() => {
+            let trimmed = addr.trim();
+            let (h, p) = trimmed
+                .rsplit_once(':')
+                .expect("DBDOCK_TEST_REDIS_ADDR must be host:port");
+            let h = h.trim_start_matches('[').trim_end_matches(']').to_string();
+            let p: u16 = p.parse().expect("valid port in DBDOCK_TEST_REDIS_ADDR");
+            (h, p, None)
+        }
+        _ => {
+            let server = TempRedisServer::start_with_args(&["--list-max-listpack-size", "1"]).await;
+            let p = server.port;
+            ("127.0.0.1".to_string(), p, Some(server))
+        }
+    };
+
+    let client = redis::Client::open(format!("redis://{host}:{port}/")).expect("redis client");
+    let mut admin = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("admin connection");
+
+    let (sess, _ver, _) = open_session(&cfg(Kind::Redis, &host, port, "", ""), Secrets::default())
+        .await
+        .unwrap();
+    let Conn::Redis(r) = &sess.conn else { panic!("expected Redis session") };
+
+    let key = format!("it:skewed:{}", uuid::Uuid::new_v4().simple());
+    let key_id = STANDARD.encode(&key);
+
+    // 5 x 48,000 'x' + 895 x 'b' => 900 items, logical budgeted size 255,295 B.
+    let big = "x".repeat(48_000);
+    let mut push_cmd = redis::cmd("RPUSH");
+    push_cmd.arg(&key);
+    for _ in 0..5 {
+        push_cmd.arg(&big);
+    }
+    for _ in 0..895 {
+        push_cmd.arg("b");
+    }
+    let pushed: i64 = push_cmd.query_async(&mut admin).await.unwrap();
+    assert_eq!(pushed, 900);
+    let _: i64 = redis::cmd("PEXPIRE").arg(&key).arg(120_000).query_async(&mut admin).await.unwrap();
+
+    let mem_default: Option<i64> = redis::cmd("MEMORY")
+        .arg("USAGE")
+        .arg(&key)
+        .query_async(&mut admin)
+        .await
+        .unwrap();
+    let mem_exact: Option<i64> = redis::cmd("MEMORY")
+        .arg("USAGE")
+        .arg(&key)
+        .arg("SAMPLES")
+        .arg(0)
+        .query_async(&mut admin)
+        .await
+        .unwrap();
+    println!(
+        "redis_edit_skewed_list_real_server addr={host}:{port} key={key} memory_usage_default={mem_default:?} memory_usage_samples0={mem_exact:?}"
+    );
+
+    let expire_at_before: i64 = redis::cmd("PEXPIRETIME")
+        .arg(&key)
+        .query_async(&mut admin)
+        .await
+        .unwrap();
+    assert!(expire_at_before > 0, "expected positive PEXPIRETIME before edit, got {expire_at_before}");
+
+    let nonces = NonceStore::default();
+    let snap = redis_edit::snapshot(r, 0, &key_id).await.unwrap();
+    assert!(snap.editable, "skewed list must remain editable regardless of MEMORY USAGE sample; got reason={:?}", snap.reason);
+    assert_eq!(snap.reason, None);
+    let Some(EditValue::List { mut items }) = snap.value else {
+        panic!("expected EditValue::List");
+    };
+    assert_eq!(items.len(), 900);
+
+    items[899] = "c".to_string();
+    let updated = redis_edit::update(
+        r,
+        &nonces,
+        "it-skewed-dev",
+        RedisUpdateRequest {
+            db: 0,
+            key_id: key_id.clone(),
+            token: snap.token,
+            op: RedisWriteOp::ListSet { items },
+            confirm_nonce: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let expire_at_after: i64 = redis::cmd("PEXPIRETIME")
+        .arg(&key)
+        .query_async(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(expire_at_after, expire_at_before, "PEXPIRETIME must be unchanged after list edit");
+
+    let snap_after = redis_edit::snapshot(r, 0, &key_id).await.unwrap();
+    assert_eq!(updated.token, snap_after.token);
+    let last_item: String = redis::cmd("LINDEX").arg(&key).arg(-1).query_async(&mut admin).await.unwrap();
+    assert_eq!(last_item, "c");
+
+    let _: i64 = redis::cmd("DEL").arg(&key).query_async(&mut admin).await.unwrap();
 }
