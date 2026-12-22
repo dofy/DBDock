@@ -373,8 +373,19 @@
       flushSync(() => buttonWithText(confirmDlg, "Cancel").click());
       await waitFor(() => !document.querySelector(".feedback-dialog[open]"), "Cancel did not close page jump dialog");
       await nextTick();
-      assert(!document.querySelector(".feedback-dialog[open]"), "Page jump Cancel re-opened a duplicate confirmation dialog!");
-      assert(pageJump.value === "1" && tableDataCalls.length === fetchCountBeforeCancel, "Cancelled page jump mutated state or fetched");
+      const assertNoDuplicate = () => assert(!document.querySelector(".feedback-dialog[open]"),
+        "Page jump Cancel re-opened a duplicate confirmation dialog!");
+      await waitFor(() => {
+        assertNoDuplicate();
+        return pageJump.value === "1";
+      }, "Cancelled page jump did not restore page 1");
+      for (let frame = 1; frame <= 2; frame++) {
+        await nextFrame();
+        const extraCalls = tableDataCalls.length - fetchCountBeforeCancel;
+        assert(extraCalls === 0, `Cancelled page jump: expected 0 extra fetches at frame ${frame}, got ${extraCalls}`);
+        assertNoDuplicate();
+        assert(pageJump.value === "1", `Cancelled page jump changed to ${pageJump.value} at frame ${frame}`);
+      }
 
       flushSync(() => pageJump.focus());
       fillInput(pageJump, "3");

@@ -10,6 +10,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MutableRefObject,
 } from "react";
+import { flushSync } from "react-dom";
 import CodeMirror, { type ReactCodeMirrorRef } from "@uiw/react-codemirror";
 import { javascript } from "@codemirror/lang-javascript";
 import { EditorView, keymap } from "@codemirror/view";
@@ -1268,11 +1269,32 @@ function CollectionView({
   const indexesReturnFallbackRef = useRef(false);
   const prevIndexesRef = useRef<Doc[] | null>(null);
   const mutatingRef = useRef(false);
+  const mountedRef = useRef(true);
   const editorDirtyRef = useRef<DirtyTabState | null>(null);
   editorDirtyRef.current = editorDirtyState;
   const dirtyChangeRef = useRef(onDirtyChange);
   dirtyChangeRef.current = onDirtyChange;
   const prevEditingRef = useRef(editing);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // The write must be visibly busy (DocEditor aria-busy, disabled actions, tab registry)
+  // before its request is issued, not after a later render or passive effect.
+  const beginMutation = () => {
+    mutatingRef.current = true;
+    dirtyChangeRef.current("busy");
+    flushSync(() => setMutating(true));
+  };
+
+  const endMutation = () => {
+    mutatingRef.current = false;
+    setMutating(false);
+  };
 
   // If DocEditor closed after a reload unmounted the original trigger row and focus fell to BODY,
   // restore focus to the current visible list entry inside this collection view.
@@ -1475,12 +1497,12 @@ function CollectionView({
     ) {
       return;
     }
-    if (isBusyNow()) return;
-    mutatingRef.current = true;
-    setMutating(true);
+    if (!mountedRef.current || isBusyNow()) return;
+    beginMutation();
     try {
       await api.mongoDelete(sessionId, db, coll, [d._id]);
       toast("ok", t("Deleted 1 document"));
+      if (!mountedRef.current) return;
       if (sourceEditorId !== undefined) {
         setEditing((prev) => (prev && prev.id === sourceEditorId ? null : prev));
       }
@@ -1488,8 +1510,7 @@ function CollectionView({
     } catch (e) {
       toast("error", errText(e));
     } finally {
-      mutatingRef.current = false;
-      setMutating(false);
+      endMutation();
     }
   };
 
@@ -1498,8 +1519,7 @@ function CollectionView({
     nextDocJson: string,
   ): Promise<{ insertedId?: unknown }> => {
     if (mutatingRef.current) return {};
-    mutatingRef.current = true;
-    setMutating(true);
+    beginMutation();
     try {
       let insertedId: unknown;
       if (target.isNew) {
@@ -1509,11 +1529,10 @@ function CollectionView({
         await api.mongoReplace(sessionId, db, coll, target.doc._id, nextDocJson);
         toast("ok", t("Saved"));
       }
-      await load();
+      if (mountedRef.current) await load();
       return { insertedId };
     } finally {
-      mutatingRef.current = false;
-      setMutating(false);
+      endMutation();
     }
   };
 

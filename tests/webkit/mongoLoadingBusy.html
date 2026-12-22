@@ -660,20 +660,45 @@
         `${label} closing recovered modal via footer Close must restore focus to Indexes button, got ${document.activeElement?.outerHTML?.slice(0, 100)}`,
       );
 
-      // C1. Codex Finding #2 Path A: Indexes Enter -> >=2 frames pending -> close via Esc, head X, footer Close, backdrop
+      // WebKit may keep focus on a disabled button for several frames. Hold the
+      // IPC gate until native blur, and catch transient changes between polls.
+      async function resolveAfterIndexesBlur(trigger, gate, step) {
+        const mutations = [];
+        const observer = new MutationObserver((records) => mutations.push(...records));
+        observer.observe(idxBtn, { attributeFilter: ["disabled"], attributeOldValue: true });
+        observer.observe(document.body, { childList: true, subtree: true });
+        const pendingOnBody = () => {
+          assert(idxBtn.isConnected && idxBtn.disabled, `${step} Indexes must stay disabled`);
+          assert(!document.querySelector(".modal"), `${step} modal opened before response`);
+          assert(!document.querySelector(".mongo-indexes-error"), `${step} inline error must clear`);
+          const active = document.activeElement;
+          assert(active === trigger || active === document.body, `${step} unexpected focus on ${active?.tagName}`);
+          return active === document.body;
+        };
+        try {
+          activateByEnter(trigger);
+          await waitFor(pendingOnBody, `${step} focus on BODY while disabled`);
+          mutations.push(...observer.takeRecords());
+          for (const record of mutations) {
+            if (record.type === "attributes") {
+              assert(record.oldValue === null, `${step} Indexes re-enabled before response`);
+            }
+            for (const node of record.addedNodes) {
+              assert(!node.matches?.(".modal") && !node.querySelector?.(".modal"), `${step} early modal`);
+            }
+          }
+          assert(pendingOnBody(), `${step} expected focus on BODY while disabled`);
+        } finally {
+          observer.disconnect();
+        }
+        gate.resolve([{ v: 2, name: "_id_", key: { _id: 1 } }]);
+      }
+
+      // C1. Codex Finding #2 Path A: Indexes Enter -> blur while pending -> close via Esc, head X, footer Close, backdrop
       for (const closeMode of ["escape", "head-close", "footer-close", "backdrop"]) {
         const gate = defer();
         idxHandler = () => gate.promise;
-        activateByEnter(idxBtn);
-        await waitFor(() => idxBtn.disabled === true, `${label} Path A (${closeMode}) button disabled`);
-        await nextFrame();
-        await nextFrame();
-        assert(
-          document.activeElement === document.body || !document.activeElement,
-          `${label} Path A (${closeMode}) expected focus on BODY while disabled, got ${document.activeElement?.tagName}`,
-        );
-
-        gate.resolve([{ v: 2, name: "_id_", key: { _id: 1 } }]);
+        await resolveAfterIndexesBlur(idxBtn, gate, `${label} Path A (${closeMode})`);
         await waitFor(() => document.querySelector(".modal .sql-preview"), `${label} Path A (${closeMode}) modal opened`);
 
         if (closeMode === "escape") {
@@ -701,7 +726,7 @@
         assert(idxBtn.nextElementSibling === refreshBtn && !refreshBtn.disabled, `${label} Refresh follows Indexes`);
       }
 
-      // C2. Codex Finding #2 Path B: Inline Retry Enter -> >=2 frames pending -> Esc close -> focus restores to Indexes
+      // C2. Codex Finding #2 Path B: Inline Retry Enter -> blur while pending -> Esc close -> focus restores to Indexes
       idxHandler = () => Promise.reject(new Error("transient index failure"));
       flushSync(() => idxBtn.click());
       const retryForPathB = await waitFor(
@@ -711,12 +736,7 @@
       dismissToasts();
       const gateB = defer();
       idxHandler = () => gateB.promise;
-      activateByEnter(retryForPathB);
-      await waitFor(() => idxBtn.disabled === true && !document.querySelector(".mongo-indexes-error"), `${label} Path B pending`);
-      await nextFrame();
-      await nextFrame();
-
-      gateB.resolve([{ v: 2, name: "_id_", key: { _id: 1 } }]);
+      await resolveAfterIndexesBlur(retryForPathB, gateB, `${label} Path B`);
       await waitFor(() => document.querySelector(".modal .sql-preview"), `${label} Path B modal opened`);
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
       await waitFor(() => !document.querySelector(".modal"), `${label} Path B modal closed`);

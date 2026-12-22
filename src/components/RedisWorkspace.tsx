@@ -10,6 +10,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MutableRefObject,
 } from "react";
+import { flushSync } from "react-dom";
 import { useFeedbackDialog } from "./FeedbackDialog";
 import { useToast } from "./Toast";
 import { ResultEmpty } from "./DataGrid";
@@ -423,6 +424,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
   const switchingDbRef = useRef(false);
   const cmdBusyRef = useRef(false);
   const cmdExecutingRef = useRef(false);
+  const mountedRef = useRef(true);
   const copyTimerRef = useRef<number | null>(null);
 
   const sidebarSplit = useNosqlSplit({
@@ -520,6 +522,13 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
   }, []);
 
   const { scrollTop, viewportHeight, onScroll, syncScrollTop } = useVirtualViewport(keyListRef, cancelPendingFocus);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(
     () => () => {
@@ -962,7 +971,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
           production: isProd,
           preview: line,
         });
-        if (!confirmed) return;
+        if (!confirmed || !mountedRef.current) return;
 
         // Second verification right before dispatch: refuse stale confirmations if DB changed.
         if (
@@ -997,8 +1006,8 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
       setHIdx(-1);
 
       // Lock DB switching & concurrent deletes while this command and its post-command refresh run.
+      // The lock is committed to the DOM before the command is issued.
       cmdExecutingRef.current = true;
-      setCmdExecuting(true);
 
       let selectSwitchId: number | null = null;
       let opGen = pendingGen;
@@ -1008,14 +1017,20 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
         // Invalidate any in-flight redis_get synchronously and clear its loading flag
         // so a rejected SELECT never strands the detail pane in a permanent loading state.
         openSeqRef.current++;
-        setKeyLoading(false);
-        if (!selected) setActiveKey(null);
         switchingDbRef.current = true;
-        setSwitchingDb(true);
       }
+      flushSync(() => {
+        setCmdExecuting(true);
+        if (meta.isSelect) {
+          setKeyLoading(false);
+          if (!selected) setActiveKey(null);
+          setSwitchingDb(true);
+        }
+      });
 
       try {
         const out = await api.redisCommand(sid, line);
+        if (!mountedRef.current) return;
         setLines((l) => [...l, { db: pendingDb, cmd: line, out: fmtReply(out), warning: warningNote }]);
 
         if (meta.requiresDbRefresh) {

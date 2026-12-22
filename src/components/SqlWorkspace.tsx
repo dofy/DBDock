@@ -2,7 +2,7 @@ import { t, tf } from "../i18n";
 import { tableListStatus } from "../tableListStatus";
 import { EditorQueue } from "../editorQueue";
 import { SqlHistory } from "../sqlHistory";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, errText, type SessionInfo, type TableInfo } from "../api";
 import { isImeKey, topLayer } from "../layers";
 import { createCompletionCatalog } from "../sqlCompletionCatalog";
@@ -599,8 +599,10 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
     setAssistTab(target);
   };
 
-  useEffect(() => {
-    if (!visible || assistTab !== active) setAssistTab(null);
+  // Clear a stale tab before the next interaction. A deferred reset from a
+  // closed drawer can otherwise overwrite an immediate reopen.
+  useLayoutEffect(() => {
+    if (assistTab !== null && (!visible || assistTab !== active)) setAssistTab(null);
   }, [active, assistTab, visible]);
 
   const closeAssist = (id: string) => {
