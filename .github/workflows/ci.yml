@@ -38,6 +38,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
+          cache-on-failure: true
       - name: Record toolchain
         run: |
           sw_vers
@@ -70,7 +71,12 @@ jobs:
         timeout-minutes: 15
         run: pnpm build
 
-      # Node and headless WebKit tests (120 s per test), then cargo test --locked.
-      - name: Test
+      # 120 s per test; see the test:ui script.
+      - name: Node and WebKit tests
         timeout-minutes: 40
-        run: pnpm test
+        run: pnpm run test:ui
+
+      - name: Rust tests
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
