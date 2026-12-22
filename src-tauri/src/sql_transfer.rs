@@ -42,6 +42,28 @@ pub(crate) struct FilteredExport {
 struct ExportSelect {
     sql: String,
     required_columns: Vec<String>,
+    filtered: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct ActiveSqliteTransaction;
+
+impl std::fmt::Display for ActiveSqliteTransaction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Finish the SQLite editor transaction before exporting matching rows.")
+    }
+}
+
+impl std::error::Error for ActiveSqliteTransaction {}
+
+async fn check_sqlite_export(conn: &mut sqlx::SqliteConnection) -> Result<()> {
+    // SQLx transaction depth misses raw BEGIN and SAVEPOINT in the editor.
+    let mut handle = conn.lock_handle().await?;
+    // SAFETY: the locked handle excludes SQLite's worker until this call returns.
+    let autocommit =
+        unsafe { libsqlite3_sys::sqlite3_get_autocommit(handle.as_raw_handle().as_ptr()) };
+    ensure!(autocommit != 0, ActiveSqliteTransaction);
+    Ok(())
 }
 
 impl SqlPool {
@@ -195,6 +217,7 @@ impl SqlPool {
             return Ok(ExportSelect {
                 sql: format!("SELECT * FROM {}", self.table_ref(schema, table)),
                 required_columns: Vec::new(),
+                filtered: false,
             });
         };
         ensure!(
@@ -208,9 +231,7 @@ impl SqlPool {
             order_desc,
         } = scope;
         ensure!(
-            (filter.is_some() || visual_filter.is_some() || order_by.is_some())
-                && !(filter.is_some() && visual_filter.is_some())
-                && (!order_desc || order_by.is_some()),
+            filter.is_some() != visual_filter.is_some() && (!order_desc || order_by.is_some()),
             "Invalid table export scope"
         );
         let mut required_columns = Vec::new();
@@ -261,6 +282,7 @@ impl SqlPool {
         Ok(ExportSelect {
             sql,
             required_columns,
+            filtered: true,
         })
     }
 
@@ -292,6 +314,7 @@ impl SqlPool {
         let select = ExportSelect {
             sql,
             required_columns: Vec::new(),
+            filtered: false,
         };
         self.export_rows(select, path, format, None, progress)
             .await?
@@ -310,11 +333,12 @@ impl SqlPool {
         let ExportSelect {
             sql,
             required_columns,
+            filtered,
         } = select;
         let mut output = TableWriter::new(path, format).await?;
         macro_rules! stream {
-            ($pool:expr, $decode:ident) => {{
-                let mut conn = $pool.acquire().await?;
+            ($connection:expr, $decode:ident) => {{
+                let mut conn = $connection;
                 // SQLite describe can step a read to infer column types.
                 let statement = (&mut *conn)
                     .prepare(AssertSqlSafe(sql.as_str()).into_sql_str())
@@ -377,9 +401,19 @@ impl SqlPool {
             }};
         }
         match self {
-            Self::My(p) | Self::BrowserMy(p) => stream!(p, decode_my),
-            Self::Pg(p) | Self::BrowserPg(p) => stream!(p, decode_pg),
-            Self::Lite(p) => stream!(p, decode_lite),
+            Self::My(p) | Self::BrowserMy(p) => stream!(p.acquire().await?, decode_my),
+            Self::Pg(p) | Self::BrowserPg(p) => stream!(p.acquire().await?, decode_pg),
+            Self::Lite(p) => {
+                let conn = if filtered {
+                    // Cancelling SQLx acquire mid-ping can discard the editor's only connection.
+                    let mut conn = tokio::spawn(p.acquire()).await??;
+                    check_sqlite_export(&mut conn).await?;
+                    conn
+                } else {
+                    p.acquire().await?
+                };
+                stream!(conn, decode_lite);
+            }
             Self::D1(c) => {
                 let (schema, table) = table.context("Streaming export is unavailable for D1")?;
                 let result = c
@@ -781,7 +815,7 @@ mod tests {
         }
         let d1 =
             SqlPool::D1(crate::d1::D1Client::new("fixture", "db", Some("fixture".into())).unwrap());
-        let scope = filtered(json!({"orderBy":"id","orderDesc":true}));
+        let scope = filtered(json!({"filter":"id=1","orderBy":"id","orderDesc":true}));
         assert!(d1.table_export_select("main", "sample", scope).is_err());
         assert_eq!(
             d1.table_export_select("main", "sample", None).unwrap().sql,
@@ -816,28 +850,55 @@ mod tests {
             {"column":"label","operator":"contains","value":"%_!"},
             {"column":"id","operator":"isNotNull","value":""}
         ]});
-        let page = db
+        let mut pages = Vec::new();
+        loop {
+            let page = db
+                .table_data(
+                    "main",
+                    "sample",
+                    1000,
+                    pages.len() as u64,
+                    Some("id".into()),
+                    true,
+                    None,
+                    Some(serde_json::from_value(visual.clone()).unwrap()),
+                    true,
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.row_versions.len(), page.result.rows.len());
+            pages.extend(page.result.rows);
+            if !page.has_more {
+                break;
+            }
+        }
+        assert_eq!(pages.len(), 5001);
+        assert_eq!(pages[0], json!([5003, "a%_!"]));
+        assert_eq!(pages[5000], json!([3, "a%_!"]));
+        let empty = db
             .table_data(
                 "main",
                 "sample",
-                2,
+                1000,
                 0,
-                Some("id".into()),
-                true,
                 None,
-                Some(serde_json::from_value(visual.clone()).unwrap()),
-                true,
+                false,
+                Some("id < 0".into()),
+                None,
+                false,
             )
             .await
             .unwrap();
-        assert!(page.has_more);
-        assert_eq!(page.row_versions.len(), 2);
+        assert!(empty.result.rows.is_empty());
         for format in [ExportFormat::Csv, ExportFormat::Json] {
             for (scope, expected) in [
-                (json!({"filter":"id < 0","orderDesc":false}), 0),
+                (
+                    json!({"filter":"id < 0","orderDesc":false}),
+                    &empty.result.rows,
+                ),
                 (
                     json!({"visualFilter":visual,"orderBy":"id","orderDesc":true}),
-                    5001,
+                    &pages,
                 ),
             ] {
                 std::fs::write(&path, "previous").unwrap();
@@ -849,9 +910,9 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
-                assert_eq!(pending.publish().await.unwrap(), expected);
+                assert_eq!(pending.publish().await.unwrap(), expected.len() as u64);
                 assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-                if expected == 0 {
+                if expected.is_empty() {
                     assert_eq!(progress, [0]);
                 } else {
                     assert_eq!(progress, [1000, 2000, 3000, 4000, 5000, 5001]);
@@ -861,23 +922,15 @@ mod tests {
                     ExportFormat::Csv => {
                         let mut lines = data.lines();
                         assert_eq!(lines.next(), Some("\"id\",\"label\""));
-                        for n in 0..expected {
-                            assert_eq!(lines.next().unwrap(), format!("\"{}\",\"a%_!\"", 5003 - n));
+                        for row in expected {
+                            assert_eq!(lines.next().unwrap(), format!("\"{}\",{}", row[0], row[1]));
                         }
                         assert_eq!(lines.next(), None);
                     }
                     ExportFormat::Json => {
                         let value: Value = serde_json::from_str(&data).unwrap();
                         assert_eq!(value["columns"], json!(["id", "label"]));
-                        let rows = value["rows"].as_array().unwrap();
-                        assert_eq!(rows.len(), expected as usize);
-                        if expected > 0 {
-                            assert_eq!(
-                                &rows[..2],
-                                json!(page.result.rows).as_array().unwrap().as_slice()
-                            );
-                            assert_eq!(rows[5000], json!([3, "a%_!"]));
-                        }
+                        assert_eq!(value["rows"], json!(expected));
                     }
                 }
             }
@@ -888,7 +941,11 @@ mod tests {
                 2,
                 1,
             ),
-            (json!({"orderBy":"id","orderDesc":true}), 5003, 5003),
+            (
+                json!({"filter":"id>=2","orderBy":"id","orderDesc":true}),
+                5002,
+                5003,
+            ),
         ] {
             let pending = db
                 .stage_table_export(
@@ -905,6 +962,156 @@ mod tests {
             let result: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             assert_eq!(result["rows"][0][0], first);
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_filtered_export_refuses_raw_editor_transactions_without_ending_them() {
+        for in_memory in [false, true] {
+            let dir = temp_dir();
+            let output_dir = dir.join("exports");
+            std::fs::create_dir(&output_dir).unwrap();
+            let path = output_dir.join("result.json");
+            let options = SqlitePoolOptions::new().max_connections(1);
+            let pool = if in_memory {
+                options.connect("sqlite::memory:").await.unwrap()
+            } else {
+                options
+                    .connect_with(
+                        sqlx::sqlite::SqliteConnectOptions::new()
+                            .filename(dir.join("fixture.db"))
+                            .create_if_missing(true),
+                    )
+                    .await
+                    .unwrap()
+            };
+            let db = SqlPool::Lite(pool.clone());
+            db.editor_results(
+                "ATTACH DATABASE ':memory:' AS aux; \
+                 CREATE TABLE main.sample(id INTEGER); INSERT INTO main.sample VALUES (1); \
+                 CREATE TEMP TABLE sample(id INTEGER); INSERT INTO temp.sample VALUES (2); \
+                 CREATE TABLE aux.sample(id INTEGER); INSERT INTO aux.sample VALUES (3)",
+            )
+            .await
+            .unwrap();
+            let scope = || filtered(json!({"filter":"id > 0","orderDesc":false}));
+            for (begin, finish, committed_delta) in [
+                ("BEGIN", "ROLLBACK", 0),
+                ("SAVEPOINT edit", "RELEASE edit", 10),
+            ] {
+                db.editor_results(begin).await.unwrap();
+                db.editor_results(
+                    "UPDATE main.sample SET id=id+10; UPDATE temp.sample SET id=id+10; \
+                     UPDATE aux.sample SET id=id+10",
+                )
+                .await
+                .unwrap();
+                std::fs::write(&path, "previous").unwrap();
+                for (schema, original) in [("main", 1), ("temp", 2), ("aux", 3)] {
+                    let page = db
+                        .table_data(
+                            schema,
+                            "sample",
+                            10,
+                            0,
+                            None,
+                            false,
+                            Some("id > 0".into()),
+                            None,
+                            false,
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(page.result.rows[0][0], original + 10);
+                    let error = db
+                        .stage_table_export(
+                            schema,
+                            "sample",
+                            &path,
+                            ExportFormat::Json,
+                            scope(),
+                            |_| panic!("uncommitted data reached the writer"),
+                        )
+                        .await
+                        .err()
+                        .expect("active transaction must block export");
+                    assert!(error.is::<ActiveSqliteTransaction>());
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
+                    assert_eq!(std::fs::read_dir(&output_dir).unwrap().count(), 1);
+                }
+                // Only the editor decides whether to discard or publish its writes.
+                db.editor_results(finish).await.unwrap();
+                for (schema, original) in [("main", 1), ("temp", 2), ("aux", 3)] {
+                    let pending = db
+                        .stage_table_export(
+                            schema,
+                            "sample",
+                            &path,
+                            ExportFormat::Json,
+                            scope(),
+                            |_| {},
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(pending.publish().await.unwrap(), 1);
+                    let data: Value =
+                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    assert_eq!(data["rows"], json!([[original + committed_delta]]));
+                }
+            }
+            pool.close().await;
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_filtered_acquire_preserves_the_sqlite_editor_connection() {
+        use std::sync::{Arc, Mutex};
+        use tokio::sync::oneshot;
+
+        let pause = Arc::new(Mutex::new(
+            None::<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+        ));
+        let hook = pause.clone();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .before_acquire(move |_, _| {
+                let gate = hook.lock().unwrap().take();
+                Box::pin(async move {
+                    if let Some((started, resume)) = gate {
+                        started.send(()).unwrap();
+                        resume.await.unwrap();
+                    }
+                    Ok(true)
+                })
+            })
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let db = SqlPool::Lite(pool);
+        db.editor_results("CREATE TABLE sample(id INTEGER); BEGIN; INSERT INTO sample VALUES (1)")
+            .await
+            .unwrap();
+        let dir = temp_dir();
+        let path = dir.join("result.json");
+        std::fs::write(&path, "previous").unwrap();
+        let (started, acquiring) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        *pause.lock().unwrap() = Some((started, resume));
+        let scope = filtered(json!({"filter":"id > 0","orderDesc":false}));
+        tokio::select! {
+            _ = acquiring => {}
+            _ = db.stage_table_export("main", "sample", &path, ExportFormat::Json, scope, |_| {}) =>
+                panic!("export finished before acquisition"),
+        }
+        release.send(()).unwrap();
+        let read = db.editor_results("SELECT id FROM sample").await.unwrap();
+        assert_eq!(read[0].rows[0][0], 1);
+        db.editor_results("ROLLBACK").await.unwrap();
+        let read = db.editor_results("SELECT id FROM sample").await.unwrap();
+        assert!(read[0].rows.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -926,10 +1133,12 @@ mod tests {
             json!({"filter":"  ","orderBy":"id","orderDesc":false}),
             json!({"filter":"id=1","visualFilter":visual,"orderDesc":false}),
             json!({"filter":"","visualFilter":visual,"orderDesc":false}),
-            json!({"orderBy":" ","orderDesc":false}),
-            json!({"orderBy":"bad\n","orderDesc":false}),
-            json!({"orderBy":"gone","orderDesc":false}),
-            json!({"orderBy":"id DESC","orderDesc":false}),
+            json!({"orderBy":"id","orderDesc":true}),
+            json!({"orderBy":"id","orderDesc":false}),
+            json!({"filter":"id=1","orderBy":" ","orderDesc":false}),
+            json!({"filter":"id=1","orderBy":"bad\n","orderDesc":false}),
+            json!({"filter":"id=1","orderBy":"gone","orderDesc":false}),
+            json!({"filter":"id=1","orderBy":"id DESC","orderDesc":false}),
             json!({"orderBy":"id","orderDesc":true,"visualFilter":{"matchAny":true,"conditions":[]}}),
             json!({"orderDesc":false,"visualFilter":{"matchAny":false,"conditions":vec![condition;21]}}),
             json!({"orderDesc":false,"visualFilter":{"matchAny":false,"conditions":[

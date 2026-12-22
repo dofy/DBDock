@@ -1200,6 +1200,7 @@ dependencies = [
  "json5",
  "keyring",
  "libc",
+ "libsqlite3-sys",
  "mongodb",
  "objc2-app-kit",
  "plist",

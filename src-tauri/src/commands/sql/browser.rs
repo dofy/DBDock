@@ -2,15 +2,15 @@ use std::{collections::HashMap, sync::Mutex};
 
 use serde::Deserialize;
 use serde_json::Value;
-use tauri::ipc::{InvokeBody, JavaScriptChannelId, Request};
+use tauri::ipc::{InvokeBody, InvokeError, JavaScriptChannelId, Request};
 use tauri::{State, Webview};
 use tokio::sync::watch;
 
-use crate::sessions::Session;
+use crate::sessions::{Conn, Session};
 use crate::sql::{Change, QueryResult, SqlPool, TableData, TableInfo};
 use crate::sql_browser::{TableFilter, TableMetadata};
 use crate::sql_schema::SchemaChange;
-use crate::sql_transfer::{ExportFormat, FilteredExport};
+use crate::sql_transfer::{ActiveSqliteTransaction, ExportFormat, FilteredExport};
 use crate::store::SqlProtection;
 use crate::{AppState, CmdResult, err};
 
@@ -59,11 +59,11 @@ pub(crate) async fn browser_request<T>(
     registered_request(&state.browser_requests, request_id, operation).await
 }
 
-async fn registered_request<T>(
+async fn registered_request<T, E: From<&'static str>>(
     requests: &Mutex<HashMap<String, watch::Sender<bool>>>,
     request_id: &str,
-    operation: impl std::future::Future<Output = CmdResult<T>>,
-) -> CmdResult<T> {
+    operation: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, E> {
     let mut cancelled = {
         let requests = requests.lock().unwrap();
         requests
@@ -85,10 +85,10 @@ async fn registered_request<T>(
     result
 }
 
-async fn wait_for_browser_request<T>(
+async fn wait_for_browser_request<T, E: From<&'static str>>(
     cancelled: &mut tokio::sync::watch::Receiver<bool>,
-    operation: impl std::future::Future<Output = CmdResult<T>>,
-) -> CmdResult<T> {
+    operation: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, E> {
     if *cancelled.borrow() {
         return Err("browser request cancelled".into());
     }
@@ -352,6 +352,28 @@ pub(crate) async fn sql_export_query(
     .await
 }
 
+fn export_error(code: &str, message: &str) -> InvokeError {
+    InvokeError(serde_json::json!({ "code": code, "message": message }))
+}
+
+fn table_export_failure(filtered: bool, error: anyhow::Error) -> InvokeError {
+    if !filtered {
+        return err(error).into();
+    }
+    if error.is::<ActiveSqliteTransaction>() {
+        export_error("transactionActive", &error.to_string())
+    } else if error.is::<sqlx::Error>() {
+        export_error(
+            "queryFailed",
+            "Cannot export matching rows. Check the filter and reload the table.",
+        )
+    } else if error.is::<std::io::Error>() || error.is::<tokio::task::JoinError>() {
+        export_error("writeFailed", "Cannot write the export file.")
+    } else {
+        export_error("invalidScope", "Invalid table export scope")
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct TableExportRequest {
@@ -370,45 +392,54 @@ struct TableExportRequest {
 impl TableExportRequest {
     // Tauri ignores extra argument names, and serde accepts positional structs
     // and null Option fields. Only the exact legacy shape implies a full table.
-    fn parse(body: &Value) -> CmdResult<Self> {
-        const INVALID: &str = "Invalid table export scope";
-        let args = body.as_object().ok_or(INVALID)?;
+    fn parse(body: &Value) -> Result<Self, InvokeError> {
+        let invalid = || export_error("invalidScope", "Invalid table export scope");
+        let args = body.as_object().ok_or_else(invalid)?;
         if args.values().any(Value::is_null) || !body["format"].is_string() {
-            return Err(INVALID.into());
+            return Err(invalid());
         }
         if let Some(scope) = args.get("filtered") {
-            if scope
-                .as_object()
-                .ok_or(INVALID)?
-                .values()
-                .any(Value::is_null)
+            let fields = scope.as_object().ok_or_else(invalid)?;
+            if fields.values().any(Value::is_null)
+                || fields.contains_key("filter") == fields.contains_key("visualFilter")
             {
-                return Err(INVALID.into());
+                return Err(invalid());
             }
             if let Some(visual) = scope.get("visualFilter") {
-                let conditions = visual["conditions"].as_array().ok_or(INVALID)?;
-                if visual.as_object().ok_or(INVALID)?.len() != 2
+                let conditions = visual["conditions"].as_array().ok_or_else(invalid)?;
+                if visual.as_object().ok_or_else(invalid)?.len() != 2
                     || !conditions.iter().all(|c| {
                         c.as_object().is_some_and(|o| o.len() == 3) && c["operator"].is_string()
                     })
                 {
-                    return Err(INVALID.into());
+                    return Err(invalid());
                 }
             }
         }
-        let request = Self::deserialize(body).map_err(|_| INVALID)?;
+        let request = Self::deserialize(body).map_err(|_| invalid())?;
         match (request.source.as_deref(), &request.filtered) {
             (None, None) if request.progress.is_none() => Ok(request),
             (Some("table"), None) | (Some("filtered"), Some(_)) => Ok(request),
-            _ => Err(INVALID.into()),
+            _ => Err(invalid()),
         }
     }
 
-    fn check_filter(&self, protection: SqlProtection) -> CmdResult<()> {
+    fn check_filter(&self, protection: SqlProtection) -> Result<(), InvokeError> {
         check_browser_filter(
             protection,
             self.filtered.as_ref().and_then(|f| f.filter.as_deref()),
         )
+        .map_err(|message| export_error("protected", &message))
+    }
+
+    fn target<'a>(&self, pool: Option<&'a SqlPool>) -> Result<&'a SqlPool, InvokeError> {
+        if self.filtered.is_some() && matches!(pool, None | Some(SqlPool::D1(_))) {
+            return Err(export_error(
+                "unsupported",
+                "Filtered export is unavailable for this database.",
+            ));
+        }
+        pool.ok_or_else(|| "not a SQL session".into())
     }
 }
 
@@ -418,20 +449,21 @@ pub(crate) async fn sql_export_table(
     webview: Webview,
     request: Request<'_>,
     request_id: String,
-) -> CmdResult<u64> {
-    let pending = browser_request(&state, &request_id, async {
+) -> Result<u64, InvokeError> {
+    let (pending, filtered) = registered_request(&state.browser_requests, &request_id, async {
         let InvokeBody::Json(body) = request.body() else {
-            return Err("Invalid table export scope".into());
+            return Err(export_error("invalidScope", "Invalid table export scope"));
         };
         let mut args = TableExportRequest::parse(body)?;
         let progress = args
             .progress
             .take()
             .map(|id| id.channel_on::<_, u64>(webview));
-        let s = state.sessions.sql(&args.session_id)?;
+        let s = state.sessions.get(&args.session_id)?;
+        let pool = args.target(matches!(&s.conn, Conn::Sql(_)).then(|| browser_pool(&s)))?;
         args.check_filter(s.sql_protection)?;
         let filtered = args.filtered.is_some();
-        browser_pool(&s)
+        let pending = pool
             .stage_table_export(
                 &args.schema,
                 &args.table,
@@ -445,17 +477,15 @@ pub(crate) async fn sql_export_table(
                 },
             )
             .await
-            .map_err(|e| {
-                if filtered && e.is::<sqlx::Error>() {
-                    "Cannot export matching rows. Check the filter and reload the table.".into()
-                } else {
-                    err(e)
-                }
-            })
+            .map_err(|e| table_export_failure(filtered, e))?;
+        Ok((pending, filtered))
     })
     .await?;
     // Dropping an in-flight Tokio rename would not stop the filesystem operation.
-    pending.publish().await.map_err(err)
+    pending
+        .publish()
+        .await
+        .map_err(|e| table_export_failure(filtered, e))
 }
 
 #[cfg(test)]
@@ -488,21 +518,63 @@ mod tests {
                 {"column":"id","operator":"greater","value":"5"}
             ]}
         }}));
-        let sorted =
-            parse(json!({"source":"filtered","filtered":{"orderBy":"id","orderDesc":true}}));
         raw.check_filter(Automatic).unwrap();
         for protection in [Confirm, BrowseOnly, Automatic.effective("production")] {
-            assert!(raw.check_filter(protection).is_err());
+            assert_eq!(
+                raw.check_filter(protection).unwrap_err().0["code"],
+                "protected"
+            );
             visual.check_filter(protection).unwrap();
-            sorted.check_filter(protection).unwrap();
         }
+    }
+
+    #[test]
+    fn filtered_export_returns_structured_errors_without_database_details() {
+        let d1 =
+            SqlPool::D1(crate::d1::D1Client::new("fixture", "db", Some("fixture".into())).unwrap());
+        let request = TableExportRequest::parse(&export_request(json!({
+            "source":"filtered", "filtered":{"filter":"id=1","orderDesc":false}
+        })))
+        .unwrap();
+        // MongoDB sessions have no SQL browser pool.
+        for pool in [None, Some(&d1)] {
+            let error = request.target(pool).err().unwrap().0;
+            assert_eq!(error["code"], "unsupported");
+            assert!(error["message"].is_string());
+        }
+        let legacy = TableExportRequest::parse(&export_request(json!({}))).unwrap();
+        assert!(legacy.target(Some(&d1)).is_ok());
+        assert_eq!(legacy.target(None).err().unwrap().0, "not a SQL session");
+        let failure = sqlx::Error::Protocol("private data".to_owned());
+        let error = table_export_failure(true, failure.into()).0;
+        assert_eq!(error["code"], "queryFailed");
+        assert!(!error.to_string().contains("private data"));
+        assert_eq!(
+            table_export_failure(true, ActiveSqliteTransaction.into()).0["code"],
+            "transactionActive"
+        );
+        assert_eq!(
+            table_export_failure(true, std::io::Error::other("write").into()).0["code"],
+            "writeFailed"
+        );
+        assert_eq!(
+            table_export_failure(true, anyhow::anyhow!("bad")).0["code"],
+            "invalidScope"
+        );
+        assert_eq!(
+            table_export_failure(false, anyhow::anyhow!("legacy")).0,
+            "legacy"
+        );
     }
 
     #[test]
     fn table_export_rejects_malformed_ipc_instead_of_ignoring_scope() {
         let invalid = |extra: Value| {
             let body = export_request(extra);
-            assert!(TableExportRequest::parse(&body).is_err(), "{body}");
+            let error = TableExportRequest::parse(&body)
+                .err()
+                .expect("must reject invalid scope");
+            assert_eq!(error.0["code"], "invalidScope", "{body}");
         };
         for extra in [
             json!({"source":null}),
@@ -525,12 +597,15 @@ mod tests {
         for scope in [
             json!([]),
             json!({"filter":"id=1"}),
-            json!({"orderBy":42,"orderDesc":false}),
-            json!({"orderBy":"id","orderDesc":"false"}),
+            json!({"orderBy":"id","orderDesc":true}),
+            json!({"orderBy":"id","orderDesc":false}),
+            json!({"filter":"id=1","orderBy":42,"orderDesc":false}),
+            json!({"filter":"id=1","orderBy":"id","orderDesc":"false"}),
             json!({"orderBy":"id","orderDesc":false,"filter":null}),
             json!({"filter":"id=1","orderDesc":false,"visualFilter":null}),
             json!({"filter":"id=1","orderDesc":false,"orderBy":null}),
-            json!({"orderBy":"id","orderDesc":true,"limit":1}),
+            json!({"filter":"id=1","orderBy":"id","orderDesc":true,"limit":1}),
+            json!({"filter":"id=1","orderDesc":false,"offset":1}),
             json!({"orderDesc":false,"visualFilter":[false,[["id","equals","1"]]]}),
             json!({"orderDesc":false,"visualFilter":{"matchAny":true,"conditions":[["id","equals","1"]]}}),
             json!({"orderDesc":false,"visualFilter":{"matchAny":true,"conditions":[
@@ -596,14 +671,14 @@ mod tests {
                 if !during_stream {
                     cancel();
                 }
-                Ok(staged)
+                Ok::<_, String>(staged)
             })
             .await;
             assert_eq!(result.err().as_deref(), Some("browser request cancelled"));
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
             assert_eq!(
-                registered_request(&requests, "r", async { Ok(7) })
+                registered_request(&requests, "r", async { Ok::<_, String>(7) })
                     .await
                     .unwrap(),
                 7
@@ -655,14 +730,14 @@ mod tests {
         );
         assert!(dropped.load(Ordering::SeqCst));
         assert_eq!(
-            super::wait_for_browser_request(&mut other_receiver, async { Ok(42) })
+            super::wait_for_browser_request(&mut other_receiver, async { Ok::<_, String>(42) })
                 .await
                 .unwrap(),
             42
         );
         let mut already_cancelled = sender.subscribe();
         assert!(
-            super::wait_for_browser_request(&mut already_cancelled, async { Ok(()) })
+            super::wait_for_browser_request(&mut already_cancelled, async { Ok::<_, String>(()) })
                 .await
                 .is_err()
         );
