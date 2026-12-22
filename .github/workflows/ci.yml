@@ -27,7 +27,7 @@ jobs:
           test "$GITHUB_RUN_ATTEMPT" = 1
           git fetch --no-tags --depth=2 https://github.com/dofy/DBDock.git refs/pull/26/head
           test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P FETCH_HEAD)" = 4948d3c47e0f6ba0453bb18526955f7d888b6de7
+          test "$(git show -s --format=%P FETCH_HEAD)" = f2add05671f3c283870cb8219d06d74b688a60cf
           test "$(git diff --name-only FETCH_HEAD^ FETCH_HEAD)" = .github/workflows/ci.yml
           git log -1 --format='workflow=%H parent=%P' FETCH_HEAD
           git log -1 --format='HEAD=%H tree=%T'
@@ -86,18 +86,45 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          patterns=(
-            '^WebKit isolates draft copy retry, binds retry snapshot, preserves conflict draft, fits 760x480 glossary and uses PR-A3 settings event$'
-            '^WebKit keeps DataGrid cell-detail inside 1280x800 bounds and verifies 1000x40 8-path keyboard matrix with 100% hit-testing$'
-            '^WebKit separates MongoDB collections loading/error/empty states, guards Indexes busy/focus/long-error at 1280x800$'
-            '^WebKit drains active health checks and retries only failed connections$'
-            '^WebKit guards TableView Cmd+S/page-jump, lossless JSON formatting, duplicate keys and guarded expanded Close$'
-            '^WebKit PR-B7 core: semantic syntax, composite selection contrast, popovers, Vim badge alignment, and PR-B3 regressions$'
+          names=(
+            'WebKit isolates draft copy retry, binds retry snapshot, preserves conflict draft, fits 760x480 glossary and uses PR-A3 settings event'
+            'WebKit keeps DataGrid cell-detail inside 1280x800 bounds and verifies 1000x40 8-path keyboard matrix with 100% hit-testing'
+            'WebKit separates MongoDB collections loading/error/empty states, guards Indexes busy/focus/long-error at 1280x800'
+            'WebKit drains active health checks and retries only failed connections'
+            'WebKit guards TableView Cmd+S/page-jump, lossless JSON formatting, duplicate keys and guarded expanded Close'
+            'WebKit PR-B7 core: semantic syntax, composite selection contrast, popovers, Vim badge alignment, and PR-B3 regressions'
           )
+          # Statically match each escaped, anchored pattern against the registered names before any test starts.
+          printf '%s\n' "${names[@]}" | node -e '
+            const fs = require("node:fs");
+            const src = fs.readFileSync("tests/webkit/webkit.test.mjs", "utf8");
+            const shape = (src.match(/\btest\(/g) || []).length === 1 && /^\s*test\("WebKit " \+ name, /m.test(src);
+            const rows = src.split("\n").filter((l) => /^\s*\["/.test(l));
+            const registered = rows.flatMap((l) => {
+              const m = /^\s*\["(?:[^"\\]|\\.)*", ("(?:[^"\\]|\\.)*")/.exec(l);
+              return m ? ["WebKit " + JSON.parse(m[1])] : [];
+            });
+            const names = fs.readFileSync(0, "utf8").split("\n").filter(Boolean);
+            let ok = shape && registered.length === rows.length && names.length === 6;
+            console.log(`SELECTOR_PRECHECK shape=${shape} rows=${rows.length} registered=${registered.length} groups=${names.length}`);
+            const patterns = names.map((name, i) => {
+              const pattern = "^" + name.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&") + "$";
+              const hits = registered.filter((n) => new RegExp(pattern).test(n));
+              const good = hits.length === 1 && hits[0] === name;
+              ok &&= good;
+              console.log(`SELECTOR_PRECHECK group=${i + 1} hits=${hits.length} ok=${good} name=${name} pattern=${pattern}`);
+              return pattern;
+            });
+            if (!ok) process.exit(1);
+            fs.writeFileSync(process.env.RUNNER_TEMP + "/webkit-patterns.txt", patterns.join("\n") + "\n");
+          '
+          patterns=()
+          while IFS= read -r line; do patterns+=("$line"); done < "$RUNNER_TEMP/webkit-patterns.txt"
+          test "${#patterns[@]}" -eq "${#names[@]}"
           passed=0
-          for index in "${!patterns[@]}"; do
+          for index in "${!names[@]}"; do
+            name=${names[$index]}
             pattern=${patterns[$index]}
-            name=${pattern:1:${#pattern}-2}
             for i in 1 2 3 4 5; do
               log="$RUNNER_TEMP/webkit-$index-$i.log"
               echo "=== GROUP $((index + 1))/6 TRIAL $i/5: $name ==="
@@ -106,7 +133,15 @@ jobs:
               rc=${PIPESTATUS[0]}
               set -e
               echo "TRIAL_EXIT group=$((index + 1)) trial=$i exit=$rc name=$name"
+              tests=$(sed -n 's/^ℹ tests \([0-9][0-9]*\)$/\1/p' "$log" | paste -sd, -)
+              named=$(grep -Fc "✔ $name (" "$log" || true)
+              selected=1
+              if [ "$tests" != 1 ] || [ "$named" != 1 ]; then
+                selected=0
+                echo "SELECTION_MISMATCH group=$((index + 1)) trial=$i tests=${tests:-missing} named_pass=$named name=$name pattern=$pattern"
+              fi
               test "$rc" -eq 0
+              test "$selected" -eq 1
               grep -Fq "✔ $name (" "$log"
               grep -Fxq 'ℹ tests 1' "$log"
               grep -Fxq 'ℹ pass 1' "$log"
