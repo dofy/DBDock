@@ -92,18 +92,25 @@ test("isCollectionValueEqual matches canonical backend semantics across all 4 ty
     false,
   );
 
-  // Zset: order independent, -0 === 0
+  // Zset: order independent, -0 === 0, exact decimal strings preserved
   assert.equal(
     helpers.isCollectionValueEqual(
-      { kind: "zset", entries: [{ member: "b", score: 2 }, { member: "a", score: -0 }] },
-      { kind: "zset", entries: [{ member: "a", score: 0 }, { member: "b", score: 2 }] },
+      { kind: "zset", entries: [{ member: "b", score: "2" }, { member: "a", score: "-0" }] },
+      { kind: "zset", entries: [{ member: "a", score: "0" }, { member: "b", score: "2" }] },
     ),
     true,
   );
   assert.equal(
     helpers.isCollectionValueEqual(
-      { kind: "zset", entries: [{ member: "a", score: 1 }] },
-      { kind: "zset", entries: [{ member: "a", score: 2 }] },
+      { kind: "zset", entries: [{ member: "a", score: "1" }] },
+      { kind: "zset", entries: [{ member: "a", score: "2" }] },
+    ),
+    false,
+  );
+  assert.equal(
+    helpers.isCollectionValueEqual(
+      { kind: "zset", entries: [{ member: "keep", score: "1.0000000000000007" }] },
+      { kind: "zset", entries: [{ member: "keep", score: "1.0000000000000009" }] },
     ),
     false,
   );
@@ -140,7 +147,7 @@ test("inspectCollectionLineEndings and CRLF restoration work losslessly across a
     { safe: true, hasCrlf: true },
   );
   assert.deepEqual(
-    helpers.inspectCollectionLineEndings({ kind: "zset", entries: [{ member: "m\r\n1", score: -0 }] }),
+    helpers.inspectCollectionLineEndings({ kind: "zset", entries: [{ member: "m\r\n1", score: "-0" }] }),
     { safe: true, hasCrlf: true },
   );
   assert.deepEqual(
@@ -162,7 +169,7 @@ test("inspectCollectionLineEndings and CRLF restoration work losslessly across a
     { safe: false, style: "mixed" },
   );
   assert.deepEqual(
-    helpers.inspectCollectionLineEndings({ kind: "zset", entries: [{ member: "a\rb", score: 1 }] }),
+    helpers.inspectCollectionLineEndings({ kind: "zset", entries: [{ member: "a\rb", score: "1" }] }),
     { safe: false, style: "cr" },
   );
   assert.deepEqual(
@@ -196,10 +203,20 @@ test("inspectCollectionLineEndings and CRLF restoration work losslessly across a
   assert.equal(setDraft.set[0].member, "m\n1");
   assert.deepEqual(helpers.validateRedisSetDraft(setDraft.set).members, ["m\r\n1"]);
 
-  const zsetDraft = helpers.collectionValueToDraftRows({ kind: "zset", entries: [{ member: "z\r\n1", score: -0 }] });
+  const zsetDraft = helpers.collectionValueToDraftRows({
+    kind: "zset",
+    entries: [
+      { member: "z\r\n1", score: "-0" },
+      { member: "keep", score: "1.0000000000000007" },
+    ],
+  });
   assert.equal(zsetDraft.zset[0].member, "z\n1");
   assert.equal(zsetDraft.zset[0].score, "0");
-  assert.deepEqual(helpers.validateRedisZsetDraft(zsetDraft.zset).entries, [{ member: "z\r\n1", score: 0 }]);
+  assert.equal(zsetDraft.zset[1].score, "1.0000000000000007");
+  assert.deepEqual(helpers.validateRedisZsetDraft(zsetDraft.zset).entries, [
+    { member: "z\r\n1", score: "0" },
+    { member: "keep", score: "1.0000000000000007" },
+  ]);
 
   // Multiline detection
   assert.equal(helpers.isMultilineCell("plain"), false);

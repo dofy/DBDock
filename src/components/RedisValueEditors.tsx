@@ -41,28 +41,12 @@ function CellInput({
   onChange: (next: string) => void;
   onSubmitShortcut?: () => void;
 }) {
-  if (isMultilineCell(value) || lineEnding === "crlf") {
-    return (
-      <textarea
-        rows={1}
-        className="redis-collection-input redis-cell-textarea"
-        value={value}
-        disabled={disabled}
-        readOnly={readOnly}
-        spellCheck={false}
-        placeholder={placeholder}
-        aria-label={ariaLabel}
-        aria-invalid={ariaInvalid ? "true" : undefined}
-        data-multiline="true"
-        data-line-ending={lineEnding ?? "lf"}
-        onChange={(e) => onChange(e.target.value)}
-        onKeyDown={(e) => handleSaveShortcut(e, onSubmitShortcut)}
-      />
-    );
-  }
+  // Always render a single-line-height <textarea rows={1}> so pasting multiline
+  // text preserves `\n` and deleting the last `\n` never unmounts or steals focus (B4 P2-2).
   return (
-    <input
-      className="redis-collection-input"
+    <textarea
+      rows={1}
+      className="redis-collection-input redis-cell-textarea"
       value={value}
       disabled={disabled}
       readOnly={readOnly}
@@ -70,8 +54,16 @@ function CellInput({
       placeholder={placeholder}
       aria-label={ariaLabel}
       aria-invalid={ariaInvalid ? "true" : undefined}
+      data-multiline={isMultilineCell(value) ? "true" : undefined}
+      data-line-ending={lineEnding ?? "lf"}
       onChange={(e) => onChange(e.target.value)}
-      onKeyDown={(e) => handleSaveShortcut(e, onSubmitShortcut)}
+      onKeyDown={(e) => {
+        if (!isImeKey(e.nativeEvent) && e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          e.preventDefault();
+          return;
+        }
+        handleSaveShortcut(e, onSubmitShortcut);
+      }}
     />
   );
 }

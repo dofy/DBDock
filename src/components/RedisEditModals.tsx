@@ -79,7 +79,7 @@ interface CommonProps {
   connectionName?: string;
   isProduction: boolean;
   getDbGuard: () => RedisDbGuard;
-  onSaved: (info: { keyId: string; keyName: string; kind: RedisEditModalKind; gen: number; recreated?: boolean }) => void;
+  onSaved: (info: { keyId: string; keyName: string; kind: RedisEditModalKind; db: number; gen: number; recreated?: boolean }) => void;
   onDeletedRemotely: (keyId: string, gen: number) => void;
   onClose: () => void;
 }
@@ -609,7 +609,7 @@ export function RedisEditStringModal({
           confirmNonce,
         });
         if (!mountedRef.current) return;
-        onSaved({ keyId, keyName, kind: "string", gen });
+        onSaved({ keyId, keyName, kind: "string", db: pendingConfirm.snapshot.db, gen });
       } catch (e) {
         if (!mountedRef.current) return;
         const parsed = parseRedisEditError(e);
@@ -707,7 +707,7 @@ export function RedisEditStringModal({
         confirmNonce,
       });
       if (!mountedRef.current) return;
-      onSaved({ keyId, keyName, kind: "string", gen, recreated: true });
+      onSaved({ keyId, keyName, kind: "string", db, gen, recreated: true });
     } catch (e) {
       if (!mountedRef.current) return;
       const parsed = parseRedisEditError(e);
@@ -1237,7 +1237,7 @@ export function RedisTtlModal({
           confirmNonce,
         });
         if (!mountedRef.current) return;
-        onSaved({ keyId, keyName, kind: "ttl", gen });
+        onSaved({ keyId, keyName, kind: "ttl", db: pendingConfirm.snapshot.db, gen });
       } catch (e) {
         if (!mountedRef.current) return;
         const parsed = parseRedisEditError(e);
@@ -1858,7 +1858,7 @@ export function RedisEditCollectionModal({
           confirmNonce,
         });
         if (!mountedRef.current) return;
-        onSaved({ keyId, keyName, kind: keyType, gen });
+        onSaved({ keyId, keyName, kind: keyType, db: pendingConfirm.snapshot.db, gen });
       } catch (e) {
         if (!mountedRef.current) return;
         const parsed = parseRedisEditError(e);
@@ -1960,7 +1960,7 @@ export function RedisEditCollectionModal({
         confirmNonce,
       });
       if (!mountedRef.current) return;
-      onSaved({ keyId, keyName, kind: keyType, gen, recreated: true });
+      onSaved({ keyId, keyName, kind: keyType, db, gen, recreated: true });
     } catch (e) {
       if (!mountedRef.current) return;
       const parsed = parseRedisEditError(e);

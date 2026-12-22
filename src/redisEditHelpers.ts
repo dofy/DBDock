@@ -508,8 +508,11 @@ export function inspectCollectionLineEndings(value: RedisEditValue): CollectionL
   return { safe: true, hasCrlf };
 }
 
-function normalizeScore(score: number): number {
-  return score === 0 ? 0 : score;
+function normalizeZeroScoreStr(raw: string): string {
+  const trimmed = raw.trim();
+  const n = Number(trimmed);
+  if (Number.isFinite(n) && n === 0) return "0";
+  return trimmed;
 }
 
 function cmpCodeUnit(a: string, b: string): number {
@@ -542,11 +545,23 @@ export function isCollectionValueEqual(a: RedisCollectionEditValue, b: RedisColl
       const bb = b as Extract<RedisCollectionEditValue, { kind: "zset" }>;
       if (a.entries.length !== bb.entries.length) return false;
       const sa = a.entries
-        .map((e) => ({ member: e.member, score: normalizeScore(e.score) }))
-        .sort((x, y) => (x.score !== y.score ? x.score - y.score : cmpCodeUnit(x.member, y.member)));
+        .map((e) => {
+          const score = normalizeZeroScoreStr(e.score);
+          return { member: e.member, score, num: Number(score) };
+        })
+        .sort((x, y) => {
+          if (Number.isFinite(x.num) && Number.isFinite(y.num) && x.num !== y.num) return x.num - y.num;
+          return cmpCodeUnit(x.member, y.member) || cmpCodeUnit(x.score, y.score);
+        });
       const sb = bb.entries
-        .map((e) => ({ member: e.member, score: normalizeScore(e.score) }))
-        .sort((x, y) => (x.score !== y.score ? x.score - y.score : cmpCodeUnit(x.member, y.member)));
+        .map((e) => {
+          const score = normalizeZeroScoreStr(e.score);
+          return { member: e.member, score, num: Number(score) };
+        })
+        .sort((x, y) => {
+          if (Number.isFinite(x.num) && Number.isFinite(y.num) && x.num !== y.num) return x.num - y.num;
+          return cmpCodeUnit(x.member, y.member) || cmpCodeUnit(x.score, y.score);
+        });
       return sa.every((e, i) => e.member === sb[i].member && e.score === sb[i].score);
     }
     case "list": {
@@ -619,7 +634,7 @@ export function collectionValueToDraftRows(value: RedisCollectionEditValue): {
         return {
           id: nextRedisDraftRowId("z"),
           member: normalizeForTextarea(e.member, memberLineEnding),
-          score: String(normalizeScore(e.score)),
+          score: normalizeZeroScoreStr(String(e.score)),
           memberLineEnding,
         };
       });
@@ -824,14 +839,19 @@ export function validateRedisZsetDraft(rows: RedisZsetDraftRow[]): RedisZsetVali
 
   for (const row of rows) {
     const member = restoreLineEndings(row.member, row.memberLineEnding ?? "lf");
-    totalBytes += ENTRY_OVERHEAD_BYTES + SCORE_OVERHEAD_BYTES + utf8ByteLength(member);
-    counts.set(member, (counts.get(member) ?? 0) + 1);
     const parsed = parseZsetScore(row.score);
+    const normScoreStr = parsed.ok ? normalizeZeroScoreStr(row.score) : row.score.trim();
+    totalBytes +=
+      ENTRY_OVERHEAD_BYTES +
+      SCORE_OVERHEAD_BYTES +
+      utf8ByteLength(member) +
+      (parsed.ok ? utf8ByteLength(normScoreStr) : 0);
+    counts.set(member, (counts.get(member) ?? 0) + 1);
     if (parsed.ok) {
-      entries.push({ member, score: normalizeScore(parsed.score) });
+      entries.push({ member, score: normScoreStr });
     } else {
       scoreErrors.set(row.id, parsed.reason);
-      entries.push({ member, score: NaN });
+      entries.push({ member, score: normScoreStr });
     }
   }
   for (let i = 0; i < rows.length; i++) {

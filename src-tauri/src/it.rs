@@ -869,9 +869,11 @@ async fn redis_edit_b1_real_server() {
             confirm_nonce: None,
         },
         UpdateHooks {
+            after_cardinality: None,
             after_watch: Some(UpdateHookBarrier { reached: w_reached_tx, proceed: w_proceed_rx }),
             before_exec: None,
             after_exec: None,
+            version_override: None,
         },
     );
     let race_writer = async {
@@ -909,9 +911,11 @@ async fn redis_edit_b1_real_server() {
             confirm_nonce: None,
         },
         UpdateHooks {
+            after_cardinality: None,
             after_watch: Some(UpdateHookBarrier { reached: d_reached_tx, proceed: d_proceed_rx }),
             before_exec: None,
             after_exec: None,
+            version_override: None,
         },
     );
     let race_deleter = async {
@@ -941,9 +945,11 @@ async fn redis_edit_b1_real_server() {
             confirm_nonce: None,
         },
         UpdateHooks {
+            after_cardinality: None,
             after_watch: None,
             before_exec: None,
             after_exec: Some(UpdateHookBarrier { reached: e_reached_tx, proceed: e_proceed_rx }),
+            version_override: None,
         },
     );
     let b_writer = async {
@@ -1078,8 +1084,8 @@ async fn redis_create_b3_real_server() {
         key_id: None,
         value: RedisCreateValue::Zset {
             entries: vec![
-                RedisZsetEntry { member: "m1".into(), score: -1.5 },
-                RedisZsetEntry { member: "m2".into(), score: 42.25 },
+                RedisZsetEntry { member: "m1".into(), score: "-1.5".into() },
+                RedisZsetEntry { member: "m2".into(), score: "42.25".into() },
             ],
         },
         ttl_ms: None,
@@ -1106,7 +1112,7 @@ async fn redis_create_b3_real_server() {
         ("b3:ttl:str", RedisCreateValue::String { text: "v".into() }),
         ("b3:ttl:hash", RedisCreateValue::Hash { entries: vec![RedisHashEntry { field: "f".into(), value: "v".into() }] }),
         ("b3:ttl:set", RedisCreateValue::Set { members: vec!["m".into()] }),
-        ("b3:ttl:zset", RedisCreateValue::Zset { entries: vec![RedisZsetEntry { member: "m".into(), score: 1.0 }] }),
+        ("b3:ttl:zset", RedisCreateValue::Zset { entries: vec![RedisZsetEntry { member: "m".into(), score: "1.0".into() }] }),
         ("b3:ttl:list", RedisCreateValue::List { items: vec!["i".into()] }),
     ] {
         redis_edit::create_key(r, &nonces, sid, RedisCreateKeyRequest {
@@ -1213,9 +1219,11 @@ async fn redis_create_b3_real_server() {
             confirm_nonce: None,
         },
         UpdateHooks {
+            after_cardinality: None,
             after_watch: Some(UpdateHookBarrier { reached: w_reached_tx, proceed: w_proceed_rx }),
             before_exec: None,
             after_exec: None,
+            version_override: None,
         },
     );
     let race_writer = async {
@@ -1493,8 +1501,8 @@ async fn redis_edit_b4_real_server() {
         zsnap.value,
         Some(EditValue::Zset {
             entries: vec![
-                RedisZsetEntry { member: "a".into(), score: 0.0 },
-                RedisZsetEntry { member: "b".into(), score: 2.5 },
+                RedisZsetEntry { member: "a".into(), score: "0".into() },
+                RedisZsetEntry { member: "b".into(), score: "2.5".into() },
             ],
         })
     );
@@ -1504,8 +1512,8 @@ async fn redis_edit_b4_real_server() {
         token: zsnap.token,
         op: RedisWriteOp::ZsetAdd {
             entries: vec![
-                RedisZsetEntry { member: "d".into(), score: -3.25 },
-                RedisZsetEntry { member: "c".into(), score: 9.5 },
+                RedisZsetEntry { member: "d".into(), score: "-3.25".into() },
+                RedisZsetEntry { member: "c".into(), score: "9.5".into() },
             ],
         },
         confirm_nonce: None,
@@ -1518,8 +1526,8 @@ async fn redis_edit_b4_real_server() {
         z_after.value,
         Some(EditValue::Zset {
             entries: vec![
-                RedisZsetEntry { member: "d".into(), score: -3.25 },
-                RedisZsetEntry { member: "c".into(), score: 9.5 },
+                RedisZsetEntry { member: "d".into(), score: "-3.25".into() },
+                RedisZsetEntry { member: "c".into(), score: "9.5".into() },
             ],
         })
     );
@@ -1589,9 +1597,11 @@ async fn redis_edit_b4_real_server() {
             confirm_nonce: None,
         },
         UpdateHooks {
+            after_cardinality: None,
             after_watch: Some(UpdateHookBarrier { reached: w_reached_tx, proceed: w_proceed_rx }),
             before_exec: None,
             after_exec: None,
+            version_override: None,
         },
     );
     let l_race_writer = async {
@@ -1612,7 +1622,7 @@ async fn redis_edit_b4_real_server() {
     let mut nomulti_cmd = redis::cmd("ACL");
     for token in [
         "SETUSER", "b4nomulti", "on", ">b4nmpass", "~*",
-        "+watch", "+unwatch", "+type", "+pttl", "+hlen", "+hgetall",
+        "+watch", "+unwatch", "+type", "+pttl", "+hlen", "+hscan",
         "+select", "+info", "+ping", "+hset", "+hdel", "-multi",
     ] {
         nomulti_cmd.arg(token);
@@ -1767,9 +1777,11 @@ async fn redis_edit_b4_real_server() {
             confirm_nonce: None,
         },
         UpdateHooks {
+            after_cardinality: None,
             after_watch: None,
             before_exec: Some(UpdateHookBarrier { reached: be_reached_tx, proceed: be_proceed_rx }),
             after_exec: None,
+            version_override: None,
         },
     );
     let p21_revoker = async {
@@ -1800,4 +1812,299 @@ async fn redis_edit_b4_real_server() {
     }
     assert_eq!(redis::cmd("HGET").arg("b3:p21_hash").arg("f").query_async::<String>(&mut admin).await.unwrap(), "v");
     assert_eq!(redis::cmd("PTTL").arg("b3:p21_hash").query_async::<i64>(&mut admin).await.unwrap(), -1);
+
+    // 12. P1-1 case 1: real Redis 8.12.2 (>= 7.0) aborts EXEC when WATCHed key expires before EXEC
+    // (redis/redis#9194) -> NotFound, key stays deleted (NOT resurrected as permanent {b}).
+    let exp_id = STANDARD.encode("b4:exp_watch");
+    let _: i64 = redis::cmd("SADD").arg("b4:exp_watch").arg("a").query_async(&mut admin).await.unwrap();
+    let _: i64 = redis::cmd("PEXPIRE").arg("b4:exp_watch").arg(120).query_async(&mut admin).await.unwrap();
+    let exp_snap = redis_edit::snapshot(r, 0, &exp_id).await.unwrap();
+    let (ex_reached_tx, ex_reached_rx) = tokio::sync::oneshot::channel();
+    let (ex_proceed_tx, ex_proceed_rx) = tokio::sync::oneshot::channel();
+    let exp_fut = redis_edit::update_with_hooks(
+        r,
+        &nonces,
+        sid,
+        RedisUpdateRequest {
+            db: 0,
+            key_id: exp_id,
+            token: exp_snap.token,
+            op: RedisWriteOp::SetAdd { members: vec!["b".into()] },
+            confirm_nonce: None,
+        },
+        UpdateHooks {
+            after_cardinality: None,
+            after_watch: None,
+            before_exec: Some(UpdateHookBarrier { reached: ex_reached_tx, proceed: ex_proceed_rx }),
+            after_exec: None,
+            version_override: None,
+        },
+    );
+    let exp_waiter = async {
+        ex_reached_rx.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(240)).await;
+        ex_proceed_tx.send(()).unwrap();
+    };
+    let (exp_res, ()) = tokio::join!(exp_fut, exp_waiter);
+    assert!(matches!(exp_res, Err(RedisEditError::NotFound { .. })), "expected NotFound on expired WATCH key, got {exp_res:?}");
+    assert_eq!(redis::cmd("EXISTS").arg("b4:exp_watch").query_async::<i64>(&mut admin).await.unwrap(), 0);
+
+    // 13. P1-1 case 2: simulated Redis 6.0.9 (lacks isWatchedKeyExpired) refuses collection edit
+    // when TTL < 2000ms, while allowing permanent (-1) and long-TTL (60_000ms) edits.
+    let sim_609 = crate::redis_edit::CachedRedisVersion {
+        raw: "6.0.9".into(),
+        parsed: Some(RedisVersion { major: 6, minor: 0, patch: 9 }),
+    };
+    let s609_short_id = STANDARD.encode("b4:s609_short");
+    let _: i64 = redis::cmd("SADD").arg("b4:s609_short").arg("a").query_async(&mut admin).await.unwrap();
+    let _: i64 = redis::cmd("PEXPIRE").arg("b4:s609_short").arg(400).query_async(&mut admin).await.unwrap();
+    let s609_short_snap = redis_edit::snapshot_with_hooks(
+        r,
+        0,
+        &s609_short_id,
+        UpdateHooks { version_override: Some(sim_609.clone()), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    let s609_err = redis_edit::update_with_hooks(
+        r,
+        &nonces,
+        sid,
+        RedisUpdateRequest {
+            db: 0,
+            key_id: s609_short_id,
+            token: s609_short_snap.token,
+            op: RedisWriteOp::SetAdd { members: vec!["resurrected".into()] },
+            confirm_nonce: None,
+        },
+        UpdateHooks { version_override: Some(sim_609.clone()), ..Default::default() },
+    )
+    .await
+    .unwrap_err();
+    match s609_err {
+        RedisEditError::InvalidInput { message } => assert!(
+            message.contains("Key is about to expire"),
+            "unexpected 6.0.9 expiry guard message: {message}"
+        ),
+        other_err => panic!("expected InvalidInput expiry guard, got {other_err:?}"),
+    }
+    assert_eq!(redis::cmd("SISMEMBER").arg("b4:s609_short").arg("a").query_async::<i64>(&mut admin).await.unwrap(), 1);
+    tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+    assert_eq!(redis::cmd("EXISTS").arg("b4:s609_short").query_async::<i64>(&mut admin).await.unwrap(), 0);
+
+    // Permanent & long-TTL (60s) edits still succeed on simulated 6.0.9.
+    let s609_perm_id = STANDARD.encode("b4:s609_perm");
+    let _: i64 = redis::cmd("SADD").arg("b4:s609_perm").arg("p1").query_async(&mut admin).await.unwrap();
+    let s609_perm_snap = redis_edit::snapshot_with_hooks(
+        r,
+        0,
+        &s609_perm_id,
+        UpdateHooks { version_override: Some(sim_609.clone()), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    redis_edit::update_with_hooks(
+        r,
+        &nonces,
+        sid,
+        RedisUpdateRequest {
+            db: 0,
+            key_id: s609_perm_id,
+            token: s609_perm_snap.token,
+            op: RedisWriteOp::SetAdd { members: vec!["p2".into()] },
+            confirm_nonce: None,
+        },
+        UpdateHooks { version_override: Some(sim_609.clone()), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    assert_eq!(redis::cmd("PTTL").arg("b4:s609_perm").query_async::<i64>(&mut admin).await.unwrap(), -1);
+
+    let s609_long_id = STANDARD.encode("b4:s609_long");
+    let _: i64 = redis::cmd("SADD").arg("b4:s609_long").arg("l1").query_async(&mut admin).await.unwrap();
+    let _: i64 = redis::cmd("PEXPIRE").arg("b4:s609_long").arg(60_000).query_async(&mut admin).await.unwrap();
+    let s609_long_snap = redis_edit::snapshot_with_hooks(
+        r,
+        0,
+        &s609_long_id,
+        UpdateHooks { version_override: Some(sim_609.clone()), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    redis_edit::update_with_hooks(
+        r,
+        &nonces,
+        sid,
+        RedisUpdateRequest {
+            db: 0,
+            key_id: s609_long_id,
+            token: s609_long_snap.token,
+            op: RedisWriteOp::SetAdd { members: vec!["l2".into()] },
+            confirm_nonce: None,
+        },
+        UpdateHooks { version_override: Some(sim_609), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    let s609_long_pttl: i64 = redis::cmd("PTTL").arg("b4:s609_long").query_async(&mut admin).await.unwrap();
+    assert!(s609_long_pttl > 30_000 && s609_long_pttl <= 60_000, "unexpected 6.0.9 long TTL: {s609_long_pttl}");
+
+    // 14. P1-2: exact decimal-string ZSet score survives serde_json IPC round-trip and untouched
+    // member `keep` keeps bit-for-bit "1.0000000000000007" (NOT "1.0000000000000009").
+    let zx_id = STANDARD.encode("b4:zexact");
+    let _: i64 = redis::cmd("ZADD")
+        .arg("b4:zexact")
+        .arg("1.0000000000000007")
+        .arg("keep")
+        .arg("2")
+        .arg("other")
+        .query_async(&mut admin)
+        .await
+        .unwrap();
+    let zx_snap_raw = redis_edit::snapshot(r, 0, &zx_id).await.unwrap();
+    let zx_snap_json = serde_json::to_string(&zx_snap_raw).unwrap();
+    let zx_snap: crate::redis_edit::EditSnapshot = serde_json::from_str(&zx_snap_json).unwrap();
+    assert_eq!(
+        zx_snap.value,
+        Some(EditValue::Zset {
+            entries: vec![
+                RedisZsetEntry { member: "keep".into(), score: "1.0000000000000007".into() },
+                RedisZsetEntry { member: "other".into(), score: "2".into() },
+            ],
+        })
+    );
+    let zx_req = RedisUpdateRequest {
+        db: 0,
+        key_id: zx_id,
+        token: zx_snap.token,
+        op: RedisWriteOp::ZsetAdd {
+            entries: vec![
+                RedisZsetEntry { member: "keep".into(), score: "1.0000000000000007".into() },
+                RedisZsetEntry { member: "other".into(), score: "3.5".into() },
+            ],
+        },
+        confirm_nonce: None,
+    };
+    let zx_req_rt: RedisUpdateRequest = serde_json::from_str(&serde_json::to_string(&zx_req).unwrap()).unwrap();
+    redis_edit::update(r, &nonces, sid, zx_req_rt).await.unwrap();
+    let keep_score_raw: Vec<u8> = redis::cmd("ZSCORE")
+        .arg("b4:zexact")
+        .arg("keep")
+        .query_async(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(
+        keep_score_raw,
+        b"1.0000000000000007",
+        "untouched ZSet score rounded: got {}",
+        String::from_utf8_lossy(&keep_score_raw)
+    );
+
+    // 15. P1-3 case 1: concurrent growth ("扩容") past 1 MiB after initial cardinality check aborts early.
+    let grow_id = STANDARD.encode("b4:grow_list");
+    let _: i64 = redis::cmd("RPUSH").arg("b4:grow_list").arg("a").arg("b").query_async(&mut admin).await.unwrap();
+    let (gr_reached_tx, gr_reached_rx) = tokio::sync::oneshot::channel();
+    let (gr_proceed_tx, gr_proceed_rx) = tokio::sync::oneshot::channel();
+    let grow_snap_fut = redis_edit::snapshot_with_hooks(
+        r,
+        0,
+        &grow_id,
+        UpdateHooks {
+            after_cardinality: Some(UpdateHookBarrier { reached: gr_reached_tx, proceed: gr_proceed_rx }),
+            ..Default::default()
+        },
+    );
+    let grower = async {
+        gr_reached_rx.await.unwrap();
+        let big_elem = vec![b'g'; 1_100_000];
+        let _: i64 = redis::cmd("RPUSH").arg("b4:grow_list").arg(big_elem.as_slice()).query_async(&mut other).await.unwrap();
+        gr_proceed_tx.send(()).unwrap();
+    };
+    let (grow_snap_res, ()) = tokio::join!(grow_snap_fut, grower);
+    let grow_snap = grow_snap_res.unwrap();
+    assert!(!grow_snap.editable);
+    assert_eq!(grow_snap.reason, Some(EditBlockedReason::TooLarge));
+    assert!(grow_snap.value.is_none());
+
+    // 16. P1-3 case 2: single oversized element ("巨型单项") with tiny cardinality returns too_large
+    // for both snapshot AND TTL update.
+    let giant_blob = vec![b'x'; 1_100_000];
+    let giant_h_id = STANDARD.encode("b4:giant_hash");
+    let _: () = redis::cmd("HSET").arg("b4:giant_hash").arg("f").arg(giant_blob.as_slice()).query_async(&mut admin).await.unwrap();
+    let giant_h_snap = redis_edit::snapshot(r, 0, &giant_h_id).await.unwrap();
+    assert!(!giant_h_snap.editable);
+    assert_eq!(giant_h_snap.reason, Some(EditBlockedReason::TooLarge));
+    assert!(giant_h_snap.value.is_none());
+    assert!(matches!(
+        redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+            db: 0, key_id: giant_h_id.clone(), token: giant_h_snap.token,
+            op: RedisWriteOp::TtlSet { ttl_ms: 10_000 },
+            confirm_nonce: None,
+        }).await,
+        Err(RedisEditError::TooLarge { .. })
+    ));
+
+    let giant_l_id = STANDARD.encode("b4:giant_list");
+    let _: i64 = redis::cmd("RPUSH").arg("b4:giant_list").arg("tiny").arg(giant_blob.as_slice()).query_async(&mut admin).await.unwrap();
+    let giant_l_snap = redis_edit::snapshot(r, 0, &giant_l_id).await.unwrap();
+    assert!(!giant_l_snap.editable);
+    assert_eq!(giant_l_snap.reason, Some(EditBlockedReason::TooLarge));
+    assert!(matches!(
+        redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+            db: 0, key_id: giant_l_id, token: giant_l_snap.token,
+            op: RedisWriteOp::TtlPersist,
+            confirm_nonce: None,
+        }).await,
+        Err(RedisEditError::TooLarge { .. })
+    ));
+
+    // 17. P2-3: deferred nonce consumption — conflict, too_large, and binary NEVER burn the nonce.
+    let retry_h_id = STANDARD.encode("b4:nonce_retry");
+    let _: () = redis::cmd("HSET").arg("b4:nonce_retry").arg("k").arg("v1").query_async(&mut admin).await.unwrap();
+    let r_snap1 = redis_edit::snapshot(prod_r, 0, &retry_h_id).await.unwrap();
+    let r_nonce = redis_edit::write_intent(&nonces, prod_sid, 0, &retry_h_id, RedisWriteOpKind::HashSet).unwrap();
+    let _: () = redis::cmd("HSET").arg("b4:nonce_retry").arg("k").arg("v2").query_async(&mut other).await.unwrap();
+    assert!(matches!(
+        redis_edit::update(prod_r, &nonces, prod_sid, RedisUpdateRequest {
+            db: 0, key_id: retry_h_id.clone(), token: r_snap1.token,
+            op: RedisWriteOp::HashSet { entries: vec![RedisHashEntry { field: "k".into(), value: "v3".into() }] },
+            confirm_nonce: Some(r_nonce.nonce.clone()),
+        }).await,
+        Err(RedisEditError::Conflict { .. })
+    ));
+    // Same nonce must still be valid on retry with fresh snapshot!
+    let r_snap2 = redis_edit::snapshot(prod_r, 0, &retry_h_id).await.unwrap();
+    redis_edit::update(prod_r, &nonces, prod_sid, RedisUpdateRequest {
+        db: 0, key_id: retry_h_id, token: r_snap2.token,
+        op: RedisWriteOp::HashSet { entries: vec![RedisHashEntry { field: "k".into(), value: "v3".into() }] },
+        confirm_nonce: Some(r_nonce.nonce),
+    }).await.unwrap();
+    assert_eq!(redis::cmd("HGET").arg("b4:nonce_retry").arg("k").query_async::<String>(&mut admin).await.unwrap(), "v3");
+
+    // too_large refusal leaves nonce unconsumed.
+    let tl_nonce = redis_edit::write_intent(&nonces, prod_sid, 0, &giant_h_id, RedisWriteOpKind::TtlSet).unwrap();
+    let prod_giant_snap = redis_edit::snapshot(prod_r, 0, &giant_h_id).await.unwrap();
+    assert!(matches!(
+        redis_edit::update(prod_r, &nonces, prod_sid, RedisUpdateRequest {
+            db: 0, key_id: giant_h_id.clone(), token: prod_giant_snap.token,
+            op: RedisWriteOp::TtlSet { ttl_ms: 10_000 },
+            confirm_nonce: Some(tl_nonce.nonce.clone()),
+        }).await,
+        Err(RedisEditError::TooLarge { .. })
+    ));
+    nonces.peek(Some(&tl_nonce.nonce), prod_sid, 0, &giant_h_id, RedisWriteOpKind::TtlSet).unwrap();
+
+    // binary refusal leaves nonce unconsumed.
+    let bin_h_id2 = STANDARD.encode("b4:binhash");
+    let bin_nonce = redis_edit::write_intent(&nonces, prod_sid, 0, &bin_h_id2, RedisWriteOpKind::HashSet).unwrap();
+    let prod_bin_snap = redis_edit::snapshot(prod_r, 0, &bin_h_id2).await.unwrap();
+    assert!(matches!(
+        redis_edit::update(prod_r, &nonces, prod_sid, RedisUpdateRequest {
+            db: 0, key_id: bin_h_id2.clone(), token: prod_bin_snap.token,
+            op: RedisWriteOp::HashSet { entries: vec![RedisHashEntry { field: "f".into(), value: "text".into() }] },
+            confirm_nonce: Some(bin_nonce.nonce.clone()),
+        }).await,
+        Err(RedisEditError::Binary { .. })
+    ));
+    nonces.peek(Some(&bin_nonce.nonce), prod_sid, 0, &bin_h_id2, RedisWriteOpKind::HashSet).unwrap();
 }

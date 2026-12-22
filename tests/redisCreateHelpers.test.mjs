@@ -276,16 +276,16 @@ test("P2-4: MAX_CREATE_ITEMS cap and per-entry/score overhead byte accounting ma
     "too_large",
   );
 
-  // Zset overhead: 16 + 8 (score) + member
+  // Zset overhead: 16 + 8 (score) + member + raw score string length ("1" = 1 byte)
   assert.equal(
     helpers.validateRedisZsetDraft([
-      { id: "1", member: "x".repeat(helpers.MAX_EDITABLE_BYTES - helpers.ENTRY_OVERHEAD_BYTES - helpers.SCORE_OVERHEAD_BYTES), score: "1" },
+      { id: "1", member: "x".repeat(helpers.MAX_EDITABLE_BYTES - helpers.ENTRY_OVERHEAD_BYTES - helpers.SCORE_OVERHEAD_BYTES - 1), score: "1" },
     ]).ok,
     true,
   );
   assert.equal(
     helpers.validateRedisZsetDraft([
-      { id: "1", member: "x".repeat(helpers.MAX_EDITABLE_BYTES - helpers.ENTRY_OVERHEAD_BYTES - helpers.SCORE_OVERHEAD_BYTES + 1), score: "1" },
+      { id: "1", member: "x".repeat(helpers.MAX_EDITABLE_BYTES - helpers.ENTRY_OVERHEAD_BYTES - helpers.SCORE_OVERHEAD_BYTES), score: "1" },
     ]).formError,
     "too_large",
   );

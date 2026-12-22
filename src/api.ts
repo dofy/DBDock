@@ -366,7 +366,7 @@ export interface RedisHashEntry {
 
 export interface RedisZsetEntry {
   member: string;
-  score: number;
+  score: string;
 }
 
 export type RedisCreateValue =

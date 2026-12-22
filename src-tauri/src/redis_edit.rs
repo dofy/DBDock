@@ -58,6 +58,28 @@ const MIN_REDIS_VERSION: RedisVersion = RedisVersion { major: 6, minor: 0, patch
 /// First Redis version supporting `PEXPIRETIME` (7.0.0).
 const PEXPIRETIME_VERSION: RedisVersion = RedisVersion { major: 7, minor: 0, patch: 0 };
 
+/// Safety margin for collection edits on Redis versions lacking
+/// `isWatchedKeyExpired` in `EXEC` (`redis/redis#9194`: 6.0.9..=6.0.14, 6.2.0..=6.2.4).
+pub(crate) const COLLECTION_EXPIRY_SAFETY_MARGIN_MS: i64 = 2_000;
+
+/// Batch size for incremental collection scanning (`HSCAN`/`SSCAN`/`ZSCAN`/`LRANGE`).
+const SCAN_BATCH_SIZE: usize = 256;
+
+/// Conservative `MEMORY USAGE key SAMPLES 0` high-water mark (16 MiB).
+/// Any key exceeding this cannot fit within the 1 MiB editable collection budget.
+const MAX_MEMORY_USAGE_HIGH_WATER: u64 = 16 * 1024 * 1024;
+
+/// Returns true if the Redis server aborts `EXEC` when a `WATCH`ed key expires
+/// (`redis/redis#9194`, `src/multi.c`: `isWatchedKeyExpired(c)`).
+/// Present in `6.0.15+` (`8df81c03`), `6.2.5+` (`3f4f9b63`), `6.3+`, and `>= 7.0.0`;
+/// missing in `6.0.9..=6.0.14` and `6.2.0..=6.2.4`.
+pub(crate) fn supports_exec_expired_watch_abort(ver: (u32, u32, u32)) -> bool {
+    ver.0 >= 7
+        || (ver.0 == 6 && ver.1 == 0 && ver.2 >= 15)
+        || (ver.0 == 6 && ver.1 == 2 && ver.2 >= 5)
+        || (ver.0 == 6 && ver.1 >= 3)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct RedisVersion {
     pub(crate) major: u32,
@@ -72,6 +94,10 @@ impl RedisVersion {
 
     pub(crate) fn supports_pexpiretime(self) -> bool {
         self >= PEXPIRETIME_VERSION
+    }
+
+    pub(crate) fn supports_exec_expired_watch_abort(self) -> bool {
+        supports_exec_expired_watch_abort((self.major, self.minor, self.patch))
     }
 }
 
@@ -88,6 +114,11 @@ impl CachedRedisVersion {
 
     pub(crate) fn supports_pexpiretime(&self) -> bool {
         self.parsed.is_some_and(RedisVersion::supports_pexpiretime)
+    }
+
+    pub(crate) fn supports_exec_expired_watch_abort(&self) -> bool {
+        self.parsed
+            .is_some_and(RedisVersion::supports_exec_expired_watch_abort)
     }
 }
 
@@ -225,11 +256,44 @@ pub(crate) struct RedisHashEntry {
     pub(crate) value: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+fn deserialize_zset_score_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct ScoreVisitor;
+    impl<'de> serde::de::Visitor<'de> for ScoreVisitor {
+        type Value = String;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a finite decimal score string or number")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<String, E> {
+            Ok(v.to_string())
+        }
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<String, E> {
+            Ok(v)
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<String, E> {
+            Ok(v.to_string())
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<String, E> {
+            Ok(v.to_string())
+        }
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<String, E> {
+            if !v.is_finite() {
+                return Err(E::custom("sorted set score must be finite"));
+            }
+            Ok(v.to_string())
+        }
+    }
+    deserializer.deserialize_any(ScoreVisitor)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RedisZsetEntry {
     pub(crate) member: String,
-    pub(crate) score: f64,
+    #[serde(deserialize_with = "deserialize_zset_score_string")]
+    pub(crate) score: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -630,6 +694,29 @@ fn normalize_score(score: f64) -> f64 {
     if score == 0.0 { 0.0 } else { score }
 }
 
+/// Parses and validates a decimal ZSet score string using Rust std's exact `f64::from_str`.
+/// Preserves the exact trimmed ASCII decimal representation for non-zero scores (zero
+/// 1-ulp rounding) while normalizing `-0` / `-0.0` / `0.0` to `("0", 0.0)`.
+fn parse_finite_zset_score(raw: &str) -> Result<(String, f64), RedisEditError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(RedisEditError::invalid_input("sorted set score cannot be empty"));
+    }
+    let parsed = trimmed
+        .parse::<f64>()
+        .map_err(|_| RedisEditError::invalid_input(format!("invalid sorted set score: {trimmed}")))?;
+    if !parsed.is_finite() {
+        return Err(RedisEditError::invalid_input(format!(
+            "sorted set score must be finite: {trimmed}"
+        )));
+    }
+    if parsed == 0.0 {
+        Ok(("0".to_string(), 0.0))
+    } else {
+        Ok((trimmed.to_string(), parsed))
+    }
+}
+
 fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
     buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
     buf.extend_from_slice(bytes);
@@ -691,36 +778,49 @@ pub(crate) fn canonical_set_digest_strings(members: &[String]) -> String {
     sha256_hex(&buf)
 }
 
-pub(crate) fn canonical_zset_digest_raw(entries: &[(Vec<u8>, f64)]) -> String {
-    let mut sorted: Vec<(f64, &[u8])> = entries
+pub(crate) fn canonical_zset_digest_raw(entries: &[(Vec<u8>, Vec<u8>)]) -> String {
+    let mut parsed_entries: Vec<(Option<f64>, &[u8], &[u8])> = entries
         .iter()
-        .map(|(m, s)| (normalize_score(*s), m.as_slice()))
+        .map(|(m, s_bytes)| {
+            let trimmed = std::str::from_utf8(s_bytes).ok().map(str::trim);
+            let num = trimmed
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|f| f.is_finite())
+                .map(normalize_score);
+            (num, m.as_slice(), s_bytes.as_slice())
+        })
         .collect();
-    sorted.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    parsed_entries.sort_unstable_by(|a, b| match (a.0, b.0) {
+        (Some(fa), Some(fb)) => fa.total_cmp(&fb).then_with(|| a.1.cmp(b.1)).then_with(|| a.2.cmp(b.2)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.1.cmp(b.1).then_with(|| a.2.cmp(b.2)),
+    });
     let mut buf = Vec::new();
     buf.extend_from_slice(b"zset\0");
-    buf.extend_from_slice(&(sorted.len() as u64).to_be_bytes());
-    for (score, m) in sorted {
-        buf.extend_from_slice(&score.to_bits().to_be_bytes());
+    buf.extend_from_slice(&(parsed_entries.len() as u64).to_be_bytes());
+    for (num, m, raw_s) in parsed_entries {
+        match num {
+            Some(score) => {
+                buf.push(1);
+                buf.extend_from_slice(&score.to_bits().to_be_bytes());
+            }
+            None => {
+                buf.push(0);
+                push_len_prefixed(&mut buf, raw_s);
+            }
+        }
         push_len_prefixed(&mut buf, m);
     }
     sha256_hex(&buf)
 }
 
 pub(crate) fn canonical_zset_digest_entries(entries: &[RedisZsetEntry]) -> String {
-    let mut sorted: Vec<(f64, &[u8])> = entries
+    let raw: Vec<(Vec<u8>, Vec<u8>)> = entries
         .iter()
-        .map(|e| (normalize_score(e.score), e.member.as_bytes()))
+        .map(|e| (e.member.as_bytes().to_vec(), e.score.trim().as_bytes().to_vec()))
         .collect();
-    sorted.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-    let mut buf = Vec::new();
-    buf.extend_from_slice(b"zset\0");
-    buf.extend_from_slice(&(sorted.len() as u64).to_be_bytes());
-    for (score, m) in sorted {
-        buf.extend_from_slice(&score.to_bits().to_be_bytes());
-        push_len_prefixed(&mut buf, m);
-    }
-    sha256_hex(&buf)
+    canonical_zset_digest_raw(&raw)
 }
 
 pub(crate) fn canonical_list_digest_raw(items: &[Vec<u8>]) -> String {
@@ -741,48 +841,6 @@ pub(crate) fn canonical_list_digest_strings(items: &[String]) -> String {
         push_len_prefixed(&mut buf, item.as_bytes());
     }
     sha256_hex(&buf)
-}
-
-fn hash_budget_bytes(entries: &[(Vec<u8>, Vec<u8>)]) -> usize {
-    let mut total: usize = 0;
-    for (f, v) in entries {
-        total = total
-            .saturating_add(ENTRY_OVERHEAD_BYTES)
-            .saturating_add(f.len())
-            .saturating_add(v.len());
-    }
-    total
-}
-
-fn set_budget_bytes(members: &[Vec<u8>]) -> usize {
-    let mut total: usize = 0;
-    for m in members {
-        total = total
-            .saturating_add(ENTRY_OVERHEAD_BYTES)
-            .saturating_add(m.len());
-    }
-    total
-}
-
-fn zset_budget_bytes(entries: &[(Vec<u8>, f64)]) -> usize {
-    let mut total: usize = 0;
-    for (m, _) in entries {
-        total = total
-            .saturating_add(ENTRY_OVERHEAD_BYTES)
-            .saturating_add(SCORE_OVERHEAD_BYTES)
-            .saturating_add(m.len());
-    }
-    total
-}
-
-fn list_budget_bytes(items: &[Vec<u8>]) -> usize {
-    let mut total: usize = 0;
-    for item in items {
-        total = total
-            .saturating_add(ENTRY_OVERHEAD_BYTES)
-            .saturating_add(item.len());
-    }
-    total
 }
 
 fn is_collection_type(key_type: &str) -> bool {
@@ -854,34 +912,46 @@ fn plan_set_diff<'a>(current: &'a [Vec<u8>], desired: &'a [String]) -> SetDiff<'
     SetDiff { to_add, to_remove }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 struct ZsetDiff<'a> {
-    to_add_or_update: Vec<(f64, &'a [u8])>,
+    to_add_or_update: Vec<(&'a str, &'a [u8])>,
     expected_added: i64,
     to_remove: Vec<&'a [u8]>,
 }
 
 fn plan_zset_diff<'a>(
-    current: &'a [(Vec<u8>, f64)],
+    current: &'a [(Vec<u8>, Vec<u8>)],
     desired: &'a [RedisZsetEntry],
 ) -> ZsetDiff<'a> {
-    let mut current_map: HashMap<&'a [u8], u64> = HashMap::with_capacity(current.len());
-    for (m, s) in current {
-        current_map.insert(m.as_slice(), normalize_score(*s).to_bits());
+    let mut current_map: HashMap<&'a [u8], (&'a str, Option<u64>)> =
+        HashMap::with_capacity(current.len());
+    for (m, s_bytes) in current {
+        let trimmed = std::str::from_utf8(s_bytes).ok().map(str::trim).unwrap_or("");
+        let bits = trimmed
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map(|f| normalize_score(f).to_bits());
+        current_map.insert(m.as_slice(), (trimmed, bits));
     }
     let mut desired_set: HashSet<&'a [u8]> = HashSet::with_capacity(desired.len());
     let mut to_add_or_update = Vec::new();
     let mut expected_added: i64 = 0;
     for entry in desired {
         let m = entry.member.as_bytes();
-        let norm = normalize_score(entry.score);
-        let bits = norm.to_bits();
+        let trimmed = entry.score.trim();
+        let norm_bits = trimmed
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map(|f| normalize_score(f).to_bits());
         desired_set.insert(m);
         match current_map.get(m) {
-            Some(prev_bits) if *prev_bits == bits => {}
-            Some(_) => to_add_or_update.push((norm, m)),
+            Some((prev_str, prev_bits))
+                if *prev_str == trimmed || (prev_bits.is_some() && *prev_bits == norm_bits) => {}
+            Some(_) => to_add_or_update.push((trimmed, m)),
             None => {
-                to_add_or_update.push((norm, m));
+                to_add_or_update.push((trimmed, m));
                 expected_added += 1;
             }
         }
@@ -984,8 +1054,8 @@ fn build_collection_tx_cmds(
             let zadd_added = if !diff.to_add_or_update.is_empty() {
                 let mut cmd = redis::cmd("ZADD");
                 cmd.arg(key);
-                for (score, m) in diff.to_add_or_update {
-                    cmd.arg(score).arg(m);
+                for (score_str, m) in diff.to_add_or_update {
+                    cmd.arg(score_str.as_bytes()).arg(m);
                 }
                 cmds.push(cmd);
                 Some(diff.expected_added)
@@ -1165,16 +1235,12 @@ fn validate_zset_entries(entries: &[RedisZsetEntry]) -> Result<(), RedisEditErro
                 entry.member
             )));
         }
-        if !entry.score.is_finite() {
-            return Err(RedisEditError::invalid_input(format!(
-                "sorted set score must be finite for member: {}",
-                entry.member
-            )));
-        }
+        let (norm_score_str, _) = parse_finite_zset_score(&entry.score)?;
         total_bytes = total_bytes
             .saturating_add(ENTRY_OVERHEAD_BYTES)
             .saturating_add(SCORE_OVERHEAD_BYTES)
-            .saturating_add(entry.member.len());
+            .saturating_add(entry.member.len())
+            .saturating_add(norm_score_str.len());
     }
     if total_bytes > MAX_EDITABLE_BYTES {
         return Err(RedisEditError::too_large(format!(
@@ -1379,6 +1445,52 @@ impl NonceStore {
         WriteIntent { nonce }
     }
 
+    /// Validates a single-use nonce bound to `(sid, db, key_id, op_kind)` without consuming it.
+    pub(crate) fn peek(
+        &self,
+        nonce: Option<&str>,
+        sid: &str,
+        db: u32,
+        key_id: &str,
+        op_kind: RedisWriteOpKind,
+    ) -> Result<(), RedisEditError> {
+        self.peek_at(nonce, sid, db, key_id, op_kind, Instant::now())
+    }
+
+    pub(crate) fn peek_at(
+        &self,
+        nonce: Option<&str>,
+        sid: &str,
+        db: u32,
+        key_id: &str,
+        op_kind: RedisWriteOpKind,
+        now: Instant,
+    ) -> Result<(), RedisEditError> {
+        let Some(nonce) = nonce.filter(|n| !n.is_empty()) else {
+            return Err(RedisEditError::confirmation_required(
+                "production write requires confirmation nonce",
+            ));
+        };
+        let key_id_hash = sha256(key_id.as_bytes());
+        let mut inner = self.inner.lock().unwrap();
+        inner.entries.retain(|_, entry| entry.expires_at > now);
+        let Some(entry) = inner.entries.get(nonce) else {
+            return Err(RedisEditError::confirmation_required(
+                "confirmation nonce is missing, expired, or already used",
+            ));
+        };
+        if entry.sid != sid
+            || entry.db != db
+            || entry.key_id_hash != key_id_hash
+            || entry.op_kind != op_kind
+        {
+            return Err(RedisEditError::confirmation_required(
+                "confirmation nonce does not match requested operation",
+            ));
+        }
+        Ok(())
+    }
+
     /// Validates and atomically consumes a single-use nonce bound to `(sid, db, key_id, op_kind)`.
     pub(crate) fn consume(
         &self,
@@ -1448,6 +1560,21 @@ impl NonceStore {
     }
 }
 
+pub(crate) fn check_production_confirmation_peek(
+    is_production: bool,
+    store: &NonceStore,
+    confirm_nonce: Option<&str>,
+    sid: &str,
+    db: u32,
+    key_id: &str,
+    op_kind: RedisWriteOpKind,
+) -> Result<(), RedisEditError> {
+    if !is_production {
+        return Ok(());
+    }
+    store.peek(confirm_nonce, sid, db, key_id, op_kind)
+}
+
 pub(crate) fn check_production_confirmation(
     is_production: bool,
     store: &NonceStore,
@@ -1491,7 +1618,7 @@ impl KeyMeta {
 enum CollectionRaw {
     Hash(Vec<(Vec<u8>, Vec<u8>)>),
     Set(Vec<Vec<u8>>),
-    Zset(Vec<(Vec<u8>, f64)>),
+    Zset(Vec<(Vec<u8>, Vec<u8>)>),
     List(Vec<Vec<u8>>),
 }
 
@@ -1506,12 +1633,15 @@ struct LoadedCollection {
 enum CollectionState {
     Loaded(LoadedCollection),
     TooLargeCardinality { key_type: String, count: usize },
+    /// Bounded incremental read (`MEMORY USAGE` high-water mark or `HSCAN`/`SSCAN`/`ZSCAN`/`LRANGE`
+    /// batch scan) aborted early before loading all elements or computing SHA-256.
+    TooLargeEarly { key_type: String },
 }
 
 impl CollectionState {
     fn is_too_large(&self) -> bool {
         match self {
-            Self::TooLargeCardinality { .. } => true,
+            Self::TooLargeCardinality { .. } | Self::TooLargeEarly { .. } => true,
             Self::Loaded(c) => c.too_large,
         }
     }
@@ -1521,6 +1651,10 @@ impl CollectionState {
             Self::TooLargeCardinality { key_type, count } => ValueTokenInput::TooLargeCollection {
                 key_type: key_type.as_str(),
                 count: *count,
+            },
+            Self::TooLargeEarly { key_type } => ValueTokenInput::TooLargeCollection {
+                key_type: key_type.as_str(),
+                count: 0,
             },
             Self::Loaded(c) => {
                 let key_type = match &c.raw {
@@ -1582,13 +1716,16 @@ fn collection_to_edit_value(loaded: &LoadedCollection) -> Result<(bool, Option<E
             Ok((true, None, Some(EditValue::Set { members: out })))
         }
         CollectionRaw::Zset(entries) => {
-            let mut sorted: Vec<(&[u8], f64)> = entries
-                .iter()
-                .map(|(m, s)| (m.as_slice(), normalize_score(*s)))
-                .collect();
-            sorted.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+            let mut sorted: Vec<(&[u8], String, f64)> = Vec::with_capacity(entries.len());
+            for (m, s_bytes) in entries {
+                let s_utf8 = std::str::from_utf8(s_bytes)
+                    .map_err(|_| RedisEditError::other("zset score is not valid UTF-8"))?;
+                let (norm_str, norm_num) = parse_finite_zset_score(s_utf8)?;
+                sorted.push((m.as_slice(), norm_str, norm_num));
+            }
+            sorted.sort_unstable_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(b.0)));
             let mut out = Vec::with_capacity(sorted.len());
-            for (m, score) in sorted {
+            for (m, score, _) in sorted {
                 let member = std::str::from_utf8(m)
                     .map_err(|_| RedisEditError::binary("zset contains invalid UTF-8"))?;
                 out.push(RedisZsetEntry {
@@ -1610,11 +1747,111 @@ fn collection_to_edit_value(loaded: &LoadedCollection) -> Result<(bool, Option<E
     }
 }
 
+fn value_to_bytes(val: RValue, label: &str) -> Result<Vec<u8>, RedisEditError> {
+    match val {
+        RValue::BulkString(b) => Ok(b),
+        RValue::SimpleString(s) => Ok(s.into_bytes()),
+        RValue::Int(n) => Ok(n.to_string().into_bytes()),
+        RValue::Double(d) => Ok(d.to_string().into_bytes()),
+        other => Err(RedisEditError::other(format!("unexpected {label} item: {other:?}"))),
+    }
+}
+
+fn parse_scan_cursor(val: RValue, cmd_name: &str) -> Result<u64, RedisEditError> {
+    match val {
+        RValue::Int(n) if n >= 0 => Ok(n as u64),
+        RValue::BulkString(b) => {
+            let s = std::str::from_utf8(&b)
+                .map_err(|e| RedisEditError::other(format!("invalid UTF-8 {cmd_name} cursor: {e}")))?;
+            s.parse::<u64>()
+                .map_err(|e| RedisEditError::other(format!("invalid {cmd_name} cursor '{s}': {e}")))
+        }
+        RValue::SimpleString(s) => s
+            .parse::<u64>()
+            .map_err(|e| RedisEditError::other(format!("invalid {cmd_name} cursor '{s}': {e}"))),
+        other => Err(RedisEditError::other(format!("unexpected {cmd_name} cursor: {other:?}"))),
+    }
+}
+
+fn parse_kv_scan_page(raw: RValue, cmd_name: &str) -> Result<(u64, Vec<(Vec<u8>, Vec<u8>)>), RedisEditError> {
+    let RValue::Array(mut top) = raw else {
+        return Err(RedisEditError::other(format!("unexpected {cmd_name} response: {raw:?}")));
+    };
+    if top.len() != 2 {
+        return Err(RedisEditError::other(format!(
+            "unexpected {cmd_name} array length: {}",
+            top.len()
+        )));
+    }
+    let items_val = top.pop().unwrap();
+    let cursor = parse_scan_cursor(top.pop().unwrap(), cmd_name)?;
+    let RValue::Array(items) = items_val else {
+        return Err(RedisEditError::other(format!("unexpected {cmd_name} payload: {items_val:?}")));
+    };
+    let mut pairs = Vec::with_capacity(items.len() / 2);
+    let mut iter = items.into_iter();
+    while let Some(first) = iter.next() {
+        match first {
+            RValue::Array(mut nested) if nested.len() == 2 => {
+                let v = value_to_bytes(nested.pop().unwrap(), cmd_name)?;
+                let k = value_to_bytes(nested.pop().unwrap(), cmd_name)?;
+                pairs.push((k, v));
+            }
+            other_k => {
+                let Some(other_v) = iter.next() else {
+                    return Err(RedisEditError::other(format!("odd-length {cmd_name} reply")));
+                };
+                pairs.push((
+                    value_to_bytes(other_k, cmd_name)?,
+                    value_to_bytes(other_v, cmd_name)?,
+                ));
+            }
+        }
+    }
+    Ok((cursor, pairs))
+}
+
+fn parse_set_scan_page(raw: RValue) -> Result<(u64, Vec<Vec<u8>>), RedisEditError> {
+    let RValue::Array(mut top) = raw else {
+        return Err(RedisEditError::other(format!("unexpected SSCAN response: {raw:?}")));
+    };
+    if top.len() != 2 {
+        return Err(RedisEditError::other(format!(
+            "unexpected SSCAN array length: {}",
+            top.len()
+        )));
+    }
+    let items_val = top.pop().unwrap();
+    let cursor = parse_scan_cursor(top.pop().unwrap(), "SSCAN")?;
+    let RValue::Array(items) = items_val else {
+        return Err(RedisEditError::other(format!("unexpected SSCAN payload: {items_val:?}")));
+    };
+    let mut members = Vec::with_capacity(items.len());
+    for item in items {
+        members.push(value_to_bytes(item, "SSCAN")?);
+    }
+    Ok((cursor, members))
+}
+
+/// Optional conservative `MEMORY USAGE key SAMPLES 0` probe.
+/// Gracefully ignores `NOPERM`, unsupported command errors, and `Nil`.
+async fn probe_memory_usage_too_large(conn: &mut MultiplexedConnection, key: &[u8]) -> bool {
+    let res: Result<RValue, RedisError> = redis::cmd("MEMORY")
+        .arg("USAGE")
+        .arg(key)
+        .arg("SAMPLES")
+        .arg(0u32)
+        .query_async(conn)
+        .await;
+    matches!(res, Ok(RValue::Int(bytes)) if bytes > 0 && (bytes as u64) > MAX_MEMORY_USAGE_HIGH_WATER)
+}
+
 async fn read_collection_state(
     conn: &mut MultiplexedConnection,
     meta: &mut KeyMeta,
     key: &[u8],
     supports_pexpiretime: bool,
+    #[cfg(test)] mut hooks: Option<&mut UpdateHooks>,
 ) -> Result<Option<CollectionState>, RedisEditError> {
     let key_type = meta.key_type.clone();
     let len_cmd = match key_type.as_str() {
@@ -1624,6 +1861,12 @@ async fn read_collection_state(
         "list" => "LLEN",
         _ => return Ok(None),
     };
+
+    // Fast-fail huge keys without transferring elements or hashing.
+    if probe_memory_usage_too_large(conn, key).await {
+        return Ok(Some(CollectionState::TooLargeEarly { key_type }));
+    }
+
     let count_res: Result<i64, RedisError> = redis::cmd(len_cmd)
         .arg(key)
         .query_async(conn)
@@ -1651,29 +1894,70 @@ async fn read_collection_state(
         return Ok(Some(CollectionState::TooLargeCardinality { key_type, count }));
     }
 
+    #[cfg(test)]
+    if let Some(barrier) = hooks.as_mut().and_then(|h| h.after_cardinality.take()) {
+        let _ = barrier.reached.send(());
+        let _ = barrier.proceed.await;
+    }
+
     match key_type.as_str() {
         "hash" => {
-            let res: Result<Vec<(Vec<u8>, Vec<u8>)>, RedisError> = redis::cmd("HGETALL")
-                .arg(key)
-                .query_async(conn)
-                .await;
-            let entries = match res {
-                Ok(v) if v.is_empty() => {
-                    *meta = read_key_meta(conn, key, supports_pexpiretime).await?;
-                    return Ok(None);
-                }
-                Ok(v) => v,
-                Err(e) if is_wrongtype_error(&e) => {
-                    let meta2 = read_key_meta(conn, key, supports_pexpiretime).await?;
-                    if !meta2.exists() || meta2.key_type != key_type {
-                        *meta = meta2;
-                        return Ok(None);
+            let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            let mut seen: HashMap<Vec<u8>, usize> = HashMap::new();
+            let mut budgeted_bytes: usize = 0;
+            let mut cursor: u64 = 0;
+            loop {
+                let res: Result<RValue, RedisError> = redis::cmd("HSCAN")
+                    .arg(key)
+                    .arg(cursor)
+                    .arg("COUNT")
+                    .arg(SCAN_BATCH_SIZE)
+                    .query_async(conn)
+                    .await;
+                let raw = match res {
+                    Ok(v) => v,
+                    Err(e) if is_wrongtype_error(&e) => {
+                        let meta2 = read_key_meta(conn, key, supports_pexpiretime).await?;
+                        if !meta2.exists() || meta2.key_type != key_type {
+                            *meta = meta2;
+                            return Ok(None);
+                        }
+                        return Err(map_redis_error(e));
                     }
-                    return Err(map_redis_error(e));
+                    Err(e) => return Err(map_redis_error(e)),
+                };
+                let (next_cursor, page) = parse_kv_scan_page(raw, "HSCAN")?;
+                for (f, v) in page {
+                    if let Some(&idx) = seen.get(&f) {
+                        let old_len = entries[idx].1.len();
+                        budgeted_bytes = budgeted_bytes
+                            .saturating_sub(old_len)
+                            .saturating_add(v.len());
+                        entries[idx].1 = v;
+                    } else {
+                        budgeted_bytes = budgeted_bytes
+                            .saturating_add(ENTRY_OVERHEAD_BYTES)
+                            .saturating_add(f.len())
+                            .saturating_add(v.len());
+                        let idx = entries.len();
+                        seen.insert(f.clone(), idx);
+                        entries.push((f, v));
+                    }
+                    if entries.len() > MAX_CREATE_ITEMS || budgeted_bytes > MAX_EDITABLE_BYTES {
+                        drop(entries);
+                        drop(seen);
+                        return Ok(Some(CollectionState::TooLargeEarly { key_type }));
+                    }
                 }
-                Err(e) => return Err(map_redis_error(e)),
-            };
-            let too_large = entries.len() > MAX_CREATE_ITEMS || hash_budget_bytes(&entries) > MAX_EDITABLE_BYTES;
+                cursor = next_cursor;
+                if cursor == 0 {
+                    break;
+                }
+            }
+            if entries.is_empty() {
+                *meta = read_key_meta(conn, key, supports_pexpiretime).await?;
+                return Ok(None);
+            }
             let binary = entries
                 .iter()
                 .any(|(f, v)| std::str::from_utf8(f).is_err() || std::str::from_utf8(v).is_err());
@@ -1681,109 +1965,196 @@ async fn read_collection_state(
             Ok(Some(CollectionState::Loaded(LoadedCollection {
                 raw: CollectionRaw::Hash(entries),
                 digest_hex,
-                too_large,
+                too_large: false,
                 binary,
                 non_finite_score: false,
             })))
         }
         "set" => {
-            let res: Result<Vec<Vec<u8>>, RedisError> = redis::cmd("SMEMBERS")
-                .arg(key)
-                .query_async(conn)
-                .await;
-            let members = match res {
-                Ok(v) if v.is_empty() => {
-                    *meta = read_key_meta(conn, key, supports_pexpiretime).await?;
-                    return Ok(None);
-                }
-                Ok(v) => v,
-                Err(e) if is_wrongtype_error(&e) => {
-                    let meta2 = read_key_meta(conn, key, supports_pexpiretime).await?;
-                    if !meta2.exists() || meta2.key_type != key_type {
-                        *meta = meta2;
-                        return Ok(None);
+            let mut members: Vec<Vec<u8>> = Vec::new();
+            let mut seen: HashSet<Vec<u8>> = HashSet::new();
+            let mut budgeted_bytes: usize = 0;
+            let mut cursor: u64 = 0;
+            loop {
+                let res: Result<RValue, RedisError> = redis::cmd("SSCAN")
+                    .arg(key)
+                    .arg(cursor)
+                    .arg("COUNT")
+                    .arg(SCAN_BATCH_SIZE)
+                    .query_async(conn)
+                    .await;
+                let raw = match res {
+                    Ok(v) => v,
+                    Err(e) if is_wrongtype_error(&e) => {
+                        let meta2 = read_key_meta(conn, key, supports_pexpiretime).await?;
+                        if !meta2.exists() || meta2.key_type != key_type {
+                            *meta = meta2;
+                            return Ok(None);
+                        }
+                        return Err(map_redis_error(e));
                     }
-                    return Err(map_redis_error(e));
+                    Err(e) => return Err(map_redis_error(e)),
+                };
+                let (next_cursor, page) = parse_set_scan_page(raw)?;
+                for m in page {
+                    if seen.insert(m.clone()) {
+                        budgeted_bytes = budgeted_bytes
+                            .saturating_add(ENTRY_OVERHEAD_BYTES)
+                            .saturating_add(m.len());
+                        members.push(m);
+                        if members.len() > MAX_CREATE_ITEMS || budgeted_bytes > MAX_EDITABLE_BYTES {
+                            drop(members);
+                            drop(seen);
+                            return Ok(Some(CollectionState::TooLargeEarly { key_type }));
+                        }
+                    }
                 }
-                Err(e) => return Err(map_redis_error(e)),
-            };
-            let too_large = members.len() > MAX_CREATE_ITEMS || set_budget_bytes(&members) > MAX_EDITABLE_BYTES;
+                cursor = next_cursor;
+                if cursor == 0 {
+                    break;
+                }
+            }
+            if members.is_empty() {
+                *meta = read_key_meta(conn, key, supports_pexpiretime).await?;
+                return Ok(None);
+            }
             let binary = members.iter().any(|m| std::str::from_utf8(m).is_err());
             let digest_hex = canonical_set_digest_raw(&members);
             Ok(Some(CollectionState::Loaded(LoadedCollection {
                 raw: CollectionRaw::Set(members),
                 digest_hex,
-                too_large,
+                too_large: false,
                 binary,
                 non_finite_score: false,
             })))
         }
         "zset" => {
-            let res: Result<Vec<(Vec<u8>, f64)>, RedisError> = redis::cmd("ZRANGE")
-                .arg(key)
-                .arg(0isize)
-                .arg(-1isize)
-                .arg("WITHSCORES")
-                .query_async(conn)
-                .await;
-            let entries = match res {
-                Ok(v) if v.is_empty() => {
-                    *meta = read_key_meta(conn, key, supports_pexpiretime).await?;
-                    return Ok(None);
-                }
-                Ok(v) => v,
-                Err(e) if is_wrongtype_error(&e) => {
-                    let meta2 = read_key_meta(conn, key, supports_pexpiretime).await?;
-                    if !meta2.exists() || meta2.key_type != key_type {
-                        *meta = meta2;
-                        return Ok(None);
+            let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            let mut seen: HashMap<Vec<u8>, usize> = HashMap::new();
+            let mut budgeted_bytes: usize = 0;
+            let mut cursor: u64 = 0;
+            loop {
+                let res: Result<RValue, RedisError> = redis::cmd("ZSCAN")
+                    .arg(key)
+                    .arg(cursor)
+                    .arg("COUNT")
+                    .arg(SCAN_BATCH_SIZE)
+                    .query_async(conn)
+                    .await;
+                let raw = match res {
+                    Ok(v) => v,
+                    Err(e) if is_wrongtype_error(&e) => {
+                        let meta2 = read_key_meta(conn, key, supports_pexpiretime).await?;
+                        if !meta2.exists() || meta2.key_type != key_type {
+                            *meta = meta2;
+                            return Ok(None);
+                        }
+                        return Err(map_redis_error(e));
                     }
-                    return Err(map_redis_error(e));
+                    Err(e) => return Err(map_redis_error(e)),
+                };
+                let (next_cursor, page) = parse_kv_scan_page(raw, "ZSCAN")?;
+                for (m, s_bytes) in page {
+                    if let Some(&idx) = seen.get(&m) {
+                        let old_s_len = entries[idx].1.len();
+                        budgeted_bytes = budgeted_bytes
+                            .saturating_sub(old_s_len)
+                            .saturating_add(s_bytes.len());
+                        entries[idx].1 = s_bytes;
+                    } else {
+                        budgeted_bytes = budgeted_bytes
+                            .saturating_add(ENTRY_OVERHEAD_BYTES)
+                            .saturating_add(SCORE_OVERHEAD_BYTES)
+                            .saturating_add(m.len())
+                            .saturating_add(s_bytes.len());
+                        let idx = entries.len();
+                        seen.insert(m.clone(), idx);
+                        entries.push((m, s_bytes));
+                    }
+                    if entries.len() > MAX_CREATE_ITEMS || budgeted_bytes > MAX_EDITABLE_BYTES {
+                        drop(entries);
+                        drop(seen);
+                        return Ok(Some(CollectionState::TooLargeEarly { key_type }));
+                    }
                 }
-                Err(e) => return Err(map_redis_error(e)),
-            };
-            let too_large = entries.len() > MAX_CREATE_ITEMS || zset_budget_bytes(&entries) > MAX_EDITABLE_BYTES;
+                cursor = next_cursor;
+                if cursor == 0 {
+                    break;
+                }
+            }
+            if entries.is_empty() {
+                *meta = read_key_meta(conn, key, supports_pexpiretime).await?;
+                return Ok(None);
+            }
             let binary = entries.iter().any(|(m, _)| std::str::from_utf8(m).is_err());
-            let non_finite_score = entries.iter().any(|(_, s)| !s.is_finite());
+            let non_finite_score = entries.iter().any(|(_, s_bytes)| {
+                std::str::from_utf8(s_bytes)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<f64>().ok())
+                    .is_none_or(|f| !f.is_finite())
+            });
             let digest_hex = canonical_zset_digest_raw(&entries);
             Ok(Some(CollectionState::Loaded(LoadedCollection {
                 raw: CollectionRaw::Zset(entries),
                 digest_hex,
-                too_large,
+                too_large: false,
                 binary,
                 non_finite_score,
             })))
         }
         "list" => {
-            let res: Result<Vec<Vec<u8>>, RedisError> = redis::cmd("LRANGE")
-                .arg(key)
-                .arg(0isize)
-                .arg(-1isize)
-                .query_async(conn)
-                .await;
-            let items = match res {
-                Ok(v) if v.is_empty() => {
-                    *meta = read_key_meta(conn, key, supports_pexpiretime).await?;
-                    return Ok(None);
-                }
-                Ok(v) => v,
-                Err(e) if is_wrongtype_error(&e) => {
-                    let meta2 = read_key_meta(conn, key, supports_pexpiretime).await?;
-                    if !meta2.exists() || meta2.key_type != key_type {
-                        *meta = meta2;
-                        return Ok(None);
+            let mut items: Vec<Vec<u8>> = Vec::new();
+            let mut budgeted_bytes: usize = 0;
+            let mut offset: isize = 0;
+            loop {
+                let end = offset + (SCAN_BATCH_SIZE as isize) - 1;
+                let res: Result<Vec<Vec<u8>>, RedisError> = redis::cmd("LRANGE")
+                    .arg(key)
+                    .arg(offset)
+                    .arg(end)
+                    .query_async(conn)
+                    .await;
+                let batch = match res {
+                    Ok(v) => v,
+                    Err(e) if is_wrongtype_error(&e) => {
+                        let meta2 = read_key_meta(conn, key, supports_pexpiretime).await?;
+                        if !meta2.exists() || meta2.key_type != key_type {
+                            *meta = meta2;
+                            return Ok(None);
+                        }
+                        return Err(map_redis_error(e));
                     }
-                    return Err(map_redis_error(e));
+                    Err(e) => return Err(map_redis_error(e)),
+                };
+                let batch_len = batch.len();
+                if batch_len == 0 {
+                    break;
                 }
-                Err(e) => return Err(map_redis_error(e)),
-            };
-            let too_large = items.len() > MAX_CREATE_ITEMS || list_budget_bytes(&items) > MAX_EDITABLE_BYTES;
+                for item in batch {
+                    budgeted_bytes = budgeted_bytes
+                        .saturating_add(ENTRY_OVERHEAD_BYTES)
+                        .saturating_add(item.len());
+                    items.push(item);
+                    if items.len() > MAX_CREATE_ITEMS || budgeted_bytes > MAX_EDITABLE_BYTES {
+                        drop(items);
+                        return Ok(Some(CollectionState::TooLargeEarly { key_type }));
+                    }
+                }
+                if batch_len < SCAN_BATCH_SIZE {
+                    break;
+                }
+                offset += batch_len as isize;
+            }
+            if items.is_empty() {
+                *meta = read_key_meta(conn, key, supports_pexpiretime).await?;
+                return Ok(None);
+            }
             let binary = items.iter().any(|item| std::str::from_utf8(item).is_err());
             let digest_hex = canonical_list_digest_raw(&items);
             Ok(Some(CollectionState::Loaded(LoadedCollection {
                 raw: CollectionRaw::List(items),
                 digest_hex,
-                too_large,
+                too_large: false,
                 binary,
                 non_finite_score: false,
             })))
@@ -1863,6 +2234,7 @@ async fn read_key_state(
     key: &[u8],
     version: &CachedRedisVersion,
     read_value: bool,
+    #[cfg(test)] hooks: Option<&mut UpdateHooks>,
 ) -> Result<KeyState, RedisEditError> {
     let mut meta = read_key_meta(conn, key, version.supports_pexpiretime()).await?;
     let mut string_bytes = None;
@@ -1898,7 +2270,15 @@ async fn read_key_state(
             Err(e) => return Err(map_redis_error(e)),
         }
     } else if read_value && meta.exists() && is_collection_type(&meta.key_type) {
-        collection = read_collection_state(conn, &mut meta, key, version.supports_pexpiretime()).await?;
+        collection = read_collection_state(
+            conn,
+            &mut meta,
+            key,
+            version.supports_pexpiretime(),
+            #[cfg(test)]
+            hooks,
+        )
+        .await?;
     }
     let ttl_mode = TtlTokenMode::from_version(version, meta.ttl_ms, meta.expire_at_ms);
     let value_input = match (&string_bytes, &collection) {
@@ -1996,6 +2376,28 @@ fn redis_reply_to_type_string(value: Option<RValue>) -> Result<String, RedisEdit
     }
 }
 
+fn format_server_error_detail(err: &redis::ServerError) -> String {
+    match err.details() {
+        Some(d) => format!("{} {d}", err.code()),
+        None => err.code().to_string(),
+    }
+}
+
+/// Checks raw `EXEC` reply items for any per-element `ServerError` (partial write
+/// during transaction, e.g. mid-window ACL revocation) and returns an explicit
+/// operator-facing error including the server error detail.
+fn check_no_partial_exec_error(items: &[RValue]) -> Result<(), RedisEditError> {
+    for item in items {
+        if let RValue::ServerError(err) = item {
+            return Err(RedisEditError::other(format!(
+                "Partial write occurred during transaction; the key value may be incomplete—please reload: {}",
+                format_server_error_detail(err)
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) struct UpdateHookBarrier {
     pub(crate) reached: tokio::sync::oneshot::Sender<()>,
@@ -2005,9 +2407,11 @@ pub(crate) struct UpdateHookBarrier {
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct UpdateHooks {
+    pub(crate) after_cardinality: Option<UpdateHookBarrier>,
     pub(crate) after_watch: Option<UpdateHookBarrier>,
     pub(crate) before_exec: Option<UpdateHookBarrier>,
     pub(crate) after_exec: Option<UpdateHookBarrier>,
+    pub(crate) version_override: Option<CachedRedisVersion>,
 }
 
 pub(crate) async fn snapshot(
@@ -2015,16 +2419,59 @@ pub(crate) async fn snapshot(
     db: u32,
     key_id: &str,
 ) -> Result<EditSnapshot, RedisEditError> {
+    snapshot_inner(
+        redis_conn,
+        db,
+        key_id,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn snapshot_with_hooks(
+    redis_conn: &RedisConn,
+    db: u32,
+    key_id: &str,
+    hooks: UpdateHooks,
+) -> Result<EditSnapshot, RedisEditError> {
+    snapshot_inner(redis_conn, db, key_id, Some(hooks)).await
+}
+
+async fn snapshot_inner(
+    redis_conn: &RedisConn,
+    db: u32,
+    key_id: &str,
+    #[cfg(test)] mut hooks: Option<UpdateHooks>,
+) -> Result<EditSnapshot, RedisEditError> {
     let key = decode_key_id(key_id)?;
     let mut conn = redis_conn
         .open_dedicated()
         .await
         .map_err(map_anyhow_error)?;
     select_db(&mut conn, db).await?;
-    let version = ensure_server_version(redis_conn, &mut conn).await?;
+    let fetched_version = ensure_server_version(redis_conn, &mut conn).await?;
+    #[cfg(test)]
+    let version = hooks
+        .as_ref()
+        .and_then(|h| h.version_override.clone())
+        .unwrap_or(fetched_version);
+    #[cfg(not(test))]
+    let version = fetched_version;
 
     if !version.is_supported() {
-        let state = read_key_state(&mut conn, db, key_id, &key, &version, false).await?;
+        let state = read_key_state(
+            &mut conn,
+            db,
+            key_id,
+            &key,
+            &version,
+            false,
+            #[cfg(test)]
+            None,
+        )
+        .await?;
         return Ok(EditSnapshot {
             db,
             key_id: key_id.to_string(),
@@ -2039,7 +2486,17 @@ pub(crate) async fn snapshot(
         });
     }
 
-    let state = read_key_state(&mut conn, db, key_id, &key, &version, true).await?;
+    let state = read_key_state(
+        &mut conn,
+        db,
+        key_id,
+        &key,
+        &version,
+        true,
+        #[cfg(test)]
+        hooks.as_mut(),
+    )
+    .await?;
     if !state.meta.exists() {
         return Ok(EditSnapshot {
             db,
@@ -2068,7 +2525,7 @@ pub(crate) async fn snapshot(
         }
     } else if let Some(col_state) = &state.collection {
         match col_state {
-            CollectionState::TooLargeCardinality { .. } => {
+            CollectionState::TooLargeCardinality { .. } | CollectionState::TooLargeEarly { .. } => {
                 (false, Some(EditBlockedReason::TooLarge), None)
             }
             CollectionState::Loaded(loaded) => collection_to_edit_value(loaded)?,
@@ -2319,7 +2776,8 @@ async fn create_key_inner(
                     let mut cmd = redis::cmd("ZADD");
                     cmd.arg(key_bytes);
                     for entry in entries {
-                        cmd.arg(entry.score).arg(entry.member.as_bytes());
+                        let (norm_score, _) = parse_finite_zset_score(&entry.score)?;
+                        cmd.arg(norm_score.as_bytes()).arg(entry.member.as_bytes());
                     }
                     (cmd, entries.len() as i64)
                 }
@@ -2420,17 +2878,40 @@ async fn update_inner(
     // 1 & 2. Validate op, bounds, base64 keyId, and token db before touching Redis or nonces.
     let key = validate_update_request(&req)?;
 
-    // Active session DB must match requested DB before consuming nonce or writing.
-    let active_db = redis_conn.db().await;
-    if active_db < 0 || active_db != i64::from(req.db) {
-        return Err(RedisEditError::db_mismatch(format!(
-            "active session db {active_db} does not match requested db {}",
-            req.db
-        )));
+    let expected_collection_type = match &req.op {
+        RedisWriteOp::HashSet { .. } => Some("hash"),
+        RedisWriteOp::SetAdd { .. } => Some("set"),
+        RedisWriteOp::ZsetAdd { .. } => Some("zset"),
+        RedisWriteOp::ListSet { .. } => Some("list"),
+        _ => None,
+    };
+
+    // P2-3: Preserve B1 string/TTL active_db contract; enforce active session DB match
+    // strictly for B4 collection updates before touching Redis or nonces.
+    if expected_collection_type.is_some() {
+        let active_db = redis_conn.db().await;
+        if active_db < 0 || active_db != i64::from(req.db) {
+            return Err(RedisEditError::db_mismatch(format!(
+                "active session db {active_db} does not match requested db {}",
+                req.db
+            )));
+        }
     }
 
-    // 3. Ensure server version is cached and >= 6.0.9. Reuse the dedicated connection if opened.
-    let (version, mut conn) = if let Some(cached) = redis_conn.cached_edit_version().await {
+    // 3. Peek production nonce BEFORE opening Redis so missing/wrong nonces fail fast
+    // with zero Redis traffic, while deferring consumption until all WATCH checks pass.
+    check_production_confirmation_peek(
+        redis_conn.is_production(),
+        nonces,
+        req.confirm_nonce.as_deref(),
+        sid,
+        req.db,
+        &req.key_id,
+        req.op.kind(),
+    )?;
+
+    // 4. Ensure server version is cached and >= 6.0.9. Reuse the dedicated connection if opened.
+    let (fetched_version, mut conn) = if let Some(cached) = redis_conn.cached_edit_version().await {
         (cached, None)
     } else {
         let mut dedicated = redis_conn
@@ -2442,23 +2923,20 @@ async fn update_inner(
         (fetched, Some(dedicated))
     };
 
+    #[cfg(test)]
+    let version = hooks
+        .as_ref()
+        .and_then(|h| h.version_override.clone())
+        .unwrap_or(fetched_version);
+    #[cfg(not(test))]
+    let version = fetched_version;
+
     if !version.is_supported() {
         return Err(RedisEditError::server_too_old(format!(
             "Redis {} is older than required 6.0.9 for safe editing",
             version.raw
         )));
     }
-
-    // 4. Production confirmation check (before any write command).
-    check_production_confirmation(
-        redis_conn.is_production(),
-        nonces,
-        req.confirm_nonce.as_deref(),
-        sid,
-        req.db,
-        &req.key_id,
-        req.op.kind(),
-    )?;
 
     // 5 & 6. Fresh dedicated connection, SELECT db, WATCH key.
     let mut conn = match conn.take() {
@@ -2479,8 +2957,19 @@ async fn update_inner(
         .await
         .map_err(map_redis_error)?;
 
-    // 7. Re-read metadata & value (for strings) under WATCH.
-    let state = match read_key_state(&mut conn, req.db, &req.key_id, &key, &version, true).await {
+    // 7. Re-read metadata & bounded value under WATCH.
+    let state = match read_key_state(
+        &mut conn,
+        req.db,
+        &req.key_id,
+        &key,
+        &version,
+        true,
+        #[cfg(test)]
+        hooks.as_mut(),
+    )
+    .await
+    {
         Ok(s) => s,
         Err(e) => {
             unwatch_best_effort(&mut conn).await;
@@ -2535,14 +3024,19 @@ async fn update_inner(
         }
     }
 
-    let expected_collection_type = match &req.op {
-        RedisWriteOp::HashSet { .. } => Some("hash"),
-        RedisWriteOp::SetAdd { .. } => Some("set"),
-        RedisWriteOp::ZsetAdd { .. } => Some("zset"),
-        RedisWriteOp::ListSet { .. } => Some("list"),
-        _ => None,
-    };
     if let Some(expected_type) = expected_collection_type {
+        // P1-1: On Redis versions lacking `isWatchedKeyExpired` in EXEC (redis/redis#9194:
+        // 6.0.9..=6.0.14, 6.2.0..=6.2.4), refuse collection edits when TTL < 2s to avoid
+        // resurrecting an expired key as permanent.
+        if !version.supports_exec_expired_watch_abort()
+            && state.meta.ttl_ms >= 0
+            && state.meta.ttl_ms < COLLECTION_EXPIRY_SAFETY_MARGIN_MS
+        {
+            unwatch_best_effort(&mut conn).await;
+            return Err(RedisEditError::invalid_input(
+                "Key is about to expire and cannot be edited safely on this Redis version",
+            ));
+        }
         if state.meta.key_type != expected_type {
             unwatch_best_effort(&mut conn).await;
             return Err(RedisEditError::unsupported(format!(
@@ -2566,10 +3060,10 @@ async fn update_inner(
                     )));
                 }
             }
-            Some(CollectionState::TooLargeCardinality { .. }) => {
+            Some(CollectionState::TooLargeCardinality { .. } | CollectionState::TooLargeEarly { .. }) => {
                 unwatch_best_effort(&mut conn).await;
                 return Err(RedisEditError::too_large(format!(
-                    "current {expected_type} value exceeds {MAX_CREATE_ITEMS} items limit"
+                    "current {expected_type} value exceeds {MAX_CREATE_ITEMS} items / {MAX_EDITABLE_BYTES} bytes limit"
                 )));
             }
             None => {
@@ -2583,6 +3077,21 @@ async fn update_inner(
     if let Some(barrier) = hooks.as_mut().and_then(|h| h.after_watch.take()) {
         let _ = barrier.reached.send(());
         let _ = barrier.proceed.await;
+    }
+
+    // P2-3: Atomically consume production nonce ONLY after WATCH + all pre-flight checks
+    // succeed and right before MULTI (so conflict/too_large/binary/expiry never burn it).
+    if let Err(e) = check_production_confirmation(
+        redis_conn.is_production(),
+        nonces,
+        req.confirm_nonce.as_deref(),
+        sid,
+        req.db,
+        &req.key_id,
+        req.op.kind(),
+    ) {
+        unwatch_best_effort(&mut conn).await;
+        return Err(e);
     }
 
     // 8. Step-by-step MULTI -> queued commands (each verified QUEUED) -> raw EXEC.
@@ -2741,11 +3250,13 @@ fn derive_collection_exec_next_token(
         CollectionExecPlan::ListReplace { .. } => 2,
     };
     if items.len() != expected_len {
+        check_no_partial_exec_error(&items)?;
         return Err(RedisEditError::other(format!(
             "unexpected EXEC response length: expected {expected_len}, got {}",
             items.len()
         )));
     }
+    check_no_partial_exec_error(&items)?;
     let mut iter = items.into_iter();
     match plan {
         CollectionExecPlan::NoopVerifyType(expected_type) => {
@@ -2817,6 +3328,7 @@ fn derive_exec_next_token(
     supports_pexpiretime: bool,
     items: Vec<RValue>,
 ) -> Result<String, RedisEditError> {
+    check_no_partial_exec_error(&items)?;
     let expected_len = match op {
         RedisWriteOp::StringSet { .. } => 1,
         RedisWriteOp::TtlSet { .. } | RedisWriteOp::TtlPersist => 2,
@@ -3927,31 +4439,32 @@ mod tests {
         ));
         assert!(matches!(
             validate_create_request(&mk("z", RedisCreateValue::Zset { entries: vec![
-                RedisZsetEntry { member: "m".into(), score: 1.0 },
-                RedisZsetEntry { member: "m".into(), score: 2.0 },
+                RedisZsetEntry { member: "m".into(), score: "1.0".into() },
+                RedisZsetEntry { member: "m".into(), score: "2.0".into() },
             ] }, None)),
             Err(RedisEditError::InvalidInput { .. })
         ));
-        for bad_score in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for bad_score in ["NaN", "Infinity", "-Infinity", "", "abc"] {
             assert!(matches!(
                 validate_create_request(&mk("z", RedisCreateValue::Zset { entries: vec![
-                    RedisZsetEntry { member: "m".into(), score: bad_score },
+                    RedisZsetEntry { member: "m".into(), score: bad_score.into() },
                 ] }, None)),
                 Err(RedisEditError::InvalidInput { .. })
             ));
         }
         assert!(validate_create_request(&mk("z", RedisCreateValue::Zset { entries: vec![
-            RedisZsetEntry { member: "".into(), score: -0.5 },
-            RedisZsetEntry { member: "b".into(), score: 0.0 },
+            RedisZsetEntry { member: "".into(), score: "-0.5".into() },
+            RedisZsetEntry { member: "b".into(), score: "0.0".into() },
         ] }, None)).is_ok());
         assert!(matches!(
             validate_create_request(&mk("z", RedisCreateValue::Zset { entries: vec![
-                RedisZsetEntry { member: "x".repeat(MAX_EDITABLE_BYTES + 1), score: 1.0 },
+                RedisZsetEntry { member: "x".repeat(MAX_EDITABLE_BYTES + 1), score: "1.0".into() },
             ] }, None)),
             Err(RedisEditError::TooLarge { .. })
         ));
 
-        // P2-4: synchronized MAX_CREATE_ITEMS cap and per-entry/score overhead byte accounting.
+        // P2-4: synchronized MAX_CREATE_ITEMS cap and per-entry/score overhead byte accounting
+        // (including raw decimal score string length).
         assert!(matches!(
             validate_create_request(&mk("l", RedisCreateValue::List {
                 items: vec!["".into(); MAX_CREATE_ITEMS + 1],
@@ -3971,11 +4484,17 @@ mod tests {
             Err(RedisEditError::TooLarge { .. })
         ));
         assert!(validate_create_request(&mk("z", RedisCreateValue::Zset {
-            entries: vec![RedisZsetEntry { member: "x".repeat(MAX_EDITABLE_BYTES - ENTRY_OVERHEAD_BYTES - SCORE_OVERHEAD_BYTES), score: 1.0 }],
+            entries: vec![RedisZsetEntry {
+                member: "x".repeat(MAX_EDITABLE_BYTES - ENTRY_OVERHEAD_BYTES - SCORE_OVERHEAD_BYTES - 1),
+                score: "1".into(),
+            }],
         }, None)).is_ok());
         assert!(matches!(
             validate_create_request(&mk("z", RedisCreateValue::Zset {
-                entries: vec![RedisZsetEntry { member: "x".repeat(MAX_EDITABLE_BYTES - ENTRY_OVERHEAD_BYTES - SCORE_OVERHEAD_BYTES + 1), score: 1.0 }],
+                entries: vec![RedisZsetEntry {
+                    member: "x".repeat(MAX_EDITABLE_BYTES - ENTRY_OVERHEAD_BYTES - SCORE_OVERHEAD_BYTES),
+                    score: "1".into(),
+                }],
             }, None)),
             Err(RedisEditError::TooLarge { .. })
         ));
@@ -4050,7 +4569,7 @@ mod tests {
             serde_json::json!({ "kind": "string", "text": "hi" }),
             serde_json::json!({ "kind": "hash", "entries": [{ "field": "f", "value": "v" }] }),
             serde_json::json!({ "kind": "set", "members": ["a", "b"] }),
-            serde_json::json!({ "kind": "zset", "entries": [{ "member": "m", "score": 1.5 }] }),
+            serde_json::json!({ "kind": "zset", "entries": [{ "member": "m", "score": "1.5" }] }),
             serde_json::json!({ "kind": "list", "items": ["x", ""] }),
         ];
         for v in variants {
@@ -4059,6 +4578,15 @@ mod tests {
             let edit_parsed: EditValue = serde_json::from_value(v.clone()).unwrap();
             assert_eq!(serde_json::to_value(&edit_parsed).unwrap(), v);
         }
+        // Backward-compat numeric score deserialization on create/edit.
+        let num_parsed: RedisCreateValue = serde_json::from_value(
+            serde_json::json!({ "kind": "zset", "entries": [{ "member": "m", "score": 1.5 }] }),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&num_parsed).unwrap(),
+            serde_json::json!({ "kind": "zset", "entries": [{ "member": "m", "score": "1.5" }] })
+        );
     }
 
     #[test]
@@ -4098,15 +4626,15 @@ mod tests {
         );
 
         // Zset order independence & -0.0 == 0.0 normalization
-        let z_a = vec![(b"m2".to_vec(), 2.0), (b"m1".to_vec(), -0.0)];
-        let z_b = vec![(b"m1".to_vec(), 0.0), (b"m2".to_vec(), 2.0)];
+        let z_a = vec![(b"m2".to_vec(), b"2.0".to_vec()), (b"m1".to_vec(), b"-0.0".to_vec())];
+        let z_b = vec![(b"m1".to_vec(), b"0.0".to_vec()), (b"m2".to_vec(), b"2.0".to_vec())];
         let z_e = vec![
-            RedisZsetEntry { member: "m1".into(), score: -0.0 },
-            RedisZsetEntry { member: "m2".into(), score: 2.0 },
+            RedisZsetEntry { member: "m1".into(), score: "-0.0".into() },
+            RedisZsetEntry { member: "m2".into(), score: "2.0".into() },
         ];
         assert_eq!(canonical_zset_digest_raw(&z_a), canonical_zset_digest_raw(&z_b));
         assert_eq!(canonical_zset_digest_raw(&z_a), canonical_zset_digest_entries(&z_e));
-        let z_diff_score = vec![(b"m1".to_vec(), 0.5), (b"m2".to_vec(), 2.0)];
+        let z_diff_score = vec![(b"m1".to_vec(), b"0.5".to_vec()), (b"m2".to_vec(), b"2.0".to_vec())];
         assert_ne!(canonical_zset_digest_raw(&z_a), canonical_zset_digest_raw(&z_diff_score));
     }
 
@@ -4163,11 +4691,15 @@ mod tests {
         );
 
         // Zset: ZADD first, ZREM second; -0.0 == 0.0 is no-op; score update excluded from expected_added.
-        let z_cur = vec![(b"a".to_vec(), -0.0), (b"b".to_vec(), 1.0), (b"gone".to_vec(), 2.0)];
+        let z_cur = vec![
+            (b"a".to_vec(), b"-0.0".to_vec()),
+            (b"b".to_vec(), b"1.0".to_vec()),
+            (b"gone".to_vec(), b"2.0".to_vec()),
+        ];
         let z_des = vec![
-            RedisZsetEntry { member: "a".into(), score: 0.0 },
-            RedisZsetEntry { member: "b".into(), score: 9.0 },
-            RedisZsetEntry { member: "c".into(), score: 3.0 },
+            RedisZsetEntry { member: "a".into(), score: "0.0".into() },
+            RedisZsetEntry { member: "b".into(), score: "9.0".into() },
+            RedisZsetEntry { member: "c".into(), score: "3.0".into() },
         ];
         let (z_cmds, z_plan) = build_collection_tx_cmds(
             key,
@@ -4267,17 +4799,38 @@ mod tests {
             ),
             Err(RedisEditError::Other { .. })
         ));
-        assert!(matches!(
-            derive_collection_exec_next_token(
-                &list_op,
-                list_plan,
-                0,
-                &key_id,
-                TtlTokenMode::ExpireAtMs(1234),
-                vec![RValue::Int(4), RValue::ServerError(inner_noperm)],
-            ),
-            Err(RedisEditError::AclDenied { .. })
-        ));
+        let partial_err = derive_collection_exec_next_token(
+            &list_op,
+            list_plan,
+            0,
+            &key_id,
+            TtlTokenMode::ExpireAtMs(1234),
+            vec![RValue::Int(4), RValue::ServerError(inner_noperm.clone())],
+        )
+        .unwrap_err();
+        let partial_msg = partial_err.to_string();
+        assert!(
+            partial_msg.contains("Partial write occurred during transaction; the key value may be incomplete—please reload"),
+            "expected explicit partial-write message, got: {partial_msg}"
+        );
+        assert!(
+            partial_msg.contains("NOPERM") && partial_msg.contains("no permission for pexpire"),
+            "expected server error detail in: {partial_msg}"
+        );
+
+        let partial_first = derive_collection_exec_next_token(
+            &list_op,
+            list_plan,
+            0,
+            &key_id,
+            TtlTokenMode::ExpireAtMs(1234),
+            vec![RValue::ServerError(inner_noperm), RValue::SimpleString("OK".into())],
+        )
+        .unwrap_err();
+        assert!(
+            partial_first.to_string().contains("Partial write occurred during transaction; the key value may be incomplete—please reload"),
+            "expected explicit partial-write message on first element error, got: {partial_first}"
+        );
     }
 
     #[test]
@@ -4320,7 +4873,7 @@ mod tests {
             key_id: key_id.clone(),
             token: token.clone(),
             op: RedisWriteOp::ZsetAdd {
-                entries: vec![RedisZsetEntry { member: "m".into(), score: f64::NAN }],
+                entries: vec![RedisZsetEntry { member: "m".into(), score: "NaN".into() }],
             },
             confirm_nonce: None,
         };
@@ -4334,5 +4887,101 @@ mod tests {
             confirm_nonce: None,
         };
         assert!(matches!(validate_update_request(&empty_list), Err(RedisEditError::InvalidInput { .. })));
+    }
+
+    #[test]
+    fn supports_exec_expired_watch_abort_matrix() {
+        assert!(!supports_exec_expired_watch_abort((6, 0, 9)));
+        assert!(!supports_exec_expired_watch_abort((6, 0, 14)));
+        assert!(supports_exec_expired_watch_abort((6, 0, 15)));
+        assert!(!supports_exec_expired_watch_abort((6, 2, 4)));
+        assert!(supports_exec_expired_watch_abort((6, 2, 5)));
+        assert!(supports_exec_expired_watch_abort((6, 3, 0)));
+        assert!(supports_exec_expired_watch_abort((7, 0, 0)));
+        assert!(supports_exec_expired_watch_abort((8, 12, 2)));
+    }
+
+    #[test]
+    fn zset_score_exact_decimal_serde_roundtrip() {
+        let key_id = STANDARD.encode("z:exact");
+        let token = compute_token(0, &key_id, "zset", ValueTokenInput::None, TtlTokenMode::ExpireAtMs(-1));
+        let snap = EditSnapshot {
+            db: 0,
+            key_id: key_id.clone(),
+            key_type: "zset".into(),
+            ttl_ms: -1,
+            expire_at_ms: Some(-1),
+            server_version: "8.12.2".into(),
+            editable: true,
+            reason: None,
+            value: Some(EditValue::Zset {
+                entries: vec![
+                    RedisZsetEntry { member: "keep".into(), score: "1.0000000000000007".into() },
+                    RedisZsetEntry { member: "other".into(), score: "2".into() },
+                ],
+            }),
+            token: token.clone(),
+        };
+        let snap_json = serde_json::to_string(&snap).unwrap();
+        assert!(snap_json.contains("\"1.0000000000000007\""));
+        let snap_rt: EditSnapshot = serde_json::from_str(&snap_json).unwrap();
+        assert_eq!(snap_rt, snap);
+
+        let req = RedisUpdateRequest {
+            db: 0,
+            key_id,
+            token,
+            op: RedisWriteOp::ZsetAdd {
+                entries: vec![
+                    RedisZsetEntry { member: "keep".into(), score: "1.0000000000000007".into() },
+                    RedisZsetEntry { member: "other".into(), score: "3.5".into() },
+                ],
+            },
+            confirm_nonce: None,
+        };
+        let req_json = serde_json::to_string(&req).unwrap();
+        let req_rt: RedisUpdateRequest = serde_json::from_str(&req_json).unwrap();
+        assert_eq!(req_rt, req);
+
+        // Untouched member `keep` must NOT be emitted in ZADD.
+        let current = vec![
+            (b"keep".to_vec(), b"1.0000000000000007".to_vec()),
+            (b"other".to_vec(), b"2".to_vec()),
+        ];
+        let RedisWriteOp::ZsetAdd { entries } = &req_rt.op else { panic!("expected ZsetAdd") };
+        let diff = plan_zset_diff(&current, entries);
+        assert_eq!(diff.to_add_or_update, vec![("3.5", b"other".as_slice())]);
+        assert_eq!(diff.expected_added, 0);
+        assert!(diff.to_remove.is_empty());
+
+        // ZSCAN parser preserves raw ASCII decimal score bytes verbatim.
+        let zscan_raw = RValue::Array(vec![
+            RValue::BulkString(b"0".to_vec()),
+            RValue::Array(vec![
+                RValue::BulkString(b"keep".to_vec()),
+                RValue::BulkString(b"1.0000000000000007".to_vec()),
+            ]),
+        ]);
+        let (cursor, page) = parse_kv_scan_page(zscan_raw, "ZSCAN").unwrap();
+        assert_eq!(cursor, 0);
+        assert_eq!(page, vec![(b"keep".to_vec(), b"1.0000000000000007".to_vec())]);
+    }
+
+    #[test]
+    fn nonce_peek_does_not_consume() {
+        let store = NonceStore::default();
+        let t0 = Instant::now();
+        let intent = store.issue_at("s1".into(), 0, "k".into(), RedisWriteOpKind::HashSet, t0);
+        assert!(store.peek_at(Some(&intent.nonce), "s1", 0, "k", RedisWriteOpKind::HashSet, t0).is_ok());
+        assert!(matches!(
+            store.peek_at(Some(&intent.nonce), "s1", 0, "k", RedisWriteOpKind::SetAdd, t0),
+            Err(RedisEditError::ConfirmationRequired { .. })
+        ));
+        // Still intact for final atomic consume.
+        store.consume_at(Some(&intent.nonce), "s1", 0, "k", RedisWriteOpKind::HashSet, t0).unwrap();
+        assert!(matches!(
+            store.peek_at(Some(&intent.nonce), "s1", 0, "k", RedisWriteOpKind::HashSet, t0),
+            Err(RedisEditError::ConfirmationRequired { .. })
+        ));
     }
 }

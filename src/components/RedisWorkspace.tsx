@@ -397,9 +397,12 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
   const [keys, setKeys] = useState<KeyInfo[]>([]);
   const keysRef = useRef<KeyInfo[]>(keys);
   keysRef.current = keys;
-  // Tracks keyIds whose remote deletion actually decremented `dbsize` (so filtered-out
-  // keys never inflate `dbsize` on subsequent Recreate).
+  // Tracks `{ db, gen, keyId }` whose remote deletion actually decremented `dbsize`
+  // (so filtered-out keys never inflate `dbsize` on subsequent Recreate; consumed
+  // immediately on Recreate success before async reload, B4 P2-1).
   const decrementedKeyIdsRef = useRef<Set<string>>(new Set());
+  const decrementedMarker = (targetDb: number, targetGen: number, targetKeyId: string) =>
+    `${targetDb}\0${targetGen}\0${targetKeyId}`;
   const [cursor, setCursor] = useState<number | null>(0);
   const [viewMode, setViewMode] = useState<"flat" | "tree">("flat");
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
@@ -956,7 +959,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
         keyId: result.keyId,
         gen: createdGen,
       };
-      decrementedKeyIdsRef.current.delete(result.keyId);
+      decrementedKeyIdsRef.current.delete(decrementedMarker(result.db, createdGen, result.keyId));
       const existed = keysRef.current.some((k) => k.id === result.keyId);
       if (!existed) {
         keysRef.current = mergeRedisKeys(
@@ -982,17 +985,24 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
   );
 
   const handleEditSaved = useCallback(
-    ({ keyId, kind, gen: savedGen, recreated }: { keyId: string; keyName: string; kind: RedisEditModalKind; gen: number; recreated?: boolean }) => {
+    ({ keyId, kind, db: savedDb, gen: savedGen, recreated }: { keyId: string; keyName: string; kind: RedisEditModalKind; db: number; gen: number; recreated?: boolean }) => {
       if (selected?.id === keyId || activeKey?.id === keyId) {
         pendingFocusRestoreRef.current = { kind, keyId, gen: savedGen };
       } else {
         pendingFocusRestoreRef.current = null;
       }
+      // P2-1: Consume decremented-key marker immediately on Recreate success (before async
+      // key reload) so switching keys or a failed reload never leaks or double-adjusts dbsize.
+      const marker = decrementedMarker(savedDb, savedGen, keyId);
+      const wasDecremented = recreated ? decrementedKeyIdsRef.current.delete(marker) : false;
       setActiveEditModal(null);
       toast("ok", recreated ? t("Key recreated") : kind === "ttl" ? t("TTL updated") : t("Key saved"));
       if (dbGenRef.current !== savedGen || !dbKnownRef.current || switchingDbRef.current) {
         pendingFocusRestoreRef.current = null;
         return;
+      }
+      if (recreated && wasDecremented && dbRef.current === savedDb) {
+        setDbsize((n) => (n == null ? n : n + 1));
       }
       const seqId = ++openSeqRef.current;
       setKeyLoading(true);
@@ -1002,19 +1012,13 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
           if (!mountedRef.current || openSeqRef.current !== seqId || dbGenRef.current !== savedGen || switchingDbRef.current || !dbKnownRef.current) {
             return;
           }
-          const wasDecremented = decrementedKeyIdsRef.current.delete(kv.id);
           const existed = keysRef.current.some((k) => k.id === kv.id);
-          if (recreated) {
-            if (!existed) {
-              keysRef.current = mergeRedisKeys(
-                keysRef.current,
-                [{ key: kv.key, id: kv.id, type: kv.type, ttl: kv.ttl }],
-                false,
-              );
-            }
-            if (wasDecremented) {
-              setDbsize((n) => (n == null ? n : n + 1));
-            }
+          if (recreated && !existed) {
+            keysRef.current = mergeRedisKeys(
+              keysRef.current,
+              [{ key: kv.key, id: kv.id, type: kv.type, ttl: kv.ttl }],
+              false,
+            );
           }
           setKeys((prev) => {
             const exists = prev.some((k) => k.id === kv.id);
@@ -1041,7 +1045,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
             const existed = keysRef.current.some((k) => k.id === keyId);
             if (existed) {
               keysRef.current = keysRef.current.filter((k) => k.id !== keyId);
-              decrementedKeyIdsRef.current.add(keyId);
+              decrementedKeyIdsRef.current.add(decrementedMarker(savedDb, savedGen, keyId));
               setDbsize((n) => (n == null ? n : Math.max(0, n - 1)));
             }
             setKeys((prev) => prev.filter((k) => k.id !== keyId));
@@ -1069,7 +1073,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
     const existed = keysRef.current.some((k) => k.id === keyId);
     if (existed) {
       keysRef.current = keysRef.current.filter((k) => k.id !== keyId);
-      decrementedKeyIdsRef.current.add(keyId);
+      decrementedKeyIdsRef.current.add(decrementedMarker(dbRef.current, modalGen, keyId));
       setDbsize((n) => (n == null ? n : Math.max(0, n - 1)));
     }
     setKeys((prev) => prev.filter((k) => k.id !== keyId));

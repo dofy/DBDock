@@ -5757,13 +5757,15 @@ button.grid-export-sel-btn:disabled:hover {
   border-color: var(--danger);
 }
 .redis-cell-textarea {
-  height: auto;
+  height: 28px;
   min-height: 28px;
-  max-height: 112px;
+  max-height: 28px;
   padding: 4px 6px;
-  line-height: 1.4;
-  resize: vertical;
+  line-height: 18px;
+  resize: none;
+  overflow-y: auto;
   display: block;
+  box-sizing: border-box;
 }
 .redis-collection-row-actions {
   display: flex;
