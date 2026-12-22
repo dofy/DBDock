@@ -1229,6 +1229,10 @@ async fn update_inner(
                 let mut pexpiretime_cmd = redis::cmd("PEXPIRETIME");
                 pexpiretime_cmd.arg(&key);
                 tx_cmds.push(pexpiretime_cmd);
+            } else {
+                let mut pttl_cmd = redis::cmd("PTTL");
+                pttl_cmd.arg(&key);
+                tx_cmds.push(pttl_cmd);
             }
         }
         RedisWriteOp::TtlPersist => {
@@ -1252,6 +1256,12 @@ async fn update_inner(
         .await
         .map_err(map_redis_error)?;
 
+    #[cfg(test)]
+    if let Some(barrier) = hooks.as_mut().and_then(|h| h.after_exec.take()) {
+        let _ = barrier.reached.send(());
+        let _ = barrier.proceed.await;
+    }
+
     // 9. Derive post-write token strictly from WATCH-protected pre-state and atomic
     // EXEC replies (zero post-EXEC reads on commit).
     let next_token = match exec_result {
@@ -1266,95 +1276,16 @@ async fn update_inner(
                 Some(meta.to_remote_summary()),
             ));
         }
-        RValue::Array(items) => {
-            let mut iter = items.into_iter();
-            match &req.op {
-                RedisWriteOp::StringSet { text } => match iter.next() {
-                    Some(RValue::Nil) => {
-                        return Err(RedisEditError::not_found("key no longer exists"));
-                    }
-                    Some(RValue::Okay) | Some(RValue::SimpleString(_)) => compute_token(
-                        req.db,
-                        &req.key_id,
-                        "string",
-                        ValueTokenInput::StringBytes {
-                            bytes: text.as_bytes(),
-                            too_large: false,
-                        },
-                        pre_ttl_mode,
-                    ),
-                    other => {
-                        return Err(RedisEditError::other(format!(
-                            "unexpected SET response: {other:?}"
-                        )));
-                    }
-                },
-                RedisWriteOp::TtlSet { ttl_ms } => match iter.next() {
-                    Some(RValue::Int(0)) => {
-                        return Err(RedisEditError::not_found("key no longer exists"));
-                    }
-                    Some(RValue::Int(1)) => {
-                        let new_ttl_mode = if version.supports_pexpiretime() {
-                            match iter.next() {
-                                Some(RValue::Int(new_expire_at_ms)) => {
-                                    TtlTokenMode::ExpireAtMs(new_expire_at_ms)
-                                }
-                                other => {
-                                    return Err(RedisEditError::other(format!(
-                                        "unexpected PEXPIRETIME response: {other:?}"
-                                    )));
-                                }
-                            }
-                        } else {
-                            TtlTokenMode::HasTtl(*ttl_ms)
-                        };
-                        compute_token(
-                            req.db,
-                            &req.key_id,
-                            &state.meta.key_type,
-                            pre_value_input,
-                            new_ttl_mode,
-                        )
-                    }
-                    other => {
-                        return Err(RedisEditError::other(format!(
-                            "unexpected PEXPIRE response: {other:?}"
-                        )));
-                    }
-                },
-                RedisWriteOp::TtlPersist => {
-                    let persist_res = iter.next();
-                    let type_res = iter.next();
-                    match persist_res {
-                        Some(RValue::Int(1)) => {}
-                        Some(RValue::Int(0)) => {
-                            let kind = redis_reply_to_type_string(type_res)?;
-                            if kind == "none" {
-                                return Err(RedisEditError::not_found("key no longer exists"));
-                            }
-                        }
-                        other => {
-                            return Err(RedisEditError::other(format!(
-                                "unexpected PERSIST response: {other:?}"
-                            )));
-                        }
-                    }
-                    let new_ttl_mode = if version.supports_pexpiretime() {
-                        TtlTokenMode::ExpireAtMs(-1)
-                    } else {
-                        TtlTokenMode::HasTtl(-1)
-                    };
-                    compute_token(
-                        req.db,
-                        &req.key_id,
-                        &state.meta.key_type,
-                        pre_value_input,
-                        new_ttl_mode,
-                    )
-                }
-                _ => unreachable!("unsupported ops rejected in validate_update_request"),
-            }
-        }
+        RValue::Array(items) => derive_exec_next_token(
+            &req.op,
+            req.db,
+            &req.key_id,
+            &state.meta.key_type,
+            pre_value_input,
+            pre_ttl_mode,
+            version.supports_pexpiretime(),
+            items,
+        )?,
         other => {
             return Err(RedisEditError::other(format!(
                 "unexpected EXEC response: {other:?}"
@@ -1362,13 +1293,138 @@ async fn update_inner(
         }
     };
 
-    #[cfg(test)]
-    if let Some(barrier) = hooks.as_mut().and_then(|h| h.after_exec.take()) {
-        let _ = barrier.reached.send(());
-        let _ = barrier.proceed.await;
+    Ok(RedisUpdateResponse { token: next_token })
+}
+
+fn derive_exec_next_token(
+    op: &RedisWriteOp,
+    db: u32,
+    key_id: &str,
+    key_type: &str,
+    pre_value_input: ValueTokenInput<'_>,
+    pre_ttl_mode: TtlTokenMode,
+    supports_pexpiretime: bool,
+    items: Vec<RValue>,
+) -> Result<String, RedisEditError> {
+    let expected_len = match op {
+        RedisWriteOp::StringSet { .. } => 1,
+        RedisWriteOp::TtlSet { .. } | RedisWriteOp::TtlPersist => 2,
+        _ => unreachable!("unsupported ops rejected in validate_update_request"),
+    };
+    if items.len() != expected_len {
+        return Err(RedisEditError::other(format!(
+            "unexpected EXEC response length: expected {expected_len}, got {}",
+            items.len()
+        )));
     }
 
-    Ok(RedisUpdateResponse { token: next_token })
+    let mut iter = items.into_iter();
+    match op {
+        RedisWriteOp::StringSet { text } => match iter.next() {
+            Some(RValue::Nil) => Err(RedisEditError::not_found("key no longer exists")),
+            Some(RValue::Okay) => Ok(compute_token(
+                db,
+                key_id,
+                "string",
+                ValueTokenInput::StringBytes {
+                    bytes: text.as_bytes(),
+                    too_large: false,
+                },
+                pre_ttl_mode,
+            )),
+            Some(RValue::SimpleString(s)) if s == "OK" => Ok(compute_token(
+                db,
+                key_id,
+                "string",
+                ValueTokenInput::StringBytes {
+                    bytes: text.as_bytes(),
+                    too_large: false,
+                },
+                pre_ttl_mode,
+            )),
+            other => Err(RedisEditError::other(format!(
+                "unexpected SET response: {other:?}"
+            ))),
+        },
+        RedisWriteOp::TtlSet { .. } => {
+            let pexpire_res = iter.next();
+            let follow_res = iter.next();
+            match pexpire_res {
+                Some(RValue::Int(0)) => Err(RedisEditError::not_found("key no longer exists")),
+                Some(RValue::Int(1)) => {
+                    let new_ttl_mode = if supports_pexpiretime {
+                        match follow_res {
+                            Some(RValue::Int(-2)) => {
+                                return Err(RedisEditError::not_found("key no longer exists"));
+                            }
+                            Some(RValue::Int(new_expire_at_ms)) if new_expire_at_ms >= -1 => {
+                                TtlTokenMode::ExpireAtMs(new_expire_at_ms)
+                            }
+                            other => {
+                                return Err(RedisEditError::other(format!(
+                                    "unexpected PEXPIRETIME response: {other:?}"
+                                )));
+                            }
+                        }
+                    } else {
+                        match follow_res {
+                            Some(RValue::Int(-2)) => {
+                                return Err(RedisEditError::not_found("key no longer exists"));
+                            }
+                            Some(RValue::Int(pttl_ms)) if pttl_ms >= -1 => {
+                                TtlTokenMode::HasTtl(pttl_ms)
+                            }
+                            other => {
+                                return Err(RedisEditError::other(format!(
+                                    "unexpected PTTL response: {other:?}"
+                                )));
+                            }
+                        }
+                    };
+                    Ok(compute_token(
+                        db,
+                        key_id,
+                        key_type,
+                        pre_value_input,
+                        new_ttl_mode,
+                    ))
+                }
+                other => Err(RedisEditError::other(format!(
+                    "unexpected PEXPIRE response: {other:?}"
+                ))),
+            }
+        }
+        RedisWriteOp::TtlPersist => {
+            let persist_res = iter.next();
+            let type_res = iter.next();
+            match persist_res {
+                Some(RValue::Int(1)) | Some(RValue::Int(0)) => {
+                    let kind = redis_reply_to_type_string(type_res)?;
+                    if kind == "none" {
+                        return Err(RedisEditError::not_found("key no longer exists"));
+                    }
+                }
+                other => {
+                    return Err(RedisEditError::other(format!(
+                        "unexpected PERSIST response: {other:?}"
+                    )));
+                }
+            }
+            let new_ttl_mode = if supports_pexpiretime {
+                TtlTokenMode::ExpireAtMs(-1)
+            } else {
+                TtlTokenMode::HasTtl(-1)
+            };
+            Ok(compute_token(
+                db,
+                key_id,
+                key_type,
+                pre_value_input,
+                new_ttl_mode,
+            ))
+        }
+        _ => unreachable!("unsupported ops rejected in validate_update_request"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1961,5 +2017,230 @@ mod tests {
         assert!(is_wrongtype_error(&wrongtype));
         let other = redis::make_extension_error("NOPERM".into(), Some("nope".into()));
         assert!(!is_wrongtype_error(&other));
+    }
+
+    #[test]
+    fn derive_exec_next_token_strict_parsing_and_1ms_expiry() {
+        let key_id = STANDARD.encode("k");
+        let val = ValueTokenInput::StringBytes { bytes: b"hello", too_large: false };
+        let pre_ttl_7 = TtlTokenMode::ExpireAtMs(-1);
+        let pre_ttl_6 = TtlTokenMode::HasTtl(-1);
+
+        // StringSet accepts Okay and exact SimpleString("OK"), rejects others and wrong lengths.
+        let set_op = RedisWriteOp::StringSet { text: "next".into() };
+        let expected_set_token = compute_token(
+            0,
+            &key_id,
+            "string",
+            ValueTokenInput::StringBytes { bytes: b"next", too_large: false },
+            pre_ttl_7,
+        );
+        assert_eq!(
+            derive_exec_next_token(&set_op, 0, &key_id, "string", val, pre_ttl_7, true, vec![RValue::Okay]).unwrap(),
+            expected_set_token
+        );
+        assert_eq!(
+            derive_exec_next_token(
+                &set_op,
+                0,
+                &key_id,
+                "string",
+                val,
+                pre_ttl_7,
+                true,
+                vec![RValue::SimpleString("OK".into())],
+            )
+            .unwrap(),
+            expected_set_token
+        );
+        for bad_reply in [
+            RValue::SimpleString("ok".into()),
+            RValue::SimpleString("QUEUED".into()),
+            RValue::SimpleString("ERR".into()),
+            RValue::SimpleString("".into()),
+            RValue::Int(1),
+        ] {
+            assert!(
+                matches!(
+                    derive_exec_next_token(&set_op, 0, &key_id, "string", val, pre_ttl_7, true, vec![bad_reply]),
+                    Err(RedisEditError::Other { .. })
+                ),
+                "SET must reject non-OK reply"
+            );
+        }
+        assert!(matches!(
+            derive_exec_next_token(&set_op, 0, &key_id, "string", val, pre_ttl_7, true, vec![RValue::Nil]),
+            Err(RedisEditError::NotFound { .. })
+        ));
+        for bad_items in [vec![], vec![RValue::Okay, RValue::Okay]] {
+            assert!(matches!(
+                derive_exec_next_token(&set_op, 0, &key_id, "string", val, pre_ttl_7, true, bad_items),
+                Err(RedisEditError::Other { .. })
+            ));
+        }
+
+        // TtlSet: both 7+ (PEXPIRETIME == -2) and 6.x (PTTL == -2) map to NotFound.
+        let ttl_op = RedisWriteOp::TtlSet { ttl_ms: 1 };
+        assert!(matches!(
+            derive_exec_next_token(
+                &ttl_op,
+                0,
+                &key_id,
+                "string",
+                val,
+                pre_ttl_7,
+                true,
+                vec![RValue::Int(1), RValue::Int(-2)],
+            ),
+            Err(RedisEditError::NotFound { .. })
+        ));
+        assert!(matches!(
+            derive_exec_next_token(
+                &ttl_op,
+                0,
+                &key_id,
+                "string",
+                val,
+                pre_ttl_6,
+                false,
+                vec![RValue::Int(1), RValue::Int(-2)],
+            ),
+            Err(RedisEditError::NotFound { .. })
+        ));
+        // Valid 7+ and 6.x TtlSet replies produce expected tokens.
+        assert_eq!(
+            derive_exec_next_token(
+                &ttl_op,
+                0,
+                &key_id,
+                "string",
+                val,
+                pre_ttl_7,
+                true,
+                vec![RValue::Int(1), RValue::Int(1_700_000_000_001)],
+            )
+            .unwrap(),
+            compute_token(0, &key_id, "string", val, TtlTokenMode::ExpireAtMs(1_700_000_000_001))
+        );
+        assert_eq!(
+            derive_exec_next_token(
+                &ttl_op,
+                0,
+                &key_id,
+                "string",
+                val,
+                pre_ttl_6,
+                false,
+                vec![RValue::Int(1), RValue::Int(1)],
+            )
+            .unwrap(),
+            compute_token(0, &key_id, "string", val, TtlTokenMode::HasTtl(1))
+        );
+        // Wrong lengths & invalid negative integers rejected for TtlSet.
+        for bad_items in [
+            vec![RValue::Int(1)],
+            vec![RValue::Int(1), RValue::Int(10), RValue::Int(20)],
+            vec![RValue::Int(1), RValue::Int(-3)],
+        ] {
+            assert!(matches!(
+                derive_exec_next_token(&ttl_op, 0, &key_id, "string", val, pre_ttl_7, true, bad_items),
+                Err(RedisEditError::Other { .. })
+            ));
+        }
+        assert!(matches!(
+            derive_exec_next_token(
+                &ttl_op,
+                0,
+                &key_id,
+                "string",
+                val,
+                pre_ttl_6,
+                false,
+                vec![RValue::Int(1), RValue::Int(-3)],
+            ),
+            Err(RedisEditError::Other { .. })
+        ));
+        assert!(matches!(
+            derive_exec_next_token(
+                &ttl_op,
+                0,
+                &key_id,
+                "string",
+                val,
+                pre_ttl_6,
+                false,
+                vec![RValue::Int(1), RValue::SimpleString("bad".into())],
+            ),
+            Err(RedisEditError::Other { .. })
+        ));
+
+        // TtlPersist: PERSIST 1 must also validate TYPE (none -> NotFound, non-string -> Other).
+        let persist_op = RedisWriteOp::TtlPersist;
+        assert!(matches!(
+            derive_exec_next_token(
+                &persist_op,
+                0,
+                &key_id,
+                "string",
+                val,
+                pre_ttl_7,
+                true,
+                vec![RValue::Int(1), RValue::SimpleString("none".into())],
+            ),
+            Err(RedisEditError::NotFound { .. })
+        ));
+        assert!(matches!(
+            derive_exec_next_token(
+                &persist_op,
+                0,
+                &key_id,
+                "string",
+                val,
+                pre_ttl_7,
+                true,
+                vec![RValue::Int(1), RValue::Int(42)],
+            ),
+            Err(RedisEditError::Other { .. })
+        ));
+        assert!(matches!(
+            derive_exec_next_token(
+                &persist_op,
+                0,
+                &key_id,
+                "string",
+                val,
+                pre_ttl_7,
+                true,
+                vec![RValue::Int(0), RValue::SimpleString("none".into())],
+            ),
+            Err(RedisEditError::NotFound { .. })
+        ));
+        assert!(matches!(
+            derive_exec_next_token(
+                &persist_op,
+                0,
+                &key_id,
+                "string",
+                val,
+                pre_ttl_7,
+                true,
+                vec![RValue::Int(1)],
+            ),
+            Err(RedisEditError::Other { .. })
+        ));
+        assert_eq!(
+            derive_exec_next_token(
+                &persist_op,
+                0,
+                &key_id,
+                "string",
+                val,
+                pre_ttl_7,
+                true,
+                vec![RValue::Int(1), RValue::SimpleString("string".into())],
+            )
+            .unwrap(),
+            compute_token(0, &key_id, "string", val, TtlTokenMode::ExpireAtMs(-1))
+        );
     }
 }

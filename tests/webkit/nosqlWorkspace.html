@@ -1429,7 +1429,7 @@
         `Redis short key "a:sub:0000" truncated in ${lang}: scrollWidth=${titleEl.scrollWidth} > clientWidth=${titleEl.clientWidth}`,
       );
       const redisActionBtns = [...document.querySelectorAll(".redis-key-actions button")];
-      assert(redisActionBtns.length === 4, `Expected 4 Redis key action buttons in ${lang}`);
+      assert(redisActionBtns.length === 6, `Expected 6 Redis key action buttons in ${lang}`);
       for (const btn of redisActionBtns) {
         const r = btn.getBoundingClientRect();
         assert(r.width > 0 && r.height > 0, `Redis action "${btn.textContent || btn.title}" must be visible (${lang})`);

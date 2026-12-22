@@ -949,4 +949,34 @@ async fn redis_edit_b1_real_server() {
     }).await.unwrap_err();
     assert!(matches!(second_a, RedisEditError::Conflict { .. }), "expected Conflict when A saves again with its pre-B token, got {second_a:?}");
     assert_eq!(redis::cmd("GET").arg("post_exec_k").query_async::<String>(&mut admin).await.unwrap(), "from-b");
+
+    // 13. P2: 1ms PEXPIRE on real Redis either returns NotFound (cross-ms expiry inside MULTI)
+    // or a valid token whose key subsequently expires to NotFound.
+    let ms1_id = STANDARD.encode("ms1_k");
+    let _: () = redis::cmd("SET").arg("ms1_k").arg("ephemeral").query_async(&mut admin).await.unwrap();
+    let ms1_snap = redis_edit::snapshot(r, 0, &ms1_id).await.unwrap();
+    match redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+        db: 0,
+        key_id: ms1_id.clone(),
+        token: ms1_snap.token,
+        op: RedisWriteOp::TtlSet { ttl_ms: 1 },
+        confirm_nonce: None,
+    }).await {
+        Err(RedisEditError::NotFound { .. }) => {
+            assert_eq!(redis::cmd("EXISTS").arg("ms1_k").query_async::<i64>(&mut admin).await.unwrap(), 0);
+        }
+        Ok(resp) => {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            assert_eq!(redis::cmd("EXISTS").arg("ms1_k").query_async::<i64>(&mut admin).await.unwrap(), 0);
+            let after_exp = redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+                db: 0,
+                key_id: ms1_id,
+                token: resp.token,
+                op: RedisWriteOp::StringSet { text: "too-late".into() },
+                confirm_nonce: None,
+            }).await.unwrap_err();
+            assert!(matches!(after_exp, RedisEditError::NotFound { .. }), "expected NotFound after 1ms expiry, got {after_exp:?}");
+        }
+        Err(other_err) => panic!("unexpected error on 1ms PEXPIRE: {other_err:?}"),
+    }
 }
