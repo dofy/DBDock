@@ -390,3 +390,352 @@ async fn editor_cancellation_ownership() {
         }
     }
 }
+
+struct TempRedisServer {
+    port: u16,
+    dir: std::path::PathBuf,
+    child: std::process::Child,
+}
+
+impl TempRedisServer {
+    async fn start() -> Self {
+        use std::process::{Command, Stdio};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+
+        let dir = std::env::temp_dir().join(format!("dbdock-redis-it-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("create temp redis dir");
+
+        let child = Command::new("redis-server")
+            .args([
+                "--port",
+                &port.to_string(),
+                "--bind",
+                "127.0.0.1",
+                "--save",
+                "",
+                "--appendonly",
+                "no",
+                "--dir",
+                dir.to_str().expect("utf8 temp dir"),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn redis-server from PATH");
+
+        let server = Self { port, dir, child };
+        let client = redis::Client::open(format!("redis://127.0.0.1:{port}/")).expect("redis client");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Ok(mut conn) = client.get_multiplexed_async_connection().await {
+                if redis::cmd("PING").query_async::<String>(&mut conn).await.is_ok() {
+                    return server;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!("redis-server failed to respond to PING on port {port}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn admin_conn(&self) -> redis::aio::MultiplexedConnection {
+        let client = redis::Client::open(format!("redis://127.0.0.1:{}/", self.port)).unwrap();
+        client.get_multiplexed_async_connection().await.unwrap()
+    }
+}
+
+impl Drop for TempRedisServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires redis-server in PATH"]
+async fn redis_edit_b1_real_server() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use crate::redis_edit::{
+        self, EditBlockedReason, EditValue, NonceStore, RedisEditError, RedisUpdateRequest,
+        RedisWriteOp, RedisWriteOpKind, MAX_EDITABLE_BYTES,
+    };
+
+    let server = TempRedisServer::start().await;
+    let mut admin = server.admin_conn().await;
+    let mut other = server.admin_conn().await;
+
+    let (sess, _ver, _) = open_session(&cfg(Kind::Redis, "127.0.0.1", server.port, "", ""), Secrets::default())
+        .await
+        .unwrap();
+    let Conn::Redis(r) = &sess.conn else { panic!("expected Redis session") };
+    let nonces = NonceStore::default();
+    let sid = "it-dev-sid";
+
+    // 1. Two-client race -> conflict with remote summary; second client's value preserved.
+    let race_id = STANDARD.encode("race_k");
+    let _: () = redis::cmd("SET").arg("race_k").arg("v1").arg("PX").arg(60_000).query_async(&mut admin).await.unwrap();
+    let snap = redis_edit::snapshot(r, 0, &race_id).await.unwrap();
+    assert!(snap.editable);
+    assert_eq!(snap.value, Some(EditValue::String { text: "v1".into() }));
+    assert!(snap.expire_at_ms.is_some());
+
+    let _: () = redis::cmd("SET").arg("race_k").arg("v2").arg("PX").arg(50_000).query_async(&mut other).await.unwrap();
+    let err = redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+        db: 0,
+        key_id: race_id.clone(),
+        token: snap.token,
+        op: RedisWriteOp::StringSet { text: "stale".into() },
+        confirm_nonce: None,
+    }).await.unwrap_err();
+    match err {
+        RedisEditError::Conflict { remote: Some(remote), .. } => {
+            assert!(remote.exists);
+            assert_eq!(remote.key_type, "string");
+            assert!(remote.ttl_ms > 0);
+            assert!(remote.expire_at_ms.is_some());
+        }
+        other => panic!("expected Conflict with remote summary, got {other:?}"),
+    }
+    let current: String = redis::cmd("GET").arg("race_k").query_async(&mut other).await.unwrap();
+    assert_eq!(current, "v2");
+
+    // 2. string_set preserves TTL (KEEPTTL).
+    let keep_id = STANDARD.encode("ttl_keep");
+    let _: () = redis::cmd("SET").arg("ttl_keep").arg("old").arg("PX").arg(60_000).query_async(&mut admin).await.unwrap();
+    let snap = redis_edit::snapshot(r, 0, &keep_id).await.unwrap();
+    let updated = redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+        db: 0,
+        key_id: keep_id.clone(),
+        token: snap.token,
+        op: RedisWriteOp::StringSet { text: "new".into() },
+        confirm_nonce: None,
+    }).await.unwrap();
+    let val: String = redis::cmd("GET").arg("ttl_keep").query_async(&mut admin).await.unwrap();
+    let pttl: i64 = redis::cmd("PTTL").arg("ttl_keep").query_async(&mut admin).await.unwrap();
+    assert_eq!(val, "new");
+    assert!(pttl > 30_000 && pttl <= 60_000, "unexpected PTTL after KEEPTTL: {pttl}");
+    let after = redis_edit::snapshot(r, 0, &keep_id).await.unwrap();
+    assert_eq!(updated.token, after.token);
+
+    // 3. ttl_set and ttl_persist (including non-string hash key metadata + TTL edits).
+    let ttl_id = STANDARD.encode("ttl_k");
+    let _: () = redis::cmd("SET").arg("ttl_k").arg("v").query_async(&mut admin).await.unwrap();
+    let snap = redis_edit::snapshot(r, 0, &ttl_id).await.unwrap();
+    assert_eq!(snap.ttl_ms, -1);
+    let set_resp = redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+        db: 0,
+        key_id: ttl_id.clone(),
+        token: snap.token,
+        op: RedisWriteOp::TtlSet { ttl_ms: 45_000 },
+        confirm_nonce: None,
+    }).await.unwrap();
+    let pttl: i64 = redis::cmd("PTTL").arg("ttl_k").query_async(&mut admin).await.unwrap();
+    assert!(pttl > 0 && pttl <= 45_000, "unexpected PTTL after ttl_set: {pttl}");
+    let persist_resp = redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+        db: 0,
+        key_id: ttl_id.clone(),
+        token: set_resp.token,
+        op: RedisWriteOp::TtlPersist,
+        confirm_nonce: None,
+    }).await.unwrap();
+    let pttl: i64 = redis::cmd("PTTL").arg("ttl_k").query_async(&mut admin).await.unwrap();
+    assert_eq!(pttl, -1);
+    assert_eq!(persist_resp.token, redis_edit::snapshot(r, 0, &ttl_id).await.unwrap().token);
+
+    let hash_id = STANDARD.encode("hash_k");
+    let _: () = redis::cmd("HSET").arg("hash_k").arg("f").arg("v").query_async(&mut admin).await.unwrap();
+    let hsnap = redis_edit::snapshot(r, 0, &hash_id).await.unwrap();
+    assert!(!hsnap.editable);
+    assert_eq!(hsnap.reason, Some(EditBlockedReason::UnsupportedType));
+    assert!(hsnap.value.is_none());
+    let ht = redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+        db: 0,
+        key_id: hash_id.clone(),
+        token: hsnap.token,
+        op: RedisWriteOp::TtlSet { ttl_ms: 30_000 },
+        confirm_nonce: None,
+    }).await.unwrap();
+    let _: () = redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+        db: 0,
+        key_id: hash_id.clone(),
+        token: ht.token,
+        op: RedisWriteOp::TtlPersist,
+        confirm_nonce: None,
+    }).await.unwrap();
+    assert_eq!(redis::cmd("PTTL").arg("hash_k").query_async::<i64>(&mut admin).await.unwrap(), -1);
+
+    // Verify db selection on dedicated connection leaves session active db unchanged.
+    let db1_id = STANDARD.encode("only_in_db1");
+    let _: () = redis::cmd("SELECT").arg(1).query_async(&mut other).await.unwrap();
+    let _: () = redis::cmd("SET").arg("only_in_db1").arg("hello1").query_async(&mut other).await.unwrap();
+    let db1_snap = redis_edit::snapshot(r, 1, &db1_id).await.unwrap();
+    assert!(db1_snap.editable);
+    assert_eq!(db1_snap.value, Some(EditValue::String { text: "hello1".into() }));
+    assert_eq!(r.db().await, 0);
+    let _: () = redis::cmd("SELECT").arg(0).query_async(&mut other).await.unwrap();
+
+    // 4. Deleted key -> not_found (never recreates).
+    let gone_id = STANDARD.encode("gone_k");
+    let _: () = redis::cmd("SET").arg("gone_k").arg("v").query_async(&mut admin).await.unwrap();
+    let gsnap = redis_edit::snapshot(r, 0, &gone_id).await.unwrap();
+    let _: i64 = redis::cmd("DEL").arg("gone_k").query_async(&mut other).await.unwrap();
+    let err = redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+        db: 0,
+        key_id: gone_id.clone(),
+        token: gsnap.token,
+        op: RedisWriteOp::StringSet { text: "reborn".into() },
+        confirm_nonce: None,
+    }).await.unwrap_err();
+    assert!(matches!(err, RedisEditError::NotFound { .. }), "expected NotFound, got {err:?}");
+    assert_eq!(redis::cmd("EXISTS").arg("gone_k").query_async::<i64>(&mut admin).await.unwrap(), 0);
+    let missing_snap = redis_edit::snapshot(r, 0, &gone_id).await.unwrap();
+    assert!(!missing_snap.editable);
+    assert_eq!(missing_snap.reason, Some(EditBlockedReason::NotFound));
+    assert!(missing_snap.value.is_none());
+
+    // 5. Binary & > 1 MiB strings blocked without leaking editable text.
+    let bin_id = STANDARD.encode("bin_k");
+    let _: () = redis::cmd("SET").arg("bin_k").arg(&[0xffu8, 0xfe, 0x00, 0x80][..]).query_async(&mut admin).await.unwrap();
+    let bsnap = redis_edit::snapshot(r, 0, &bin_id).await.unwrap();
+    assert!(!bsnap.editable);
+    assert_eq!(bsnap.reason, Some(EditBlockedReason::Binary));
+    assert!(bsnap.value.is_none());
+    assert!(matches!(
+        redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+            db: 0,
+            key_id: bin_id,
+            token: bsnap.token,
+            op: RedisWriteOp::StringSet { text: "overwrite".into() },
+            confirm_nonce: None,
+        }).await,
+        Err(RedisEditError::Binary { .. })
+    ));
+
+    let big_id = STANDARD.encode("big_k");
+    let big_bytes = vec![b'x'; MAX_EDITABLE_BYTES + 1];
+    let _: () = redis::cmd("SET").arg("big_k").arg(big_bytes.as_slice()).query_async(&mut admin).await.unwrap();
+    let lsnap = redis_edit::snapshot(r, 0, &big_id).await.unwrap();
+    assert!(!lsnap.editable);
+    assert_eq!(lsnap.reason, Some(EditBlockedReason::TooLarge));
+    assert!(lsnap.value.is_none());
+    assert!(matches!(
+        redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+            db: 0,
+            key_id: big_id,
+            token: lsnap.token,
+            op: RedisWriteOp::StringSet { text: "shrink".into() },
+            confirm_nonce: None,
+        }).await,
+        Err(RedisEditError::TooLarge { .. })
+    ));
+
+    let exact_id = STANDARD.encode("exact_k");
+    let exact_bytes = vec![b'y'; MAX_EDITABLE_BYTES];
+    let _: () = redis::cmd("SET").arg("exact_k").arg(exact_bytes.as_slice()).query_async(&mut admin).await.unwrap();
+    let esnap = redis_edit::snapshot(r, 0, &exact_id).await.unwrap();
+    assert!(esnap.editable);
+    assert_eq!(esnap.reason, None);
+    assert!(matches!(esnap.value, Some(EditValue::String { ref text }) if text.len() == MAX_EDITABLE_BYTES));
+
+    // 6. Production connection confirmation nonce enforcement.
+    let mut prod_cfg = cfg(Kind::Redis, "127.0.0.1", server.port, "", "");
+    prod_cfg.env = "production".into();
+    let (prod_sess, _, _) = open_session(&prod_cfg, Secrets::default()).await.unwrap();
+    let Conn::Redis(prod_r) = &prod_sess.conn else { panic!("expected Redis session") };
+    assert!(prod_r.is_production());
+
+    let prod_id = STANDARD.encode("prod_k");
+    let prod_sid = "it-prod-sid";
+    let _: () = redis::cmd("SET").arg("prod_k").arg("safe").query_async(&mut admin).await.unwrap();
+    let psnap = redis_edit::snapshot(prod_r, 0, &prod_id).await.unwrap();
+
+    // Missing nonce -> confirmation_required.
+    assert!(matches!(
+        redis_edit::update(prod_r, &nonces, prod_sid, RedisUpdateRequest {
+            db: 0, key_id: prod_id.clone(), token: psnap.token.clone(),
+            op: RedisWriteOp::StringSet { text: "bad".into() }, confirm_nonce: None,
+        }).await,
+        Err(RedisEditError::ConfirmationRequired { .. })
+    ));
+    // Wrong opKind nonce.
+    let wrong_op = redis_edit::write_intent(&nonces, prod_sid, 0, &prod_id, RedisWriteOpKind::TtlSet).unwrap();
+    assert!(matches!(
+        redis_edit::update(prod_r, &nonces, prod_sid, RedisUpdateRequest {
+            db: 0, key_id: prod_id.clone(), token: psnap.token.clone(),
+            op: RedisWriteOp::StringSet { text: "bad".into() }, confirm_nonce: Some(wrong_op.nonce),
+        }).await,
+        Err(RedisEditError::ConfirmationRequired { .. })
+    ));
+    // Wrong db nonce.
+    let wrong_db = redis_edit::write_intent(&nonces, prod_sid, 1, &prod_id, RedisWriteOpKind::StringSet).unwrap();
+    assert!(matches!(
+        redis_edit::update(prod_r, &nonces, prod_sid, RedisUpdateRequest {
+            db: 0, key_id: prod_id.clone(), token: psnap.token.clone(),
+            op: RedisWriteOp::StringSet { text: "bad".into() }, confirm_nonce: Some(wrong_db.nonce),
+        }).await,
+        Err(RedisEditError::ConfirmationRequired { .. })
+    ));
+    // Wrong keyId nonce.
+    let wrong_key = redis_edit::write_intent(&nonces, prod_sid, 0, &keep_id, RedisWriteOpKind::StringSet).unwrap();
+    assert!(matches!(
+        redis_edit::update(prod_r, &nonces, prod_sid, RedisUpdateRequest {
+            db: 0, key_id: prod_id.clone(), token: psnap.token.clone(),
+            op: RedisWriteOp::StringSet { text: "bad".into() }, confirm_nonce: Some(wrong_key.nonce),
+        }).await,
+        Err(RedisEditError::ConfirmationRequired { .. })
+    ));
+    assert_eq!(redis::cmd("GET").arg("prod_k").query_async::<String>(&mut admin).await.unwrap(), "safe");
+
+    // Valid nonce succeeds once, reuse fails.
+    let valid = redis_edit::write_intent(&nonces, prod_sid, 0, &prod_id, RedisWriteOpKind::StringSet).unwrap();
+    let updated_prod = redis_edit::update(prod_r, &nonces, prod_sid, RedisUpdateRequest {
+        db: 0, key_id: prod_id.clone(), token: psnap.token,
+        op: RedisWriteOp::StringSet { text: "confirmed".into() },
+        confirm_nonce: Some(valid.nonce.clone()),
+    }).await.unwrap();
+    assert_eq!(redis::cmd("GET").arg("prod_k").query_async::<String>(&mut admin).await.unwrap(), "confirmed");
+    assert!(matches!(
+        redis_edit::update(prod_r, &nonces, prod_sid, RedisUpdateRequest {
+            db: 0, key_id: prod_id, token: updated_prod.token,
+            op: RedisWriteOp::StringSet { text: "reused".into() },
+            confirm_nonce: Some(valid.nonce),
+        }).await,
+        Err(RedisEditError::ConfirmationRequired { .. })
+    ));
+    assert_eq!(redis::cmd("GET").arg("prod_k").query_async::<String>(&mut admin).await.unwrap(), "confirmed");
+
+    // 7. ACL read-only user: snapshot succeeds, update returns acl_denied.
+    let mut acl_cmd = redis::cmd("ACL");
+    for token in [
+        "SETUSER", "ro", "on", ">ropass", "~*",
+        "+getrange", "+type", "+pttl", "+pexpiretime", "+info",
+        "+select", "+watch", "+unwatch", "+multi", "+exec", "+ping", "-@write",
+    ] {
+        acl_cmd.arg(token);
+    }
+    let _: () = acl_cmd.query_async(&mut admin).await.unwrap();
+    let (ro_sess, _, _) = open_session(&cfg(Kind::Redis, "127.0.0.1", server.port, "ro", ""), pw("ropass"))
+        .await
+        .unwrap();
+    let Conn::Redis(ro_r) = &ro_sess.conn else { panic!("expected Redis session") };
+    let ro_id = STANDARD.encode("acl_k");
+    let _: () = redis::cmd("SET").arg("acl_k").arg("immutable").query_async(&mut admin).await.unwrap();
+    let ro_snap = redis_edit::snapshot(ro_r, 0, &ro_id).await.unwrap();
+    assert!(ro_snap.editable);
+    let acl_err = redis_edit::update(ro_r, &nonces, "it-ro-sid", RedisUpdateRequest {
+        db: 0, key_id: ro_id, token: ro_snap.token,
+        op: RedisWriteOp::StringSet { text: "nope".into() },
+        confirm_nonce: None,
+    }).await.unwrap_err();
+    match acl_err {
+        RedisEditError::AclDenied { message } => assert!(message.contains("NOPERM"), "expected NOPERM in {message}"),
+        other => panic!("expected AclDenied, got {other:?}"),
+    }
+    assert_eq!(redis::cmd("GET").arg("acl_k").query_async::<String>(&mut admin).await.unwrap(), "immutable");
+}

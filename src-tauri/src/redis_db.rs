@@ -18,8 +18,10 @@ pub struct RedisConn {
     port: u16,
     user: String,
     password: Option<String>,
+    is_production: bool,
     db: RwLock<i64>,
     conn: RwLock<MultiplexedConnection>,
+    edit_version: RwLock<Option<crate::redis_edit::CachedRedisVersion>>,
 }
 
 #[derive(Serialize)]
@@ -106,7 +108,14 @@ pub fn to_json(v: RValue) -> Value {
 }
 
 impl RedisConn {
-    pub async fn connect(host: &str, port: u16, user: &str, password: Option<String>, db: i64) -> Result<Self> {
+    pub async fn connect(
+        host: &str,
+        port: u16,
+        user: &str,
+        password: Option<String>,
+        db: i64,
+        is_production: bool,
+    ) -> Result<Self> {
         let port = if port == 0 { 6379 } else { port };
         let conn = open(host, port, user, &password, db).await?;
         Ok(Self {
@@ -114,9 +123,30 @@ impl RedisConn {
             port,
             user: user.to_string(),
             password,
+            is_production,
             db: RwLock::new(db),
             conn: RwLock::new(conn),
+            edit_version: RwLock::new(None),
         })
+    }
+
+    pub(crate) fn is_production(&self) -> bool {
+        self.is_production
+    }
+
+    /// Opens a fresh dedicated connection using this session's endpoint/credentials
+    /// (including SSH tunnel mapping when enabled), without sharing the multiplexed handle
+    /// or changing the session's active database. Callers must `SELECT` explicitly.
+    pub(crate) async fn open_dedicated(&self) -> Result<MultiplexedConnection> {
+        open(&self.host, self.port, &self.user, &self.password, 0).await
+    }
+
+    pub(crate) async fn cached_edit_version(&self) -> Option<crate::redis_edit::CachedRedisVersion> {
+        self.edit_version.read().await.clone()
+    }
+
+    pub(crate) async fn set_cached_edit_version(&self, version: crate::redis_edit::CachedRedisVersion) {
+        *self.edit_version.write().await = Some(version);
     }
 
     async fn c(&self) -> MultiplexedConnection {

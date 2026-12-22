@@ -3,6 +3,10 @@ use serde_json::Value;
 use tauri::State;
 
 use crate::redis_db::{KeyValue, RedisConn, ScanPage};
+use crate::redis_edit::{
+    EditSnapshot, RedisEditError, RedisUpdateRequest, RedisUpdateResponse, RedisWriteOpKind,
+    WriteIntent,
+};
 use crate::sessions::{Conn, Session};
 use crate::{AppState, CmdResult, err};
 
@@ -77,4 +81,40 @@ pub(crate) async fn redis_select(
         db: r.db().await,
         dbsize: r.dbsize().await.map_err(err)?,
     })
+}
+
+#[tauri::command]
+pub(crate) async fn redis_edit_snapshot(
+    state: State<'_, AppState>,
+    sid: String,
+    db: u32,
+    key_id: String,
+) -> Result<EditSnapshot, RedisEditError> {
+    let s = state.sessions.get(&sid).map_err(RedisEditError::other)?;
+    let r = redis(&s).map_err(RedisEditError::other)?;
+    crate::redis_edit::snapshot(r, db, &key_id).await
+}
+
+#[tauri::command]
+pub(crate) fn redis_write_intent(
+    state: State<'_, AppState>,
+    sid: String,
+    db: u32,
+    key_id: String,
+    op_kind: RedisWriteOpKind,
+) -> Result<WriteIntent, RedisEditError> {
+    let s = state.sessions.get(&sid).map_err(RedisEditError::other)?;
+    let _ = redis(&s).map_err(RedisEditError::other)?;
+    crate::redis_edit::write_intent(&state.sessions.edit_nonces, &sid, db, &key_id, op_kind)
+}
+
+#[tauri::command]
+pub(crate) async fn redis_update(
+    state: State<'_, AppState>,
+    sid: String,
+    req: RedisUpdateRequest,
+) -> Result<RedisUpdateResponse, RedisEditError> {
+    let s = state.sessions.get(&sid).map_err(RedisEditError::other)?;
+    let r = redis(&s).map_err(RedisEditError::other)?;
+    crate::redis_edit::update(r, &state.sessions.edit_nonces, &sid, req).await
 }
