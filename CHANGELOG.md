@@ -1,5 +1,63 @@
 # DBDock changelog
 
+## 1.6.0
+
+### MongoDB, Redis and SSH
+
+- [#21](https://github.com/dofy/DBDock/pull/21) **Upgrade before editing MongoDB documents with `$`-prefixed fields.** In `{"x":{"$date":0,"s":1}}`, DBDock now keeps `s` when reading and saving the document instead of treating `x` as a date. Shell results also retain sibling fields. Complete Extended JSON wrappers still represent typed values. The fix cannot recover lost data, and MongoDB may still reject writes with top-level `$` fields.
+- [#32](https://github.com/dofy/DBDock/pull/32) The MongoDB editor shows it is busy before sending a save or delete request. After you confirm a Redis command such as `FLUSHDB`, DBDock blocks database switches and key deletion before sending the command. A pending confirmation cannot send a command after the workspace closes.
+- [#23](https://github.com/dofy/DBDock/pull/23) When an import replaces a connection with the same ID and switches or disables SSH authentication, DBDock clears obsolete SSH passwords or key passphrases for that connection only. Upgrading does not scan other connections or erase recovery copies.
+
+**Still open:** Avoid editing MongoDB documents with numeric field names in a compound `_id`: reordering the fields can change which document matches. A nested NaN in a compound `_id` can still block a save. The Shell still displays `$numberDouble` and `$numberLong` wrappers.
+
+### Data grid
+
+- [#22](https://github.com/dofy/DBDock/pull/22) Shift-click or use Shift+Arrow to extend a range. Click a row number to select a row, or Cmd-click to toggle nonadjacent rows. Cmd+C copies multiple cells as tab-separated text, quoting embedded tabs, line breaks and quotes.
+- [#30](https://github.com/dofy/DBDock/pull/30) Drag a column edge or use Option+Left/Right to resize it. Table views remember widths per connection and table. Right-click or press Shift+F10 for copy formats and available actions such as filtering by value or reverting an edit.
+- [#31](https://github.com/dofy/DBDock/pull/31) **Export selection** saves selected cells or rows from a table or SQL result grid as CSV or JSON. It takes a snapshot of loaded data, including staged edits and new rows but excluding rows marked for deletion. It does not fetch additional pages.
+- [#24](https://github.com/dofy/DBDock/pull/24) The selected cell has a clearer outline in dark mode when the grid loses focus.
+
+### Workspace and updates
+
+- [#25](https://github.com/dofy/DBDock/pull/25) Reopen the AI assistant immediately after inserting a SQL draft. The grid scrolls the cell into view before selecting its text for editing. WebKit regression checks now cover cancelled page jumps, health check retries, MongoDB index focus and Vim cursor placement.
+- [#27](https://github.com/dofy/DBDock/pull/27) The main window, settings, debug console and SQL, Redis and MongoDB workspaces load their code on demand. If a workspace fails to load, you can retry or disconnect without closing other sessions.
+- [#28](https://github.com/dofy/DBDock/pull/28) Builds marked by `pnpm install:local` disable in-app updates to protect the local development signature. **For an older local installation, pull the new source and run `pnpm install:local` once to add the marker.** Use the same command for future local updates. Release builds retain in-app updates.
+- [#26](https://github.com/dofy/DBDock/pull/26) Pull requests and pushes to `main` now trigger a macOS build and Node, windowless WebKit and locked Rust tests.
+
+### Planned for 1.6.1, not included in 1.6.0
+
+- Export all results matching the current filter, beyond the loaded selection.
+- Edit Redis values and create keys in the workspace.
+
+### 简体中文
+
+#### MongoDB、Redis 与 SSH
+
+- [#21](https://github.com/dofy/DBDock/pull/21) **编辑包含 `$` 前缀字段的 MongoDB 文档前，请先升级。** 例如，读取并保存 `{"x":{"$date":0,"s":1}}` 时，不再把 `x` 误当作日期而丢掉 `s`。Shell 查询结果也保留同级字段。完整的 Extended JSON 包装仍按对应类型解析。升级不能恢复已丢失的数据，MongoDB 服务端仍可能拒绝写入含顶层 `$` 字段的文档。
+- [#32](https://github.com/dofy/DBDock/pull/32) MongoDB 在发出保存或删除请求前就将文档标为忙碌。确认 `FLUSHDB` 等 Redis 命令后，先锁定切库和删键操作，再发送命令。关闭工作区后，尚未完成的确认不会再触发命令。
+- [#23](https://github.com/dofy/DBDock/pull/23) 导入覆盖同一 ID 的连接并切换 SSH 认证方式或关闭 SSH 时，只清理该连接已停用的 SSH 密码或私钥口令。升级不会批量扫描其他连接，也不会删除历史恢复副本。
+
+**仍需注意：** 请避免编辑复合 `_id` 含数字形字段名的 MongoDB 文档，字段重排可能改变匹配目标。复合 `_id` 中嵌套的 NaN 仍可能导致保存被拒。Shell 仍显示 `$numberDouble` 和 `$numberLong` 包装。
+
+#### 数据网格
+
+- [#22](https://github.com/dofy/DBDock/pull/22) 按住 Shift 点击或配合方向键扩展选区。点击行号选中整行，按住 Cmd 点击可逐行选中或取消选中不连续的行。用 Cmd+C 复制多格时，列间以制表符分隔，单元格内的制表符、换行和引号会被转义。
+- [#30](https://github.com/dofy/DBDock/pull/30) 拖动列边界或按 Option+左右方向键调整列宽，表视图按连接和表记住列宽。右键或按 Shift+F10 打开菜单，选择复制格式，或在可用时按值筛选、还原编辑。
+- [#31](https://github.com/dofy/DBDock/pull/31) **导出选区**可将表数据或 SQL 查询结果中选定的单元格或行保存为 CSV 或 JSON。导出只使用已加载数据的快照，包含暂存的修改和新增行，跳过标记为删除的行，不会额外翻页取数。
+- [#24](https://github.com/dofy/DBDock/pull/24) 深色模式下，焦点离开网格后，选中单元格的边框更清晰。
+
+#### 工作区与更新
+
+- [#25](https://github.com/dofy/DBDock/pull/25) 插入 SQL 草稿后可以立即重新打开 AI 助手。网格进入编辑时先将单元格滚动到可见范围，再选中文字。加强了取消跳页、健康检查重试、MongoDB 索引焦点和 Vim 光标位置的 WebKit 回归检查。
+- [#27](https://github.com/dofy/DBDock/pull/27) 主窗口、设置、调试控制台及 SQL、Redis、MongoDB 工作区按需加载。某个工作区加载失败时可重试或断开连接，无需关闭其他会话。
+- [#28](https://github.com/dofy/DBDock/pull/28) 新版 `pnpm install:local` 为本地开发版添加标记，停用应用内更新以保留本地签名。**旧本地安装需拉取新版源码，运行一次 `pnpm install:local` 重新构建，保护才会生效。** 以后仍用同一命令更新本地版。正式包继续支持应用内更新。
+- [#26](https://github.com/dofy/DBDock/pull/26) 提交拉取请求或向 `main` 推送时，CI 会在 macOS 上构建并运行 Node、无窗口 WebKit 和锁定依赖的 Rust 测试。
+
+#### 1.6.1 计划，不属于 1.6.0
+
+- 导出当前筛选的全部结果，范围不限于已加载的选区。
+- Redis 值编辑与新建键。
+
 ## 1.5.1
 
 > [!WARNING]
@@ -105,8 +163,3 @@
 3. **请避免编辑 MongoDB 复合 `_id` 含数字形字段名的文档。** 读取 `{"b":1,"2":2,"1":3}` 后键顺序可能变为 `1,2,b`，查询过滤器也会改变。匹配数量不为 1 时会报 `document not found`。单测仅证实 BSON 字节变化和匹配数量检查，即使恰好匹配一条，也无法据此确定是原文档。
 4. MongoDB 复合 `_id` 内嵌套的 NaN 可能导致保存被误拒。顶层标量 NaN 不受这一限制。
 5. MongoDB Shell 结果仍显示 `$numberDouble` 和 `$numberLong` 的原始 Extended JSON 包装，表格和树视图简化显示，编辑器保留原文。此项仅影响显示。
-
-## 1.6.0 plans / 1.6.0 计划
-
-- PR-B2 grid multi-selection, column resizing and context menus, plus Redis value editing and key creation, are deferred to 1.6.0.
-- PR-B2 表格多选、列宽调整和上下文菜单，以及 Redis 值编辑和新建键，均延期至 1.6.0。
