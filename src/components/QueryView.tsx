@@ -1,4 +1,4 @@
-import { backendErrorSummary, t, tf } from "../i18n";
+import { backendErrorSummary, t, tf, tfPlural } from "../i18n";
 import { AlertTriangle, AlignLeft, ChevronDown, FileDown, FileUp, History, ListTree, Play, RotateCw, Square } from "lucide-react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { useFeedbackDialog } from "./FeedbackDialog";
@@ -16,7 +16,8 @@ import { EditorSelection, Prec } from "@codemirror/state";
 import { api, errorDiagnostic, errText, type ExecutionPlan, type Kind, type PlanMode, type QueryResult, type SqlProtection } from "../api";
 import type { CompletionCatalog } from "../sqlCompletionCatalog";
 import { QueryOutput } from "./QueryOutput";
-import { ResultEmpty } from "./DataGrid";
+import { ResultEmpty, type DataGridExportSelection, type DataGridExportSelectionHandle, type GridSelectionSummary } from "./DataGrid";
+import { SelectionExportButton } from "./SelectionExportButton";
 import { ExecutionPlanView } from "./ExecutionPlanView";
 import { InlineErrorCard } from "./InlineErrorCard";
 import { querySqlExtensions } from "../sqlComplete";
@@ -179,6 +180,15 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
   const [elapsed, setElapsed] = useState<number | null>(null);
   const [format, setFormat] = useState<ExportFormat>("csv");
   const [exporting, setExporting] = useState(false);
+  const [exportingSelection, setExportingSelection] = useState(false);
+  const exportSelectionRef = useRef<DataGridExportSelectionHandle | null>(null);
+  const [selectionSummary, setSelectionSummary] = useState<GridSelectionSummary>({
+    mode: "none",
+    rowCount: 0,
+    colCount: 0,
+    cellCount: 0,
+    selectedRows: [],
+  });
   const assistFocus = assistant?.focusRequest != null;
   const [hasSelection, setHasSelection] = useState(false);
   const [showRunOptions, setShowRunOptions] = useState(false);
@@ -546,6 +556,29 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
   );
 
   const cur = results[active];
+  useEffect(() => {
+    if (!cur || showPlan) {
+      setSelectionSummary((prev) => (prev.mode === "none" ? prev : {
+        mode: "none",
+        rowCount: 0,
+        colCount: 0,
+        cellCount: 0,
+        selectedRows: [],
+      }));
+    }
+  }, [cur, showPlan]);
+  const exportSelection = useMemo<DataGridExportSelection>(
+    () => ({
+      fileNameBase: `result-${active + 1}`,
+      disabled: running || exporting,
+      controllerRef: exportSelectionRef,
+      onExportingChange: setExportingSelection,
+    }),
+    [active, running, exporting],
+  );
+  const handleFooterExportSelection = useCallback((fmt: ExportFormat) => {
+    void exportSelectionRef.current?.exportSelection(fmt);
+  }, []);
   const runScope = t(hasSelection ? "Run selected SQL" : "Run current statement");
   const focusEditor = () => ref.current?.view?.focus();
   const editSql = protection !== "browseOnly" && <button type="button" onClick={focusEditor}>{t("Back to SQL editor")}</button>;
@@ -866,6 +899,8 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
               leading={resultLeading}
               banner={staleBanner}
               dimmed={running}
+              exportSelection={exportSelection}
+              onSelectionSummaryChange={setSelectionSummary}
               exportAllAction={cur.truncated && origin?.canExportAll && progress === null ? (
                 <button type="button" className="result-export-all" disabled={running || exporting} onClick={() => void exportResult(true)}>
                   {t("Export all rows")}
@@ -877,6 +912,25 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
                 onClick={() => void message([connectionName, database, origin.time].filter(Boolean).join(" · "), { title: t("Show executed SQL"), preview: origin.sql })}>
                 {origin.time}
               </button>}
+              {!running && cur.columns.length > 0 && cur.rows.length > 0 && (selectionSummary.mode === "range" || selectionSummary.mode === "rows") && (
+                <div className="grid-selection-actions">
+                  <span className="table-selection-summary" role="status" aria-live="polite">
+                    {selectionSummary.mode === "rows"
+                      ? tfPlural(selectionSummary.rowCount, "{count} row selected", "{count} rows selected", { count: selectionSummary.rowCount })
+                      : <>
+                          {tfPlural(selectionSummary.cellCount, "{count} cell selected", "{count} cells selected", { count: selectionSummary.cellCount })}
+                          {selectionSummary.rowCount > 1 && selectionSummary.colCount > 1 && (
+                            <span className="table-selection-dims">({selectionSummary.rowCount}×{selectionSummary.colCount})</span>
+                          )}
+                        </>}
+                  </span>
+                  <SelectionExportButton
+                    disabled={running || exporting || !cur.rows.length}
+                    exporting={exportingSelection}
+                    onExport={handleFooterExportSelection}
+                  />
+                </div>
+              )}
               {cur.columns.length > 0 && <div className="export-result">
                 {progress !== null && <button className="danger" onClick={cancel}>{queued ? t("Queued") : progress} · {t("Cancel")}</button>}
                 <select aria-label={t("Export format")} disabled={exporting} value={format} onChange={(e) => setFormat(e.target.value as ExportFormat)}>

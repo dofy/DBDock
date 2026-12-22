@@ -1,10 +1,12 @@
 import { t, tf, tfPlural } from "../i18n";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from "react";
-import type { Cell, QueryResult } from "../api";
+import { save } from "@tauri-apps/plugin-dialog";
+import { api, errText, type Cell, type QueryResult } from "../api";
+import { serializeResult, type ExportFormat } from "../sqlResultExport";
 import { isImeKey } from "../layers";
 import { useSettings } from "../settings";
 import { useToast } from "./Toast";
-import { Braces, ChevronDown, ChevronUp, CircleSlash, Copy, Filter, Table2, Trash2, Undo2, X } from "lucide-react";
+import { Braces, ChevronDown, ChevronUp, CircleSlash, Copy, FileDown, Filter, Table2, Trash2, Undo2, X } from "lucide-react";
 import emptyResultsArt from "../assets/empty-results.webp";
 import {
   clampColumnWidth,
@@ -29,6 +31,7 @@ import {
 import {
   EMPTY_SELECTION,
   extendRangeSelection,
+  extractSelectionResult,
   getRowSelectionSlice,
   getSelectedCells,
   getSelectionFocus,
@@ -38,6 +41,7 @@ import {
   RANGE_EDGE_BOTTOM,
   RANGE_EDGE_TOP,
   reconcileSelection,
+  sanitizeExportFileName,
   selectionsEqual,
   selectSingleCell,
   selectWholeRow,
@@ -88,8 +92,23 @@ export interface GridContextMenuExtraItem {
   icon?: ReactNode;
   disabled?: boolean;
   danger?: boolean;
-  group?: "copy" | "edit" | "filter" | "danger";
+  group?: "copy" | "export" | "edit" | "filter" | "danger";
   onSelect: (context: GridContextMenuContext) => void;
+}
+
+export interface DataGridExportSelectionHandle {
+  exportSelection: (format: ExportFormat) => Promise<void>;
+}
+
+export interface DataGridExportSelection {
+  /** Base filename (e.g. table name or "result-1"), sanitized via sanitizeExportFileName. */
+  fileNameBase?: string;
+  /** Disables export triggers while the host view is loading or busy. */
+  disabled?: boolean;
+  /** Optional ref exposing the export trigger to host footer controls. */
+  controllerRef?: RefObject<DataGridExportSelectionHandle | null>;
+  /** Optional callback notified when an in-flight selection export starts or ends. */
+  onExportingChange?: (exporting: boolean) => void;
 }
 
 export interface Selection {
@@ -160,8 +179,26 @@ interface Props {
   canFilterByValue?: (column: string, value: Cell) => boolean;
   /** Disables "Filter by value" while the host table is loading or busy. */
   filterByValueDisabled?: boolean;
+  /** Opt-in frontend-only selection export (CSV/JSON) via native save dialog + write_sql_file. */
+  exportSelection?: DataGridExportSelection;
   /** Extensibility seam for host views (e.g. export selection) to append context menu items. */
   contextMenuExtraItems?: (context: GridContextMenuContext) => readonly GridContextMenuExtraItem[];
+}
+
+function formatExportSelectionToast(summary: GridSelectionSummary, format: ExportFormat): string {
+  if (summary.mode === "rows") {
+    return format === "csv"
+      ? tfPlural(summary.rowCount, "Exported {count} row as CSV", "Exported {count} rows as CSV", { count: summary.rowCount })
+      : tfPlural(summary.rowCount, "Exported {count} row as JSON", "Exported {count} rows as JSON", { count: summary.rowCount });
+  }
+  if (summary.mode === "range") {
+    return format === "csv"
+      ? tf("Exported {rows}×{cols} cells as CSV", { rows: summary.rowCount, cols: summary.colCount })
+      : tf("Exported {rows}×{cols} cells as JSON", { rows: summary.rowCount, cols: summary.colCount });
+  }
+  return format === "csv"
+    ? tfPlural(summary.cellCount, "Exported {count} cell as CSV", "Exported {count} cells as CSV", { count: summary.cellCount })
+    : tfPlural(summary.cellCount, "Exported {count} cell as JSON", "Exported {count} cells as JSON", { count: summary.cellCount });
 }
 
 export function ResultEmpty({ title, detail, action, illustrated }: {
@@ -477,6 +514,7 @@ export function DataGrid({
   onFilterByValue,
   canFilterByValue,
   filterByValueDisabled,
+  exportSelection,
   contextMenuExtraItems,
 }: Props) {
   // Subscribe to settings so language changes update localized labels and controls immediately.
@@ -498,6 +536,13 @@ export function DataGrid({
   const [measuredColWidths, setMeasuredColWidths] = useState<Record<number, number>>({});
   const [resizingCol, setResizingCol] = useState<number | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [exportingSelection, setExportingSelection] = useState(false);
+  const exportingSelectionRef = useRef(false);
+  const mountedRef = useRef(true);
+  const exportSelectionRef = useRef(exportSelection);
+  exportSelectionRef.current = exportSelection;
+  const columnsRef = useRef(columns);
+  columnsRef.current = columns;
   const [keyboardMenuTick, setKeyboardMenuTick] = useState(0);
   const pendingKeyboardMenuRef = useRef<Selection | null>(null);
   const tableRef = useRef<HTMLTableElement>(null);
@@ -1266,7 +1311,106 @@ export function DataGrid({
     if (p !== undefined) return p;
     return result.rows[r]?.[c];
   };
+  const valueAtRef = useRef(valueAt);
+  valueAtRef.current = valueAt;
   const selected = hasSel && sel ? valueAt(sel.r, sel.c) : undefined;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (exportingSelectionRef.current) {
+        exportSelectionRef.current?.onExportingChange?.(false);
+      }
+    };
+  }, []);
+
+  const runExportSelection = useCallback(
+    async (format: ExportFormat) => {
+      const cfg = exportSelectionRef.current;
+      if (!mountedRef.current || !cfg || cfg.disabled || exportingSelectionRef.current) return;
+      const currentSel = effectiveSelRef.current;
+      const currentCols = columnsRef.current;
+      const currentRowCount = rowCountRef.current;
+      if (!currentCols.length || !currentRowCount) return;
+
+      // Capture an immutable snapshot synchronously before awaiting the native save dialog so
+      // later dataset refreshes, table switches, or selection mutations cannot corrupt the file,
+      // while deferring serialization until after a valid save path is confirmed.
+      const summary = summarizeSelection(currentSel, currentCols.length);
+      if (summary.cellCount === 0) return;
+      const currentEditing = editingRef.current;
+      const includeRow = currentEditing
+        ? (r: number) => currentEditing.rowState(r) !== "deleted"
+        : undefined;
+      const snapshot = extractSelectionResult(currentSel, currentCols, valueAtRef.current, {
+        includeRow,
+        rowCount: currentRowCount,
+      });
+      if (!snapshot.columns.length || !snapshot.rows.length) return;
+
+      const exportedRowCount = snapshot.rows.length;
+      const exportedColCount = snapshot.columns.length;
+      const exportedCellCount = exportedRowCount * exportedColCount;
+      const exportedSummary: GridSelectionSummary = {
+        ...summary,
+        mode:
+          summary.mode === "rows"
+            ? "rows"
+            : exportedCellCount <= 1
+              ? "cell"
+              : "range",
+        rowCount: exportedRowCount,
+        colCount: exportedColCount,
+        cellCount: exportedCellCount,
+        selectedRows: summary.selectedRows.filter(
+          (r) => r >= 0 && r < currentRowCount && (!includeRow || includeRow(r)),
+        ),
+      };
+
+      const defaultPath = sanitizeExportFileName(cfg.fileNameBase, format);
+      const ext: ExportFormat = format === "json" ? "json" : "csv";
+      const filterName = ext === "json" ? "JSON" : "CSV";
+
+      exportingSelectionRef.current = true;
+      setExportingSelection(true);
+      cfg.onExportingChange?.(true);
+      try {
+        const path = await save({
+          defaultPath,
+          filters: [{ name: filterName, extensions: [ext] }],
+        });
+        if (typeof path !== "string" || !path || !mountedRef.current) return;
+        const payload = serializeResult(snapshot, ext);
+        await api.writeSqlFile(path, payload);
+        if (!mountedRef.current) return;
+        toast("ok", formatExportSelectionToast(exportedSummary, ext));
+      } catch (e) {
+        if (!mountedRef.current) return;
+        const detail = errText(e).trim();
+        toast("error", detail ? tf("Export failed: {error}", { error: detail }) : t("Export failed. Try again."));
+      } finally {
+        exportingSelectionRef.current = false;
+        if (mountedRef.current) {
+          setExportingSelection(false);
+          exportSelectionRef.current?.onExportingChange?.(false);
+        }
+      }
+    },
+    [toast],
+  );
+
+  useLayoutEffect(() => {
+    const ref = exportSelection?.controllerRef;
+    if (!ref) return;
+    const handle: DataGridExportSelectionHandle = {
+      exportSelection: runExportSelection,
+    };
+    ref.current = handle;
+    return () => {
+      if (ref.current === handle) ref.current = null;
+    };
+  }, [exportSelection?.controllerRef, runExportSelection]);
 
   const tableStyle = useMemo<CSSProperties | undefined>(() => {
     const entries: [string, string][] = [];
@@ -1383,6 +1527,38 @@ export function DataGrid({
       },
     ];
 
+    const hasExportableRow = summary.selectedRows.some(
+      (r) => r >= 0 && r < result.rows.length && (!editing || editing.rowState(r) !== "deleted"),
+    );
+
+    const exportDisabled =
+      !exportSelection ||
+      !!exportSelection.disabled ||
+      exportingSelection ||
+      summary.cellCount === 0 ||
+      !hasExportableRow ||
+      !result.rows.length ||
+      !columns.length;
+
+    const exportItems: GridContextMenuItem[] = exportSelection
+      ? [
+          {
+            id: "export-selection-csv",
+            label: t("Export selection as CSV…"),
+            icon: <FileDown size={14} />,
+            disabled: exportDisabled,
+            onSelect: () => runAction(() => { void runExportSelection("csv"); }),
+          },
+          {
+            id: "export-selection-json",
+            label: t("Export selection as JSON…"),
+            icon: <FileDown size={14} />,
+            disabled: exportDisabled,
+            onSelect: () => runAction(() => { void runExportSelection("json"); }),
+          },
+        ]
+      : [];
+
     const editItems: GridContextMenuItem[] = [
       {
         id: "set-null",
@@ -1459,6 +1635,7 @@ export function DataGrid({
           onSelect: () => runAction(() => extra.onSelect(ctx)),
         };
         if (extra.group === "copy") copyItems.push(mapped);
+        else if (extra.group === "export") exportItems.push(mapped);
         else if (extra.group === "edit") editItems.push(mapped);
         else if (extra.group === "danger") dangerItems.push(mapped);
         else filterItems.push(mapped);
@@ -1467,12 +1644,13 @@ export function DataGrid({
 
     return [
       { id: "copy", items: copyItems },
+      { id: "export", items: exportItems },
       { id: "edit", items: editItems },
       { id: "filter", items: filterItems },
       { id: "danger", items: dangerItems },
     ];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [contextMenu, columns, result.rows, effectiveSel, editing, onFilterByValue, canFilterByValue, filterByValueDisabled, contextMenuExtraItems, focusGridBodyFromPointer, toast]);
+  }, [contextMenu, columns, result.rows, effectiveSel, editing, onFilterByValue, canFilterByValue, filterByValueDisabled, exportSelection, exportingSelection, runExportSelection, contextMenuExtraItems, focusGridBodyFromPointer, toast]);
 
   if (!columns.length) {
     return (

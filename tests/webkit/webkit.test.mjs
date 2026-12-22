@@ -140,6 +140,8 @@ for (const [fixture, name, opts] of [
   ["dataGridMultiSelect.html", "supports DataGrid range selection, Shift+Arrow virtual scrolling, Cmd+Click multi-row selection, WHERE focus transfer and RFC 4180 TSV copy", { width: 1280, height: 800 }],
   ["dataGridResizeAndMenu.html?viewport=1280x800", "supports DataGrid column resizing (drag, keyboard, persistence) and keyboard-reachable context menu actions", { width: 1280, height: 800 }],
   ["dataGridResizeAndMenu.html?viewport=760x480", "clamps DataGrid context menu inside 760x480 narrow viewport", { width: 760, height: 480 }],
+  ["dataGridExportSelection.html?viewport=1280x800", "supports DataGrid selection export (CSV/JSON) in TableView and QueryView with race/unmount/memo safety", { width: 1280, height: 800 }],
+  ["dataGridExportSelection.html?viewport=760x480", "collapses footer Export selection button to icon-only and flips dropdown upward inside 760x480", { width: 760, height: 480 }],
   ["mongoLoadingBusy.html?viewport=1280x800", "separates MongoDB collections loading/error/empty states, guards Indexes busy/focus/long-error at 1280x800", { width: 1280, height: 800 }],
   ["mongoLoadingBusy.html?viewport=760x480", "separates MongoDB collections loading/error/empty states, guards Indexes busy/focus/long-error at 760x480", { width: 760, height: 480 }],
 ]) {
