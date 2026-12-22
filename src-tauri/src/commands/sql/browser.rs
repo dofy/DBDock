@@ -10,7 +10,7 @@ use crate::sessions::{Conn, Session};
 use crate::sql::{Change, QueryResult, SqlPool, TableData, TableInfo};
 use crate::sql_browser::{TableFilter, TableMetadata};
 use crate::sql_schema::SchemaChange;
-use crate::sql_transfer::{ActiveSqliteTransaction, ExportFormat, FilteredExport};
+use crate::sql_transfer::{ExportFailure, ExportFormat, FilteredExport, PendingExport};
 use crate::store::SqlProtection;
 use crate::{AppState, CmdResult, err};
 
@@ -56,22 +56,30 @@ pub(crate) async fn browser_request<T>(
     request_id: &str,
     operation: impl std::future::Future<Output = CmdResult<T>>,
 ) -> CmdResult<T> {
-    registered_request(&state.browser_requests, request_id, operation).await
+    registered_request(
+        &state.browser_requests,
+        request_id,
+        browser_cancelled,
+        operation,
+    )
+    .await
 }
 
-async fn registered_request<T, E: From<&'static str>>(
+fn browser_cancelled() -> String {
+    "browser request cancelled".into()
+}
+
+async fn registered_request<T, E>(
     requests: &Mutex<HashMap<String, watch::Sender<bool>>>,
     request_id: &str,
+    on_cancel: impl Fn() -> E,
     operation: impl std::future::Future<Output = Result<T, E>>,
 ) -> Result<T, E> {
     let mut cancelled = {
         let requests = requests.lock().unwrap();
-        requests
-            .get(request_id)
-            .ok_or("browser request cancelled")?
-            .subscribe()
+        requests.get(request_id).ok_or_else(&on_cancel)?.subscribe()
     };
-    let result = wait_for_browser_request(&mut cancelled, operation).await;
+    let result = wait_for_browser_request(&mut cancelled, &on_cancel, operation).await;
     // Cancellation can race the last poll. Never commit a cancelled request
     // or remove a newer registration that reused its ID.
     let mut requests = requests.lock().unwrap();
@@ -79,22 +87,23 @@ async fn registered_request<T, E: From<&'static str>>(
         .get(request_id)
         .is_none_or(|sender| !cancelled.same_channel(&sender.subscribe()))
     {
-        return Err("browser request cancelled".into());
+        return Err(on_cancel());
     }
     requests.remove(request_id);
     result
 }
 
-async fn wait_for_browser_request<T, E: From<&'static str>>(
+async fn wait_for_browser_request<T, E>(
     cancelled: &mut tokio::sync::watch::Receiver<bool>,
+    on_cancel: impl Fn() -> E,
     operation: impl std::future::Future<Output = Result<T, E>>,
 ) -> Result<T, E> {
     if *cancelled.borrow() {
-        return Err("browser request cancelled".into());
+        return Err(on_cancel());
     }
     tokio::select! {
         biased;
-        _ = cancelled.changed() => Err("browser request cancelled".into()),
+        _ = cancelled.changed() => Err(on_cancel()),
         result = operation => result,
     }
 }
@@ -352,25 +361,20 @@ pub(crate) async fn sql_export_query(
     .await
 }
 
-fn export_error(code: &str, message: &str) -> InvokeError {
-    InvokeError(serde_json::json!({ "code": code, "message": message }))
+fn export_error(kind: ExportFailure) -> InvokeError {
+    InvokeError(serde_json::json!({ "kind": kind, "message": kind.to_string() }))
 }
 
 fn table_export_failure(filtered: bool, error: anyhow::Error) -> InvokeError {
     if !filtered {
         return err(error).into();
     }
-    if error.is::<ActiveSqliteTransaction>() {
-        export_error("transactionActive", &error.to_string())
-    } else if error.is::<sqlx::Error>() {
-        export_error(
-            "queryFailed",
-            "Cannot export matching rows. Check the filter and reload the table.",
-        )
-    } else if error.is::<std::io::Error>() || error.is::<tokio::task::JoinError>() {
-        export_error("writeFailed", "Cannot write the export file.")
+    if let Some(kind) = error.downcast_ref::<ExportFailure>() {
+        export_error(*kind)
+    } else if error.is::<std::io::Error>() {
+        export_error(ExportFailure::Io)
     } else {
-        export_error("invalidScope", "Invalid table export scope")
+        export_error(ExportFailure::Other)
     }
 }
 
@@ -390,10 +394,24 @@ struct TableExportRequest {
 }
 
 impl TableExportRequest {
+    fn legacy_body(body: &Value) -> bool {
+        let fields = [
+            "sessionId",
+            "requestId",
+            "schema",
+            "table",
+            "path",
+            "format",
+        ];
+        body.as_object().is_some_and(|args| {
+            args.len() == fields.len() && fields.iter().all(|key| args.contains_key(*key))
+        })
+    }
+
     // Tauri ignores extra argument names, and serde accepts positional structs
     // and null Option fields. Only the exact legacy shape implies a full table.
     fn parse(body: &Value) -> Result<Self, InvokeError> {
-        let invalid = || export_error("invalidScope", "Invalid table export scope");
+        let invalid = || export_error(ExportFailure::FilterRejected);
         let args = body.as_object().ok_or_else(invalid)?;
         if args.values().any(Value::is_null) || !body["format"].is_string() {
             return Err(invalid());
@@ -429,56 +447,66 @@ impl TableExportRequest {
             protection,
             self.filtered.as_ref().and_then(|f| f.filter.as_deref()),
         )
-        .map_err(|message| export_error("protected", &message))
+        .map_err(|_| export_error(ExportFailure::ProtectionDenied))
     }
 
     fn target<'a>(&self, pool: Option<&'a SqlPool>) -> Result<&'a SqlPool, InvokeError> {
         if self.filtered.is_some() && matches!(pool, None | Some(SqlPool::D1(_))) {
-            return Err(export_error(
-                "unsupported",
-                "Filtered export is unavailable for this database.",
-            ));
+            return Err(export_error(ExportFailure::Unsupported));
         }
         pool.ok_or_else(|| "not a SQL session".into())
     }
+
+    async fn stage(
+        self,
+        pool: Option<&SqlPool>,
+        protection: SqlProtection,
+        progress: impl FnMut(u64),
+    ) -> Result<PendingExport, InvokeError> {
+        let pool = self.target(pool)?;
+        self.check_filter(protection)?;
+        let filtered = self.filtered.is_some();
+        pool.stage_table_export(
+            &self.schema,
+            &self.table,
+            std::path::Path::new(&self.path),
+            self.format,
+            self.filtered,
+            progress,
+        )
+        .await
+        .map_err(|e| table_export_failure(filtered, e))
+    }
 }
 
-#[tauri::command]
-pub(crate) async fn sql_export_table(
-    state: State<'_, AppState>,
-    webview: Webview,
-    request: Request<'_>,
-    request_id: String,
+async fn run_table_export<F: Future<Output = Result<PendingExport, InvokeError>>>(
+    requests: &Mutex<HashMap<String, watch::Sender<bool>>>,
+    body: &Value,
+    stage: impl FnOnce(TableExportRequest) -> F,
 ) -> Result<u64, InvokeError> {
-    let (pending, filtered) = registered_request(&state.browser_requests, &request_id, async {
-        let InvokeBody::Json(body) = request.body() else {
-            return Err(export_error("invalidScope", "Invalid table export scope"));
-        };
-        let mut args = TableExportRequest::parse(body)?;
-        let progress = args
-            .progress
-            .take()
-            .map(|id| id.channel_on::<_, u64>(webview));
-        let s = state.sessions.get(&args.session_id)?;
-        let pool = args.target(matches!(&s.conn, Conn::Sql(_)).then(|| browser_pool(&s)))?;
-        args.check_filter(s.sql_protection)?;
-        let filtered = args.filtered.is_some();
-        let pending = pool
-            .stage_table_export(
-                &args.schema,
-                &args.table,
-                std::path::Path::new(&args.path),
-                args.format,
-                args.filtered,
-                |n| {
-                    if let Some(channel) = &progress {
-                        let _ = channel.send(n);
-                    }
-                },
-            )
-            .await
-            .map_err(|e| table_export_failure(filtered, e))?;
-        Ok((pending, filtered))
+    let legacy = TableExportRequest::legacy_body(body);
+    let invalid = || {
+        if legacy {
+            InvokeError::from("Invalid table export arguments")
+        } else {
+            export_error(ExportFailure::FilterRejected)
+        }
+    };
+    let args = TableExportRequest::parse(body).map_err(|_| invalid());
+    let filtered = match &args {
+        Ok(args) => args.filtered.is_some(),
+        Err(_) => !legacy,
+    };
+    let request_id = body["requestId"].as_str().ok_or_else(invalid)?;
+    let on_cancel = || {
+        if filtered {
+            export_error(ExportFailure::Cancelled)
+        } else {
+            browser_cancelled().into()
+        }
+    };
+    let pending = registered_request(requests, request_id, on_cancel, async {
+        stage(args?).await
     })
     .await?;
     // Dropping an in-flight Tokio rename would not stop the filesystem operation.
@@ -486,6 +514,40 @@ pub(crate) async fn sql_export_table(
         .publish()
         .await
         .map_err(|e| table_export_failure(filtered, e))
+}
+
+#[tauri::command]
+pub(crate) async fn sql_export_table(
+    state: State<'_, AppState>,
+    webview: Webview,
+    request: Request<'_>,
+) -> Result<u64, InvokeError> {
+    let InvokeBody::Json(body) = request.body() else {
+        return Err(export_error(ExportFailure::FilterRejected));
+    };
+    let state = state.inner();
+    run_table_export(&state.browser_requests, body, |mut args| async move {
+        let progress = args
+            .progress
+            .take()
+            .map(|id| id.channel_on::<_, u64>(webview));
+        let filtered = args.filtered.is_some();
+        let s = state.sessions.get(&args.session_id).map_err(|message| {
+            if filtered {
+                export_error(ExportFailure::Other)
+            } else {
+                message.into()
+            }
+        })?;
+        let pool = matches!(&s.conn, Conn::Sql(_)).then(|| browser_pool(&s));
+        args.stage(pool, s.sql_protection, |n| {
+            if let Some(channel) = &progress {
+                let _ = channel.send(n);
+            }
+        })
+        .await
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -504,6 +566,13 @@ mod tests {
         body
     }
 
+    fn assert_rejection(error: InvokeError, kind: &str) {
+        let object = error.0.as_object().expect("IPC must reject with an object");
+        assert_eq!(object.len(), 2);
+        assert_eq!(object["kind"], kind);
+        assert!(object["message"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
     #[test]
     fn table_export_accepts_legacy_and_explicit_sources_and_checks_effective_protection() {
         use SqlProtection::*;
@@ -520,9 +589,9 @@ mod tests {
         }}));
         raw.check_filter(Automatic).unwrap();
         for protection in [Confirm, BrowseOnly, Automatic.effective("production")] {
-            assert_eq!(
-                raw.check_filter(protection).unwrap_err().0["code"],
-                "protected"
+            assert_rejection(
+                raw.check_filter(protection).unwrap_err(),
+                "protection_denied",
             );
             visual.check_filter(protection).unwrap();
         }
@@ -538,28 +607,30 @@ mod tests {
         .unwrap();
         // MongoDB sessions have no SQL browser pool.
         for pool in [None, Some(&d1)] {
-            let error = request.target(pool).err().unwrap().0;
-            assert_eq!(error["code"], "unsupported");
-            assert!(error["message"].is_string());
+            assert_rejection(request.target(pool).err().unwrap(), "unsupported");
         }
         let legacy = TableExportRequest::parse(&export_request(json!({}))).unwrap();
         assert!(legacy.target(Some(&d1)).is_ok());
         assert_eq!(legacy.target(None).err().unwrap().0, "not a SQL session");
         let failure = sqlx::Error::Protocol("private data".to_owned());
-        let error = table_export_failure(true, failure.into()).0;
-        assert_eq!(error["code"], "queryFailed");
-        assert!(!error.to_string().contains("private data"));
-        assert_eq!(
-            table_export_failure(true, ActiveSqliteTransaction.into()).0["code"],
-            "transactionActive"
+        let error = table_export_failure(true, failure.into());
+        assert!(!error.0.to_string().contains("private data"));
+        assert_rejection(error, "other");
+        let transaction = table_export_failure(true, ExportFailure::TransactionActive.into());
+        assert!(
+            transaction.0["message"]
+                .as_str()
+                .unwrap()
+                .contains("Commit or roll back")
         );
-        assert_eq!(
-            table_export_failure(true, std::io::Error::other("write").into()).0["code"],
-            "writeFailed"
+        assert_rejection(transaction, "transaction_active");
+        assert_rejection(
+            table_export_failure(true, std::io::Error::other("write").into()),
+            "io",
         );
-        assert_eq!(
-            table_export_failure(true, anyhow::anyhow!("bad")).0["code"],
-            "invalidScope"
+        assert_rejection(
+            table_export_failure(true, ExportFailure::FilterRejected.into()),
+            "filter_rejected",
         );
         assert_eq!(
             table_export_failure(false, anyhow::anyhow!("legacy")).0,
@@ -574,7 +645,7 @@ mod tests {
             let error = TableExportRequest::parse(&body)
                 .err()
                 .expect("must reject invalid scope");
-            assert_eq!(error.0["code"], "invalidScope", "{body}");
+            assert_rejection(error, "filter_rejected");
         };
         for extra in [
             json!({"source":null}),
@@ -620,6 +691,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn table_export_command_preserves_error_kinds_and_legacy_strings() {
+        async fn run(db: &SqlPool, body: &Value, mode: SqlProtection) -> Result<u64, InvokeError> {
+            let requests = Mutex::new(HashMap::from([("r".to_string(), watch::channel(false).0)]));
+            let result =
+                run_table_export(&requests, body, |args| args.stage(Some(db), mode, |_| {})).await;
+            assert!(requests.lock().unwrap().is_empty());
+            result
+        }
+        use SqlProtection::{Automatic, Confirm};
+        let db = SqlPool::Lite(
+            sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .unwrap(),
+        );
+        db.editor_results("CREATE TABLE sample(id INTEGER); INSERT INTO sample VALUES (1)")
+            .await
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("dbdock-errors-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("result.csv");
+        std::fs::write(&path, "previous").unwrap();
+        let valid = export_request(json!({"path":path,"source":"filtered",
+            "filtered":{"filter":"id>0","orderDesc":false}}));
+        let bad_format = export_request(json!({"path":path,"format":"invalid"}));
+        assert!(
+            run(&db, &bad_format, Automatic)
+                .await
+                .unwrap_err()
+                .0
+                .is_string()
+        );
+        let mut bad_filtered = valid.clone();
+        bad_filtered["format"] = json!("invalid");
+        assert_rejection(
+            run(&db, &bad_filtered, Automatic).await.unwrap_err(),
+            "filter_rejected",
+        );
+        for raw in [
+            "  ",
+            "id>0 LIMIT 1",
+            "id>0; SELECT 1",
+            "id >",
+            "missing = 1",
+        ] {
+            let mut bad = valid.clone();
+            bad["filtered"]["filter"] = json!(raw);
+            assert_rejection(
+                run(&db, &bad, Automatic).await.unwrap_err(),
+                "filter_rejected",
+            );
+        }
+        assert_rejection(
+            run(&db, &valid, Confirm).await.unwrap_err(),
+            "protection_denied",
+        );
+        db.editor_results("BEGIN; INSERT INTO sample VALUES (2)")
+            .await
+            .unwrap();
+        assert_rejection(
+            run(&db, &valid, Automatic).await.unwrap_err(),
+            "transaction_active",
+        );
+        db.editor_results("ROLLBACK").await.unwrap();
+        let missing = dir.join("missing").join("result.csv");
+        let mut bad_path = valid.clone();
+        bad_path["path"] = json!(missing);
+        assert_rejection(run(&db, &bad_path, Automatic).await.unwrap_err(), "io");
+        let legacy = export_request(json!({"path":missing}));
+        assert!(
+            run(&db, &legacy, Automatic)
+                .await
+                .unwrap_err()
+                .0
+                .is_string()
+        );
+        let target = dir.join("target");
+        std::fs::create_dir(&target).unwrap();
+        bad_path["path"] = json!(target);
+        assert_rejection(run(&db, &bad_path, Automatic).await.unwrap_err(), "io");
+        std::fs::remove_dir(target).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(run(&db, &valid, Automatic).await.unwrap(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn cancelled_table_export_cannot_publish_or_remove_a_newer_request() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
@@ -640,6 +800,9 @@ mod tests {
         let path = dir.join("test.csv");
         std::fs::write(&path, "previous").unwrap();
         let requests = Mutex::new(HashMap::new());
+        let body = export_request(
+            json!({"path":path,"source":"filtered","filtered":{"filter":"id>0","orderDesc":false}}),
+        );
         for during_stream in [true, false] {
             requests
                 .lock()
@@ -650,35 +813,25 @@ mod tests {
                 map.remove("r").unwrap().send_replace(true);
                 map.insert("r".into(), watch::channel(false).0);
             };
-            let result = registered_request(&requests, "r", async {
-                let scope =
-                    serde_json::from_value(json!({"filter":"id>0","orderDesc":false})).unwrap();
-                let staged = db
-                    .stage_table_export(
-                        "main",
-                        "sample",
-                        &path,
-                        ExportFormat::Csv,
-                        Some(scope),
-                        |n| {
-                            if during_stream && n == 1000 {
-                                cancel();
-                            }
-                        },
-                    )
-                    .await
-                    .map_err(err)?;
+            let result = run_table_export(&requests, &body, |args| async {
+                let staged = args
+                    .stage(Some(&db), SqlProtection::Automatic, |n| {
+                        if during_stream && n == 1000 {
+                            cancel();
+                        }
+                    })
+                    .await?;
                 if !during_stream {
                     cancel();
                 }
-                Ok::<_, String>(staged)
+                Ok(staged)
             })
             .await;
-            assert_eq!(result.err().as_deref(), Some("browser request cancelled"));
+            assert_rejection(result.unwrap_err(), "cancelled");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
             assert_eq!(
-                registered_request(&requests, "r", async { Ok::<_, String>(7) })
+                registered_request(&requests, "r", browser_cancelled, async { Ok(7) })
                     .await
                     .unwrap(),
                 7
@@ -690,12 +843,26 @@ mod tests {
             .unwrap()
             .insert("r".into(), watch::channel(false).0);
         let bad = export_request(json!({"source":"filtered"}));
-        assert!(
-            registered_request(&requests, "r", async { TableExportRequest::parse(&bad) })
-                .await
-                .is_err()
+        async fn never(_: TableExportRequest) -> Result<PendingExport, InvokeError> {
+            panic!("invalid or cancelled request reached the writer")
+        }
+        assert_rejection(
+            run_table_export(&requests, &bad, never).await.unwrap_err(),
+            "filter_rejected",
         );
         assert!(requests.lock().unwrap().is_empty());
+        assert_rejection(
+            run_table_export(&requests, &body, never).await.unwrap_err(),
+            "cancelled",
+        );
+        let legacy = export_request(json!({}));
+        assert_eq!(
+            run_table_export(&requests, &legacy, never)
+                .await
+                .unwrap_err()
+                .0,
+            "browser request cancelled"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -716,7 +883,7 @@ mod tests {
         let dropped = Arc::new(AtomicBool::new(false));
         let flag = DropFlag(dropped.clone());
         let task = tokio::spawn(async move {
-            super::wait_for_browser_request(&mut receiver, async move {
+            super::wait_for_browser_request(&mut receiver, browser_cancelled, async move {
                 let _flag = flag;
                 std::future::pending::<super::CmdResult<()>>().await
             })
@@ -730,16 +897,20 @@ mod tests {
         );
         assert!(dropped.load(Ordering::SeqCst));
         assert_eq!(
-            super::wait_for_browser_request(&mut other_receiver, async { Ok::<_, String>(42) })
-                .await
-                .unwrap(),
+            super::wait_for_browser_request(&mut other_receiver, browser_cancelled, async {
+                Ok(42)
+            })
+            .await
+            .unwrap(),
             42
         );
         let mut already_cancelled = sender.subscribe();
         assert!(
-            super::wait_for_browser_request(&mut already_cancelled, async { Ok::<_, String>(()) })
-                .await
-                .is_err()
+            super::wait_for_browser_request(&mut already_cancelled, browser_cancelled, async {
+                Ok(())
+            })
+            .await
+            .is_err()
         );
     }
 }

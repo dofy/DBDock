@@ -45,24 +45,41 @@ struct ExportSelect {
     filtered: bool,
 }
 
-#[derive(Debug)]
-pub(crate) struct ActiveSqliteTransaction;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExportFailure {
+    TransactionActive,
+    Unsupported,
+    FilterRejected,
+    ProtectionDenied,
+    Cancelled,
+    Io,
+    Other,
+}
 
-impl std::fmt::Display for ActiveSqliteTransaction {
+impl std::fmt::Display for ExportFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Finish the SQLite editor transaction before exporting matching rows.")
+        f.write_str(match self {
+            Self::TransactionActive => "Commit or roll back the transaction in the SQLite editor before exporting matching rows.",
+            Self::Unsupported => "Filtered export is unavailable for this database.",
+            Self::FilterRejected => "Check the applied filter and sort before exporting matching rows.",
+            Self::ProtectionDenied => "Use visual filters on protected connections",
+            Self::Cancelled => "Table export cancelled.",
+            Self::Io => "Cannot write the export file.",
+            Self::Other => "Cannot export matching rows.",
+        })
     }
 }
 
-impl std::error::Error for ActiveSqliteTransaction {}
+impl std::error::Error for ExportFailure {}
 
 async fn check_sqlite_export(conn: &mut sqlx::SqliteConnection) -> Result<()> {
     // SQLx transaction depth misses raw BEGIN and SAVEPOINT in the editor.
     let mut handle = conn.lock_handle().await?;
-    // SAFETY: the locked handle excludes SQLite's worker until this call returns.
-    let autocommit =
-        unsafe { libsqlite3_sys::sqlite3_get_autocommit(handle.as_raw_handle().as_ptr()) };
-    ensure!(autocommit != 0, ActiveSqliteTransaction);
+    let ptr = handle.as_raw_handle().as_ptr();
+    // SAFETY: the pool lease and locked handle keep this pointer valid and exclusive.
+    let autocommit = unsafe { libsqlite3_sys::sqlite3_get_autocommit(ptr) };
+    ensure!(autocommit != 0, ExportFailure::TransactionActive);
     Ok(())
 }
 
@@ -220,10 +237,7 @@ impl SqlPool {
                 filtered: false,
             });
         };
-        ensure!(
-            !matches!(self, Self::D1(_)),
-            "Filtered export is unavailable for D1"
-        );
+        ensure!(!matches!(self, Self::D1(_)), ExportFailure::Unsupported);
         let FilteredExport {
             filter,
             visual_filter,
@@ -295,7 +309,16 @@ impl SqlPool {
         scope: Option<FilteredExport>,
         progress: impl FnMut(u64),
     ) -> Result<PendingExport> {
-        let select = self.table_export_select(schema, table, scope)?;
+        let filtered = scope.is_some();
+        let select = self
+            .table_export_select(schema, table, scope)
+            .map_err(|error| {
+                if filtered && !error.is::<ExportFailure>() {
+                    error.context(ExportFailure::FilterRejected)
+                } else {
+                    error
+                }
+            })?;
         self.export_rows(select, path, format, Some((schema, table)), progress)
             .await
     }
@@ -342,7 +365,13 @@ impl SqlPool {
                 // SQLite describe can step a read to infer column types.
                 let statement = (&mut *conn)
                     .prepare(AssertSqlSafe(sql.as_str()).into_sql_str())
-                    .await?;
+                    .await
+                    .map_err(|e| match e {
+                        sqlx::Error::Database(_) if filtered => {
+                            anyhow::Error::new(e).context(ExportFailure::FilterRejected)
+                        }
+                        _ => anyhow::Error::new(e),
+                    })?;
                 let columns = statement
                     .columns()
                     .iter()
@@ -355,7 +384,7 @@ impl SqlPool {
                             col == name
                                 || (matches!(self, Self::Lite(_)) && col.eq_ignore_ascii_case(name))
                         })),
-                    "Export columns have changed. Reload the table."
+                    ExportFailure::FilterRejected
                 );
                 output.header(&columns).await?;
                 let mut rows = sqlx::raw_sql(AssertSqlSafe(sql.as_str())).fetch(&mut *conn);
@@ -478,7 +507,9 @@ struct TableWriter {
 
 impl TableWriter {
     async fn new(destination: &Path, format: ExportFormat) -> Result<Self> {
-        let parent = destination.parent().context("Invalid export path")?;
+        let parent = destination.parent().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid export path")
+        })?;
         let path = parent.join(format!(".dbdock-export-{}.tmp", uuid::Uuid::new_v4()));
         // Keep creation and guard ownership together even if the await is cancelled.
         let (file, temp) = tokio::task::spawn_blocking(move || {
@@ -997,6 +1028,7 @@ mod tests {
             let scope = || filtered(json!({"filter":"id > 0","orderDesc":false}));
             for (begin, finish, committed_delta) in [
                 ("BEGIN", "ROLLBACK", 0),
+                ("SAVEPOINT edit", "ROLLBACK TO edit; RELEASE edit", 0),
                 ("SAVEPOINT edit", "RELEASE edit", 10),
             ] {
                 db.editor_results(begin).await.unwrap();
@@ -1035,11 +1067,19 @@ mod tests {
                         .await
                         .err()
                         .expect("active transaction must block export");
-                    assert!(error.is::<ActiveSqliteTransaction>());
+                    assert_eq!(
+                        error.downcast_ref::<ExportFailure>(),
+                        Some(&ExportFailure::TransactionActive)
+                    );
                     assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
                     assert_eq!(std::fs::read_dir(&output_dir).unwrap().count(), 1);
                 }
                 // Only the editor decides whether to discard or publish its writes.
+                let visible = db
+                    .editor_results("SELECT id FROM main.sample")
+                    .await
+                    .unwrap();
+                assert_eq!(visible[0].rows[0][0], 11);
                 db.editor_results(finish).await.unwrap();
                 for (schema, original) in [("main", 1), ("temp", 2), ("aux", 3)] {
                     let pending = db
