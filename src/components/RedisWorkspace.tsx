@@ -12,9 +12,11 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { useFeedbackDialog } from "./FeedbackDialog";
+import { RedisCreateKeyModal } from "./RedisCreateKeyModal";
 import { RedisEditStringModal, RedisTtlModal, type RedisDbGuard } from "./RedisEditModals";
 import { useToast } from "./Toast";
 import {
+  getRedisCreateKeyState,
   getRedisToolbarState,
   type EditDisableReason,
   type TtlDisableReason,
@@ -23,7 +25,7 @@ import { ResultEmpty } from "./DataGrid";
 import { EnvBadge } from "./Home";
 import { isImeKey, topLayer } from "../layers";
 import { useSettings } from "../settings";
-import { api, errText, type KeyInfo, type KeyValue, type SessionInfo } from "../api";
+import { api, errText, type KeyInfo, type KeyValue, type RedisCreateKeyResult, type SessionInfo } from "../api";
 import {
   NOSQL_SPLIT_KEYS,
   REDIS_CONSOLE_HARD_MAX_HEIGHT,
@@ -70,6 +72,7 @@ import {
   ListTree,
   PanelLeft,
   Pencil,
+  Plus,
   RefreshCw,
   ShieldAlert,
   Trash2,
@@ -384,6 +387,8 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [pattern, setPattern] = useState("*");
   const [keys, setKeys] = useState<KeyInfo[]>([]);
+  const keysRef = useRef<KeyInfo[]>(keys);
+  keysRef.current = keys;
   const [cursor, setCursor] = useState<number | null>(0);
   const [viewMode, setViewMode] = useState<"flat" | "tree">("flat");
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
@@ -408,6 +413,11 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
     db: number;
     gen: number;
   } | null>(null);
+  const [activeCreateModal, setActiveCreateModal] = useState<{
+    db: number;
+    gen: number;
+    trigger: "top" | "empty";
+  } | null>(null);
 
   const [lines, setLines] = useState<ConsoleLine[]>([]);
   const [cmd, setCmd] = useState("");
@@ -431,6 +441,8 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
   const cliInputRef = useRef<HTMLInputElement>(null);
   const editBtnRef = useRef<HTMLButtonElement>(null);
   const ttlBtnRef = useRef<HTMLButtonElement>(null);
+  const newKeyBtnRef = useRef<HTMLButtonElement>(null);
+  const emptyNewKeyBtnRef = useRef<HTMLButtonElement>(null);
   const focusRecoveryRef = useRef<FocusRecoverySource>(null);
   const pendingFocusIdRef = useRef<string | null>(null);
   const openSeqRef = useRef(0);
@@ -560,6 +572,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
     openSeqRef.current++;
     scanSeqRef.current++;
     pendingFocusIdRef.current = null;
+    pendingFocusRestoreRef.current = null;
     setKeys([]);
     setCursor(null);
     setActiveKey(null);
@@ -712,6 +725,9 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
       const myGen = dbGenRef.current;
       const seqId = ++openSeqRef.current;
       const isSameKey = selected?.id === id;
+      if (pendingFocusRestoreRef.current && pendingFocusRestoreRef.current.keyId !== id) {
+        pendingFocusRestoreRef.current = null;
+      }
       setActiveKey({ id, key: displayKey ?? selected?.key ?? id });
       setKeyLoading(true);
       setKeyError(null);
@@ -811,41 +827,150 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
     [],
   );
 
-  const pendingFocusRestoreRef = useRef<"string" | "ttl" | null>(null);
+  const pendingFocusRestoreRef = useRef<{
+    kind: "string" | "ttl" | "create";
+    keyId: string | null;
+    gen: number;
+    trigger?: "top" | "empty";
+  } | null>(null);
 
   useEffect(() => {
     const pending = pendingFocusRestoreRef.current;
     if (!pending) return;
-    if (activeEditModal !== null || keyLoading || switchingDb || cmdExecuting || topLayer()) return;
-    if (keyGone || !selected) {
+    if (pending.gen !== dbGenRef.current) {
       pendingFocusRestoreRef.current = null;
       return;
     }
-    const target = pending === "string" ? editBtnRef.current : ttlBtnRef.current;
-    if (!target || !target.isConnected || target.disabled) return;
-    const ae = document.activeElement;
-    if (ae === document.body || ae === workspaceRef.current || ae === target || !ae) {
-      pendingFocusRestoreRef.current = null;
-      target.focus({ preventScroll: true });
-    } else {
-      pendingFocusRestoreRef.current = null;
+    if (activeEditModal !== null || activeCreateModal !== null || keyLoading || switchingDb || cmdExecuting || topLayer()) {
+      return;
     }
-  }, [activeEditModal, keyLoading, switchingDb, cmdExecuting, keyGone, selected]);
+    const ae = document.activeElement;
+    const canRestore = ae === document.body || ae === workspaceRef.current || !ae;
+    if (pending.kind === "create") {
+      if (pending.keyId) {
+        const buttons = keyListRef.current?.querySelectorAll<HTMLButtonElement>("button[data-key-id]");
+        const keyBtn = buttons ? Array.from(buttons).find((b) => b.dataset.keyId === pending.keyId) : null;
+        if (keyBtn && isFocusableVisible(keyBtn)) {
+          if (canRestore || ae === keyBtn) keyBtn.focus({ preventScroll: true });
+          pendingFocusRestoreRef.current = null;
+          return;
+        }
+        if (scanLoading) return;
+        const fallback = isFocusableVisible(newKeyBtnRef.current)
+          ? newKeyBtnRef.current
+          : isFocusableVisible(emptyNewKeyBtnRef.current)
+            ? emptyNewKeyBtnRef.current
+            : null;
+        if (fallback && (canRestore || ae === fallback)) {
+          fallback.focus({ preventScroll: true });
+        }
+        pendingFocusRestoreRef.current = null;
+        return;
+      }
+      const triggerEl =
+        pending.trigger === "empty" ? emptyNewKeyBtnRef.current : newKeyBtnRef.current;
+      const target = isFocusableVisible(triggerEl)
+        ? triggerEl
+        : isFocusableVisible(newKeyBtnRef.current)
+          ? newKeyBtnRef.current
+          : isFocusableVisible(emptyNewKeyBtnRef.current)
+            ? emptyNewKeyBtnRef.current
+            : null;
+      if (target && (canRestore || ae === target)) {
+        target.focus({ preventScroll: true });
+      }
+      pendingFocusRestoreRef.current = null;
+      return;
+    }
+    // B2 P2-1: only restore Edit/TTL focus if the selected key and DB generation still match.
+    if (keyGone || !selected || selected.id !== pending.keyId) {
+      pendingFocusRestoreRef.current = null;
+      return;
+    }
+    const target = pending.kind === "string" ? editBtnRef.current : ttlBtnRef.current;
+    if (!target || !target.isConnected || target.disabled) return;
+    if (canRestore || ae === target) {
+      target.focus({ preventScroll: true });
+    }
+    pendingFocusRestoreRef.current = null;
+  }, [activeEditModal, activeCreateModal, keyLoading, scanLoading, switchingDb, cmdExecuting, keyGone, selected]);
 
-  const activeEditModalKindRef = useRef<"string" | "ttl" | null>(null);
-  activeEditModalKindRef.current = activeEditModal?.kind ?? null;
+  const activeEditModalRef = useRef(activeEditModal);
+  activeEditModalRef.current = activeEditModal;
+  const activeCreateModalRef = useRef(activeCreateModal);
+  activeCreateModalRef.current = activeCreateModal;
 
   const closeEditModal = useCallback(() => {
-    const kind = activeEditModalKindRef.current;
-    if (kind) pendingFocusRestoreRef.current = kind;
+    const current = activeEditModalRef.current;
+    if (current) {
+      pendingFocusRestoreRef.current = {
+        kind: current.kind,
+        keyId: current.keyId,
+        gen: current.gen,
+      };
+    }
     setActiveEditModal(null);
   }, []);
 
+  const openCreateModal = useCallback((trigger: "top" | "empty") => {
+    if (!dbKnownRef.current || switchingDbRef.current || cmdExecutingRef.current) return;
+    setActiveCreateModal({ db: dbRef.current, gen: dbGenRef.current, trigger });
+  }, []);
+
+  const closeCreateModal = useCallback(() => {
+    const current = activeCreateModalRef.current;
+    if (current) {
+      pendingFocusRestoreRef.current = {
+        kind: "create",
+        keyId: null,
+        gen: current.gen,
+        trigger: current.trigger,
+      };
+    }
+    setActiveCreateModal(null);
+  }, []);
+
+  const handleKeyCreated = useCallback(
+    (result: RedisCreateKeyResult, createdGen: number) => {
+      setActiveCreateModal(null);
+      toast("ok", t("Key created"));
+      if (dbGenRef.current !== createdGen || !dbKnownRef.current || switchingDbRef.current) {
+        pendingFocusRestoreRef.current = null;
+        return;
+      }
+      pendingFocusRestoreRef.current = {
+        kind: "create",
+        keyId: result.keyId,
+        gen: createdGen,
+      };
+      const existed = keysRef.current.some((k) => k.id === result.keyId);
+      if (!existed) {
+        setDbsize((n) => (n == null ? n : n + 1));
+      }
+      setKeys((prev) => {
+        const exists = prev.some((k) => k.id === result.keyId);
+        if (exists) {
+          return prev.map((k) =>
+            k.id === result.keyId ? { ...k, key: result.key, type: result.keyType } : k,
+          );
+        }
+        return mergeRedisKeys(prev, [{ key: result.key, id: result.keyId, type: result.keyType, ttl: -1 }], false);
+      });
+      void scan(0, true, undefined, createdGen);
+      void open(result.keyId, result.key);
+    },
+    [open, scan, toast],
+  );
+
   const handleEditSaved = useCallback(
-    ({ keyId, kind, gen: savedGen }: { keyId: string; keyName: string; kind: "string" | "ttl"; gen: number }) => {
-      pendingFocusRestoreRef.current = kind;
+    ({ keyId, kind, gen: savedGen, recreated }: { keyId: string; keyName: string; kind: "string" | "ttl"; gen: number; recreated?: boolean }) => {
+      if (selected?.id === keyId || activeKey?.id === keyId) {
+        pendingFocusRestoreRef.current = { kind, keyId, gen: savedGen };
+      } else {
+        pendingFocusRestoreRef.current = null;
+      }
       setActiveEditModal(null);
-      toast("ok", kind === "string" ? t("Key saved") : t("TTL updated"));
+      toast("ok", recreated ? t("Key recreated") : kind === "string" ? t("Key saved") : t("TTL updated"));
       if (dbGenRef.current !== savedGen || !dbKnownRef.current || switchingDbRef.current) {
         pendingFocusRestoreRef.current = null;
         return;
@@ -858,7 +983,20 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
           if (!mountedRef.current || openSeqRef.current !== seqId || dbGenRef.current !== savedGen || switchingDbRef.current || !dbKnownRef.current) {
             return;
           }
-          setKeys((prev) => prev.map((k) => (k.id === kv.id ? { ...k, key: kv.key, type: kv.type, ttl: kv.ttl } : k)));
+          const existed = keysRef.current.some((k) => k.id === kv.id);
+          if (recreated && !existed) {
+            setDbsize((n) => (n == null ? n : n + 1));
+          }
+          setKeys((prev) => {
+            const exists = prev.some((k) => k.id === kv.id);
+            if (exists) {
+              return prev.map((k) => (k.id === kv.id ? { ...k, key: kv.key, type: kv.type, ttl: kv.ttl } : k));
+            }
+            if (recreated) {
+              return mergeRedisKeys(prev, [{ key: kv.key, id: kv.id, type: kv.type, ttl: kv.ttl }], false);
+            }
+            return prev;
+          });
           if (selected?.id === kv.id || activeKey?.id === kv.id) {
             setKeyGone(false);
             setKeyError(null);
@@ -934,6 +1072,26 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
         return t("Edit TTL");
     }
   }, []);
+
+  const createState = useMemo(
+    () =>
+      getRedisCreateKeyState({
+        serverVersion: session.serverVersion,
+        switchingDb,
+        dbUnknown,
+        keyLoading,
+        cmdExecuting,
+        scanLoading,
+      }),
+    [session.serverVersion, switchingDb, dbUnknown, keyLoading, cmdExecuting, scanLoading],
+  );
+
+  const createDisableTitle =
+    createState.reason === "server_too_old"
+      ? t("Requires Redis 6.0.9+")
+      : createState.reason === "busy"
+        ? t("Wait for the current operation to finish.")
+        : t("New key");
 
   const toolbarState = useMemo(
     () =>
@@ -1337,7 +1495,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
               : { maxWidth: `${sidebarSplit.max}px` }
           }
         >
-          <div className="row">
+          <div className="row redis-sidebar-top">
             <select
               ref={dbSelectRef}
               value={dbUnknown ? UNKNOWN_DB_VALUE : String(db)}
@@ -1362,7 +1520,18 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
                 </option>
               ))}
             </select>
-            <span className="muted small">{!dbUnknown && dbsize != null ? tfPlural(dbsize, "{count} key", "{count} keys", { count: dbsize }) : ""}</span>
+            <button
+              ref={newKeyBtnRef}
+              type="button"
+              className="redis-new-key-btn"
+              disabled={createState.disabled}
+              title={createDisableTitle}
+              aria-label={createDisableTitle}
+              onClick={() => openCreateModal("top")}
+            >
+              <Plus size={14} aria-hidden="true" />
+              <span>{t("New key")}</span>
+            </button>
           </div>
           <form
             className="row"
@@ -1426,6 +1595,11 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
                 {t("Tree")}
               </button>
             </div>
+            {!dbUnknown && dbsize != null && (
+              <span className="muted small redis-db-count">
+                {tfPlural(dbsize, "{count} key", "{count} keys", { count: dbsize })}
+              </span>
+            )}
             {viewMode === "tree" && allFolderPaths.length > 0 && (
               <button
                 type="button"
@@ -1545,7 +1719,21 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
                 )}
               </ul>
             ) : !scanLoading && cursor == null && !scanError ? (
-              <div className="muted nosql-empty-li">{t("No keys")}</div>
+              <div className="muted nosql-empty-li redis-empty-keys">
+                <span>{t("No keys")}</span>
+                <button
+                  ref={emptyNewKeyBtnRef}
+                  type="button"
+                  className="redis-empty-new-key-btn"
+                  disabled={createState.disabled}
+                  title={createDisableTitle}
+                  aria-label={createDisableTitle}
+                  onClick={() => openCreateModal("empty")}
+                >
+                  <Plus size={14} aria-hidden="true" />
+                  <span>{t("New key")}</span>
+                </button>
+              </div>
             ) : null}
           </div>
           {!dbUnknown && cursor != null && (
@@ -1923,6 +2111,18 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
           </div>
         </section>
       </div>
+      {activeCreateModal && (
+        <RedisCreateKeyModal
+          sid={sid}
+          db={activeCreateModal.db}
+          gen={activeCreateModal.gen}
+          connectionName={displayConnectionName}
+          isProduction={isProd}
+          getDbGuard={getDbGuard}
+          onCreated={handleKeyCreated}
+          onClose={closeCreateModal}
+        />
+      )}
       {activeEditModal?.kind === "string" && (
         <RedisEditStringModal
           sid={sid}
