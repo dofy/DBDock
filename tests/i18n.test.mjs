@@ -53,6 +53,24 @@ test('auxiliary windows localize recovery, progress and named actions', () => {
   }
 });
 
+test('table export localizes scopes, progress and matching-row recovery in all four languages', () => {
+  for (const language of ['en', 'zh-CN', 'zh-TW', 'ja']) {
+    updateSettings({ language });
+    for (const key of [
+      'Export scope', 'Entire table', 'All matching rows', 'Apply a filter to export matching rows.',
+      'Reads the database again and excludes unsaved grid edits.', 'Matching rows: {count}', 'Rows processed: {count}',
+      'Commit or roll back the transaction in the SQLite editor before exporting matching rows.',
+      'Filtered export is unavailable for this database.', 'Check the applied filter and sort before exporting matching rows.',
+      'Use visual filters on protected connections', 'Table export cancelled.', 'Cannot write the export file.', 'Cannot export matching rows.',
+    ]) {
+      const text = tf(key, { count: 0 });
+      if (language !== 'en') assert.notEqual(text, key.replace('{count}', '0'));
+      if (key.includes('{count}')) assert.ok(text.includes('0'));
+      if (key.includes('SQLite')) assert.ok(text.includes('SQLite'));
+    }
+  }
+});
+
 test('SQL pane size defaults for older preferences and is bounded before saving', () => {
   assert.equal(getSettings().sqlEditorShare, 38);
   for (const value of [undefined, null, '60', NaN, Infinity]) assert.equal(clampSqlEditorShare(value), 38);
