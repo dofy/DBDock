@@ -2,10 +2,10 @@
 
 <h1 align="center">DBDock</h1>
 
-<p align="center"><strong>A desktop home for your databases.</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.5.1</p>
+<p align="center"><strong>A desktop home for your databases.</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.6.0</p>
 
 <p align="center">English · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a><br />
-<a href="https://dbdock.phpz.org/">Website</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/releases">Download &amp; release notes</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
+<a href="https://dbdock.phpz.org/">Website</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/releases/download/v1.6.0/DBDock-1.6.0-macos-arm64.dmg">Download DMG (Apple Silicon)</a> · <a href="https://github.com/dofy/DBDock/releases/tag/v1.6.0">Release notes</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Mac-Apple%20Silicon-536b83?style=flat-square" alt="Mac: Apple Silicon" />
@@ -18,7 +18,9 @@
 A desktop database client for **MySQL, PostgreSQL, SQLite, Redis, MongoDB and Cloudflare D1**, with SSH tunnelling, connection groups, environment tags and a Vim-capable editor.
 
 > [!WARNING]
-> **Avoid editing MongoDB documents with field names starting with `$` in DBDock 1.5.1.** Saving these documents can still drop sibling fields. A fix has not yet been released.
+> **Upgrade to DBDock 1.6.0 before editing MongoDB documents with `$`-prefixed fields.** Earlier versions could drop sibling fields on save. Version 1.6.0 fixes this issue but cannot restore lost data. MongoDB may still reject writes with top-level `$`-prefixed fields.
+>
+> Avoid editing documents with numeric field names in a compound `_id`: reordering those fields can change which document matches. A nested `NaN` in a compound `_id` can still prevent saving. The Shell still displays `$numberDouble` and `$numberLong` wrappers.
 
 <p align="center"><img src="docs/images/connections.png" alt="DBDock connection groups and environment tags" width="900" /></p>
 

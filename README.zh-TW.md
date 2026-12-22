@@ -2,10 +2,10 @@
 
 <h1 align="center">DBDock</h1>
 
-<p align="center"><strong>為資料庫打造順手的工作空間。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.5.1</p>
+<p align="center"><strong>為資料庫打造順手的工作空間。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.6.0</p>
 
 <p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · 繁體中文 · <a href="README.ja.md">日本語</a><br />
-<a href="https://dbdock.phpz.org/zh-Hant/">官網</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/releases">下載與版本說明</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
+<a href="https://dbdock.phpz.org/zh-Hant/">官網</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/releases/download/v1.6.0/DBDock-1.6.0-macos-arm64.dmg">下載 DMG（Apple Silicon）</a> · <a href="https://github.com/dofy/DBDock/releases/tag/v1.6.0">版本說明</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Mac-Apple%20Silicon-536b83?style=flat-square" alt="Mac: Apple Silicon" />
@@ -18,7 +18,9 @@
 DBDock 是桌面資料庫用戶端，支援 **MySQL、PostgreSQL、SQLite、Redis、MongoDB 和 Cloudflare D1**，內建 SSH 通道、連線群組、環境標籤及支援 Vim 的編輯器。
 
 > [!WARNING]
-> **若 MongoDB 文件的欄位名稱以 `$` 開頭，請避免在 DBDock 1.5.1 中編輯該文件。** 儲存時仍可能遺失同層欄位，修正尚未發布。
+> **若 MongoDB 文件含有名稱以 `$` 開頭的欄位，請先升級至 DBDock 1.6.0 再編輯。** 舊版在儲存時可能遺失同層欄位。1.6.0 已修正此問題，但升級無法復原已遺失的資料。若頂層欄位的名稱以 `$` 開頭，MongoDB 伺服器仍可能拒絕寫入。
+>
+> 若複合 `_id` 中有以數字命名的欄位，請避免編輯該文件，因為欄位順序改變後可能會比對到其他文件。複合 `_id` 內若有巢狀的 `NaN`，仍可能無法儲存。Shell 仍會顯示 `$numberDouble` 和 `$numberLong` 包裝。
 
 <p align="center"><img src="docs/images/connections.png" alt="DBDock connection groups and environment tags" width="900" /></p>
 
