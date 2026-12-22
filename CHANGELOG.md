@@ -1,5 +1,57 @@
 # DBDock changelog
 
+## 1.6.1
+
+### Filtered export (MySQL, PostgreSQL, SQLite)
+
+- [#36](https://github.com/dofy/DBDock/pull/36), [#38](https://github.com/dofy/DBDock/pull/38) Stream all rows matching the applied raw SQL `WHERE` clause or visual filter and sort to CSV or JSON, beyond the loaded page. Exports report progress, support cancellation (without publishing a partial file and while preserving any existing destination file), reject invalid filters instead of falling back to a full-table export, and protect uncommitted transactions.
+- **Not included in 1.6.1:** D1 and MongoDB are not included in filtered export in 1.6.1.
+
+### Redis editing and key creation
+
+- [#35](https://github.com/dofy/DBDock/pull/35), [#37](https://github.com/dofy/DBDock/pull/37), [#39](https://github.com/dofy/DBDock/pull/39), [#40](https://github.com/dofy/DBDock/pull/40) All Redis edits run through typed backend commands over a dedicated connection pinned to the target DB and key. Optimistic conflict detection uses `WATCH`+`MULTI`/`EXEC`, keeping your draft and offering reload or overwrite instead of silently overwriting concurrent changes. Production write confirmation is enforced in Rust with a per-write nonce. Writes are blocked while switching DBs or when the active DB is unknown. Requires Redis `6.0.9+` (older servers stay read-only; ACL, `READONLY`, `MOVED`, and `ASK` errors are surfaced verbatim without retries).
+- String editing preserves CRLF line endings and offers lossless JSON formatting that retains integers beyond `2^53` and duplicate keys. The independent TTL modal supports **Set expiration** and **No expiration (PERSIST)** with quick presets.
+- Atomic 5-type **+ New key** creates keys with `NX` and an optional initial TTL. Deleted keys offer lossless, binary-safe **Recreate key** (does not restore the prior TTL).
+- Zero-`DEL`, TTL-preserving editing for `Hash`, `Set`, `ZSet`, and `List` uses bounded incremental scanning (`HSCAN`/`SSCAN`/`ZSCAN`/`LRANGE`), guards expiring keys on Redis `<6.0.15` / `<6.2.5`, and returns an explicit partial-write error message if an `EXEC` array reports a server error.
+- **Read-only types:** `stream` and module types (such as `ReJSON-RL`) remain read-only for value editing; independent TTL editing is still allowed.
+
+### QA polish and precision fixes
+
+- [#42](https://github.com/dofy/DBDock/pull/42) Unified the frontend and backend ZSet score 64-byte raw length cap and ECMA-262 shortest-decimal canonical byte budgeting, so equivalent scores such as `1e-7`/`0.0000001` and `1`/`1.0000000000000000` agree across the UI and backend.
+- [#42](https://github.com/dofy/DBDock/pull/42) `MEMORY USAGE` sampled estimates only shrink the scan batch size (`256 → 64 → 16`) and never hard-refuse editing as `TooLarge` (verified on Redis `7.4.12` with a skewed list using `list-max-listpack-size 1` and on Redis `8.12.2`).
+- [#42](https://github.com/dofy/DBDock/pull/42) Widened the ZSet Score input to `160px` so values like `1.0000000000000007` display in full at `760×480` and `1280×800`.
+
+### Test infrastructure and documentation
+
+- [#41](https://github.com/dofy/DBDock/pull/41) Split the `tests/webkit/Runner.swift` watchdog into bounded startup/load (`20s`) and strict execution (`12s`) phases with monotonic deadlines and phase-distinguished timeout diagnostics.
+- [#34](https://github.com/dofy/DBDock/pull/34) Updated README downloads and MongoDB guidance for 1.6.0.
+
+### 简体中文
+
+#### 筛选全量导出（MySQL、PostgreSQL、SQLite）
+
+- [#36](https://github.com/dofy/DBDock/pull/36)、[#38](https://github.com/dofy/DBDock/pull/38) 支持将符合当前已应用原始 SQL `WHERE` 条件或可视化筛选与排序的全部行流式导出为 CSV 或 JSON，不再局限于已加载页面。导出支持进度反馈和取消（不发布半成品文件，保留目标位置原有文件），无效筛选会被拒绝而不会回退为全表导出，并对未提交事务提供保护。
+- **1.6.1 未包含：** D1 和 MongoDB 暂不支持筛选全量导出。
+
+#### Redis 编辑与新建键
+
+- [#35](https://github.com/dofy/DBDock/pull/35)、[#37](https://github.com/dofy/DBDock/pull/37)、[#39](https://github.com/dofy/DBDock/pull/39)、[#40](https://github.com/dofy/DBDock/pull/40) 所有 Redis 编辑均通过强类型后端命令执行，使用固定绑定目标 DB 与键的专用连接。采用 `WATCH`+`MULTI`/`EXEC` 乐观并发冲突检测：发生冲突时保留草稿并提供重载或覆盖选项，不静默覆盖他人修改。生产环境写入确认由 Rust 端强制校验（每次写入独立 nonce）。切库过程中或目标 DB 未知时阻止写入。要求 Redis `6.0.9+`（更低版本保持只读；ACL、`READONLY`、`MOVED`、`ASK` 等服务端错误原样透出且不重试）。
+- String 编辑保留 CRLF 换行，并提供无损 JSON 格式化（保留大于 `2^53` 的整数与重复键）。独立 TTL 弹窗支持 **Set expiration** 与 **No expiration (PERSIST)** 及快捷预设。
+- 原子 5 类型 **+ New key**（`NX` + 可选初始 TTL）。键被删除后支持无损、二进制安全的 **Recreate key**（不会恢复原 TTL）。
+- `Hash`、`Set`、`ZSet` 和 `List` 采用零 `DEL`、保留 TTL 的编辑方式，结合有界增量扫描（`HSCAN`/`SSCAN`/`ZSCAN`/`LRANGE`），在 Redis `<6.0.15` / `<6.2.5` 上对带过期时间的键启用保护，并在 `EXEC` 返回数组包含服务端错误时给出明确的部分写入错误提示。
+- **只读类型：** `stream` 及模块类型（如 `ReJSON-RL`）的值编辑仍保持只读，但允许独立修改 TTL。
+
+#### QA 细节与精度修复
+
+- [#42](https://github.com/dofy/DBDock/pull/42) 统一前后端 ZSet score 的 64 字节原始长度上限和 ECMA-262 最短十进制规范化字节预算，使 `1e-7`/`0.0000001`、`1`/`1.0000000000000000` 等等价分值在界面与后端行为一致。
+- [#42](https://github.com/dofy/DBDock/pull/42) `MEMORY USAGE` 采样估算仅用于缩小扫描批次大小（`256 → 64 → 16`），不再以 `TooLarge` 硬拒绝编辑（已在 `list-max-listpack-size 1` 的 Redis `7.4.12` 偏斜列表及 Redis `8.12.2` 上验证）。
+- [#42](https://github.com/dofy/DBDock/pull/42) 将 ZSet Score 输入框加宽至 `160px`，确保 `1.0000000000000007` 在 `760×480` 与 `1280×800` 下均可完整显示。
+
+#### 测试基础设施与文档
+
+- [#41](https://github.com/dofy/DBDock/pull/41) 将 `tests/webkit/Runner.swift` 看门狗拆分为有界的启动/加载阶段（`20s`）和严格执行阶段（`12s`），使用单调时钟截止时间并提供区分阶段的超时诊断。
+- [#34](https://github.com/dofy/DBDock/pull/34) 更新了 README 中 1.6.0 的下载说明与 MongoDB 使用提示。
+
 ## 1.6.0
 
 ### MongoDB, Redis and SSH
