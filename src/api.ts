@@ -312,7 +312,105 @@ export const api = {
   redisCommand: (sessionId: string, line: string) => invoke<unknown>("redis_command", { sessionId, line }),
   redisSelect: (sessionId: string, db?: number) =>
     invoke<{ db: number; dbsize: number }>("redis_select", { sessionId, db }),
+  redisEditSnapshot: (sid: string, db: number, keyId: string) =>
+    invoke<RedisEditSnapshot>("redis_edit_snapshot", { sid, db, keyId }),
+  redisWriteIntent: (sid: string, db: number, keyId: string, opKind: RedisWriteOpKind) =>
+    invoke<RedisWriteIntent>("redis_write_intent", { sid, db, keyId, opKind }),
+  redisUpdate: (sid: string, req: RedisUpdateRequest) =>
+    invoke<RedisUpdateResponse>("redis_update", { sid, req }),
 };
+
+export type RedisEditReason =
+  | "binary"
+  | "too_large"
+  | "unsupported_type"
+  | "server_too_old"
+  | "not_found";
+
+export type RedisEditValue = { kind: "string"; text: string };
+
+export interface RedisEditSnapshot {
+  db: number;
+  keyId: string;
+  keyType: string;
+  ttlMs: number;
+  expireAtMs: number | null;
+  serverVersion: string;
+  editable: boolean;
+  reason?: RedisEditReason;
+  value?: RedisEditValue;
+  token: string;
+}
+
+export type RedisWriteOpKind =
+  | "string_set"
+  | "ttl_set"
+  | "ttl_persist"
+  | "create_key"
+  | "hash_set"
+  | "hash_del"
+  | "set_add"
+  | "set_rem"
+  | "zset_add"
+  | "zset_rem"
+  | "list_push"
+  | "list_set";
+
+export type RedisWriteOp =
+  | { kind: "string_set"; text: string }
+  | { kind: "ttl_set"; ttlMs: number }
+  | { kind: "ttl_persist" }
+  | { kind: "create_key"; keyType?: string; ttlMs?: number | null }
+  | { kind: "hash_set" }
+  | { kind: "hash_del" }
+  | { kind: "set_add" }
+  | { kind: "set_rem" }
+  | { kind: "zset_add" }
+  | { kind: "zset_rem" }
+  | { kind: "list_push" }
+  | { kind: "list_set" };
+
+export interface RedisWriteIntent {
+  nonce: string;
+}
+
+export interface RedisUpdateRequest {
+  db: number;
+  keyId: string;
+  token: string;
+  op: RedisWriteOp;
+  confirmNonce?: string | null;
+}
+
+export interface RedisUpdateResponse {
+  token: string;
+}
+
+export interface RedisConflictRemoteSummary {
+  exists: boolean;
+  keyType: string;
+  ttlMs: number;
+  expireAtMs: number | null;
+}
+
+export type RedisEditErrorKind =
+  | "conflict"
+  | "not_found"
+  | "confirmation_required"
+  | "db_mismatch"
+  | "too_large"
+  | "binary"
+  | "unsupported"
+  | "server_too_old"
+  | "acl_denied"
+  | "readonly"
+  | "moved"
+  | "invalid_input"
+  | "other";
+
+export type RedisEditError =
+  | { kind: "conflict"; message: string; remote?: RedisConflictRemoteSummary }
+  | { kind: Exclude<RedisEditErrorKind, "conflict">; message: string };
 
 export const errorDiagnostic = (e: unknown): string =>
   typeof e === "string" ? e : e instanceof Error ? e.message : JSON.stringify(e) ?? String(e);

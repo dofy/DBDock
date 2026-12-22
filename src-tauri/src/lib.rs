@@ -9,6 +9,7 @@ mod menu;
 mod import;
 mod mongo_db;
 mod redis_db;
+mod redis_edit;
 mod sql;
 mod sql_browser;
 mod sql_plan;
@@ -197,6 +198,9 @@ pub fn run() {
             commands::redis::redis_delete,
             commands::redis::redis_command,
             commands::redis::redis_select,
+            commands::redis::redis_edit_snapshot,
+            commands::redis::redis_write_intent,
+            commands::redis::redis_update,
             commands::mongo::mongo_databases,
             commands::mongo::mongo_collections,
             commands::mongo::mongo_find,
