@@ -114,6 +114,14 @@ test("isCollectionValueEqual matches canonical backend semantics across all 4 ty
     ),
     false,
   );
+  // Non-zero underflow must NOT be treated as equal to 0.
+  assert.equal(
+    helpers.isCollectionValueEqual(
+      { kind: "zset", entries: [{ member: "a", score: "1e-400" }] },
+      { kind: "zset", entries: [{ member: "a", score: "0" }] },
+    ),
+    false,
+  );
 
   // List: order sensitive
   assert.equal(
@@ -268,4 +276,21 @@ test("Lane B 1.6.1 CSS block contains zero hardcoded color literals after B4 add
   assert.equal(/#[\da-f]{3,8}\b/i.test(block), false, "Found hex color literal in Lane B 1.6.1 CSS");
   assert.equal(/\brgba?\s*\(/i.test(block), false, "Found rgb()/rgba() literal in Lane B 1.6.1 CSS");
   assert.equal(/\bhsla?\s*\(/i.test(block), false, "Found hsl()/hsla() literal in Lane B 1.6.1 CSS");
+});
+
+test("parseZsetScore rejects non-zero underflow and accepts valid zero spellings", () => {
+  for (const bad of ["1e-400", "-1e-500", "0.0001e-400"]) {
+    assert.deepEqual(helpers.parseZsetScore(bad), { ok: false, reason: "invalid" }, `should reject ${bad}`);
+    const validation = helpers.validateRedisZsetDraft([{ id: "r1", member: "m", score: bad }]);
+    assert.equal(validation.ok, false, `draft validation should reject ${bad}`);
+    assert.equal(validation.scoreErrors.get("r1"), "invalid");
+  }
+  for (const zero of ["0", "-0", "0.0", "0e-400", "+0.00e10"]) {
+    const parsed = helpers.parseZsetScore(zero);
+    assert.equal(parsed.ok, true, `should accept ${zero}`);
+    assert.equal(Object.is(parsed.score, 0), true, `${zero} must normalize to +0`);
+    const validation = helpers.validateRedisZsetDraft([{ id: "r1", member: "m", score: zero }]);
+    assert.equal(validation.ok, true, `draft validation should accept ${zero}`);
+    assert.equal(validation.entries[0].score, "0");
+  }
 });

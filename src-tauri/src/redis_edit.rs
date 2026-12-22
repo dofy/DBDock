@@ -40,6 +40,9 @@ pub(crate) const ENTRY_OVERHEAD_BYTES: usize = 16;
 /// Fixed score byte overhead charged per sorted-set entry against `MAX_EDITABLE_BYTES`.
 pub(crate) const SCORE_OVERHEAD_BYTES: usize = 8;
 
+/// Maximum length in bytes of a trimmed raw sorted-set score string.
+pub(crate) const MAX_ZSET_SCORE_STR_LEN: usize = 64;
+
 /// Upper bound for `ttlMs` (2^53 - 1) to avoid Redis 6.0.9 `now + ttl_ms` overflow deletion.
 pub(crate) const MAX_TTL_MS: i64 = 9_007_199_254_740_991;
 
@@ -65,19 +68,19 @@ pub(crate) const COLLECTION_EXPIRY_SAFETY_MARGIN_MS: i64 = 2_000;
 /// Batch size for incremental collection scanning (`HSCAN`/`SSCAN`/`ZSCAN`/`LRANGE`).
 const SCAN_BATCH_SIZE: usize = 256;
 
-/// Conservative `MEMORY USAGE key SAMPLES 0` high-water mark (16 MiB).
+/// Conservative `MEMORY USAGE key` high-water mark (16 MiB).
 /// Any key exceeding this cannot fit within the 1 MiB editable collection budget.
 const MAX_MEMORY_USAGE_HIGH_WATER: u64 = 16 * 1024 * 1024;
 
 /// Returns true if the Redis server aborts `EXEC` when a `WATCH`ed key expires
 /// (`redis/redis#9194`, `src/multi.c`: `isWatchedKeyExpired(c)`).
-/// Present in `6.0.15+` (`8df81c03`), `6.2.5+` (`3f4f9b63`), `6.3+`, and `>= 7.0.0`;
-/// missing in `6.0.9..=6.0.14` and `6.2.0..=6.2.4`.
+/// Present in `6.0.15+` (`8df81c03`), `6.2.5+` (`3f4f9b63`), and `>= 7.0.0`;
+/// missing in `6.0.9..=6.0.14` and `6.2.0..=6.2.4` (and conservatively treated as
+/// missing on unknown `6.3+` minor lines).
 pub(crate) fn supports_exec_expired_watch_abort(ver: (u32, u32, u32)) -> bool {
     ver.0 >= 7
         || (ver.0 == 6 && ver.1 == 0 && ver.2 >= 15)
         || (ver.0 == 6 && ver.1 == 2 && ver.2 >= 5)
-        || (ver.0 == 6 && ver.1 >= 3)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -694,13 +697,49 @@ fn normalize_score(score: f64) -> f64 {
     if score == 0.0 { 0.0 } else { score }
 }
 
+fn is_zero_decimal_mantissa(trimmed: &str) -> bool {
+    let base = trimmed.split(['e', 'E']).next().unwrap_or("");
+    let mantissa = base.strip_prefix(['+', '-']).unwrap_or(base);
+    let mut saw_digit = false;
+    for b in mantissa.bytes() {
+        match b {
+            b'0' => saw_digit = true,
+            b'.' => {}
+            _ => return false,
+        }
+    }
+    saw_digit
+}
+
+/// Canonical byte budget charged for a sorted-set score across both write validation
+/// and `ZSCAN` snapshot reads so equivalent spellings (e.g. `"0.1"` vs `"0.10000000000000001"`)
+/// produce the exact same budget.
+fn canonical_score_budget_bytes(score: f64) -> usize {
+    SCORE_OVERHEAD_BYTES.saturating_add(normalize_score(score).to_string().len())
+}
+
+fn zset_score_bytes_budget(s_bytes: &[u8]) -> usize {
+    std::str::from_utf8(s_bytes)
+        .ok()
+        .and_then(|s| parse_finite_zset_score(s).ok())
+        .map(|(_, f)| canonical_score_budget_bytes(f))
+        .unwrap_or_else(|| SCORE_OVERHEAD_BYTES.saturating_add(s_bytes.len()))
+}
+
 /// Parses and validates a decimal ZSet score string using Rust std's exact `f64::from_str`.
 /// Preserves the exact trimmed ASCII decimal representation for non-zero scores (zero
-/// 1-ulp rounding) while normalizing `-0` / `-0.0` / `0.0` to `("0", 0.0)`.
+/// 1-ulp rounding), rejects strings longer than `MAX_ZSET_SCORE_STR_LEN`, rejects non-zero
+/// underflow (e.g. `"1e-400"`), and normalizes true zero spellings (`-0`, `0.0`, `0e-400`)
+/// to `("0", 0.0)`.
 fn parse_finite_zset_score(raw: &str) -> Result<(String, f64), RedisEditError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(RedisEditError::invalid_input("sorted set score cannot be empty"));
+    }
+    if trimmed.len() > MAX_ZSET_SCORE_STR_LEN {
+        return Err(RedisEditError::invalid_input(format!(
+            "sorted set score exceeds {MAX_ZSET_SCORE_STR_LEN} bytes limit"
+        )));
     }
     let parsed = trimmed
         .parse::<f64>()
@@ -711,6 +750,11 @@ fn parse_finite_zset_score(raw: &str) -> Result<(String, f64), RedisEditError> {
         )));
     }
     if parsed == 0.0 {
+        if !is_zero_decimal_mantissa(trimmed) {
+            return Err(RedisEditError::invalid_input(format!(
+                "invalid sorted set score (underflow): {trimmed}"
+            )));
+        }
         Ok(("0".to_string(), 0.0))
     } else {
         Ok((trimmed.to_string(), parsed))
@@ -784,9 +828,8 @@ pub(crate) fn canonical_zset_digest_raw(entries: &[(Vec<u8>, Vec<u8>)]) -> Strin
         .map(|(m, s_bytes)| {
             let trimmed = std::str::from_utf8(s_bytes).ok().map(str::trim);
             let num = trimmed
-                .and_then(|s| s.parse::<f64>().ok())
-                .filter(|f| f.is_finite())
-                .map(normalize_score);
+                .and_then(|s| parse_finite_zset_score(s).ok())
+                .map(|(_, f)| f);
             (num, m.as_slice(), s_bytes.as_slice())
         })
         .collect();
@@ -927,11 +970,7 @@ fn plan_zset_diff<'a>(
         HashMap::with_capacity(current.len());
     for (m, s_bytes) in current {
         let trimmed = std::str::from_utf8(s_bytes).ok().map(str::trim).unwrap_or("");
-        let bits = trimmed
-            .parse::<f64>()
-            .ok()
-            .filter(|f| f.is_finite())
-            .map(|f| normalize_score(f).to_bits());
+        let bits = parse_finite_zset_score(trimmed).ok().map(|(_, f)| f.to_bits());
         current_map.insert(m.as_slice(), (trimmed, bits));
     }
     let mut desired_set: HashSet<&'a [u8]> = HashSet::with_capacity(desired.len());
@@ -940,11 +979,7 @@ fn plan_zset_diff<'a>(
     for entry in desired {
         let m = entry.member.as_bytes();
         let trimmed = entry.score.trim();
-        let norm_bits = trimmed
-            .parse::<f64>()
-            .ok()
-            .filter(|f| f.is_finite())
-            .map(|f| normalize_score(f).to_bits());
+        let norm_bits = parse_finite_zset_score(trimmed).ok().map(|(_, f)| f.to_bits());
         desired_set.insert(m);
         match current_map.get(m) {
             Some((prev_str, prev_bits))
@@ -1235,12 +1270,11 @@ fn validate_zset_entries(entries: &[RedisZsetEntry]) -> Result<(), RedisEditErro
                 entry.member
             )));
         }
-        let (norm_score_str, _) = parse_finite_zset_score(&entry.score)?;
+        let (_, parsed_score) = parse_finite_zset_score(&entry.score)?;
         total_bytes = total_bytes
             .saturating_add(ENTRY_OVERHEAD_BYTES)
-            .saturating_add(SCORE_OVERHEAD_BYTES)
             .saturating_add(entry.member.len())
-            .saturating_add(norm_score_str.len());
+            .saturating_add(canonical_score_budget_bytes(parsed_score));
     }
     if total_bytes > MAX_EDITABLE_BYTES {
         return Err(RedisEditError::too_large(format!(
@@ -1833,14 +1867,12 @@ fn parse_set_scan_page(raw: RValue) -> Result<(u64, Vec<Vec<u8>>), RedisEditErro
     Ok((cursor, members))
 }
 
-/// Optional conservative `MEMORY USAGE key SAMPLES 0` probe.
+/// Optional conservative `MEMORY USAGE key` probe (default sampling).
 /// Gracefully ignores `NOPERM`, unsupported command errors, and `Nil`.
 async fn probe_memory_usage_too_large(conn: &mut MultiplexedConnection, key: &[u8]) -> bool {
     let res: Result<RValue, RedisError> = redis::cmd("MEMORY")
         .arg("USAGE")
         .arg(key)
-        .arg("SAMPLES")
-        .arg(0u32)
         .query_async(conn)
         .await;
     matches!(res, Ok(RValue::Int(bytes)) if bytes > 0 && (bytes as u64) > MAX_MEMORY_USAGE_HIGH_WATER)
@@ -1862,11 +1894,7 @@ async fn read_collection_state(
         _ => return Ok(None),
     };
 
-    // Fast-fail huge keys without transferring elements or hashing.
-    if probe_memory_usage_too_large(conn, key).await {
-        return Ok(Some(CollectionState::TooLargeEarly { key_type }));
-    }
-
+    // O(1) cardinality check FIRST before calling MEMORY USAGE or scanning.
     let count_res: Result<i64, RedisError> = redis::cmd(len_cmd)
         .arg(key)
         .query_async(conn)
@@ -1892,6 +1920,11 @@ async fn read_collection_state(
 
     if count > MAX_CREATE_ITEMS {
         return Ok(Some(CollectionState::TooLargeCardinality { key_type, count }));
+    }
+
+    // Fast-fail huge keys without transferring elements or hashing (default sampling).
+    if probe_memory_usage_too_large(conn, key).await {
+        return Ok(Some(CollectionState::TooLargeEarly { key_type }));
     }
 
     #[cfg(test)]
@@ -2055,18 +2088,18 @@ async fn read_collection_state(
                 };
                 let (next_cursor, page) = parse_kv_scan_page(raw, "ZSCAN")?;
                 for (m, s_bytes) in page {
+                    let new_s_budget = zset_score_bytes_budget(&s_bytes);
                     if let Some(&idx) = seen.get(&m) {
-                        let old_s_len = entries[idx].1.len();
+                        let old_s_budget = zset_score_bytes_budget(&entries[idx].1);
                         budgeted_bytes = budgeted_bytes
-                            .saturating_sub(old_s_len)
-                            .saturating_add(s_bytes.len());
+                            .saturating_sub(old_s_budget)
+                            .saturating_add(new_s_budget);
                         entries[idx].1 = s_bytes;
                     } else {
                         budgeted_bytes = budgeted_bytes
                             .saturating_add(ENTRY_OVERHEAD_BYTES)
-                            .saturating_add(SCORE_OVERHEAD_BYTES)
                             .saturating_add(m.len())
-                            .saturating_add(s_bytes.len());
+                            .saturating_add(new_s_budget);
                         let idx = entries.len();
                         seen.insert(m.clone(), idx);
                         entries.push((m, s_bytes));
@@ -2090,8 +2123,7 @@ async fn read_collection_state(
             let non_finite_score = entries.iter().any(|(_, s_bytes)| {
                 std::str::from_utf8(s_bytes)
                     .ok()
-                    .and_then(|s| s.trim().parse::<f64>().ok())
-                    .is_none_or(|f| !f.is_finite())
+                    .is_none_or(|s| parse_finite_zset_score(s).is_err())
             });
             let digest_hex = canonical_zset_digest_raw(&entries);
             Ok(Some(CollectionState::Loaded(LoadedCollection {
@@ -2409,6 +2441,7 @@ pub(crate) struct UpdateHookBarrier {
 pub(crate) struct UpdateHooks {
     pub(crate) after_cardinality: Option<UpdateHookBarrier>,
     pub(crate) after_watch: Option<UpdateHookBarrier>,
+    pub(crate) before_expiry_recheck: Option<UpdateHookBarrier>,
     pub(crate) before_exec: Option<UpdateHookBarrier>,
     pub(crate) after_exec: Option<UpdateHookBarrier>,
     pub(crate) version_override: Option<CachedRedisVersion>,
@@ -3077,6 +3110,35 @@ async fn update_inner(
     if let Some(barrier) = hooks.as_mut().and_then(|h| h.after_watch.take()) {
         let _ = barrier.reached.send(());
         let _ = barrier.proceed.await;
+    }
+
+    // P1-1: On Redis versions lacking `isWatchedKeyExpired` in EXEC (redis/redis#9194:
+    // 6.0.9..=6.0.14, 6.2.0..=6.2.4, and conservatively 6.3+), re-check a fresh PTTL
+    // strictly AFTER collection scanning completes and BEFORE consuming the production
+    // nonce or starting MULTI.
+    if expected_collection_type.is_some() && !version.supports_exec_expired_watch_abort() {
+        #[cfg(test)]
+        if let Some(barrier) = hooks.as_mut().and_then(|h| h.before_expiry_recheck.take()) {
+            let _ = barrier.reached.send(());
+            let _ = barrier.proceed.await;
+        }
+        let fresh_pttl: i64 = match redis::cmd("PTTL").arg(&key).query_async(&mut conn).await {
+            Ok(v) => v,
+            Err(e) => {
+                unwatch_best_effort(&mut conn).await;
+                return Err(map_redis_error(e));
+            }
+        };
+        if fresh_pttl == -2 {
+            unwatch_best_effort(&mut conn).await;
+            return Err(RedisEditError::not_found("key no longer exists"));
+        }
+        if (0..COLLECTION_EXPIRY_SAFETY_MARGIN_MS).contains(&fresh_pttl) {
+            unwatch_best_effort(&mut conn).await;
+            return Err(RedisEditError::invalid_input(
+                "Key is about to expire and cannot be edited safely on this Redis version",
+            ));
+        }
     }
 
     // P2-3: Atomically consume production nonce ONLY after WATCH + all pre-flight checks
@@ -4896,9 +4958,72 @@ mod tests {
         assert!(supports_exec_expired_watch_abort((6, 0, 15)));
         assert!(!supports_exec_expired_watch_abort((6, 2, 4)));
         assert!(supports_exec_expired_watch_abort((6, 2, 5)));
-        assert!(supports_exec_expired_watch_abort((6, 3, 0)));
+        assert!(!supports_exec_expired_watch_abort((6, 3, 0)));
         assert!(supports_exec_expired_watch_abort((7, 0, 0)));
         assert!(supports_exec_expired_watch_abort((8, 12, 2)));
+    }
+
+    #[test]
+    fn zset_score_underflow_rejection_and_valid_zeros() {
+        for bad in ["1e-400", "-1e-500", "0.0001e-400"] {
+            assert!(
+                matches!(parse_finite_zset_score(bad), Err(RedisEditError::InvalidInput { .. })),
+                "expected underflow rejection for {bad}"
+            );
+            assert!(
+                matches!(
+                    validate_zset_entries(&[RedisZsetEntry { member: "m".into(), score: bad.into() }]),
+                    Err(RedisEditError::InvalidInput { .. })
+                ),
+                "expected validate_zset_entries rejection for {bad}"
+            );
+        }
+        // plan_zset_diff must never collapse non-zero underflow to 0.0 bits.
+        let current = vec![(b"m".to_vec(), b"0".to_vec())];
+        let desired = vec![RedisZsetEntry { member: "m".into(), score: "1e-400".into() }];
+        assert_eq!(plan_zset_diff(&current, &desired).to_add_or_update.len(), 1);
+
+        for zero in ["0", "-0", "0.0", "0e-400", "+0.00e10"] {
+            let (s, n) = parse_finite_zset_score(zero).unwrap();
+            assert_eq!(s, "0", "unexpected normalized string for {zero}");
+            assert_eq!(n.to_bits(), 0.0_f64.to_bits(), "unexpected bits for {zero}");
+        }
+    }
+
+    #[test]
+    fn zset_score_canonical_budget_and_length_cap() {
+        let (_, f_short) = parse_finite_zset_score("0.1").unwrap();
+        let (_, f_long) = parse_finite_zset_score("0.10000000000000001").unwrap();
+        assert_eq!(
+            canonical_score_budget_bytes(f_short),
+            canonical_score_budget_bytes(f_long)
+        );
+        assert_eq!(
+            zset_score_bytes_budget(b"0.1"),
+            zset_score_bytes_budget(b"0.10000000000000001")
+        );
+
+        let exact_max_member = "x".repeat(MAX_EDITABLE_BYTES - ENTRY_OVERHEAD_BYTES - canonical_score_budget_bytes(f_short));
+        assert!(validate_zset_entries(&[RedisZsetEntry {
+            member: exact_max_member.clone(),
+            score: "0.1".into(),
+        }])
+        .is_ok());
+        assert!(validate_zset_entries(&[RedisZsetEntry {
+            member: exact_max_member,
+            score: "0.10000000000000001".into(),
+        }])
+        .is_ok());
+
+        let padded_zero = "0".repeat(100);
+        assert!(matches!(
+            parse_finite_zset_score(&padded_zero),
+            Err(RedisEditError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            validate_zset_entries(&[RedisZsetEntry { member: "m".into(), score: padded_zero }]),
+            Err(RedisEditError::InvalidInput { .. })
+        ));
     }
 
     #[test]

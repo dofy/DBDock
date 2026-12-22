@@ -508,10 +508,25 @@ export function inspectCollectionLineEndings(value: RedisEditValue): CollectionL
   return { safe: true, hasCrlf };
 }
 
+function isZeroDecimalMantissa(trimmed: string): boolean {
+  const base = trimmed.split(/[eE]/, 1)[0];
+  const mantissa = base.replace(/^[+-]/, "");
+  let sawDigit = false;
+  for (let i = 0; i < mantissa.length; i++) {
+    const ch = mantissa[i];
+    if (ch === "0") {
+      sawDigit = true;
+    } else if (ch !== ".") {
+      return false;
+    }
+  }
+  return sawDigit;
+}
+
 function normalizeZeroScoreStr(raw: string): string {
   const trimmed = raw.trim();
   const n = Number(trimmed);
-  if (Number.isFinite(n) && n === 0) return "0";
+  if (Number.isFinite(n) && n === 0 && isZeroDecimalMantissa(trimmed)) return "0";
   return trimmed;
 }
 
@@ -699,7 +714,8 @@ export function parseZsetScore(raw: string): ZsetScoreParseResult {
   }
   const n = Number(trimmed);
   if (!Number.isFinite(n)) return { ok: false, reason: "invalid" };
-  return { ok: true, score: n };
+  if (n === 0 && !isZeroDecimalMantissa(trimmed)) return { ok: false, reason: "invalid" };
+  return { ok: true, score: n === 0 ? 0 : n };
 }
 
 export type RedisCollectionFormError = "empty_collection" | "too_many_items" | "too_large" | null;
