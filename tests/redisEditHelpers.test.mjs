@@ -47,14 +47,74 @@ test("utf8ByteLength counts multibyte characters accurately against 1 MiB bounda
   assert.equal(helpers.utf8ByteLength("a".repeat(helpers.MAX_EDITABLE_BYTES + 1)), helpers.MAX_EDITABLE_BYTES + 1);
 });
 
-test("formatJsonText pretty-prints valid JSON and rejects invalid JSON", () => {
+test("formatJsonText preserves >2^53 integers, exponents, and duplicate object keys verbatim", () => {
   const ok = helpers.formatJsonText('{"a":1,"b":[2,3]}');
   assert.equal(ok.ok, true);
   assert.equal(ok.text, '{\n  "a": 1,\n  "b": [\n    2,\n    3\n  ]\n}');
 
+  const big = helpers.formatJsonText(
+    '{"id":9007199254740993,"huge":1234567890123456789012345,"exp":1e400,"prec":0.1000,"neg":-0}',
+  );
+  assert.equal(big.ok, true);
+  assert.ok(big.text.includes('"id": 9007199254740993'));
+  assert.ok(big.text.includes('"huge": 1234567890123456789012345'));
+  assert.ok(big.text.includes('"exp": 1e400'));
+  assert.ok(big.text.includes('"prec": 0.1000'));
+  assert.ok(big.text.includes('"neg": -0'));
+
+  const dup = helpers.formatJsonText('{"a":1,"a":2,"\\u0061":3}');
+  assert.equal(dup.ok, true);
+  assert.equal(
+    dup.text,
+    '{\n  "a": 1,\n  "a": 2,\n  "\\u0061": 3\n}',
+  );
+
   const bad = helpers.formatJsonText("{not json}");
   assert.equal(bad.ok, false);
   assert.ok(bad.error.length > 0);
+});
+
+test("line ending detection, CRLF normalization/restore, and unsafe mixed/CR classification", () => {
+  assert.equal(helpers.detectLineEndingStyle(""), "lf");
+  assert.equal(helpers.detectLineEndingStyle("hello\nworld"), "lf");
+  assert.equal(helpers.detectLineEndingStyle("a\r\nb\r\n"), "crlf");
+  assert.equal(helpers.detectLineEndingStyle("\r\n"), "crlf");
+  assert.equal(helpers.detectLineEndingStyle("a\rb"), "cr");
+  assert.equal(helpers.detectLineEndingStyle("trailing\r"), "cr");
+  assert.equal(helpers.detectLineEndingStyle("a\r\nb\nc"), "mixed");
+  assert.equal(helpers.detectLineEndingStyle("a\r\nb\rc"), "mixed");
+  assert.equal(helpers.detectLineEndingStyle("a\rb\nc"), "mixed");
+  assert.equal(helpers.detectLineEndingStyle("\n\r"), "mixed");
+
+  assert.equal(helpers.isSafeLineEndingStyle("lf"), true);
+  assert.equal(helpers.isSafeLineEndingStyle("crlf"), true);
+  assert.equal(helpers.isSafeLineEndingStyle("cr"), false);
+  assert.equal(helpers.isSafeLineEndingStyle("mixed"), false);
+
+  const normalized = helpers.normalizeForTextarea("line1\r\nline2\r\n", "crlf");
+  assert.equal(normalized, "line1\nline2\n");
+  assert.equal(helpers.restoreLineEndings(normalized, "crlf"), "line1\r\nline2\r\n");
+  assert.equal(helpers.restoreLineEndings("line1\nline2\nextra", "crlf"), "line1\r\nline2\r\nextra");
+  assert.equal(helpers.restoreLineEndings("line1\r\nline2", "crlf"), "line1\r\nline2");
+  assert.equal(helpers.restoreLineEndings("line1\nline2", "lf"), "line1\nline2");
+});
+
+test("formatWriteTarget disambiguates distinct binary keys with identical lossy display names", () => {
+  // Raw [0xff] -> "/w==", raw [0xfe] -> "/g==", literal UTF-8 U+FFFD [0xef,0xbf,0xbd] -> "77+9"
+  assert.equal(helpers.isLossyRedisKey("ok:key", btoa("ok:key")), false);
+  assert.equal(helpers.formatWriteTarget("Prod", 0, "ok:key", btoa("ok:key")), "Prod · db0 · ok:key");
+
+  assert.equal(helpers.isLossyRedisKey("\uFFFD", "/w=="), true);
+  assert.equal(helpers.isLossyRedisKey("\uFFFD", "/g=="), true);
+  const tFf = helpers.formatWriteTarget("Prod", 0, "\uFFFD", "/w==");
+  const tFe = helpers.formatWriteTarget("Prod", 0, "\uFFFD", "/g==");
+  const tRepl = helpers.formatWriteTarget("Prod", 0, "\uFFFD", "77+9");
+  assert.notEqual(tFf, tFe);
+  assert.notEqual(tFf, tRepl);
+  assert.notEqual(tFe, tRepl);
+  assert.ok(tFf.includes("0xff"));
+  assert.ok(tFe.includes("0xfe"));
+  assert.ok(tRepl.includes("0xefbfbd"));
 });
 
 test("parseTtlSeconds enforces positive integer and MAX_TTL_SECONDS bounds", () => {
@@ -213,6 +273,13 @@ test("B2 UI i18n keys exist across all 4 locales", () => {
     "Current TTL: No expiration",
     "Update TTL",
     "Remove expiration",
+    "Invalid JSON syntax.",
+    "CRLF line endings are preserved on save.",
+    "This value uses mixed line endings (CRLF, LF, or CR) and cannot be edited safely without altering bytes.",
+    "This value uses standalone CR line endings and cannot be edited safely without altering bytes.",
+    "Key type changed from {from} to {to}. Review before saving.",
+    "Confirm key type change",
+    "Overwrite TTL",
   ];
   for (const language of ["zh-CN", "zh-TW", "ja"]) {
     updateSettings({ language });

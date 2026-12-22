@@ -4,6 +4,7 @@ import type {
   RedisEditError,
   RedisEditErrorKind,
 } from "./api";
+import { tryFormatJson } from "./tableViewHelpers";
 
 /** Maximum editable string size in bytes (1 MiB), matching Rust backend. */
 export const MAX_EDITABLE_BYTES = 1_048_576;
@@ -49,6 +50,7 @@ const KNOWN_ERROR_KINDS = new Set<RedisEditErrorKind>([
 ]);
 
 const textEncoder = new TextEncoder();
+const textDecoderStrict = new TextDecoder("utf-8", { fatal: true });
 
 /** Parse `"Redis 7.2.4"`, `"7.2.4"`, `"Redis 7.2"`, or `"7.2"` strictly. */
 export function parseRedisServerVersion(raw: string): ParsedRedisVersion | null {
@@ -85,14 +87,60 @@ export function utf8ByteLength(text: string): number {
   return textEncoder.encode(text).length;
 }
 
-/** Format a JSON string with 2-space indentation, rejecting invalid syntax. */
+/**
+ * Token-level lossless JSON formatter with 2-space indentation.
+ * Preserves integers > 2^53, huge exponents, trailing zeros, string escapes,
+ * key order, AND duplicate object keys verbatim without `JSON.parse`/`JSON.stringify`.
+ */
 export function formatJsonText(text: string): { ok: true; text: string } | { ok: false; error: string } {
-  try {
-    const parsed: unknown = JSON.parse(text);
-    return { ok: true, text: JSON.stringify(parsed, null, 2) };
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  const res = tryFormatJson(text, { allowDuplicateKeys: true });
+  if (res.ok) return { ok: true, text: res.formatted };
+  return { ok: false, error: res.reason };
+}
+
+export type LineEndingStyle = "lf" | "crlf" | "mixed" | "cr";
+
+/**
+ * Classify line endings in a Redis string snapshot so `<textarea>` editing never
+ * silently rewrites `\r\n`, bare `\r`, or mixed endings.
+ */
+export function detectLineEndingStyle(text: string): LineEndingStyle {
+  let hasCrlf = false;
+  let hasBareLf = false;
+  let hasBareCr = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch === 0x0d) {
+      if (i + 1 < text.length && text.charCodeAt(i + 1) === 0x0a) {
+        hasCrlf = true;
+        i++;
+      } else {
+        hasBareCr = true;
+      }
+    } else if (ch === 0x0a) {
+      hasBareLf = true;
+    }
   }
+
+  if (!hasCrlf && !hasBareCr) return "lf";
+  if (hasCrlf && !hasBareLf && !hasBareCr) return "crlf";
+  if (!hasCrlf && !hasBareLf && hasBareCr) return "cr";
+  return "mixed";
+}
+
+export function isSafeLineEndingStyle(style: LineEndingStyle): style is "lf" | "crlf" {
+  return style === "lf" || style === "crlf";
+}
+
+/** Normalize CRLF to LF for HTML `<textarea>` display. */
+export function normalizeForTextarea(text: string, style: "lf" | "crlf"): string {
+  return style === "crlf" ? text.replace(/\r\n/g, "\n") : text;
+}
+
+/** Restore exact line endings from a `<textarea>` value (avoids doubling `\r`). */
+export function restoreLineEndings(textareaValue: string, style: "lf" | "crlf"): string {
+  return style === "crlf" ? textareaValue.replace(/\r\n/g, "\n").replace(/\n/g, "\r\n") : textareaValue;
 }
 
 export type TtlParseErrorReason = "empty" | "not_integer" | "not_positive" | "too_large";
@@ -249,8 +297,55 @@ export function getRedisToolbarState(params: RedisToolbarParams): RedisToolbarSt
   };
 }
 
-/** Build the production confirmation target string: `connection · dbN · key`. */
-export function formatWriteTarget(connectionName: string | undefined, db: number, keyName: string): string {
+function decodeBase64Bytes(b64: string): Uint8Array | null {
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+/**
+ * Return true when a Redis key's display string cannot losslessly represent its raw bytes
+ * (contains U+FFFD replacement char, or decoded `keyId` bytes do not round-trip to `keyName`).
+ */
+export function isLossyRedisKey(keyName: string, keyId?: string): boolean {
+  if (keyName.includes("\uFFFD")) return true;
+  if (!keyId) return false;
+  const bytes = decodeBase64Bytes(keyId);
+  if (!bytes) return true;
+  try {
+    return textDecoderStrict.decode(bytes) !== keyName;
+  } catch {
+    return true;
+  }
+}
+
+/** Build the production confirmation target string: `connection · dbN · key` (with exact hex bytes for lossy/binary keys). */
+export function formatWriteTarget(
+  connectionName: string | undefined,
+  db: number,
+  keyName: string,
+  keyId?: string,
+): string {
   const name = connectionName?.trim() || "Redis";
+  if (keyId && isLossyRedisKey(keyName, keyId)) {
+    const bytes = decodeBase64Bytes(keyId);
+    const exactId = bytes ? `0x${bytesToHex(bytes)}` : `b64:${keyId}`;
+    return `${name} · db${db} · ${keyName} [${exactId}]`;
+  }
   return `${name} · db${db} · ${keyName}`;
 }

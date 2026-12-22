@@ -385,7 +385,11 @@ export type FormatJsonResult =
  * string escapes, and key order remain byte-for-byte identical. Rejects duplicate
  * object keys rather than silently dropping entries.
  */
-export function tryFormatJson(text: string): FormatJsonResult {
+export function tryFormatJson(
+  text: string,
+  options?: { allowDuplicateKeys?: boolean },
+): FormatJsonResult {
+  const allowDuplicateKeys = options?.allowDuplicateKeys === true;
   const tokens = lexJson(text);
   if (!tokens || tokens.length === 0) return { ok: false, reason: "invalid" };
 
@@ -413,7 +417,7 @@ export function tryFormatJson(text: string): FormatJsonResult {
         out.push("{}");
         return true;
       }
-      const seenKeys = new Set<string>();
+      const seenKeys = allowDuplicateKeys ? null : new Set<string>();
       out.push("{\n");
       let first = true;
       while (pos < tokens.length) {
@@ -431,11 +435,13 @@ export function tryFormatJson(text: string): FormatJsonResult {
           errorReason = "invalid";
           return false;
         }
-        if (seenKeys.has(keyTok.decoded)) {
-          errorReason = "duplicate-key";
-          return false;
+        if (seenKeys) {
+          if (seenKeys.has(keyTok.decoded)) {
+            errorReason = "duplicate-key";
+            return false;
+          }
+          seenKeys.add(keyTok.decoded);
         }
-        seenKeys.add(keyTok.decoded);
         pos++;
         const colonTok = tokens[pos];
         if (!colonTok || colonTok.kind !== "punct" || colonTok.raw !== ":") {

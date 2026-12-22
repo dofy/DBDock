@@ -811,31 +811,45 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
     [],
   );
 
-  const restoreTriggerFocus = useCallback((kind: "string" | "ttl") => {
-    requestAnimationFrame(() => {
-      if (!mountedRef.current || topLayer()) return;
-      const target = kind === "string" ? editBtnRef.current : ttlBtnRef.current;
-      if (target && target.isConnected && !target.disabled) {
-        target.focus({ preventScroll: true });
-      }
-    });
-  }, []);
+  const pendingFocusRestoreRef = useRef<"string" | "ttl" | null>(null);
+
+  useEffect(() => {
+    const pending = pendingFocusRestoreRef.current;
+    if (!pending) return;
+    if (activeEditModal !== null || keyLoading || switchingDb || cmdExecuting || topLayer()) return;
+    if (keyGone || !selected) {
+      pendingFocusRestoreRef.current = null;
+      return;
+    }
+    const target = pending === "string" ? editBtnRef.current : ttlBtnRef.current;
+    if (!target || !target.isConnected || target.disabled) return;
+    const ae = document.activeElement;
+    if (ae === document.body || ae === workspaceRef.current || ae === target || !ae) {
+      pendingFocusRestoreRef.current = null;
+      target.focus({ preventScroll: true });
+    } else {
+      pendingFocusRestoreRef.current = null;
+    }
+  }, [activeEditModal, keyLoading, switchingDb, cmdExecuting, keyGone, selected]);
 
   const activeEditModalKindRef = useRef<"string" | "ttl" | null>(null);
   activeEditModalKindRef.current = activeEditModal?.kind ?? null;
 
   const closeEditModal = useCallback(() => {
     const kind = activeEditModalKindRef.current;
+    if (kind) pendingFocusRestoreRef.current = kind;
     setActiveEditModal(null);
-    if (kind) restoreTriggerFocus(kind);
-  }, [restoreTriggerFocus]);
+  }, []);
 
   const handleEditSaved = useCallback(
     ({ keyId, kind, gen: savedGen }: { keyId: string; keyName: string; kind: "string" | "ttl"; gen: number }) => {
+      pendingFocusRestoreRef.current = kind;
       setActiveEditModal(null);
       toast("ok", kind === "string" ? t("Key saved") : t("TTL updated"));
-      restoreTriggerFocus(kind);
-      if (dbGenRef.current !== savedGen || !dbKnownRef.current || switchingDbRef.current) return;
+      if (dbGenRef.current !== savedGen || !dbKnownRef.current || switchingDbRef.current) {
+        pendingFocusRestoreRef.current = null;
+        return;
+      }
       const seqId = ++openSeqRef.current;
       setKeyLoading(true);
       void api
@@ -874,7 +888,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
           }
         });
     },
-    [sid, selected?.id, activeKey?.id, toast, restoreTriggerFocus],
+    [sid, selected?.id, activeKey?.id, toast],
   );
 
   const handleDeletedRemotely = useCallback((keyId: string, modalGen: number) => {

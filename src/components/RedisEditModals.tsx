@@ -19,16 +19,21 @@ import {
 import { t, tf } from "../i18n";
 import { isImeKey } from "../layers";
 import {
+  detectLineEndingStyle,
   formatJsonText,
   formatTtlBreakdown,
   formatWriteTarget,
+  isSafeLineEndingStyle,
   MAX_EDITABLE_BYTES,
   MAX_TTL_SECONDS,
+  normalizeForTextarea,
   parseRedisEditError,
   parseTtlSeconds,
   REDIS_TTL_PRESETS,
+  restoreLineEndings,
   summarizeCurrentTtl,
   utf8ByteLength,
+  type LineEndingStyle,
 } from "../redisEditHelpers";
 import { useFeedbackDialog } from "./FeedbackDialog";
 import { EnvBadge } from "./Home";
@@ -186,8 +191,39 @@ function ConflictBanner({
   );
 }
 
-function isDbStillValid(guard: RedisDbGuard, expectedDb: number, expectedGen: number): boolean {
-  return !guard.dbUnknown && !guard.switchingDb && guard.db === expectedDb && guard.gen === expectedGen;
+function lineEndingBlockedMessage(style: LineEndingStyle): string {
+  return style === "cr"
+    ? t("This value uses standalone CR line endings and cannot be edited safely without altering bytes.")
+    : t("This value uses mixed line endings (CRLF, LF, or CR) and cannot be edited safely without altering bytes.");
+}
+
+function isDbStillValid(
+  guard: RedisDbGuard,
+  expectedDb: number,
+  expectedGen: number,
+  snapshotDb?: number,
+  openedDb?: number,
+): boolean {
+  if (guard.dbUnknown || guard.switchingDb || guard.gen !== expectedGen) return false;
+  if (guard.db !== expectedDb) return false;
+  if (snapshotDb !== undefined && guard.db !== snapshotDb) return false;
+  if (openedDb !== undefined && guard.db !== openedDb) return false;
+  return true;
+}
+
+interface LockedStringSnapshot {
+  db: number;
+  keyType: string;
+  ttlMs: number;
+  token: string;
+  text: string;
+}
+
+interface LockedTtlSnapshot {
+  db: number;
+  keyType: string;
+  ttlMs: number;
+  token: string;
 }
 
 export function RedisEditStringModal({
@@ -210,6 +246,11 @@ export function RedisEditStringModal({
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [token, setToken] = useState<string | null>(null);
+  const [snapshotDb, setSnapshotDb] = useState(db);
+  const [snapshotKeyType, setSnapshotKeyType] = useState(keyType);
+  const [snapshotTtlMs, setSnapshotTtlMs] = useState(-1);
+  const [snapshotText, setSnapshotText] = useState("");
+  const [lineEndingStyle, setLineEndingStyle] = useState<LineEndingStyle>("lf");
   const [baseline, setBaseline] = useState("");
   const [draft, setDraft] = useState("");
   const [wrap, setWrap] = useState(true);
@@ -249,6 +290,9 @@ export function RedisEditStringModal({
         const snap = await api.redisEditSnapshot(sid, db, keyId);
         if (!mountedRef.current || reqSeqRef.current !== seq) return;
         setToken(snap.token);
+        setSnapshotDb(snap.db);
+        setSnapshotKeyType(snap.keyType);
+        setSnapshotTtlMs(snap.ttlMs);
         if (snap.reason === "not_found") {
           if (mode === "reload") {
             setDeletedRemotely(true);
@@ -274,13 +318,36 @@ export function RedisEditStringModal({
           }
           return;
         }
+        const style = detectLineEndingStyle(snap.value.text);
+        if (!isSafeLineEndingStyle(style)) {
+          if (mode === "reload") {
+            setErrorMsg(lineEndingBlockedMessage(style));
+            setToken(null);
+            setConflict(null);
+            setDeletedRemotely(false);
+          } else {
+            setSnapshotBlocked(null);
+            setSnapshotBlockedType(snap.keyType);
+            setSnapshotError(null);
+            setConflict(null);
+            setDeletedRemotely(false);
+            setSnapshotText(snap.value.text);
+            setLineEndingStyle(style);
+            setBaseline(snap.value.text);
+            setDraft(snap.value.text);
+          }
+          return;
+        }
+        const normalized = normalizeForTextarea(snap.value.text, style);
         setSnapshotBlocked(null);
         setSnapshotBlockedType(snap.keyType);
         setSnapshotError(null);
         setConflict(null);
         setDeletedRemotely(false);
-        setBaseline(snap.value.text);
-        setDraft(snap.value.text);
+        setSnapshotText(snap.value.text);
+        setLineEndingStyle(style);
+        setBaseline(normalized);
+        setDraft(normalized);
         if (mode === "initial") {
           requestAnimationFrame(() => {
             if (!mountedRef.current) return;
@@ -314,32 +381,100 @@ export function RedisEditStringModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sid, db, keyId]);
 
-  const byteLength = useMemo(() => utf8ByteLength(draft), [draft]);
+  const lineEndingBlocked = !isSafeLineEndingStyle(lineEndingStyle);
+  const restoredValue = useMemo(
+    () => (isSafeLineEndingStyle(lineEndingStyle) ? restoreLineEndings(draft, lineEndingStyle) : snapshotText),
+    [draft, lineEndingStyle, snapshotText],
+  );
+  const byteLength = useMemo(() => utf8ByteLength(restoredValue), [restoredValue]);
   const isOverLimit = byteLength > MAX_EDITABLE_BYTES;
-  const isDirty = !loading && snapshotError === null && (draft !== baseline) && snapshotBlocked !== "not_found";
+  const isDirty =
+    !loading &&
+    snapshotError === null &&
+    !lineEndingBlocked &&
+    snapshotBlocked !== "not_found" &&
+    restoredValue !== snapshotText;
+  const dbMismatchOnSnap = snapshotDb !== db;
   const hasConflictBanner = conflict !== null || deletedRemotely;
   const canSave =
     !loading &&
     !saving &&
     snapshotBlocked === null &&
     snapshotError === null &&
+    !lineEndingBlocked &&
+    !dbMismatchOnSnap &&
     token !== null &&
     !hasConflictBanner &&
     !isOverLimit &&
-    draft !== baseline;
+    restoredValue !== snapshotText;
 
   const submitWrite = useCallback(
     async (isOverwrite: boolean) => {
-      if (saving || loading || isOverLimit) return;
+      if (saving || loading || isOverLimit || lineEndingBlocked) return;
       if (!isDbStillValid(getDbGuard(), db, gen)) {
         setErrorMsg(t("Database changed while editing. Review the target database and reopen this key to save."));
         return;
       }
-      if (!isOverwrite && (hasConflictBanner || token === null || draft === baseline || snapshotBlocked !== null)) {
-        return;
+      if (!isOverwrite && !canSave) return;
+
+      let lockedSnap: LockedStringSnapshot;
+      if (isOverwrite) {
+        setSaving(true);
+        setErrorMsg(null);
+        let fresh;
+        try {
+          fresh = await api.redisEditSnapshot(sid, db, keyId);
+        } catch (e) {
+          if (!mountedRef.current) return;
+          setSaving(false);
+          setErrorMsg(parseRedisEditError(e).message);
+          return;
+        }
+        if (!mountedRef.current) return;
+        setSaving(false);
+        setToken(fresh.token);
+        setSnapshotDb(fresh.db);
+        setSnapshotKeyType(fresh.keyType);
+        setSnapshotTtlMs(fresh.ttlMs);
+        if (fresh.reason === "not_found") {
+          setDeletedRemotely(true);
+          setConflict(null);
+          onDeletedRemotely(keyId, gen);
+          return;
+        }
+        if (!fresh.editable || fresh.keyType !== "string" || !fresh.value) {
+          setErrorMsg(blockedReasonMessage(fresh.reason ?? "unsupported_type", fresh.keyType));
+          return;
+        }
+        const freshStyle = detectLineEndingStyle(fresh.value.text);
+        if (!isSafeLineEndingStyle(freshStyle)) {
+          setErrorMsg(lineEndingBlockedMessage(freshStyle));
+          return;
+        }
+        if (!isDbStillValid(getDbGuard(), db, gen, fresh.db, db)) {
+          setErrorMsg(t("Database changed while editing. Review the target database and reopen this key to save."));
+          return;
+        }
+        lockedSnap = {
+          db: fresh.db,
+          keyType: fresh.keyType,
+          ttlMs: fresh.ttlMs,
+          token: fresh.token,
+          text: fresh.value.text,
+        };
+      } else {
+        if (token === null) return;
+        lockedSnap = {
+          db: snapshotDb,
+          keyType: snapshotKeyType,
+          ttlMs: snapshotTtlMs,
+          token,
+          text: snapshotText,
+        };
       }
 
-      const target = formatWriteTarget(connectionName, db, keyName);
+      const pendingConfirm = { snapshot: lockedSnap, expectedDb: db };
+      const target = formatWriteTarget(connectionName, pendingConfirm.snapshot.db, keyName, keyId);
       if (isOverwrite || isProduction) {
         const title = isOverwrite
           ? isProduction
@@ -360,7 +495,7 @@ export function RedisEditStringModal({
         if (!accepted || !mountedRef.current) return;
       }
 
-      if (!isDbStillValid(getDbGuard(), db, gen)) {
+      if (!isDbStillValid(getDbGuard(), pendingConfirm.expectedDb, gen, pendingConfirm.snapshot.db, db)) {
         setErrorMsg(t("Database changed while editing. Review the target database and reopen this key to save."));
         return;
       }
@@ -368,45 +503,22 @@ export function RedisEditStringModal({
       setSaving(true);
       setErrorMsg(null);
       try {
-        let activeToken = token;
-        if (isOverwrite) {
-          const fresh = await api.redisEditSnapshot(sid, db, keyId);
-          if (!mountedRef.current) return;
-          setToken(fresh.token);
-          if (fresh.reason === "not_found") {
-            setDeletedRemotely(true);
-            setConflict(null);
-            onDeletedRemotely(keyId, gen);
-            return;
-          }
-          if (!fresh.editable || fresh.keyType !== "string" || !fresh.value) {
-            setErrorMsg(blockedReasonMessage(fresh.reason ?? "unsupported_type", fresh.keyType));
-            return;
-          }
-          activeToken = fresh.token;
-        }
-        if (activeToken === null) return;
-        if (!isDbStillValid(getDbGuard(), db, gen)) {
-          setErrorMsg(t("Database changed while editing. Review the target database and reopen this key to save."));
-          return;
-        }
-
         let confirmNonce: string | undefined;
         if (isProduction) {
-          const intent = await api.redisWriteIntent(sid, db, keyId, "string_set");
+          const intent = await api.redisWriteIntent(sid, pendingConfirm.snapshot.db, keyId, "string_set");
           if (!mountedRef.current) return;
           confirmNonce = intent.nonce;
         }
-        if (!isDbStillValid(getDbGuard(), db, gen)) {
+        if (!isDbStillValid(getDbGuard(), pendingConfirm.expectedDb, gen, pendingConfirm.snapshot.db, db)) {
           setErrorMsg(t("Database changed while editing. Review the target database and reopen this key to save."));
           return;
         }
 
-        const op: RedisWriteOp = { kind: "string_set", text: draft };
+        const op: RedisWriteOp = { kind: "string_set", text: restoredValue };
         await api.redisUpdate(sid, {
-          db,
+          db: pendingConfirm.snapshot.db,
           keyId,
-          token: activeToken,
+          token: pendingConfirm.snapshot.token,
           op,
           confirmNonce,
         });
@@ -433,43 +545,47 @@ export function RedisEditStringModal({
       saving,
       loading,
       isOverLimit,
+      lineEndingBlocked,
       getDbGuard,
       db,
       gen,
-      hasConflictBanner,
+      canSave,
+      sid,
+      keyId,
+      onDeletedRemotely,
       token,
-      draft,
-      baseline,
-      snapshotBlocked,
+      snapshotDb,
+      snapshotKeyType,
+      snapshotTtlMs,
+      snapshotText,
       connectionName,
       keyName,
       isProduction,
       byteLength,
       ask,
-      sid,
-      keyId,
-      onDeletedRemotely,
+      restoredValue,
       onSaved,
     ],
   );
 
   const handleFormatJson = () => {
+    if (lineEndingBlocked) return;
     const res = formatJsonText(draft);
     if (res.ok) {
       setDraft(res.text);
       setJsonError(null);
     } else {
-      setJsonError(tf("Invalid JSON: {error}", { error: res.error }));
+      setJsonError(t("Invalid JSON syntax."));
     }
   };
 
   const title = (
     <>
-      <span className={`rtype t-${keyType}`}>{keyType === "string" ? "str" : keyType}</span>
+      <span className={`rtype t-${snapshotKeyType}`}>{snapshotKeyType === "string" ? "str" : snapshotKeyType}</span>
       <span className="redis-edit-head-key" title={keyName}>
         {keyName}
       </span>
-      <span className="redis-db-pill">db{db}</span>
+      <span className="redis-db-pill">db{snapshotDb}</span>
       {isProduction && <EnvBadge env="production" />}
     </>
   );
@@ -485,7 +601,7 @@ export function RedisEditStringModal({
         )}
         <button
           type="button"
-          disabled={!isDirty || saving || loading}
+          disabled={!isDirty || saving || loading || lineEndingBlocked}
           onClick={() => {
             setDraft(baseline);
             setJsonError(null);
@@ -530,9 +646,16 @@ export function RedisEditStringModal({
           busy={saving}
           copiedDraft={copiedDraft}
           onReloadLatest={() => void loadSnapshot("reload")}
-          onCopyDraft={() => copyDraft(draft)}
+          onCopyDraft={() => copyDraft(restoredValue)}
           onOverwrite={() => void submitWrite(true)}
         />
+      )}
+
+      {dbMismatchOnSnap && (
+        <div className="redis-edit-error-banner" role="alert">
+          <AlertTriangle size={15} aria-hidden="true" />
+          <span>{tf("Key database mismatch (expected db{expected}, got db{actual}).", { expected: db, actual: snapshotDb })}</span>
+        </div>
       )}
 
       {errorMsg && (
@@ -559,6 +682,12 @@ export function RedisEditStringModal({
         </div>
       ) : (
         <>
+          {lineEndingBlocked && (
+            <div className="redis-edit-error-banner" role="alert" data-line-ending-blocked={lineEndingStyle}>
+              <AlertTriangle size={15} aria-hidden="true" />
+              <span>{lineEndingBlockedMessage(lineEndingStyle)}</span>
+            </div>
+          )}
           <div className="redis-edit-editor-bar">
             <span className={`redis-edit-bytes${isOverLimit ? " is-over" : ""}`} data-byte-count={byteLength}>
               {tf("{count} bytes", { count: byteLength })}
@@ -575,7 +704,7 @@ export function RedisEditStringModal({
               </button>
               <button
                 type="button"
-                disabled={saving}
+                disabled={saving || lineEndingBlocked}
                 onClick={handleFormatJson}
                 title={t("Format JSON")}
               >
@@ -589,11 +718,13 @@ export function RedisEditStringModal({
             data-initial-focus=""
             className={`redis-edit-textarea${wrap ? "" : " is-nowrap"}`}
             value={draft}
-            disabled={saving}
+            disabled={saving || lineEndingBlocked}
+            readOnly={lineEndingBlocked}
             spellCheck={false}
             aria-label={t("Edit key")}
             aria-invalid={isOverLimit || jsonError !== null ? "true" : undefined}
             onChange={(e) => {
+              if (lineEndingBlocked) return;
               setDraft(e.target.value);
               if (jsonError) setJsonError(null);
             }}
@@ -615,7 +746,10 @@ export function RedisEditStringModal({
               {jsonError}
             </p>
           )}
-          <p className="redis-edit-note">{t("Existing TTL is preserved")}</p>
+          <p className="redis-edit-note">
+            {t("Existing TTL is preserved")}
+            {lineEndingStyle === "crlf" ? ` · ${t("CRLF line endings are preserved on save.")}` : ""}
+          </p>
         </>
       )}
     </Modal>
@@ -641,8 +775,7 @@ export function RedisTtlModal({
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [token, setToken] = useState<string | null>(null);
-  const [currentTtlMs, setCurrentTtlMs] = useState<number | null>(null);
+  const [snapshot, setSnapshot] = useState<LockedTtlSnapshot | null>(null);
   const [baselineMode, setBaselineMode] = useState<"set" | "persist">("persist");
   const [baselineSeconds, setBaselineSeconds] = useState("");
   const [mode, setMode] = useState<"set" | "persist">("persist");
@@ -665,8 +798,7 @@ export function RedisTtlModal({
     };
   }, []);
 
-  const applySnapshot = useCallback((ttlMs: number) => {
-    setCurrentTtlMs(ttlMs);
+  const applySnapshotDraft = useCallback((ttlMs: number) => {
     if (ttlMs === -1) {
       setBaselineMode("persist");
       setBaselineSeconds("");
@@ -695,8 +827,8 @@ export function RedisTtlModal({
       try {
         const snap = await api.redisEditSnapshot(sid, db, keyId);
         if (!mountedRef.current || reqSeqRef.current !== seq) return;
-        setToken(snap.token);
         if (snap.reason === "not_found") {
+          setSnapshot(null);
           if (loadMode === "reload") {
             setDeletedRemotely(true);
             setConflict(null);
@@ -706,24 +838,32 @@ export function RedisTtlModal({
           onDeletedRemotely(keyId, gen);
           return;
         }
+        const locked: LockedTtlSnapshot = {
+          db: snap.db,
+          keyType: snap.keyType,
+          ttlMs: snap.ttlMs,
+          token: snap.token,
+        };
         if (snap.reason === "server_too_old" || snap.reason === "too_large") {
           if (loadMode === "reload") {
             setErrorMsg(ttlBlockedReasonMessage(snap.reason));
-            setToken(null);
+            setSnapshot(null);
             setConflict(null);
             setDeletedRemotely(false);
           } else {
+            setSnapshot(locked);
             setSnapshotBlocked(snap.reason);
             setConflict(null);
             setDeletedRemotely(false);
           }
           return;
         }
+        setSnapshot(locked);
         setSnapshotBlocked(null);
         setSnapshotError(null);
         setConflict(null);
         setDeletedRemotely(false);
-        applySnapshot(snap.ttlMs);
+        applySnapshotDraft(snap.ttlMs);
       } catch (e) {
         if (!mountedRef.current || reqSeqRef.current !== seq) return;
         const parsed = parseRedisEditError(e);
@@ -736,7 +876,7 @@ export function RedisTtlModal({
         }
       }
     },
-    [sid, db, keyId, gen, onDeletedRemotely, applySnapshot],
+    [sid, db, keyId, gen, onDeletedRemotely, applySnapshotDraft],
   );
 
   useEffect(() => {
@@ -746,6 +886,11 @@ export function RedisTtlModal({
   }, [sid, db, keyId]);
 
   const parsedTtl = useMemo(() => parseTtlSeconds(secondsInput), [secondsInput]);
+  const displayType = snapshot?.keyType ?? keyType;
+  const displayDb = snapshot?.db ?? db;
+  const typeChanged = snapshot !== null && snapshot.keyType !== keyType;
+  const dbMismatchOnSnap = snapshot !== null && snapshot.db !== db;
+
   const hasChanges =
     !loading &&
     snapshotBlocked === null &&
@@ -774,7 +919,8 @@ export function RedisTtlModal({
     !saving &&
     snapshotBlocked === null &&
     snapshotError === null &&
-    token !== null &&
+    snapshot !== null &&
+    !dbMismatchOnSnap &&
     !hasConflictBanner &&
     hasChanges &&
     (mode === "persist" || parsedTtl.ok);
@@ -795,29 +941,87 @@ export function RedisTtlModal({
           ? { kind: "ttl_persist" }
           : { kind: "ttl_set", ttlMs: parsedTtl.ok ? parsedTtl.ttlMs : 0 };
 
-      const target = formatWriteTarget(connectionName, db, keyName);
-      if (isOverwrite || isProduction) {
+      // Lock snapshot BEFORE opening confirmation dialog; never silently re-fetch after confirm.
+      let lockedSnap: LockedTtlSnapshot;
+      if (isOverwrite) {
+        setSaving(true);
+        setErrorMsg(null);
+        let fresh;
+        try {
+          fresh = await api.redisEditSnapshot(sid, db, keyId);
+        } catch (e) {
+          if (!mountedRef.current) return;
+          setSaving(false);
+          setErrorMsg(parseRedisEditError(e).message);
+          return;
+        }
+        if (!mountedRef.current) return;
+        setSaving(false);
+        if (fresh.reason === "not_found") {
+          setDeletedRemotely(true);
+          setConflict(null);
+          onDeletedRemotely(keyId, gen);
+          return;
+        }
+        if (fresh.reason === "server_too_old" || fresh.reason === "too_large") {
+          setErrorMsg(ttlBlockedReasonMessage(fresh.reason));
+          return;
+        }
+        lockedSnap = {
+          db: fresh.db,
+          keyType: fresh.keyType,
+          ttlMs: fresh.ttlMs,
+          token: fresh.token,
+        };
+        setSnapshot(lockedSnap);
+        if (!isDbStillValid(getDbGuard(), db, gen, lockedSnap.db, db)) {
+          setErrorMsg(t("Database changed while editing. Review the target database and reopen this key to save."));
+          return;
+        }
+      } else {
+        if (!snapshot) return;
+        lockedSnap = snapshot;
+      }
+
+      const pendingConfirm = { snapshot: lockedSnap, expectedDb: db };
+      const targetTypeChanged = pendingConfirm.snapshot.keyType !== keyType;
+      const target = formatWriteTarget(connectionName, pendingConfirm.snapshot.db, keyName, keyId);
+      if (isOverwrite || isProduction || targetTypeChanged) {
         const title = isOverwrite
           ? isProduction
-            ? tf("Production · {action}", { action: t("Overwrite key") })
-            : t("Overwrite key")
-          : tf("Production · {action}", { action: t("Update TTL") });
-        const summary =
+            ? tf("Production · {action}", { action: t("Overwrite TTL") })
+            : t("Overwrite TTL")
+          : isProduction
+            ? tf("Production · {action}", { action: t("Update TTL") })
+            : t("Confirm key type change");
+        const baseSummary =
           mode === "persist"
             ? isOverwrite
-              ? t("Overwrite remote TTL and remove expiration (PERSIST).")
-              : t("Remove expiration (PERSIST). The key will no longer expire.")
+              ? tf("Overwrite remote {type} key TTL and remove expiration (PERSIST).", {
+                  type: pendingConfirm.snapshot.keyType,
+                })
+              : tf("Remove expiration (PERSIST) on {type} key. The key will no longer expire.", {
+                  type: pendingConfirm.snapshot.keyType,
+                })
             : parsedTtl.ok
               ? isOverwrite
-                ? tf("Overwrite remote TTL and set it to {seconds}s (= {breakdown}).", {
+                ? tf("Overwrite remote {type} key TTL and set it to {seconds}s (= {breakdown}).", {
+                    type: pendingConfirm.snapshot.keyType,
                     seconds: parsedTtl.seconds,
                     breakdown: formatTtlBreakdown(parsedTtl.seconds),
                   })
-                : tf("Set TTL to {seconds}s (= {breakdown}).", {
+                : tf("Set TTL on {type} key to {seconds}s (= {breakdown}).", {
+                    type: pendingConfirm.snapshot.keyType,
                     seconds: parsedTtl.seconds,
                     breakdown: formatTtlBreakdown(parsedTtl.seconds),
                   })
               : "";
+        const summary = targetTypeChanged
+          ? `${tf("Key type changed from {from} to {to}. Review before saving.", {
+              from: keyType,
+              to: pendingConfirm.snapshot.keyType,
+            })} ${baseSummary}`
+          : baseSummary;
         const okLabel = isOverwrite
           ? t("Overwrite")
           : mode === "persist"
@@ -833,7 +1037,8 @@ export function RedisTtlModal({
         if (!accepted || !mountedRef.current) return;
       }
 
-      if (!isDbStillValid(getDbGuard(), db, gen)) {
+      // Strictly abort if live DB drifted while confirmation dialog was open (0 write IPCs).
+      if (!isDbStillValid(getDbGuard(), pendingConfirm.expectedDb, gen, pendingConfirm.snapshot.db, db)) {
         setErrorMsg(t("Database changed while editing. Review the target database and reopen this key to save."));
         return;
       }
@@ -841,45 +1046,21 @@ export function RedisTtlModal({
       setSaving(true);
       setErrorMsg(null);
       try {
-        let activeToken = token;
-        if (isOverwrite) {
-          const fresh = await api.redisEditSnapshot(sid, db, keyId);
-          if (!mountedRef.current) return;
-          setToken(fresh.token);
-          if (fresh.reason === "not_found") {
-            setDeletedRemotely(true);
-            setConflict(null);
-            onDeletedRemotely(keyId, gen);
-            return;
-          }
-          if (fresh.reason === "server_too_old" || fresh.reason === "too_large") {
-            setErrorMsg(ttlBlockedReasonMessage(fresh.reason));
-            return;
-          }
-          activeToken = fresh.token;
-          setCurrentTtlMs(fresh.ttlMs);
-        }
-        if (activeToken === null) return;
-        if (!isDbStillValid(getDbGuard(), db, gen)) {
-          setErrorMsg(t("Database changed while editing. Review the target database and reopen this key to save."));
-          return;
-        }
-
         let confirmNonce: string | undefined;
         if (isProduction) {
-          const intent = await api.redisWriteIntent(sid, db, keyId, opKind);
+          const intent = await api.redisWriteIntent(sid, pendingConfirm.snapshot.db, keyId, opKind);
           if (!mountedRef.current) return;
           confirmNonce = intent.nonce;
         }
-        if (!isDbStillValid(getDbGuard(), db, gen)) {
+        if (!isDbStillValid(getDbGuard(), pendingConfirm.expectedDb, gen, pendingConfirm.snapshot.db, db)) {
           setErrorMsg(t("Database changed while editing. Review the target database and reopen this key to save."));
           return;
         }
 
         await api.redisUpdate(sid, {
-          db,
+          db: pendingConfirm.snapshot.db,
           keyId,
-          token: activeToken,
+          token: pendingConfirm.snapshot.token,
           op,
           confirmNonce,
         });
@@ -911,24 +1092,25 @@ export function RedisTtlModal({
       db,
       gen,
       canApply,
+      sid,
+      keyId,
+      onDeletedRemotely,
+      snapshot,
+      keyType,
       connectionName,
       keyName,
       isProduction,
       ask,
-      token,
-      sid,
-      keyId,
-      onDeletedRemotely,
       onSaved,
     ],
   );
 
-  const currentSummary = currentTtlMs !== null ? summarizeCurrentTtl(currentTtlMs) : null;
+  const currentSummary = snapshot ? summarizeCurrentTtl(snapshot.ttlMs) : null;
 
   const title = (
     <>
       <span>{t("Edit TTL")}</span>
-      <span className="redis-db-pill">db{db}</span>
+      <span className="redis-db-pill">db{displayDb}</span>
       {isProduction && <EnvBadge env="production" />}
     </>
   );
@@ -975,6 +1157,29 @@ export function RedisTtlModal({
         />
       )}
 
+      {dbMismatchOnSnap && (
+        <div className="redis-edit-error-banner" role="alert">
+          <AlertTriangle size={15} aria-hidden="true" />
+          <span>{tf("Key database mismatch (expected db{expected}, got db{actual}).", { expected: db, actual: displayDb })}</span>
+        </div>
+      )}
+
+      {typeChanged && !hasConflictBanner && (
+        <div className="redis-edit-conflict" role="alert" data-type-changed="true">
+          <div className="redis-edit-conflict-head">
+            <AlertTriangle size={16} aria-hidden="true" />
+            <div className="redis-edit-conflict-copy">
+              <strong>
+                {tf("Key type changed from {from} to {to}. Review before saving.", {
+                  from: keyType,
+                  to: displayType,
+                })}
+              </strong>
+            </div>
+          </div>
+        </div>
+      )}
+
       {errorMsg && (
         <div className="redis-edit-error-banner" role="alert">
           <AlertTriangle size={15} aria-hidden="true" />
@@ -984,8 +1189,8 @@ export function RedisTtlModal({
 
       <div className="redis-ttl-summary">
         <div className="redis-ttl-summary-key" title={keyName}>
-          <span className={`rtype t-${keyType}`}>
-            {keyType === "string" ? "str" : keyType === "stream" ? "strm" : keyType}
+          <span className={`rtype t-${displayType}`}>
+            {displayType === "string" ? "str" : displayType === "stream" ? "strm" : displayType}
           </span>{" "}
           {keyName}
         </div>
