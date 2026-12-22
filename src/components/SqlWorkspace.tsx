@@ -839,7 +839,7 @@ export function SqlWorkspace({ draft, onDraftOpened, session, connectionId, conn
     await closeTabsBatch(list.slice(idx + 1).map((tab) => tab.id), anchorId);
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const onAction = (event: Event) => {
       const { sessionId, action } = (event as CustomEvent<{ sessionId: string; action: string }>).detail;
       if (sessionId !== sid) return;

@@ -336,12 +336,59 @@
 
   async function waitFor(find, message) {
     const deadline = performance.now() + 4000;
-    do {
-      const value = find();
-      if (value) return value;
-      await new Promise(resolve => setTimeout(resolve, 10));
-    } while (performance.now() < deadline);
-    throw new Error(message);
+    const first = find();
+    if (first) return first;
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timer = 0;
+      let hop = 0;
+      const ch = new MessageChannel();
+      const cleanup = () => {
+        observer.disconnect();
+        clearTimeout(timer);
+        ch.port1.onmessage = null;
+        ch.port1.close();
+        ch.port2.close();
+      };
+      const finishResolve = (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      };
+      const finishReject = (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      };
+      const check = () => {
+        if (settled) return true;
+        hop = 0;
+        if (performance.now() >= deadline) { finishReject(new Error(message)); return true; }
+        let value;
+        try {
+          value = find();
+        } catch (error) {
+          finishReject(error);
+          return true;
+        }
+        if (value) { finishResolve(value); return true; }
+        if (performance.now() >= deadline) { finishReject(new Error(message)); return true; }
+        return false;
+      };
+      ch.port1.onmessage = () => {
+        if (settled) return;
+        if (hop < 4) { hop++; ch.port2.postMessage(0); return; }
+        check();
+      };
+      const observer = new MutationObserver(() => {
+        if (!settled && hop === 0) { hop = 1; ch.port2.postMessage(0); }
+      });
+      observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
+      const tick = () => { if (!check()) timer = setTimeout(tick, 10); };
+      timer = setTimeout(tick, 10);
+    });
   }
 
   const find = (selector) => document.querySelector(selector);

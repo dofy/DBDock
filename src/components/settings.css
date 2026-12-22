@@ -64,7 +64,7 @@
 .preference-note [role=alert], .preference-note[role=alert] { color: var(--danger-text); }
 .preference-note { padding: 0 0 12px; overflow-wrap: anywhere; }
 .preference-brand { display: flex; align-items: center; gap: 16px; padding: 8px 0 24px; }
-.preference-brand h2 { margin: 0; font-size: var(--text-xl); }
+.preferences .preference-brand h2 { margin: 0; font-size: var(--text-xl); }
 .preferences .mcp-config { box-sizing: border-box; width: 100%; margin-bottom: 16px; resize: vertical; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); }
 .preference-themes { display: flex; gap: 16px; padding: 16px 0; }
 .preference-theme { position: relative; flex: 1; max-width: 144px; min-width: 0; text-align: center; cursor: pointer; }

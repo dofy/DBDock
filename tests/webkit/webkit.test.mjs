@@ -144,6 +144,10 @@ for (const [fixture, name, opts] of [
   ["dataGridExportSelection.html?viewport=760x480", "collapses footer Export selection button to icon-only and flips dropdown upward inside 760x480", { width: 760, height: 480 }],
   ["mongoLoadingBusy.html?viewport=1280x800", "separates MongoDB collections loading/error/empty states, guards Indexes busy/focus/long-error at 1280x800", { width: 1280, height: 800 }],
   ["mongoLoadingBusy.html?viewport=760x480", "separates MongoDB collections loading/error/empty states, guards Indexes busy/focus/long-error at 760x480", { width: 760, height: 480 }],
+  ["lazyEntries.html?case=windows", "lazy-loads main, settings, and debug-console window entries with eager global styles and error recovery"],
+  ["lazyEntries.html?case=workspaces", "lazy-loads and switches SQL, Redis, and Mongo workspaces plus inline settings without unmounting active sessions"],
+  ["lazyEntries.html?case=isolation-and-parallel", "isolates lazy chunk errors with retry/disconnect and coordinates parallel connect and cold-start MCP drafts"],
+  ["lazyEntries.html?case=row-details-invalid-json", "preserves RowDetails unedited invalid-JSON danger border and dirty border precedence after lazy SqlWorkspace CSS"],
 ]) {
   test("WebKit " + name, { skip: !macOS }, async () => {
     const path = fixture.includes(".html") ? fixture : "workspaceLifecycle.html?case=" + fixture;
