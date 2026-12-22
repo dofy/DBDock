@@ -871,3 +871,26 @@ Object.assign(extraMessages, {
   'Copied {count} row as TSV': ['已复制 {count} 行为 TSV', '已複製 {count} 列為 TSV', '{count} 行を TSV としてコピーしました'],
   'Copied {count} rows as TSV': ['已复制 {count} 行为 TSV', '已複製 {count} 列為 TSV', '{count} 行を TSV としてコピーしました'],
 });
+
+// 1.6.0 Lane B PR-B3: DataGrid column resizing and context menu
+Object.assign(extraMessages, {
+  'Resize column {column}': ['调整列 {column} 宽度', '調整欄 {column} 寬度', '列 {column} の幅を変更'],
+  'Drag to resize column. Double-click to reset.': ['拖拽调整列宽，双击重置。', '拖曳調整欄寬，雙擊重設。', 'ドラッグして列幅を変更、ダブルクリックでリセット。'],
+  'Cell actions': ['单元格操作', '儲存格操作', 'セル操作'],
+  'Copy as TSV': ['复制为 TSV', '複製為 TSV', 'TSV としてコピー'],
+  'Copy as CSV': ['复制为 CSV', '複製為 CSV', 'CSV としてコピー'],
+  'Copy as JSON': ['复制为 JSON', '複製為 JSON', 'JSON としてコピー'],
+  'Set NULL': ['设为 NULL', '設為 NULL', 'NULL に設定'],
+  'Revert cell': ['还原单元格', '還原儲存格', 'セルを元に戻す'],
+  'Filter by value': ['按值筛选', '依值篩選', '値でフィルター'],
+  'Delete row': ['删除行', '刪除列', '行を削除'],
+  'Copied as TSV': ['已复制为 TSV', '已複製為 TSV', 'TSV としてコピーしました'],
+  'Copied as CSV': ['已复制为 CSV', '已複製為 CSV', 'CSV としてコピーしました'],
+  'Copied as JSON': ['已复制为 JSON', '已複製為 JSON', 'JSON としてコピーしました'],
+  'Copied {rows}×{cols} cells as CSV': ['已复制 {rows}×{cols} 单元格为 CSV', '已複製 {rows}×{cols} 儲存格為 CSV', '{rows}×{cols} セルを CSV としてコピーしました'],
+  'Copied {count} row as CSV': ['已复制 {count} 行为 CSV', '已複製 {count} 列為 CSV', '{count} 行を CSV としてコピーしました'],
+  'Copied {count} rows as CSV': ['已复制 {count} 行为 CSV', '已複製 {count} 列為 CSV', '{count} 行を CSV としてコピーしました'],
+  'Copied {rows}×{cols} cells as JSON': ['已复制 {rows}×{cols} 单元格为 JSON', '已複製 {rows}×{cols} 儲存格為 JSON', '{rows}×{cols} セルを JSON としてコピーしました'],
+  'Copied {count} row as JSON': ['已复制 {count} 行为 JSON', '已複製 {count} 列為 JSON', '{count} 行を JSON としてコピーしました'],
+  'Copied {count} rows as JSON': ['已复制 {count} 行为 JSON', '已複製 {count} 列為 JSON', '{count} 行を JSON としてコピーしました'],
+});

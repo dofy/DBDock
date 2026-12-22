@@ -12,11 +12,14 @@ import { describeVisualFilter, VisualFilter } from "./VisualFilter";
 import { SchemaEditor } from "./SchemaEditor";
 import { TableTransfer } from "./TableTransfer";
 import { confirmSqlWrite } from "../sqlWriteConfirmation";
-import { countPendingChanges, parseStructureColumns, readStoredBool, ROW_DETAILS_OPEN_KEY, writeStoredValue } from "../tableViewHelpers";
+import { buildTableColumnWidthScope } from "../gridColumnWidths";
+import { buildVisualFilterByValue, canFilterCellValue, countPendingChanges, formatFilterByValueSql, parseStructureColumns, readStoredBool, remapSelectionAfterInsertedRowDelete, ROW_DETAILS_OPEN_KEY, writeStoredValue } from "../tableViewHelpers";
 import { Check, ChevronLeft, ChevronRight, ChevronsLeft, CircleSlash, Copy, Eye, FileDown, FileUp, Filter, Info, List, Minus, Plus, RefreshCw, Settings2, Undo2, X } from "lucide-react";
 
 interface Props {
   sessionId: string;
+  connectionId?: string;
+  database?: string;
   kind: Kind;
   schema: string;
   table: string;
@@ -42,7 +45,7 @@ interface InsertedRow {
   cells: (Cell | undefined)[];
 }
 
-export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpen, onRowToggle, protection, connectionName, env, dark, onSchemaChanged, onReconnected, onDirtyChange }: Props) {
+export function TableView({ sessionId, connectionId, database, kind, schema, table, isView, sidePanelOpen, onRowToggle, protection, connectionName, env, dark, onSchemaChanged, onReconnected, onDirtyChange }: Props) {
   const { ask } = useFeedbackDialog();
   const toast = useToast();
   const [mode, setMode] = useState<"data" | "structure" | MetadataKind>("data");
@@ -221,13 +224,14 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
   const columnMeta = useMemo(() => parseStructureColumns(structure, kind), [structure, kind]);
   const colNames = useMemo(() => structure?.rows.map((r) => String(r[0])) ?? [], [structure]);
   const columns = data?.result.columns.length ? data.result.columns : colNames;
-  const { pk, colTypes } = useMemo(() => {
+  const { pk, colTypes, colNullable } = useMemo(() => {
     const keyIdx = structure?.columns.indexOf("key") ?? -1;
     const typeIdx = structure?.columns.indexOf("type") ?? -1;
     const pk = structure && keyIdx >= 0 ? structure.rows.filter((r) => r[keyIdx] === "PRI").map((r) => String(r[0])) : [];
     const colTypes = new Map(structure?.rows.map((r) => [String(r[0]), typeIdx >= 0 ? String(r[typeIdx] ?? "") : ""]) ?? []);
-    return { pk, colTypes };
-  }, [structure]);
+    const colNullable = new Map(columnMeta.map((m) => [m.name, m.nullable]));
+    return { pk, colTypes, colNullable };
+  }, [structure, columnMeta]);
 
   const editable = protection !== "browseOnly" && !isView && pk.length > 0 && pk.every((k) => columns.includes(k)) && data?.rowVersions.length === baseRows;
   const pendingBreakdown = useMemo(
@@ -282,6 +286,37 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
     (c: number) => !loading && !busy && !BINARY.test(colTypes.get(columns[c]) ?? ""),
     [loading, busy, colTypes, columns],
   );
+  const canSetNull = useCallback(
+    (c: number) => canEdit(c) && (colNullable.get(columns[c]) ?? true),
+    [canEdit, colNullable, columns],
+  );
+  const canDeleteRow = useCallback(
+    (r: number) => !loading && !busy && !deleted.has(r),
+    [loading, busy, deleted],
+  );
+  const onDeleteRows = useCallback(
+    (rows: readonly number[]) => {
+      if (!editable || busy || loading || !rows.length) return;
+      const existingToDelete: number[] = [];
+      const insertedIndices = new Set<number>();
+      for (const r of rows) {
+        if (r >= baseRows) insertedIndices.add(r - baseRows);
+        else if (r >= 0) existingToDelete.push(r);
+      }
+      if (existingToDelete.length) {
+        setDeleted((d) => {
+          const next = new Set(d);
+          for (const r of existingToDelete) next.add(r);
+          return next;
+        });
+      }
+      if (insertedIndices.size) {
+        setInserted((current) => current.filter((_, i) => !insertedIndices.has(i)));
+        setSel((current) => remapSelectionAfterInsertedRowDelete(current, baseRows, insertedIndices));
+      }
+    },
+    [editable, busy, loading, baseRows],
+  );
   // Untouched cells of inserted rows stay undefined and render as DEFAULT.
   const pending = useCallback(
     (r: number, c: number) => (r >= baseRows ? inserted[r - baseRows]?.cells[c] : edits[r]?.[c]),
@@ -323,8 +358,8 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
     [baseRows, data],
   );
   const editing = useMemo<GridEditing | undefined>(
-    () => (editable ? { canEdit, pending, pendingRow, rowKey, rowState, onChange: onEditChange } : undefined),
-    [editable, canEdit, pending, pendingRow, rowKey, rowState, onEditChange],
+    () => (editable ? { canEdit, canSetNull, canDeleteRow, pending, pendingRow, rowKey, rowState, onChange: onEditChange, onDeleteRows } : undefined),
+    [editable, canEdit, canSetNull, canDeleteRow, pending, pendingRow, rowKey, rowState, onEditChange, onDeleteRows],
   );
   const gridSelection = useMemo(
     () => ({ current: rowSelected, onChange: setSel }),
@@ -566,13 +601,29 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
   const allowTableWrites = protection !== "browseOnly" && !isView;
   const pendingTitle = pendingCount ? t("Commit or discard pending edits first") : undefined;
   const appliedFilter = visualFilter ? describeVisualFilter(visualFilter) : filter;
-  const applyFilter = (where: string, visual?: TableFilter) => void guard(() => {
+  const applyFilter = useCallback((where: string, visual?: TableFilter) => void guardRef.current(() => {
     setPage(0);
     setFilter(where);
     setFilterDraft(where);
     setVisualFilter(visual);
     setShowFilters(false);
-  });
+  }), []);
+  const canFilterByValue = useCallback(
+    (_column: string, value: Cell) => canFilterCellValue(value, kind, protection),
+    [kind, protection],
+  );
+  const filterByValue = useCallback((column: string, value: Cell) => {
+    if (busy || loading || !canFilterByValue(column, value)) return;
+    if (protection === "automatic") {
+      applyFilter(formatFilterByValueSql(column, value, kind));
+    } else {
+      applyFilter("", buildVisualFilterByValue(column, value));
+    }
+  }, [busy, loading, canFilterByValue, protection, kind, applyFilter]);
+  const columnWidthKey = useMemo(
+    () => buildTableColumnWidthScope(connectionId ?? sessionId, database ?? "", schema, table),
+    [connectionId, sessionId, database, schema, table],
+  );
   const addRow = () => {
     const id = nextInsertId.current++;
     setInserted((rows) => [...rows, { id, cells: columns.map(() => undefined) }]);
@@ -789,6 +840,10 @@ export function TableView({ sessionId, kind, schema, table, isView, sidePanelOpe
             hideCellDetails={rowOpen}
             emptyState={display.rows.length ? undefined : (emptyState || undefined)}
             bodyRef={gridBodyRef}
+            columnWidthKey={columnWidthKey}
+            onFilterByValue={filterByValue}
+            canFilterByValue={canFilterByValue}
+            filterByValueDisabled={loading || busy}
           />
           {rowOpen && rowSelected && <RowDetails
             columns={columns} types={colTypes} primaryKeys={pk}

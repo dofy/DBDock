@@ -1,11 +1,22 @@
 import { t, tf, tfPlural } from "../i18n";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from "react";
 import type { Cell, QueryResult } from "../api";
 import { isImeKey } from "../layers";
 import { useSettings } from "../settings";
 import { useToast } from "./Toast";
-import { ChevronDown, ChevronUp, Copy, X } from "lucide-react";
+import { Braces, ChevronDown, ChevronUp, CircleSlash, Copy, Filter, Table2, Trash2, Undo2, X } from "lucide-react";
 import emptyResultsArt from "../assets/empty-results.webp";
+import {
+  clampColumnWidth,
+  emptyColumnWidths,
+  GRID_COL_LARGE_STEP,
+  GRID_COL_MAX_WIDTH,
+  GRID_COL_MIN_WIDTH,
+  GRID_COL_STEP,
+  readTableColumnWidths,
+  writeTableColumnWidths,
+} from "../gridColumnWidths";
+import { GridContextMenu, type GridContextMenuGroup, type GridContextMenuItem } from "./GridContextMenu";
 import {
   clampGridWindow,
   computeGridWindow,
@@ -19,7 +30,9 @@ import {
   EMPTY_SELECTION,
   extendRangeSelection,
   getRowSelectionSlice,
+  getSelectedCells,
   getSelectionFocus,
+  isCellInSelection,
   isMultiCellSelection,
   isMultiRowModifier,
   RANGE_EDGE_BOTTOM,
@@ -28,6 +41,8 @@ import {
   selectionsEqual,
   selectSingleCell,
   selectWholeRow,
+  serializeSelectionToCsv,
+  serializeSelectionToJson,
   serializeSelectionToTsv,
   shouldPreserveFullRows,
   summarizeSelection,
@@ -43,6 +58,8 @@ export type RowPending = Readonly<Record<number, Cell | undefined>> | readonly (
 
 export interface GridEditing {
   canEdit: (col: number) => boolean;
+  /** Optional column-level NULL allowance (defaults to `canEdit(col)` when omitted). */
+  canSetNull?: (col: number) => boolean;
   /** Pending value overriding the stored one, if any. */
   pending: (row: number, col: number) => Cell | undefined;
   /** Optional per-row pending slice whose identity only changes when that row's edits change. */
@@ -52,6 +69,27 @@ export interface GridEditing {
   rowState: (row: number) => RowState;
   /** undefined restores the stored value (DEFAULT for a new row). */
   onChange: (row: number, col: number, value: Cell | undefined) => void;
+  /** Optional staged delete handler for one or more selected rows (used by the grid context menu). */
+  onDeleteRows?: (rows: readonly number[]) => void;
+  /** Optional per-row delete guard (defaults to `rowState(r) !== "deleted"` when omitted). */
+  canDeleteRow?: (row: number) => boolean;
+}
+
+export interface GridContextMenuContext {
+  selection: GridSelectionState;
+  summary: GridSelectionSummary;
+  cell: Selection;
+  columns: readonly string[];
+}
+
+export interface GridContextMenuExtraItem {
+  id: string;
+  label: string;
+  icon?: ReactNode;
+  disabled?: boolean;
+  danger?: boolean;
+  group?: "copy" | "edit" | "filter" | "danger";
+  onSelect: (context: GridContextMenuContext) => void;
 }
 
 export interface Selection {
@@ -77,6 +115,26 @@ interface ActiveEditorHandle {
 
 const EMPTY_COLUMNS: readonly string[] = [];
 
+// Stable per-column CSS variable style objects so GridRow's React.memo stays completely
+// isolated from column resize drags and width changes.
+const COL_CELL_STYLE_CACHE: CSSProperties[] = [];
+function getColCellStyle(c: number): CSSProperties {
+  if (!COL_CELL_STYLE_CACHE[c]) {
+    COL_CELL_STYLE_CACHE[c] = {
+      width: `var(--dg-col-${c})`,
+      minWidth: `var(--dg-col-${c})`,
+      maxWidth: `var(--dg-col-${c}, 360px)`,
+    };
+  }
+  return COL_CELL_STYLE_CACHE[c];
+}
+
+interface ContextMenuState {
+  x: number;
+  y: number;
+  cell: Selection;
+}
+
 interface Props {
   result: QueryResult;
   /** Column names to show when the result has no rows (and so no columns). */
@@ -94,6 +152,16 @@ interface Props {
   emptyState?: ReactNode;
   /** Optional ref to the focusable grid tbody (e.g. for returning focus when a side drawer closes). */
   bodyRef?: RefObject<HTMLTableSectionElement | null>;
+  /** Optional stable table scope for persisting column widths in localStorage. */
+  columnWidthKey?: string;
+  /** Optional table filter handler for the "Filter by value" context menu action. */
+  onFilterByValue?: (column: string, value: Cell) => void;
+  /** Optional per-cell predicate controlling whether "Filter by value" is enabled for a given column/value. */
+  canFilterByValue?: (column: string, value: Cell) => boolean;
+  /** Disables "Filter by value" while the host table is loading or busy. */
+  filterByValueDisabled?: boolean;
+  /** Extensibility seam for host views (e.g. export selection) to append context menu items. */
+  contextMenuExtraItems?: (context: GridContextMenuContext) => readonly GridContextMenuExtraItem[];
 }
 
 export function ResultEmpty({ title, detail, action, illustrated }: {
@@ -122,6 +190,25 @@ function show(v: Cell | undefined): string {
 function stickyHeaderRect(vp: HTMLDivElement): DOMRect | null {
   const th = vp.querySelector("thead th.rownum") ?? vp.querySelector("thead th");
   return th ? th.getBoundingClientRect() : null;
+}
+
+function isCellVisibleInViewport(vp: HTMLDivElement, cell: HTMLTableCellElement): boolean {
+  const vpRect = vp.getBoundingClientRect();
+  const cellRect = cell.getBoundingClientRect();
+  if (vpRect.width <= 0 || vpRect.height <= 0 || cellRect.width <= 0 || cellRect.height <= 0) return false;
+  const thRect = stickyHeaderRect(vp);
+  const visibleTop = thRect && thRect.height > 0 ? Math.max(vpRect.top, thRect.bottom) : vpRect.top;
+  const visibleBottom = vpRect.top + vp.clientHeight;
+  const rownumEl = cell.parentElement?.querySelector("td.rownum") ?? vp.querySelector("thead th.rownum");
+  const rownumRect = rownumEl?.getBoundingClientRect();
+  const visibleLeft = rownumRect && rownumRect.width > 0 ? Math.max(vpRect.left, rownumRect.right) : vpRect.left;
+  const visibleRight = vpRect.left + vp.clientWidth;
+  return (
+    cellRect.top >= visibleTop - 1 &&
+    cellRect.bottom <= visibleBottom + 1 &&
+    cellRect.left >= visibleLeft - 1 &&
+    cellRect.right <= visibleRight + 1
+  );
 }
 
 function revealCellInViewport(vp: HTMLDivElement, cell: HTMLTableCellElement): boolean {
@@ -266,6 +353,7 @@ interface GridRowProps {
   editorRowKey: string | number | undefined;
   selectedCellRef: RefObject<HTMLTableCellElement | null>;
   onCellClick: (r: number, c: number, e: ReactMouseEvent<HTMLTableCellElement>) => void;
+  onCellContextMenu: (r: number, c: number, e: ReactMouseEvent<HTMLTableCellElement>) => void;
   onRowNumClick: (r: number, e: ReactMouseEvent<HTMLTableCellElement>) => void;
   onStartEdit: (r: number, c: number) => void;
   onFinishEdit: (datasetKey: unknown, datasetGen: number, rowKey: string | number, r: number, c: number, value: Cell | undefined, focusGrid: boolean) => void;
@@ -292,6 +380,7 @@ const GridRow = memo(function GridRow({
   editorRowKey,
   selectedCellRef,
   onCellClick,
+  onCellContextMenu,
   onRowNumClick,
   onStartEdit,
   onFinishEdit,
@@ -327,9 +416,15 @@ const GridRow = memo(function GridRow({
           <td
             key={c}
             ref={isSelected ? selectedCellRef : undefined}
+            style={getColCellStyle(c)}
             aria-selected={isSelected || isInRange || rowSelected || undefined}
             className={`${v == null ? "null" : typeof v === "number" ? "num" : typeof v === "boolean" ? "bool" : ""} ${isSelected ? "sel" : ""} ${isInRange ? "in-range" : ""} ${isRangeTop ? "range-top" : ""} ${isRangeBottom ? "range-bottom" : ""} ${isRangeLeft ? "range-left" : ""} ${isRangeRight ? "range-right" : ""} ${dirty ? "dirty" : ""} ${isEditing ? "editing" : ""}`}
             onClick={(e) => { if (!isEditing) onCellClick(r, c, e); }}
+            onContextMenu={(e) => {
+              if (isEditing) return;
+              if (e.target instanceof Element && e.target.closest(".cell-input, input, textarea, [contenteditable='true']")) return;
+              onCellContextMenu(r, c, e);
+            }}
             onDoubleClick={() => onStartEdit(r, c)}
             title={typeof v === "string" && v.length > 60 ? v.slice(0, 500) : undefined}
           >
@@ -364,13 +459,54 @@ function clearNativeSelection(): void {
   if (docSel && !docSel.isCollapsed) docSel.removeAllRanges();
 }
 
-export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, rowOffset = 0, editing, selection, onSelectionSummaryChange, hideCellDetails, resetKey, emptyState, bodyRef }: Props) {
+export function DataGrid({
+  result,
+  fallbackColumns,
+  orderBy,
+  orderDesc,
+  onSort,
+  rowOffset = 0,
+  editing,
+  selection,
+  onSelectionSummaryChange,
+  hideCellDetails,
+  resetKey,
+  emptyState,
+  bodyRef,
+  columnWidthKey,
+  onFilterByValue,
+  canFilterByValue,
+  filterByValueDisabled,
+  contextMenuExtraItems,
+}: Props) {
   // Subscribe to settings so language changes update localized labels and controls immediately.
   useSettings();
   const toast = useToast();
   const [localSelection, setLocalSelection] = useState<Selection | null>(null);
   const [multiSel, setMultiSel] = useState<GridSelectionState>(EMPTY_SELECTION);
   const columns = result.columns.length ? result.columns : (fallbackColumns ?? EMPTY_COLUMNS);
+  const columnsSig = columns.join("\0");
+  const columnKeyAt = useCallback(
+    (colIndex: number, colName: string) => (columnWidthKey ? colName : `${colIndex}\0${colName}`),
+    [columnWidthKey],
+  );
+  const [colWidths, setColWidths] = useState<Record<string, number>>(() =>
+    columnWidthKey ? readTableColumnWidths(columnWidthKey, columns) : emptyColumnWidths(),
+  );
+  const colWidthsRef = useRef(colWidths);
+  colWidthsRef.current = colWidths;
+  const [measuredColWidths, setMeasuredColWidths] = useState<Record<number, number>>({});
+  const [resizingCol, setResizingCol] = useState<number | null>(null);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [keyboardMenuTick, setKeyboardMenuTick] = useState(0);
+  const pendingKeyboardMenuRef = useRef<Selection | null>(null);
+  const tableRef = useRef<HTMLTableElement>(null);
+  const headerCellRefs = useRef<(HTMLTableCellElement | null)[]>([]);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const suppressSortClickRef = useRef(false);
+  const suppressClickCleanupRef = useRef<(() => void) | null>(null);
+  const prevColumnWidthKeyRef = useRef(columnWidthKey);
+  const prevColumnsSigRef = useRef(columnsSig);
   const rawSel = selection ? selection.current : localSelection;
   const rawSelRef = useRef(rawSel);
   rawSelRef.current = rawSel;
@@ -532,6 +668,56 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
     };
   }, [windowed]);
 
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+      suppressClickCleanupRef.current?.();
+      suppressClickCleanupRef.current = null;
+      suppressSortClickRef.current = false;
+    };
+  }, []);
+
+  // Sync persisted column widths when table scope or column schema changes.
+  useLayoutEffect(() => {
+    const scopeChanged = prevColumnWidthKeyRef.current !== columnWidthKey;
+    const colsChanged = prevColumnsSigRef.current !== columnsSig;
+    if (scopeChanged || colsChanged) {
+      prevColumnWidthKeyRef.current = columnWidthKey;
+      prevColumnsSigRef.current = columnsSig;
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    }
+    headerCellRefs.current.length = columns.length;
+    if (columnWidthKey) {
+      const next = readTableColumnWidths(columnWidthKey, columns);
+      colWidthsRef.current = next;
+      setColWidths(next);
+    } else if (scopeChanged) {
+      const empty = emptyColumnWidths();
+      colWidthsRef.current = empty;
+      setColWidths(empty);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [columnWidthKey, columnsSig]);
+
+  // Measure rendered header widths for accurate aria-valuenow on column resize separators.
+  useLayoutEffect(() => {
+    if (!columns.length) return;
+    const next: Record<number, number> = {};
+    for (let i = 0; i < columns.length; i++) {
+      const w = headerCellRefs.current[i]?.getBoundingClientRect().width;
+      if (w && w > 0) next[i] = Math.round(w);
+    }
+    setMeasuredColWidths((prev) => {
+      const keys = Object.keys(next);
+      if (keys.length === Object.keys(prev).length && keys.every((k) => prev[Number(k)] === next[Number(k)])) {
+        return prev;
+      }
+      return next;
+    });
+  }, [columnsSig, colWidths, columns.length]);
+
   // Reset scroll, selection (uncontrolled), and active editor synchronously on dataset replacement
   // before measuring the new window, so a stale editor can never write into the replacement dataset.
   useLayoutEffect(() => {
@@ -540,6 +726,15 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
     activeEditorRef.current = null;
     editCellRef.current = null;
     restoreFocus.current = false;
+    pendingKeyboardMenuRef.current = null;
+    resizeCleanupRef.current?.();
+    resizeCleanupRef.current = null;
+    setContextMenu(null);
+    if (!columnWidthKey) {
+      const empty = emptyColumnWidths();
+      colWidthsRef.current = empty;
+      setColWidths(empty);
+    }
     scrollThrottle.current?.cancel();
     const el = viewport.current;
     if (el) {
@@ -632,7 +827,192 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
     }
   }, []);
 
+  const commitColumnWidth = useCallback(
+    (colIndex: number, colName: string, nextWidth: number | null) => {
+      const key = columnKeyAt(colIndex, colName);
+      const current = colWidthsRef.current;
+      let next: Record<string, number>;
+      if (nextWidth === null) {
+        if (!Object.prototype.hasOwnProperty.call(current, key)) return;
+        next = Object.assign(emptyColumnWidths(), current);
+        delete next[key];
+      } else {
+        const clamped = clampColumnWidth(nextWidth);
+        if (clamped === null || (Object.prototype.hasOwnProperty.call(current, key) && current[key] === clamped)) return;
+        next = Object.assign(emptyColumnWidths(), current);
+        next[key] = clamped;
+      }
+      colWidthsRef.current = next;
+      setColWidths(next);
+      if (columnWidthKey) {
+        writeTableColumnWidths(columnWidthKey, next);
+      }
+    },
+    [columnKeyAt, columnWidthKey],
+  );
+
+  const measureCurrentColumnWidth = useCallback(
+    (colIndex: number, colName: string): number => {
+      const key = columnKeyAt(colIndex, colName);
+      if (Object.prototype.hasOwnProperty.call(colWidthsRef.current, key)) return colWidthsRef.current[key];
+      const domWidth = headerCellRefs.current[colIndex]?.getBoundingClientRect().width;
+      const clamped = clampColumnWidth(domWidth);
+      return clamped ?? 120;
+    },
+    [columnKeyAt],
+  );
+
+  const adjustColumnWidthBy = useCallback(
+    (colIndex: number, colName: string, delta: number) => {
+      const base = measureCurrentColumnWidth(colIndex, colName);
+      commitColumnWidth(colIndex, colName, base + delta);
+    },
+    [measureCurrentColumnWidth, commitColumnWidth],
+  );
+
+  const startColumnResize = useCallback(
+    (colIndex: number, colName: string, event: ReactMouseEvent<HTMLDivElement>) => {
+      if (event.button !== 0) return;
+      // preventDefault keeps active CellEditor focused and prevents native text selection.
+      event.preventDefault();
+      event.stopPropagation();
+      clearNativeSelection();
+
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+      suppressClickCleanupRef.current?.();
+      suppressClickCleanupRef.current = null;
+
+      const startX = event.clientX;
+      const startWidth = measureCurrentColumnWidth(colIndex, colName);
+      let latestWidth = startWidth;
+      const cssVar = `--dg-col-${colIndex}`;
+
+      suppressSortClickRef.current = true;
+      setResizingCol(colIndex);
+
+      const suppressNextClick = (clickEvent: MouseEvent) => {
+        if (clickEvent.target instanceof Node && tableRef.current?.tHead?.contains(clickEvent.target)) {
+          clickEvent.preventDefault();
+          clickEvent.stopPropagation();
+          suppressClickCleanupRef.current?.();
+        }
+      };
+
+      const restoreCssVar = () => {
+        const key = columnKeyAt(colIndex, colName);
+        if (Object.prototype.hasOwnProperty.call(colWidthsRef.current, key)) {
+          tableRef.current?.style.setProperty(cssVar, `${colWidthsRef.current[key]}px`);
+        } else {
+          tableRef.current?.style.removeProperty(cssVar);
+        }
+      };
+
+      const onMouseMove = (moveEvent: MouseEvent) => {
+        const clamped = clampColumnWidth(startWidth + (moveEvent.clientX - startX));
+        if (clamped === null || clamped === latestWidth) return;
+        latestWidth = clamped;
+        tableRef.current?.style.setProperty(cssVar, `${clamped}px`);
+      };
+
+      let ended = false;
+      const cleanup = (commit: boolean) => {
+        if (ended) return;
+        ended = true;
+        window.removeEventListener("mousemove", onMouseMove);
+        window.removeEventListener("mouseup", onMouseUp);
+        window.removeEventListener("pointercancel", onCancel);
+        window.removeEventListener("blur", onCancel);
+        resizeCleanupRef.current = null;
+        setResizingCol((cur) => (cur === colIndex ? null : cur));
+        if (commit && latestWidth !== startWidth) {
+          commitColumnWidth(colIndex, colName, latestWidth);
+        } else {
+          restoreCssVar();
+        }
+        window.addEventListener("click", suppressNextClick, true);
+        const timer = window.setTimeout(() => {
+          suppressClickCleanupRef.current?.();
+        }, 0);
+        suppressClickCleanupRef.current = () => {
+          window.clearTimeout(timer);
+          window.removeEventListener("click", suppressNextClick, true);
+          suppressSortClickRef.current = false;
+          suppressClickCleanupRef.current = null;
+        };
+      };
+
+      const onMouseUp = () => cleanup(true);
+      const onCancel = () => cleanup(false);
+
+      window.addEventListener("mousemove", onMouseMove);
+      window.addEventListener("mouseup", onMouseUp);
+      window.addEventListener("pointercancel", onCancel);
+      window.addEventListener("blur", onCancel);
+      resizeCleanupRef.current = () => {
+        window.removeEventListener("mousemove", onMouseMove);
+        window.removeEventListener("mouseup", onMouseUp);
+        window.removeEventListener("pointercancel", onCancel);
+        window.removeEventListener("blur", onCancel);
+        ended = true;
+        restoreCssVar();
+        setResizingCol((cur) => (cur === colIndex ? null : cur));
+        suppressSortClickRef.current = false;
+        suppressClickCleanupRef.current?.();
+      };
+    },
+    [measureCurrentColumnWidth, commitColumnWidth, columnKeyAt],
+  );
+
+  const handleResizeKeyDown = useCallback(
+    (colIndex: number, colName: string, event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (isImeKey(event.nativeEvent) || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.key === "ArrowRight") {
+        event.preventDefault();
+        event.stopPropagation();
+        adjustColumnWidthBy(colIndex, colName, event.shiftKey ? GRID_COL_LARGE_STEP : GRID_COL_STEP);
+      } else if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        event.stopPropagation();
+        adjustColumnWidthBy(colIndex, colName, -(event.shiftKey ? GRID_COL_LARGE_STEP : GRID_COL_STEP));
+      } else if (event.key === "Home" || event.key === "Enter" || event.key === "0" || event.code === "Digit0") {
+        event.preventDefault();
+        event.stopPropagation();
+        commitColumnWidth(colIndex, colName, null);
+      }
+    },
+    [adjustColumnWidthBy, commitColumnWidth],
+  );
+
+  const handleCellContextMenu = useCallback(
+    (r: number, c: number, e: ReactMouseEvent<HTMLTableCellElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
+      pendingKeyboardMenuRef.current = null;
+      const totalRows = rowCountRef.current;
+      const totalCols = colCountRef.current;
+      if (r < 0 || r >= totalRows || c < 0 || c >= totalCols) return;
+      const cur = effectiveSelRef.current;
+      if (!isCellInSelection(cur, r, c, totalCols)) {
+        applySelection(selectSingleCell(r, c, totalRows, totalCols));
+      }
+      setContextMenu({ x: e.clientX, y: e.clientY, cell: { r, c } });
+    },
+    [applySelection],
+  );
+
+  const closeContextMenu = useCallback(
+    (shouldRestoreFocus: boolean) => {
+      setContextMenu(null);
+      if (shouldRestoreFocus) {
+        focusGridBodyFromPointer();
+      }
+    },
+    [focusGridBodyFromPointer],
+  );
+
   const handleCellClick = useCallback((r: number, c: number, e: ReactMouseEvent<HTMLTableCellElement>) => {
+    pendingKeyboardMenuRef.current = null;
     focusGridBodyFromPointer();
     clearNativeSelection();
     const totalRows = rowCountRef.current;
@@ -651,6 +1031,7 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
   }, [focusGridBodyFromPointer, applySelection]);
 
   const handleRowNumClick = useCallback((r: number, e: ReactMouseEvent<HTMLTableCellElement>) => {
+    pendingKeyboardMenuRef.current = null;
     focusGridBodyFromPointer();
     clearNativeSelection();
     const totalRows = rowCountRef.current;
@@ -817,12 +1198,281 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
     }
   }, [activeEdit, sel, hasSel, firstRow, endRow, windowed, hideCellDetails, measure]);
 
+  useLayoutEffect(() => {
+    const pendingTarget = pendingKeyboardMenuRef.current;
+    if (!pendingTarget) return;
+    if (
+      pendingTarget.r < 0 ||
+      pendingTarget.r >= result.rows.length ||
+      pendingTarget.c < 0 ||
+      pendingTarget.c >= columns.length
+    ) {
+      pendingKeyboardMenuRef.current = null;
+      return;
+    }
+    if (!hasSel || !sel) return;
+    if (sel.r !== pendingTarget.r || sel.c !== pendingTarget.c) {
+      pendingKeyboardMenuRef.current = null;
+      return;
+    }
+    const vp = viewport.current;
+    if (windowed && vp && (sel.r < firstRow || sel.r >= endRow || !selectedCell.current)) {
+      const thRect = stickyHeaderRect(vp);
+      const headerHeight = thRect && thRect.height > 0 ? thRect.height : GRID_ROW_HEIGHT;
+      const visibleBodyHeight = Math.max(GRID_ROW_HEIGHT, vp.clientHeight - headerHeight);
+      const rowTop = sel.r * GRID_ROW_HEIGHT;
+      const rowBottom = rowTop + GRID_ROW_HEIGHT;
+      if (vp.clientHeight <= 0 || rowTop < vp.scrollTop) {
+        vp.scrollTop = rowTop;
+      } else if (rowBottom > vp.scrollTop + visibleBodyHeight) {
+        vp.scrollTop = Math.max(0, rowBottom - visibleBodyHeight);
+      }
+      const nextWindow = computeGridWindow(vp.scrollTop, vp.clientHeight, GRID_ROW_HEIGHT);
+      if (nextWindow.start !== windowRows.start || nextWindow.count !== windowRows.count) {
+        measure(vp, false);
+        return;
+      }
+      pendingKeyboardMenuRef.current = null;
+      return;
+    }
+    const cellEl =
+      selectedCell.current ??
+      gridBody.current?.querySelector<HTMLTableCellElement>(
+        `tr[aria-rowindex="${pendingTarget.r + 2}"] td:nth-child(${pendingTarget.c + 2})`,
+      );
+    if (vp && cellEl && revealCell.current) {
+      revealCell.current = false;
+      const scrolledY = revealCellInViewport(vp, cellEl);
+      if (windowed && scrolledY) {
+        measure(vp, false);
+      }
+    }
+    pendingKeyboardMenuRef.current = null;
+    const cellRect = cellEl?.getBoundingClientRect();
+    const vpRect = vp?.getBoundingClientRect();
+    const x =
+      cellRect && cellRect.width > 0
+        ? Math.round(cellRect.left + Math.min(cellRect.width * 0.5, 24))
+        : Math.round((vpRect?.left ?? 16) + 48);
+    const y =
+      cellRect && cellRect.height > 0
+        ? Math.round(cellRect.bottom + 2)
+        : Math.round((vpRect?.top ?? 16) + 36);
+    setContextMenu({ x, y, cell: pendingTarget });
+  }, [sel, hasSel, firstRow, endRow, windowed, windowRows.start, windowRows.count, result.rows.length, columns.length, keyboardMenuTick, measure]);
+
   const valueAt = (r: number, c: number): Cell | undefined => {
     const p = editing?.pending(r, c);
     if (p !== undefined) return p;
     return result.rows[r]?.[c];
   };
   const selected = hasSel && sel ? valueAt(sel.r, sel.c) : undefined;
+
+  const tableStyle = useMemo<CSSProperties | undefined>(() => {
+    const entries: [string, string][] = [];
+    for (let i = 0; i < columns.length; i++) {
+      const colKey = columnKeyAt(i, columns[i]);
+      if (Object.prototype.hasOwnProperty.call(colWidths, colKey)) entries.push([`--dg-col-${i}`, `${colWidths[colKey]}px`]);
+    }
+    return entries.length ? (Object.fromEntries(entries) as CSSProperties) : undefined;
+  }, [columns, colWidths, columnKeyAt]);
+
+  const contextMenuGroups = useMemo<GridContextMenuGroup[] | null>(() => {
+    if (!contextMenu || !columns.length || !result.rows.length) return null;
+    const { cell } = contextMenu;
+    if (cell.r < 0 || cell.r >= result.rows.length || cell.c < 0 || cell.c >= columns.length) return null;
+
+    const currentSel = effectiveSel;
+    const summary = summarizeSelection(currentSel, columns.length);
+    const targetCells = getSelectedCells(currentSel, columns.length);
+    const activeCells = targetCells.length ? targetCells : [cell];
+    const selectedRows = summary.selectedRows.length ? summary.selectedRows : [cell.r];
+
+    const runAction = (fn: () => void) => {
+      setContextMenu(null);
+      focusGridBodyFromPointer();
+      fn();
+    };
+
+    const copyPayload = (format: "tsv" | "csv" | "json") => {
+      const payload =
+        format === "tsv"
+          ? serializeSelectionToTsv(currentSel, columns.length, valueAt)
+          : format === "csv"
+            ? serializeSelectionToCsv(currentSel, columns.length, valueAt)
+            : serializeSelectionToJson(currentSel, columns, valueAt);
+      const multi = isMultiCellSelection(currentSel, columns.length);
+      void navigator.clipboard.writeText(payload).then(
+        () => {
+          if (!multi) {
+            toast("ok", t(format === "tsv" ? "Copied as TSV" : format === "csv" ? "Copied as CSV" : "Copied as JSON"));
+            return;
+          }
+          if (summary.mode === "rows") {
+            const msg =
+              format === "tsv"
+                ? tfPlural(summary.rowCount, "Copied {count} row as TSV", "Copied {count} rows as TSV", { count: summary.rowCount })
+                : format === "csv"
+                  ? tfPlural(summary.rowCount, "Copied {count} row as CSV", "Copied {count} rows as CSV", { count: summary.rowCount })
+                  : tfPlural(summary.rowCount, "Copied {count} row as JSON", "Copied {count} rows as JSON", { count: summary.rowCount });
+            toast("ok", msg);
+          } else {
+            const msg =
+              format === "tsv"
+                ? tf("Copied {rows}×{cols} cells as TSV", { rows: summary.rowCount, cols: summary.colCount })
+                : format === "csv"
+                  ? tf("Copied {rows}×{cols} cells as CSV", { rows: summary.rowCount, cols: summary.colCount })
+                  : tf("Copied {rows}×{cols} cells as JSON", { rows: summary.rowCount, cols: summary.colCount });
+            toast("ok", msg);
+          }
+        },
+        () => {
+          toast("error", t("Copy failed. Try again."));
+        },
+      );
+    };
+
+    const nullableTargets = editing
+      ? activeCells.filter(
+          ({ r, c }) =>
+            editing.rowState(r) !== "deleted" &&
+            (editing.canSetNull ? editing.canSetNull(c) : editing.canEdit(c)),
+        )
+      : [];
+    const emptyStringTargets = editing
+      ? activeCells.filter(({ r, c }) => editing.rowState(r) !== "deleted" && editing.canEdit(c))
+      : [];
+    const revertTargets = editing
+      ? activeCells.filter(
+          ({ r, c }) =>
+            editing.rowState(r) !== "deleted" &&
+            editing.canEdit(c) &&
+            editing.pending(r, c) !== undefined,
+        )
+      : [];
+    const deletableRows =
+      editing && editing.onDeleteRows
+        ? selectedRows.filter((r) => (editing.canDeleteRow ? editing.canDeleteRow(r) : editing.rowState(r) !== "deleted"))
+        : [];
+    const filterCol = columns[cell.c];
+    const filterVal = valueAt(cell.r, cell.c);
+    const canFilter =
+      !!onFilterByValue &&
+      !filterByValueDisabled &&
+      filterVal !== undefined &&
+      (!canFilterByValue || canFilterByValue(filterCol, filterVal));
+
+    const copyItems: GridContextMenuItem[] = [
+      {
+        id: "copy-tsv",
+        label: t("Copy as TSV"),
+        icon: <Copy size={14} />,
+        onSelect: () => runAction(() => copyPayload("tsv")),
+      },
+      {
+        id: "copy-csv",
+        label: t("Copy as CSV"),
+        icon: <Table2 size={14} />,
+        onSelect: () => runAction(() => copyPayload("csv")),
+      },
+      {
+        id: "copy-json",
+        label: t("Copy as JSON"),
+        icon: <Braces size={14} />,
+        onSelect: () => runAction(() => copyPayload("json")),
+      },
+    ];
+
+    const editItems: GridContextMenuItem[] = [
+      {
+        id: "set-null",
+        label: t("Set NULL"),
+        icon: <CircleSlash size={14} />,
+        disabled: nullableTargets.length === 0,
+        onSelect: () =>
+          runAction(() => {
+            if (!editing) return;
+            for (const target of nullableTargets) editing.onChange(target.r, target.c, null);
+          }),
+      },
+      {
+        id: "set-empty",
+        label: t("Set empty string"),
+        icon: <span className="grid-menu-glyph">""</span>,
+        disabled: emptyStringTargets.length === 0,
+        onSelect: () =>
+          runAction(() => {
+            if (!editing) return;
+            for (const target of emptyStringTargets) editing.onChange(target.r, target.c, "");
+          }),
+      },
+      {
+        id: "revert-cell",
+        label: t("Revert cell"),
+        icon: <Undo2 size={14} />,
+        disabled: revertTargets.length === 0,
+        onSelect: () =>
+          runAction(() => {
+            if (!editing) return;
+            for (const target of revertTargets) editing.onChange(target.r, target.c, undefined);
+          }),
+      },
+    ];
+
+    const filterItems: GridContextMenuItem[] = [
+      {
+        id: "filter-by-value",
+        label: t("Filter by value"),
+        icon: <Filter size={14} />,
+        disabled: !canFilter,
+        onSelect: () =>
+          runAction(() => {
+            if (!onFilterByValue || filterVal === undefined) return;
+            onFilterByValue(filterCol, filterVal);
+          }),
+      },
+    ];
+
+    const dangerItems: GridContextMenuItem[] = [
+      {
+        id: "delete-row",
+        label: t("Delete row"),
+        icon: <Trash2 size={14} />,
+        danger: true,
+        disabled: deletableRows.length === 0,
+        onSelect: () =>
+          runAction(() => {
+            editing?.onDeleteRows?.(deletableRows);
+          }),
+      },
+    ];
+
+    if (contextMenuExtraItems) {
+      const ctx: GridContextMenuContext = { selection: currentSel, summary, cell, columns };
+      for (const extra of contextMenuExtraItems(ctx)) {
+        const mapped: GridContextMenuItem = {
+          id: extra.id,
+          label: extra.label,
+          icon: extra.icon,
+          disabled: extra.disabled,
+          danger: extra.danger,
+          onSelect: () => runAction(() => extra.onSelect(ctx)),
+        };
+        if (extra.group === "copy") copyItems.push(mapped);
+        else if (extra.group === "edit") editItems.push(mapped);
+        else if (extra.group === "danger") dangerItems.push(mapped);
+        else filterItems.push(mapped);
+      }
+    }
+
+    return [
+      { id: "copy", items: copyItems },
+      { id: "edit", items: editItems },
+      { id: "filter", items: filterItems },
+      { id: "danger", items: dangerItems },
+    ];
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [contextMenu, columns, result.rows, effectiveSel, editing, onFilterByValue, canFilterByValue, filterByValueDisabled, contextMenuExtraItems, focusGridBodyFromPointer, toast]);
 
   if (!columns.length) {
     return (
@@ -848,19 +1498,61 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
         role="region"
         aria-label={t("Data grid")}
       >
-        <table className={windowed ? "grid data-grid grid-windowed" : "grid data-grid"} aria-rowcount={result.rows.length + 1}>
+        <table
+          ref={tableRef}
+          style={tableStyle}
+          className={windowed ? "grid data-grid grid-windowed" : "grid data-grid"}
+          aria-rowcount={result.rows.length + 1}
+        >
           <thead>
             <tr>
               <th className="rownum">#</th>
-              {columns.map((c, i) => (
-                <th key={i} className={onSort ? "sortable" : ""}
-                  aria-sort={orderBy === c ? (orderDesc ? "descending" : "ascending") : undefined}>
-                  {onSort ? <button type="button" className="link grid-sort" onClick={() => onSort(c)}>
-                    <span>{c}</span>
-                    {orderBy === c && <span className="sort" aria-hidden="true">{orderDesc ? <ChevronDown size={12} /> : <ChevronUp size={12} />}</span>}
-                  </button> : c}
-                </th>
-              ))}
+              {columns.map((c, i) => {
+                const colKey = columnKeyAt(i, c);
+                const rawWidth = Object.prototype.hasOwnProperty.call(colWidths, colKey) ? colWidths[colKey] : (measuredColWidths[i] ?? 120);
+                const widthValue = clampColumnWidth(rawWidth) ?? GRID_COL_MIN_WIDTH;
+                return (
+                  <th
+                    key={i}
+                    ref={(node) => { headerCellRefs.current[i] = node; }}
+                    style={getColCellStyle(i)}
+                    className={onSort ? "sortable col-resizable" : "col-resizable"}
+                    aria-sort={orderBy === c ? (orderDesc ? "descending" : "ascending") : undefined}
+                  >
+                    <div className="col-header-inner">
+                      {onSort ? <button type="button" className="link grid-sort" onClick={() => {
+                        if (suppressSortClickRef.current) return;
+                        onSort(c);
+                      }}>
+                        <span>{c}</span>
+                        {orderBy === c && <span className="sort" aria-hidden="true">{orderDesc ? <ChevronDown size={12} /> : <ChevronUp size={12} />}</span>}
+                      </button> : <span className="col-header-label">{c}</span>}
+                      <div
+                        className={`col-resize-handle${resizingCol === i ? " is-resizing" : ""}`}
+                        role="separator"
+                        aria-orientation="vertical"
+                        aria-label={tf("Resize column {column}", { column: c })}
+                        aria-valuemin={GRID_COL_MIN_WIDTH}
+                        aria-valuemax={GRID_COL_MAX_WIDTH}
+                        aria-valuenow={widthValue}
+                        title={t("Drag to resize column. Double-click to reset.")}
+                        tabIndex={0}
+                        onMouseDown={(e) => startColumnResize(i, c, e)}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                        }}
+                        onDoubleClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          commitColumnWidth(i, c, null);
+                        }}
+                        onKeyDown={(e) => handleResizeKeyDown(i, c, e)}
+                      />
+                    </div>
+                  </th>
+                );
+              })}
             </tr>
           </thead>
           <tbody
@@ -887,8 +1579,52 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
             }}
             onKeyDown={(e) => {
               if (e.target !== e.currentTarget || activeEdit || !result.rows.length || isImeKey(e.nativeEvent)) return;
+              // Keyboard column resize shortcuts: Alt+ArrowLeft/Right (±16px), Alt+Shift+ArrowLeft/Right (±48px), Alt+0 reset.
+              if (e.altKey && !e.ctrlKey && !e.metaKey) {
+                if (hasSel && sel && (e.key === "ArrowRight" || e.key === "ArrowLeft")) {
+                  e.preventDefault();
+                  const step = e.shiftKey ? GRID_COL_LARGE_STEP : GRID_COL_STEP;
+                  adjustColumnWidthBy(sel.c, columns[sel.c], e.key === "ArrowRight" ? step : -step);
+                  return;
+                }
+                if (hasSel && sel && (e.key === "0" || e.code === "Digit0")) {
+                  e.preventDefault();
+                  commitColumnWidth(sel.c, columns[sel.c], null);
+                  return;
+                }
+              }
+              // Keyboard-reachable context menu: ContextMenu key or Shift+F10.
+              if (e.key === "ContextMenu" || (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === "F10")) {
+                e.preventDefault();
+                e.stopPropagation();
+                const target = hasSel && sel ? sel : { r: 0, c: 0 };
+                const cellEl =
+                  hasSel && sel
+                    ? (selectedCell.current ??
+                      gridBody.current?.querySelector<HTMLTableCellElement>(
+                        `tr[aria-rowindex="${target.r + 2}"] td:nth-child(${target.c + 2})`,
+                      ))
+                    : null;
+                const vp = viewport.current;
+                if (!hasSel || !sel || !cellEl || (vp && !isCellVisibleInViewport(vp, cellEl))) {
+                  pendingKeyboardMenuRef.current = target;
+                  revealCell.current = true;
+                  if (!hasSel || !sel) {
+                    applySelection(selectSingleCell(target.r, target.c, result.rows.length, columns.length));
+                  } else {
+                    setKeyboardMenuTick((n) => n + 1);
+                  }
+                  return;
+                }
+                const cellRect = cellEl.getBoundingClientRect();
+                const x = Math.round(cellRect.left + Math.min(cellRect.width * 0.5, 24));
+                const y = Math.round(cellRect.bottom + 2);
+                setContextMenu({ x, y, cell: target });
+                return;
+              }
               const moveTo = (targetRow: number, targetCol: number, verticalOnly = false) => {
                 e.preventDefault();
+                pendingKeyboardMenuRef.current = null;
                 revealCell.current = true;
                 clearNativeSelection();
                 const r = Math.max(0, Math.min(result.rows.length - 1, targetRow));
@@ -976,6 +1712,7 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
                   editorRowKey={isEditingRow ? activeEdit.rowKey : undefined}
                   selectedCellRef={selectedCell}
                   onCellClick={handleCellClick}
+                  onCellContextMenu={handleCellContextMenu}
                   onRowNumClick={handleRowNumClick}
                   onStartEdit={startEdit}
                   onFinishEdit={finishEdit}
@@ -989,6 +1726,16 @@ export function DataGrid({ result, fallbackColumns, orderBy, orderDesc, onSort, 
         </table>
         {!result.rows.length && (emptyState ?? <div className="grid-empty">{t("0 rows")}</div>)}
       </div>
+      {contextMenu && contextMenuGroups && (
+        <GridContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          label={t("Cell actions")}
+          groups={contextMenuGroups}
+          scrollContainerRef={viewport}
+          onClose={closeContextMenu}
+        />
+      )}
       {!hideCellDetails && hasSel && sel && (
         <div className="cell-detail">
           <div className="cell-detail-head">
