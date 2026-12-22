@@ -12,7 +12,13 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { useFeedbackDialog } from "./FeedbackDialog";
+import { RedisEditStringModal, RedisTtlModal, type RedisDbGuard } from "./RedisEditModals";
 import { useToast } from "./Toast";
+import {
+  getRedisToolbarState,
+  type EditDisableReason,
+  type TtlDisableReason,
+} from "../redisEditHelpers";
 import { ResultEmpty } from "./DataGrid";
 import { EnvBadge } from "./Home";
 import { isImeKey, topLayer } from "../layers";
@@ -54,6 +60,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   Database,
   Eraser,
@@ -62,6 +69,7 @@ import {
   List,
   ListTree,
   PanelLeft,
+  Pencil,
   RefreshCw,
   ShieldAlert,
   Trash2,
@@ -392,6 +400,14 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
   const [keyGone, setKeyGone] = useState(false);
   const [memberFilter, setMemberFilter] = useState("");
   const [copiedField, setCopiedField] = useState<"key" | "value" | null>(null);
+  const [activeEditModal, setActiveEditModal] = useState<{
+    kind: "string" | "ttl";
+    keyId: string;
+    keyName: string;
+    keyType: string;
+    db: number;
+    gen: number;
+  } | null>(null);
 
   const [lines, setLines] = useState<ConsoleLine[]>([]);
   const [cmd, setCmd] = useState("");
@@ -413,6 +429,8 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
   const emptyRetryBtnRef = useRef<HTMLButtonElement>(null);
   const sidebarToggleRef = useRef<HTMLButtonElement>(null);
   const cliInputRef = useRef<HTMLInputElement>(null);
+  const editBtnRef = useRef<HTMLButtonElement>(null);
+  const ttlBtnRef = useRef<HTMLButtonElement>(null);
   const focusRecoveryRef = useRef<FocusRecoverySource>(null);
   const pendingFocusIdRef = useRef<string | null>(null);
   const openSeqRef = useRef(0);
@@ -782,6 +800,140 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
       })
       .catch(() => toast("error", t("Copy failed. Try again.")));
   };
+
+  const getDbGuard = useCallback(
+    (): RedisDbGuard => ({
+      db: dbRef.current,
+      gen: dbGenRef.current,
+      dbUnknown: !dbKnownRef.current,
+      switchingDb: switchingDbRef.current,
+    }),
+    [],
+  );
+
+  const restoreTriggerFocus = useCallback((kind: "string" | "ttl") => {
+    requestAnimationFrame(() => {
+      if (!mountedRef.current || topLayer()) return;
+      const target = kind === "string" ? editBtnRef.current : ttlBtnRef.current;
+      if (target && target.isConnected && !target.disabled) {
+        target.focus({ preventScroll: true });
+      }
+    });
+  }, []);
+
+  const activeEditModalKindRef = useRef<"string" | "ttl" | null>(null);
+  activeEditModalKindRef.current = activeEditModal?.kind ?? null;
+
+  const closeEditModal = useCallback(() => {
+    const kind = activeEditModalKindRef.current;
+    setActiveEditModal(null);
+    if (kind) restoreTriggerFocus(kind);
+  }, [restoreTriggerFocus]);
+
+  const handleEditSaved = useCallback(
+    ({ keyId, kind, gen: savedGen }: { keyId: string; keyName: string; kind: "string" | "ttl"; gen: number }) => {
+      setActiveEditModal(null);
+      toast("ok", kind === "string" ? t("Key saved") : t("TTL updated"));
+      restoreTriggerFocus(kind);
+      if (dbGenRef.current !== savedGen || !dbKnownRef.current || switchingDbRef.current) return;
+      const seqId = ++openSeqRef.current;
+      setKeyLoading(true);
+      void api
+        .redisGet(sid, keyId)
+        .then((kv) => {
+          if (!mountedRef.current || openSeqRef.current !== seqId || dbGenRef.current !== savedGen || switchingDbRef.current || !dbKnownRef.current) {
+            return;
+          }
+          setKeys((prev) => prev.map((k) => (k.id === kv.id ? { ...k, key: kv.key, type: kv.type, ttl: kv.ttl } : k)));
+          if (selected?.id === kv.id || activeKey?.id === kv.id) {
+            setKeyGone(false);
+            setKeyError(null);
+            setSelected(kv);
+            setActiveKey({ id: kv.id, key: kv.key });
+          }
+        })
+        .catch((e) => {
+          if (!mountedRef.current || openSeqRef.current !== seqId || dbGenRef.current !== savedGen || switchingDbRef.current || !dbKnownRef.current) {
+            return;
+          }
+          if (isRedisKeyMissingError(e)) {
+            setKeys((prev) => prev.filter((k) => k.id !== keyId));
+            if (selected?.id === keyId || activeKey?.id === keyId) {
+              setSelected(null);
+              setMemberFilter("");
+              setKeyError(null);
+              setKeyGone(true);
+            }
+          } else if (selected?.id === keyId || activeKey?.id === keyId) {
+            setKeyError(errText(e));
+          }
+        })
+        .finally(() => {
+          if (mountedRef.current && openSeqRef.current === seqId && dbGenRef.current === savedGen) {
+            setKeyLoading(false);
+          }
+        });
+    },
+    [sid, selected?.id, activeKey?.id, toast, restoreTriggerFocus],
+  );
+
+  const handleDeletedRemotely = useCallback((keyId: string, modalGen: number) => {
+    if (dbGenRef.current !== modalGen || !dbKnownRef.current) return;
+    setKeys((prev) => prev.filter((k) => k.id !== keyId));
+    if (activeKey?.id === keyId || selected?.id === keyId) {
+      setSelected(null);
+      setMemberFilter("");
+      setKeyError(null);
+      setKeyGone(true);
+    }
+  }, [activeKey?.id, selected?.id]);
+
+  const editDisableTitle = useCallback(
+    (reason: EditDisableReason | null, keyType: string): string => {
+      switch (reason) {
+        case "server_too_old":
+          return t("Requires Redis 6.0.9+");
+        case "unsupported_type":
+          return tf("Editing is not supported for {type} keys", { type: keyType });
+        case "binary":
+          return t("Binary values cannot be edited");
+        case "too_large":
+          return t("Values over 1 MiB cannot be edited");
+        case "gone":
+        case "busy":
+        case null:
+          return t("Edit");
+      }
+    },
+    [],
+  );
+
+  const ttlDisableTitle = useCallback((reason: TtlDisableReason | null): string => {
+    switch (reason) {
+      case "server_too_old":
+        return t("Requires Redis 6.0.9+");
+      case "too_large":
+        return t("Values over 1 MiB cannot update TTL");
+      case "gone":
+      case "busy":
+      case null:
+        return t("Edit TTL");
+    }
+  }, []);
+
+  const toolbarState = useMemo(
+    () =>
+      getRedisToolbarState({
+        selected,
+        keyGone,
+        keyLoading,
+        switchingDb,
+        cmdExecuting,
+        dbUnknown,
+        serverVersion: session.serverVersion,
+      }),
+    [selected, keyGone, keyLoading, switchingDb, cmdExecuting, dbUnknown, session.serverVersion],
+  );
 
   // Build prefix tree only when in tree mode to avoid unnecessary work in flat mode.
   const prefixTree = useMemo(
@@ -1469,8 +1621,55 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
                           : tfPlural(selected.size, "{count} item", "{count} items", { count: selected.size })}
                         {selected.truncated && t(" · preview")}
                       </span>
+                      {toolbarState.showReadOnlyPill && (
+                        <span className="redis-readonly-pill" data-readonly-pill="true">
+                          {t("Read-only")}
+                        </span>
+                      )}
                     </div>
                     <div className="redis-key-actions">
+                      <button
+                        ref={editBtnRef}
+                        type="button"
+                        disabled={toolbarState.editDisabled}
+                        title={editDisableTitle(toolbarState.editReason, selected.type)}
+                        aria-label={editDisableTitle(toolbarState.editReason, selected.type)}
+                        onClick={() => {
+                          if (!dbKnownRef.current || switchingDbRef.current || cmdExecutingRef.current) return;
+                          setActiveEditModal({
+                            kind: "string",
+                            keyId: selected.id,
+                            keyName: selected.key,
+                            keyType: selected.type,
+                            db: dbRef.current,
+                            gen: dbGenRef.current,
+                          });
+                        }}
+                      >
+                        <Pencil size={14} aria-hidden="true" />
+                        <span>{t("Edit")}</span>
+                      </button>
+                      <button
+                        ref={ttlBtnRef}
+                        type="button"
+                        disabled={toolbarState.ttlDisabled}
+                        title={ttlDisableTitle(toolbarState.ttlReason)}
+                        aria-label={ttlDisableTitle(toolbarState.ttlReason)}
+                        onClick={() => {
+                          if (!dbKnownRef.current || switchingDbRef.current || cmdExecutingRef.current) return;
+                          setActiveEditModal({
+                            kind: "ttl",
+                            keyId: selected.id,
+                            keyName: selected.key,
+                            keyType: selected.type,
+                            db: dbRef.current,
+                            gen: dbGenRef.current,
+                          });
+                        }}
+                      >
+                        <Clock size={14} aria-hidden="true" />
+                        <span>{t("TTL")}</span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => copyText("key", selected.key)}
@@ -1478,7 +1677,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
                         aria-label={t("Copy key")}
                       >
                         {copiedField === "key" ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-                        <span>{t("Copy key")}</span>
+                        <span className="redis-action-label--secondary">{t("Copy key")}</span>
                       </button>
                       <button
                         type="button"
@@ -1487,7 +1686,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
                         aria-label={t("Copy value")}
                       >
                         {copiedField === "value" ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-                        <span>{t("Copy value")}</span>
+                        <span className="redis-action-label--secondary">{t("Copy value")}</span>
                       </button>
                       <button
                         type="button"
@@ -1502,10 +1701,12 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
                         type="button"
                         className="danger"
                         onClick={() => void del()}
-                        disabled={keyLoading || switchingDb || cmdExecuting}
+                        disabled={toolbarState.deleteDisabled}
+                        title={t("Delete")}
+                        aria-label={t("Delete")}
                       >
                         <Trash2 size={14} aria-hidden="true" />
-                        <span>{t("Delete")}</span>
+                        <span className="redis-action-label--secondary">{t("Delete")}</span>
                       </button>
                     </div>
                   </div>
@@ -1534,11 +1735,29 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
                       <button
                         type="button"
                         disabled
+                        title={t("Edit")}
+                        aria-label={t("Edit")}
+                      >
+                        <Pencil size={14} aria-hidden="true" />
+                        <span>{t("Edit")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled
+                        title={t("Edit TTL")}
+                        aria-label={t("Edit TTL")}
+                      >
+                        <Clock size={14} aria-hidden="true" />
+                        <span>{t("TTL")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled
                         title={t("Copy key")}
                         aria-label={t("Copy key")}
                       >
                         <Copy size={14} aria-hidden="true" />
-                        <span>{t("Copy key")}</span>
+                        <span className="redis-action-label--secondary">{t("Copy key")}</span>
                       </button>
                       <button
                         type="button"
@@ -1547,7 +1766,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
                         aria-label={t("Copy value")}
                       >
                         <Copy size={14} aria-hidden="true" />
-                        <span>{t("Copy value")}</span>
+                        <span className="redis-action-label--secondary">{t("Copy value")}</span>
                       </button>
                       <button
                         type="button"
@@ -1562,9 +1781,11 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
                         type="button"
                         className="danger"
                         disabled
+                        title={t("Delete")}
+                        aria-label={t("Delete")}
                       >
                         <Trash2 size={14} aria-hidden="true" />
-                        <span>{t("Delete")}</span>
+                        <span className="redis-action-label--secondary">{t("Delete")}</span>
                       </button>
                     </div>
                   </div>
@@ -1688,6 +1909,38 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
           </div>
         </section>
       </div>
+      {activeEditModal?.kind === "string" && (
+        <RedisEditStringModal
+          sid={sid}
+          db={activeEditModal.db}
+          gen={activeEditModal.gen}
+          keyId={activeEditModal.keyId}
+          keyName={activeEditModal.keyName}
+          keyType={activeEditModal.keyType}
+          connectionName={displayConnectionName}
+          isProduction={isProd}
+          getDbGuard={getDbGuard}
+          onSaved={handleEditSaved}
+          onDeletedRemotely={handleDeletedRemotely}
+          onClose={closeEditModal}
+        />
+      )}
+      {activeEditModal?.kind === "ttl" && (
+        <RedisTtlModal
+          sid={sid}
+          db={activeEditModal.db}
+          gen={activeEditModal.gen}
+          keyId={activeEditModal.keyId}
+          keyName={activeEditModal.keyName}
+          keyType={activeEditModal.keyType}
+          connectionName={displayConnectionName}
+          isProduction={isProd}
+          getDbGuard={getDbGuard}
+          onSaved={handleEditSaved}
+          onDeletedRemotely={handleDeletedRemotely}
+          onClose={closeEditModal}
+        />
+      )}
     </div>
   );
 }

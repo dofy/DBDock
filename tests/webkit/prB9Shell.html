@@ -1397,16 +1397,18 @@
       assert(goneBanner.textContent.includes("Key no longer exists"), `Expected English gone text for ${JSON.stringify(keyId)}, got: ${goneBanner.textContent}`);
 
       const actions = [...document.querySelectorAll(".redis-key-actions button")];
-      assert(actions.length === 4, `Expected 4 action buttons, got ${actions.length}`);
-      assert(actions[0].disabled, `Copy key must be disabled for gone key ${JSON.stringify(keyId)}`);
-      assert(actions[1].disabled, `Copy value must be disabled for gone key ${JSON.stringify(keyId)}`);
-      assert(!actions[2].disabled, `Reload must remain enabled for gone key ${JSON.stringify(keyId)}`);
-      assert(actions[3].disabled, `Delete must be disabled for gone key ${JSON.stringify(keyId)}`);
+      assert(actions.length === 6, `Expected 6 action buttons, got ${actions.length}`);
+      assert(actions[0].disabled, `Edit must be disabled for gone key ${JSON.stringify(keyId)}`);
+      assert(actions[1].disabled, `TTL must be disabled for gone key ${JSON.stringify(keyId)}`);
+      assert(actions[2].disabled, `Copy key must be disabled for gone key ${JSON.stringify(keyId)}`);
+      assert(actions[3].disabled, `Copy value must be disabled for gone key ${JSON.stringify(keyId)}`);
+      assert(!actions[4].disabled, `Reload must remain enabled for gone key ${JSON.stringify(keyId)}`);
+      assert(actions[5].disabled, `Delete must be disabled for gone key ${JSON.stringify(keyId)}`);
 
       const beforeCopy = copied.length;
       flushSync(() => {
-        actions[0].click();
-        actions[1].click();
+        actions[2].click();
+        actions[3].click();
       });
       assert(copied.length === beforeCopy, `Disabled copy buttons wrote to clipboard for ${JSON.stringify(keyId)}: ${JSON.stringify(copied)}`);
 
@@ -1441,7 +1443,10 @@
       assert(transientErr.querySelector("button")?.textContent.includes("Retry"), `${errMode} missing Retry button`);
       assert(document.querySelector(".key-pane").textContent.includes("needle"), `${errMode} must preserve existing value`);
       const liveActions = [...document.querySelectorAll(".redis-key-actions button")];
-      assert(!liveActions[0].disabled && !liveActions[1].disabled, `${errMode} must keep copy buttons enabled`);
+      assert(liveActions.length === 6, `${errMode} expected 6 action buttons, got ${liveActions.length}`);
+      assert(liveActions[0].disabled, `${errMode} hash key must keep Edit disabled`);
+      assert(!liveActions[1].disabled, `${errMode} hash key must keep TTL enabled`);
+      assert(!liveActions[2].disabled && !liveActions[3].disabled, `${errMode} must keep copy buttons enabled`);
     }
     redisCustomKeys = null;
     redisGetMode = "ok";

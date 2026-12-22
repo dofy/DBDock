@@ -1,0 +1,557 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>1.6.1 B2 Redis String Editing &amp; Independent TTL</title></head>
+<body>
+<div id="root"></div>
+<script type="module">
+  import { createElement } from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { ToastProvider } from "../../src/components/Toast";
+  import { RedisWorkspace } from "../../src/components/RedisWorkspace";
+  import { MAX_EDITABLE_BYTES } from "../../src/redisEditHelpers";
+  import { updateSettings } from "../../src/settings";
+  import "../../src/styles.css";
+
+  const params = new URLSearchParams(location.search);
+  const viewport = params.get("viewport") || "1280x800";
+  const [vw, vh] = viewport.split("x").map(Number);
+
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+
+  function nextTick() {
+    return new Promise((resolve) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => resolve();
+      ch.port2.postMessage(null);
+    });
+  }
+
+  function nextFrame() {
+    return new Promise((resolve) => requestAnimationFrame(resolve));
+  }
+
+  async function flushFrames(count = 2) {
+    for (let i = 0; i < count; i++) {
+      await nextFrame();
+      await nextTick();
+    }
+  }
+
+  async function waitFor(predicate, label, tries = 120) {
+    for (let i = 0; i < tries; i++) {
+      const value = predicate();
+      if (value) return value;
+      await nextTick();
+    }
+    for (let i = 0; i < 20; i++) {
+      const value = predicate();
+      if (value) return value;
+      await nextFrame();
+    }
+    throw new Error(`Timed out waiting for: ${label}`);
+  }
+
+  function setNativeInputValue(input, value) {
+    const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+    desc.set.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  function setNativeTextareaValue(el, value) {
+    const desc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value");
+    desc.set.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  function pressKey(target, key, opts = {}) {
+    const ev = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...opts });
+    flushSync(() => target.dispatchEvent(ev));
+    return ev;
+  }
+
+  function assertRowAligned(buttons, label, expectedHeight) {
+    assert(buttons.length > 0, `${label}: expected buttons`);
+    const rects = buttons.map((b) => ({ b, r: b.getBoundingClientRect() }));
+    for (const { b, r } of rects) {
+      assert(r.width > 0 && r.height > 0, `${label}: button "${b.textContent || b.title}" not visible`);
+      assert(
+        Math.abs(r.height - expectedHeight) <= 1.05,
+        `${label}: button "${b.textContent || b.title}" height ${r.height.toFixed(2)} != ${expectedHeight}`,
+      );
+      assert(r.right <= vw + 1, `${label}: button "${b.textContent || b.title}" right ${r.right.toFixed(2)} > viewport ${vw}`);
+    }
+    const rows = [];
+    for (const item of rects) {
+      const row = rows.find((g) => Math.abs(g[0].r.top - item.r.top) <= 8);
+      if (row) row.push(item);
+      else rows.push([item]);
+    }
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const tops = row.map((x) => x.r.top);
+      const bottoms = row.map((x) => x.r.bottom);
+      const heights = row.map((x) => x.r.height);
+      const dTop = Math.max(...tops) - Math.min(...tops);
+      const dBottom = Math.max(...bottoms) - Math.min(...bottoms);
+      const dHeight = Math.max(...heights) - Math.min(...heights);
+      assert(dTop <= 1.05, `${label} row ${i}: top delta ${dTop.toFixed(2)} > 1px`);
+      assert(dBottom <= 1.05, `${label} row ${i}: bottom delta ${dBottom.toFixed(2)} > 1px`);
+      assert(dHeight <= 1.05, `${label} row ${i}: height delta ${dHeight.toFixed(2)} > 1px`);
+    }
+  }
+
+  // Mock clipboard
+  const copied = [];
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: (text) => {
+        copied.push(text);
+        return Promise.resolve();
+      },
+    },
+  });
+
+  // Mock state
+  let currentDb = 0;
+  let ipcLog = [];
+  let keyRecords = new Map();
+  let snapshotHandler = null;
+  let updateHandler = null;
+  let intentCounter = 0;
+  let selectDefer = null;
+
+  function resetKeys() {
+    keyRecords = new Map([
+      [btoa("str:trunc"), { id: btoa("str:trunc"), key: "str:trunc", type: "string", ttl: 120_000, size: 12, value: "preview...", fullText: "FULL-VALUE-FROM-SNAPSHOT", truncated: true, token: "v1:0:" + "1".repeat(64) }],
+      [btoa("str:bin"), { id: btoa("str:bin"), key: "str:bin", type: "string", ttl: 60_000, size: 4, value: "0xfffe0080", truncated: false, binary: true, token: "v1:0:" + "2".repeat(64) }],
+      [btoa("str:big"), { id: btoa("str:big"), key: "str:big", type: "string", ttl: 60_000, size: MAX_EDITABLE_BYTES + 10, value: "0x...", truncated: false, token: "v1:0:" + "3".repeat(64) }],
+      [btoa("hash:1"), { id: btoa("hash:1"), key: "hash:1", type: "hash", ttl: 90_000, size: 1, value: [["f", "v"]], truncated: false, token: "v1:0:" + "4".repeat(64) }],
+      [btoa("stream:1"), { id: btoa("stream:1"), key: "stream:1", type: "stream", ttl: -1, size: 1, value: [["1-0", ["k", "v"]]], truncated: false, token: "v1:0:" + "5".repeat(64) }],
+      [btoa("gone:1"), { id: btoa("gone:1"), key: "gone:1", type: "string", ttl: -1, size: 2, value: "hi", truncated: false, missing: true }],
+    ]);
+  }
+
+  window.__TAURI_INTERNALS__ = {
+    invoke: (command, args = {}) => {
+      ipcLog.push({ command, args });
+      switch (command) {
+        case "redis_select": {
+          const targetDb = typeof args.db === "number" ? args.db : currentDb;
+          if (selectDefer) {
+            return new Promise((resolve) => {
+              selectDefer.resolve = () => {
+                currentDb = targetDb;
+                resolve({ db: currentDb, dbsize: keyRecords.size });
+              };
+            });
+          }
+          currentDb = targetDb;
+          return Promise.resolve({ db: currentDb, dbsize: keyRecords.size });
+        }
+        case "redis_scan":
+          return Promise.resolve({
+            cursor: 0,
+            keys: [...keyRecords.values()].map((k) => ({ id: k.id, key: k.key, type: k.type, ttl: k.ttl })),
+          });
+        case "redis_get": {
+          const rec = keyRecords.get(args.key);
+          if (!rec || rec.missing) return Promise.reject(`key ${args.key} does not exist`);
+          return Promise.resolve({
+            id: rec.id,
+            key: rec.key,
+            type: rec.type,
+            ttl: rec.ttl,
+            size: rec.size,
+            value: rec.value,
+            truncated: rec.truncated,
+            ...(rec.binary ? { binary: true } : {}),
+          });
+        }
+        case "redis_edit_snapshot": {
+          if (snapshotHandler) return snapshotHandler(args);
+          const rec = keyRecords.get(args.keyId);
+          if (!rec || rec.missing) {
+            return Promise.resolve({
+              db: args.db,
+              keyId: args.keyId,
+              keyType: "none",
+              ttlMs: -2,
+              expireAtMs: null,
+              serverVersion: "7.2.4",
+              editable: false,
+              reason: "not_found",
+              token: "v1:0:" + "0".repeat(64),
+            });
+          }
+          if (rec.type !== "string") {
+            return Promise.resolve({
+              db: args.db,
+              keyId: rec.id,
+              keyType: rec.type,
+              ttlMs: rec.ttl,
+              expireAtMs: rec.ttl >= 0 ? Date.now() + rec.ttl : -1,
+              serverVersion: "7.2.4",
+              editable: false,
+              reason: "unsupported_type",
+              token: rec.token,
+            });
+          }
+          return Promise.resolve({
+            db: args.db,
+            keyId: rec.id,
+            keyType: "string",
+            ttlMs: rec.ttl,
+            expireAtMs: rec.ttl >= 0 ? Date.now() + rec.ttl : -1,
+            serverVersion: "7.2.4",
+            editable: !rec.binary && rec.size <= MAX_EDITABLE_BYTES,
+            reason: rec.binary ? "binary" : rec.size > MAX_EDITABLE_BYTES ? "too_large" : undefined,
+            value: !rec.binary && rec.size <= MAX_EDITABLE_BYTES ? { kind: "string", text: rec.fullText ?? rec.value } : undefined,
+            token: rec.token,
+          });
+        }
+        case "redis_write_intent":
+          return Promise.resolve({ nonce: `nonce-${++intentCounter}` });
+        case "redis_update": {
+          if (updateHandler) return updateHandler(args);
+          const rec = keyRecords.get(args.req.keyId);
+          if (!rec || rec.missing) return Promise.reject({ kind: "not_found", message: "key no longer exists" });
+          if (args.req.op.kind === "string_set") {
+            rec.fullText = args.req.op.text;
+            rec.value = args.req.op.text;
+            rec.size = new TextEncoder().encode(args.req.op.text).length;
+            rec.truncated = false;
+            rec.token = "v1:0:" + "a".repeat(64);
+          } else if (args.req.op.kind === "ttl_set") {
+            rec.ttl = args.req.op.ttlMs;
+            rec.token = "v1:0:" + "b".repeat(64);
+          } else if (args.req.op.kind === "ttl_persist") {
+            rec.ttl = -1;
+            rec.token = "v1:0:" + "c".repeat(64);
+          }
+          return Promise.resolve({ token: rec.token });
+        }
+        default:
+          return Promise.resolve(null);
+      }
+    },
+  };
+
+  const root = createRoot(document.getElementById("root"));
+  function mountWorkspace({ env = "local", serverVersion = "Redis 7.2.4", connectionName = "Local Redis" } = {}) {
+    currentDb = 0;
+    ipcLog = [];
+    snapshotHandler = null;
+    updateHandler = null;
+    selectDefer = null;
+    flushSync(() => {
+      root.render(
+        createElement(
+          ToastProvider,
+          null,
+          createElement(
+            FeedbackDialogProvider,
+            null,
+            createElement(RedisWorkspace, {
+              key: `${env}-${serverVersion}-${Math.random()}`,
+              session: {
+                sessionId: "sid-b2",
+                kind: "redis",
+                serverVersion,
+                defaultSchema: "0",
+                sqlProtection: "automatic",
+                canCancelQuery: false,
+              },
+              connectionName,
+              env,
+            }),
+          ),
+        ),
+      );
+    });
+  }
+
+  async function selectKey(keyName) {
+    const id = btoa(keyName);
+    const btn = await waitFor(() => document.querySelector(`button[data-key-id="${id}"]`), `key button ${keyName}`);
+    flushSync(() => btn.click());
+    await waitFor(() => document.querySelector(".redis-key-actions button"), `toolbar for ${keyName}`);
+    await flushFrames(2);
+  }
+
+  function toolbarButtons() {
+    return [...document.querySelectorAll(".redis-key-actions > button")];
+  }
+
+  async function runSuite() {
+    updateSettings({ language: "en", theme: "light", vim: false });
+    resetKeys();
+    mountWorkspace();
+
+    // 1. Toolbar order, disabled-state matrix, Read-only pill, and geometry alignment
+    await selectKey("stream:1");
+    let btns = toolbarButtons();
+    assert(btns.length === 6, `Expected 6 toolbar buttons, got ${btns.length}`);
+    assert(btns[0].textContent.includes("Edit") && btns[0].disabled, "stream Edit must be disabled");
+    assert(btns[1].textContent.includes("TTL") && !btns[1].disabled, "stream TTL must stay enabled");
+    assert(document.querySelector('[data-readonly-pill="true"]')?.textContent === "Read-only", "stream must show Read-only pill");
+    assertRowAligned(btns, `toolbar-stream-${viewport}`, 28);
+
+    await selectKey("hash:1");
+    btns = toolbarButtons();
+    assert(btns[0].disabled && btns[0].title.includes("hash"), "hash Edit must explain unsupported type");
+    assert(!btns[1].disabled, "hash TTL must stay enabled");
+    assert(!document.querySelector('[data-readonly-pill="true"]'), "hash must not show Read-only pill");
+
+    await selectKey("str:bin");
+    btns = toolbarButtons();
+    assert(btns[0].disabled && btns[0].title.toLowerCase().includes("binary"), "binary Edit must be disabled");
+    assert(!btns[1].disabled, "binary TTL must stay enabled");
+
+    await selectKey("str:big");
+    btns = toolbarButtons();
+    assert(btns[0].disabled && btns[0].title.includes("1 MiB"), ">1 MiB Edit must be disabled");
+    assert(btns[1].disabled && btns[1].title.includes("1 MiB"), ">1 MiB TTL must be disabled");
+
+    // 2. Old Redis (< 6.0.9) disables both Edit and TTL
+    mountWorkspace({ serverVersion: "Redis 6.0.8" });
+    await selectKey("str:trunc");
+    btns = toolbarButtons();
+    assert(btns[0].disabled && btns[0].title.includes("6.0.9"), "old Redis Edit must be disabled");
+    assert(btns[1].disabled && btns[1].title.includes("6.0.9"), "old Redis TTL must be disabled");
+
+    // 3. Full string edit flow (truncated preview -> snapshot -> dirty -> Revert -> Escape discard -> save -> focus restore -> empty string)
+    resetKeys();
+    mountWorkspace();
+    await selectKey("str:trunc");
+    btns = toolbarButtons();
+    assert(!btns[0].disabled && !btns[1].disabled, "string Edit & TTL must be enabled");
+    assertRowAligned(btns, `toolbar-string-${viewport}`, 28);
+
+    // Defer snapshot briefly to verify loading spinner and disabled Save
+    let resolveSnap;
+    snapshotHandler = () => new Promise((r) => { resolveSnap = r; });
+    flushSync(() => btns[0].click());
+    const editModal = await waitFor(() => document.querySelector(".redis-edit-modal"), "edit modal");
+    assert(editModal.textContent.includes("Loading full value"), "must show loading full value status");
+    const saveBtnLoading = [...editModal.querySelectorAll(".redis-edit-footer-right button")][1];
+    assert(saveBtnLoading.disabled, "Save must stay disabled while loading snapshot");
+    await waitFor(() => typeof resolveSnap === "function", "snapshot deferred");
+    resolveSnap({
+      db: 0,
+      keyId: btoa("str:trunc"),
+      keyType: "string",
+      ttlMs: 120_000,
+      expireAtMs: Date.now() + 120_000,
+      serverVersion: "7.2.4",
+      editable: true,
+      value: { kind: "string", text: "FULL-VALUE-FROM-SNAPSHOT" },
+      token: keyRecords.get(btoa("str:trunc")).token,
+    });
+    snapshotHandler = null;
+    const textarea = await waitFor(() => editModal.querySelector("textarea.redis-edit-textarea"), "edit textarea");
+    assert(textarea.value === "FULL-VALUE-FROM-SNAPSHOT", `Expected full snapshot text, got ${textarea.value}`);
+    assert(!textarea.value.includes("preview..."), "Must not show truncated preview in editor");
+
+    // Geometry assertions on mini toolbar and footer
+    await flushFrames(2);
+    assertRowAligned([...editModal.querySelectorAll(".redis-edit-mini-tools > button")], `edit-mini-tools-${viewport}`, 24);
+    assertRowAligned([...editModal.querySelectorAll(".redis-edit-footer button")], `edit-footer-${viewport}`, 30);
+
+    // Make dirty -> dirty pill appears -> Revert restores baseline
+    flushSync(() => setNativeTextareaValue(textarea, "edited-draft"));
+    assert(editModal.querySelector('[data-dirty-pill="true"]'), "dirty pill must appear");
+    const revertBtn = [...editModal.querySelectorAll(".redis-edit-footer-left button")][0];
+    assert(!revertBtn.disabled, "Revert must be enabled when dirty");
+    flushSync(() => revertBtn.click());
+    assert(textarea.value === "FULL-VALUE-FROM-SNAPSHOT", "Revert must restore snapshot text");
+
+    // Dirty -> Escape triggers discard dialog -> Cancel keeps draft
+    flushSync(() => setNativeTextareaValue(textarea, "draft-keep-me"));
+    pressKey(textarea, "Escape");
+    const discardDlg = await waitFor(() => document.querySelector("dialog.feedback-dialog[open]"), "discard dialog");
+    flushSync(() => [...discardDlg.querySelectorAll("button")].find((b) => b.textContent === "Cancel").click());
+    await waitFor(() => !document.querySelector("dialog.feedback-dialog[open]"), "discard closed");
+    assert(textarea.value === "draft-keep-me", "Cancel discard must preserve draft");
+
+    // Over 1 MiB client rejection
+    flushSync(() => setNativeTextareaValue(textarea, "x".repeat(MAX_EDITABLE_BYTES + 1)));
+    assert(editModal.textContent.includes("1 MiB"), "Over 1 MiB inline error must show");
+    assert([...editModal.querySelectorAll(".redis-edit-footer-right button")][1].disabled, "Save must disable over 1 MiB");
+
+    // Empty string is valid and saveable
+    flushSync(() => setNativeTextareaValue(textarea, ""));
+    const saveBtn = [...editModal.querySelectorAll(".redis-edit-footer-right button")][1];
+    assert(!saveBtn.disabled, "Empty string must be saveable");
+    flushSync(() => saveBtn.click());
+    await waitFor(() => !document.querySelector(".redis-edit-modal"), "edit modal closed after save");
+    await flushFrames(3);
+    assert(keyRecords.get(btoa("str:trunc")).fullText === "", "Empty string must be written");
+    assert(document.activeElement === toolbarButtons()[0], "Focus must restore to Edit button after save");
+
+    // 4. Conflict flow: draft preserved, Save & Cmd+S blocked, Copy draft, Overwrite confirm + second conflict, Reload latest
+    keyRecords.get(btoa("str:trunc")).fullText = "v1";
+    keyRecords.get(btoa("str:trunc")).value = "v1";
+    flushSync(() => toolbarButtons()[0].click());
+    const cModal = await waitFor(() => document.querySelector(".redis-edit-modal"), "conflict edit modal");
+    const cArea = await waitFor(() => cModal.querySelector("textarea.redis-edit-textarea"), "conflict textarea");
+    flushSync(() => setNativeTextareaValue(cArea, "my-draft"));
+    let conflictCount = 0;
+    updateHandler = (args) => {
+      conflictCount++;
+      if (conflictCount <= 2) {
+        return Promise.reject({
+          kind: "conflict",
+          message: "modified remotely",
+          remote: { exists: true, keyType: "string", ttlMs: 42_000, expireAtMs: Date.now() + 42_000 },
+        });
+      }
+      keyRecords.get(btoa("str:trunc")).fullText = args.req.op.text;
+      keyRecords.get(btoa("str:trunc")).value = args.req.op.text;
+      return Promise.resolve({ token: "v1:0:" + "e".repeat(64) });
+    };
+    flushSync(() => [...cModal.querySelectorAll(".redis-edit-footer-right button")][1].click());
+    const cBanner = await waitFor(() => cModal.querySelector('[data-conflict-state="modified"]'), "conflict banner");
+    assert(cArea.value === "my-draft", "Conflict must preserve draft");
+    assert([...cModal.querySelectorAll(".redis-edit-footer-right button")][1].disabled, "Conflict must disable footer Save");
+    await flushFrames(2);
+    assertRowAligned([...cBanner.querySelectorAll(".redis-edit-conflict-actions > button")], `conflict-actions-${viewport}`, 28);
+
+    // Blind Cmd+S must NOT fire another update
+    const beforeCmdS = ipcLog.filter((x) => x.command === "redis_update").length;
+    pressKey(cArea, "s", { metaKey: true });
+    await flushFrames(2);
+    assert(ipcLog.filter((x) => x.command === "redis_update").length === beforeCmdS, "Cmd+S must be blocked during conflict");
+
+    // Copy draft
+    const copyDraftBtn = [...cBanner.querySelectorAll(".redis-edit-conflict-actions > button")].find((b) => b.textContent.includes("Copy draft"));
+    flushSync(() => copyDraftBtn.click());
+    await waitFor(() => copied.includes("my-draft"), "draft copied");
+
+    // Overwrite confirm -> fresh snapshot -> second conflict handled gracefully keeping draft
+    const overwriteBtn = [...cBanner.querySelectorAll(".redis-edit-conflict-actions > button")].find((b) => b.classList.contains("danger"));
+    const snapsBeforeOverwrite = ipcLog.filter((x) => x.command === "redis_edit_snapshot").length;
+    flushSync(() => overwriteBtn.click());
+    const owDlg = await waitFor(() => document.querySelector("dialog.feedback-dialog[open]"), "overwrite confirm dialog");
+    flushSync(() => [...owDlg.querySelectorAll("button")].find((b) => b.textContent === "Overwrite").click());
+    await waitFor(() => conflictCount === 2, "second conflict after overwrite");
+    assert(ipcLog.filter((x) => x.command === "redis_edit_snapshot").length > snapsBeforeOverwrite, "Overwrite must fetch fresh snapshot");
+    assert(cArea.value === "my-draft", "Second conflict must keep draft");
+
+    // Reload latest clears conflict and loads new remote value
+    keyRecords.get(btoa("str:trunc")).fullText = "remote-latest";
+    const reloadLatestBtn = [...cBanner.querySelectorAll(".redis-edit-conflict-actions > button")].find((b) => b.textContent.includes("Reload latest"));
+    flushSync(() => reloadLatestBtn.click());
+    await waitFor(() => cArea.value === "remote-latest" && !cModal.querySelector('[data-conflict-state="modified"]'), "Reload latest cleared conflict");
+
+    // Re-trigger conflict -> Deleted remotely -> switches to deleted banner with no Overwrite / Reload latest
+    flushSync(() => setNativeTextareaValue(cArea, "my-draft-2"));
+    updateHandler = () => Promise.reject({
+      kind: "conflict",
+      message: "modified again",
+      remote: { exists: true, keyType: "string", ttlMs: 30_000, expireAtMs: Date.now() + 30_000 },
+    });
+    flushSync(() => [...cModal.querySelectorAll(".redis-edit-footer-right button")][1].click());
+    const cBanner2 = await waitFor(() => cModal.querySelector('[data-conflict-state="modified"]'), "conflict banner 2");
+    const overwriteBtn2 = [...cBanner2.querySelectorAll(".redis-edit-conflict-actions > button")].find((b) => b.classList.contains("danger"));
+    updateHandler = () => Promise.reject({ kind: "not_found", message: "key no longer exists" });
+    flushSync(() => overwriteBtn2.click());
+    const owDlg2 = await waitFor(() => document.querySelector("dialog.feedback-dialog[open]"), "overwrite confirm 2");
+    flushSync(() => [...owDlg2.querySelectorAll("button")].find((b) => b.textContent === "Overwrite").click());
+    const delBanner = await waitFor(() => cModal.querySelector('[data-conflict-state="deleted"]'), "deleted banner");
+    assert(!delBanner.textContent.includes("Overwrite"), "Deleted banner must not offer Overwrite");
+    assert(!delBanner.textContent.includes("Reload latest"), "Deleted banner must not offer Reload latest");
+    assert(cArea.value === "my-draft-2", "Deleted banner must preserve draft");
+    updateHandler = null;
+
+    // Close dirty modal via discard confirmation
+    pressKey(cArea, "Escape");
+    const d2 = await waitFor(() => document.querySelector("dialog.feedback-dialog[open]"), "discard after delete");
+    flushSync(() => [...d2.querySelectorAll("button")].find((b) => b.textContent === "Discard").click());
+    await waitFor(() => !document.querySelector(".redis-edit-modal"), "conflict modal closed");
+
+    // 5. Production confirmation flow (4 items, Cancel issues 0 writes, Confirm calls redis_write_intent + redis_update with confirmNonce)
+    resetKeys();
+    mountWorkspace({ env: "production", connectionName: "Prod Cache" });
+    await selectKey("str:trunc");
+    flushSync(() => toolbarButtons()[0].click());
+    const pModal = await waitFor(() => document.querySelector(".redis-edit-modal"), "prod edit modal");
+    const pArea = await waitFor(() => pModal.querySelector("textarea.redis-edit-textarea"), "prod textarea");
+    flushSync(() => setNativeTextareaValue(pArea, "prod-val"));
+    const writesBeforeProd = ipcLog.filter((x) => x.command === "redis_update").length;
+    flushSync(() => [...pModal.querySelectorAll(".redis-edit-footer-right button")][1].click());
+    const prodDlg = await waitFor(() => document.querySelector('dialog.feedback-dialog[open][data-production="true"]'), "prod confirm dialog");
+    assert(prodDlg.textContent.includes("Production"), "prod dialog title must show Production");
+    assert(prodDlg.textContent.includes("Prod Cache · db0 · str:trunc"), "prod dialog target must show connection · db · key");
+    assert(prodDlg.textContent.includes("Save changes"), "prod dialog must use concrete okLabel");
+    assert(document.activeElement?.textContent === "Cancel", "prod dialog initial focus must land on Cancel");
+
+    // Cancel -> 0 writes
+    flushSync(() => [...prodDlg.querySelectorAll("button")].find((b) => b.textContent === "Cancel").click());
+    await waitFor(() => !document.querySelector("dialog.feedback-dialog[open]"), "prod cancel closed");
+    assert(ipcLog.filter((x) => x.command === "redis_update").length === writesBeforeProd, "Cancel must issue 0 writes");
+
+    // Confirm -> redis_write_intent then redis_update with nonce
+    flushSync(() => [...pModal.querySelectorAll(".redis-edit-footer-right button")][1].click());
+    const prodDlg2 = await waitFor(() => document.querySelector('dialog.feedback-dialog[open][data-production="true"]'), "prod confirm dialog 2");
+    flushSync(() => [...prodDlg2.querySelectorAll("button")].find((b) => b.textContent === "Save changes").click());
+    await waitFor(() => !document.querySelector(".redis-edit-modal"), "prod modal closed");
+    const lastUpdate = [...ipcLog].reverse().find((x) => x.command === "redis_update");
+    assert(lastUpdate && lastUpdate.args.req.confirmNonce, "Prod update must include confirmNonce");
+
+    // 6. Independent TTL modal flow (presets, validation, PERSIST, geometry, focus restore)
+    resetKeys();
+    mountWorkspace();
+    await selectKey("hash:1");
+    flushSync(() => toolbarButtons()[1].click());
+    const ttlModal = await waitFor(() => document.querySelector(".redis-ttl-modal"), "TTL modal");
+    const ttlInput = await waitFor(() => ttlModal.querySelector("input.redis-ttl-input"), "TTL input");
+    await flushFrames(2);
+    assertRowAligned([...ttlModal.querySelectorAll(".redis-ttl-modes > button")], `ttl-modes-${viewport}`, 30);
+    assertRowAligned([...ttlModal.querySelectorAll(".redis-ttl-presets > button")], `ttl-presets-${viewport}`, 24);
+    assertRowAligned([...ttlModal.querySelectorAll(".redis-edit-footer button")], `ttl-footer-${viewport}`, 30);
+
+    // Invalid TTL shows inline error and disables Apply TTL
+    flushSync(() => setNativeInputValue(ttlInput, "0"));
+    const applyBtn = [...ttlModal.querySelectorAll(".redis-edit-footer-right button")][1];
+    assert(applyBtn.disabled, "0s TTL must disable Apply TTL");
+    assert(ttlModal.querySelector(".redis-edit-inline-err"), "0s TTL must show inline error");
+
+    // Click 1h preset -> Apply TTL
+    const p1h = [...ttlModal.querySelectorAll(".redis-ttl-presets > button")].find((b) => b.textContent === "1h");
+    flushSync(() => p1h.click());
+    assert(ttlInput.value === "3600", "1h preset must set 3600");
+    assert(!applyBtn.disabled, "3600s must enable Apply TTL");
+    flushSync(() => applyBtn.click());
+    await waitFor(() => !document.querySelector(".redis-ttl-modal"), "TTL modal closed");
+    await flushFrames(3);
+    assert(keyRecords.get(btoa("hash:1")).ttl === 3_600_000, "TTL must update to 3600000ms");
+    assert(document.activeElement === toolbarButtons()[1], "Focus must restore to TTL button after save");
+
+    // Verbatim ACL error display (no retry, draft preserved)
+    flushSync(() => toolbarButtons()[1].click());
+    const ttlModal2 = await waitFor(() => document.querySelector(".redis-ttl-modal"), "TTL modal 2");
+    const persistBtn = await waitFor(() => ttlModal2.querySelectorAll(".redis-ttl-modes > button")[1], "persist mode button");
+    flushSync(() => persistBtn.click());
+    updateHandler = () => Promise.reject({ kind: "acl_denied", message: "NOPERM this user has no permissions to run 'persist'" });
+    const updatesBeforeAcl = ipcLog.filter((x) => x.command === "redis_update").length;
+    flushSync(() => [...ttlModal2.querySelectorAll(".redis-edit-footer-right button")][1].click());
+    const aclErr = await waitFor(() => ttlModal2.querySelector(".redis-edit-error-banner"), "ACL error banner");
+    assert(aclErr.textContent.includes("NOPERM this user has no permissions to run 'persist'"), "Must surface ACL error verbatim");
+    assert(ipcLog.filter((x) => x.command === "redis_update").length === updatesBeforeAcl + 1, "Must not auto-retry ACL error");
+    updateHandler = null;
+  }
+
+  try {
+    await runSuite();
+    window.webkit.messageHandlers.result.postMessage("ok");
+  } catch (error) {
+    window.webkit.messageHandlers.result.postMessage(`${error?.message || error}\n${error?.stack || ""}`);
+  }
+</script>
+</body>
+</html>
