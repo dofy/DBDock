@@ -561,7 +561,7 @@ async fn redis_edit_b1_real_server() {
         op: RedisWriteOp::TtlSet { ttl_ms: 30_000 },
         confirm_nonce: None,
     }).await.unwrap();
-    let _: () = redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+    let _ = redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
         db: 0,
         key_id: hash_id.clone(),
         token: ht.token,
@@ -734,7 +734,10 @@ async fn redis_edit_b1_real_server() {
         confirm_nonce: None,
     }).await.unwrap_err();
     match acl_err {
-        RedisEditError::AclDenied { message } => assert!(message.contains("NOPERM"), "expected NOPERM in {message}"),
+        RedisEditError::AclDenied { message } => assert!(
+            message.to_ascii_lowercase().contains("noperm"),
+            "expected NOPERM/NoPerm in {message}"
+        ),
         other => panic!("expected AclDenied, got {other:?}"),
     }
     assert_eq!(redis::cmd("GET").arg("acl_k").query_async::<String>(&mut admin).await.unwrap(), "immutable");
