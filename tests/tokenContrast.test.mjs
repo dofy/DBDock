@@ -90,3 +90,33 @@ for (const theme of ["light", "dark"]) {
     }
   });
 }
+
+test("dark --grid-cell-selected-ring-inactive meets >= 3.5:1 contrast headroom in 8-bit sRGB and stays dimmer than --focus-ring", t => {
+  const tokens = Object.assign(properties(":root"), properties(':root[data-theme="dark"]'));
+  assert.match(
+    tokens["grid-cell-selected-ring-inactive"],
+    /^#[\da-f]{6}$/i,
+    "dark --grid-cell-selected-ring-inactive must be a direct 6-digit hex literal (no color-mix rounding drift)",
+  );
+
+  const ringLum = luminance(rgb(tokens, "grid-cell-selected-ring-inactive"));
+  const focusLum = luminance(rgb(tokens, "focus-ring"));
+  assert.ok(
+    ringLum < focusLum,
+    `dark --grid-cell-selected-ring-inactive luminance (${ringLum.toFixed(4)}) must be strictly lower than --focus-ring (${focusLum.toFixed(4)})`,
+  );
+
+  const summary = [];
+  for (const bg of ["sel", "surface-0", "surface-2"]) {
+    const bgLum = luminance(rgb(tokens, bg));
+    const ratio = (Math.max(ringLum, bgLum) + 0.05) / (Math.min(ringLum, bgLum) + 0.05);
+    assert.ok(
+      ratio >= 3.5,
+      `dark --grid-cell-selected-ring-inactive on --${bg}: ${ratio.toFixed(3)}:1 < 3.5:1`,
+    );
+    summary.push(`--${bg} ${ratio.toFixed(3)}:1`);
+  }
+  t.diagnostic(
+    `dark --grid-cell-selected-ring-inactive (${tokens["grid-cell-selected-ring-inactive"]}, L=${ringLum.toFixed(4)} < --focus-ring L=${focusLum.toFixed(4)}): ${summary.join(", ")}`,
+  );
+});

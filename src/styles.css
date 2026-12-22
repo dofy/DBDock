@@ -172,7 +172,7 @@
   --warn-text: #ffd080;
   --grid-row-hover: color-mix(in srgb, var(--surface-2) 55%, var(--surface-0));
   --grid-row-stripe: color-mix(in srgb, var(--surface-1) 50%, var(--surface-0));
-  --grid-cell-selected-ring-inactive: #6e7587;
+  --grid-cell-selected-ring-inactive: #7c8396;
   --grid-dirty-border: #e59a1a;
   --grid-inserted-bg: color-mix(in srgb, var(--ok) 12%, var(--surface-0));
   --grid-deleted-bg: color-mix(in srgb, var(--danger) 12%, var(--surface-0));
