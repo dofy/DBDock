@@ -904,8 +904,8 @@ mod tests {
             }
         }
         assert_eq!(pages.len(), 5001);
-        assert_eq!(pages[0], json!([5003, "a%_!"]));
-        assert_eq!(pages[5000], json!([3, "a%_!"]));
+        assert_eq!(pages[0], [json!(5003), json!("a%_!")]);
+        assert_eq!(pages[5000], [json!(3), json!("a%_!")]);
         let empty = db
             .table_data(
                 "main",
