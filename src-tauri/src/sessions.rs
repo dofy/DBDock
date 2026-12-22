@@ -57,6 +57,7 @@ impl ConnectionStage {
 pub(crate) struct Sessions {
     active: Mutex<HashMap<String, ActiveSession>>,
     pending: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    pub(crate) edit_nonces: crate::redis_edit::NonceStore,
 }
 
 impl Sessions {
@@ -176,6 +177,7 @@ impl Sessions {
 
     pub(crate) fn disconnect(&self, session_id: &str) {
         self.active.lock().unwrap().remove(session_id);
+        self.edit_nonces.remove_session(session_id);
     }
 
     pub(crate) async fn reconnect_sql(&self, id: &str) -> CmdResult<()> {
@@ -295,7 +297,15 @@ async fn open_session_reporting(cfg: &ConnectionConfig, secrets: Secrets, read_o
     report(ConnectionStage::Database);
     let conn = match cfg.kind {
         Kind::Redis => Conn::Redis(
-            RedisConn::connect(&host, port, &cfg.user, secrets.password, cfg.redis_db).await?,
+            RedisConn::connect(
+                &host,
+                port,
+                &cfg.user,
+                secrets.password,
+                cfg.redis_db,
+                cfg.env == "production",
+            )
+            .await?,
         ),
         Kind::Mongodb => Conn::Mongo(
             mongo_db::MongoConn::connect(cfg, &host, port, secrets.password, tunnel.is_some())
