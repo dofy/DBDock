@@ -56,7 +56,8 @@
   }
 
   function setNativeInputValue(input, value) {
-    const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+    const proto = input.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const desc = Object.getOwnPropertyDescriptor(proto, "value");
     desc.set.call(input, value);
     input.dispatchEvent(new Event("input", { bubbles: true }));
   }
@@ -357,14 +358,14 @@
     // Hash editor validation: empty field & duplicate field
     const hEditor = await waitFor(() => modal.querySelector('[data-value-editor="hash"]'), "hash editor");
     assertRowAligned(
-      [...hEditor.querySelectorAll("tr[data-hash-row='0'] input, tr[data-hash-row='0'] button")],
+      [...hEditor.querySelectorAll("tr[data-hash-row='0'] textarea, tr[data-hash-row='0'] button")],
       `hash-row-0-${viewport}`,
       28,
     );
-    const hField0 = hEditor.querySelector("tr[data-hash-row='0'] input[placeholder='Field']");
+    const hField0 = hEditor.querySelector("tr[data-hash-row='0'] textarea[placeholder='Field']");
     setNativeInputValue(hField0, "f1");
     flushSync(() => hEditor.querySelector(".redis-collection-add-btn").click());
-    const hField1 = hEditor.querySelector("tr[data-hash-row='1'] input[placeholder='Field']");
+    const hField1 = hEditor.querySelector("tr[data-hash-row='1'] textarea[placeholder='Field']");
     setNativeInputValue(hField1, "f1");
     await flushFrames(1);
     assert(hField0.getAttribute("aria-invalid") === "true" && hField1.getAttribute("aria-invalid") === "true", "dup hash field invalid");
@@ -373,17 +374,17 @@
     // Switch to set -> duplicate check
     pressKey(typeBtns[1], "ArrowRight");
     const sEditor = await waitFor(() => modal.querySelector('[data-value-editor="set"]'), "set editor");
-    setNativeInputValue(sEditor.querySelector("tr[data-set-row='0'] input"), "m1");
+    setNativeInputValue(sEditor.querySelector("tr[data-set-row='0'] textarea"), "m1");
     flushSync(() => sEditor.querySelector(".redis-collection-add-btn").click());
-    setNativeInputValue(sEditor.querySelector("tr[data-set-row='1'] input"), "m1");
+    setNativeInputValue(sEditor.querySelector("tr[data-set-row='1'] textarea"), "m1");
     await flushFrames(1);
-    assert(sEditor.querySelector("tr[data-set-row='0'] input").getAttribute("aria-invalid") === "true", "dup set member invalid");
-    setNativeInputValue(sEditor.querySelector("tr[data-set-row='1'] input"), "m2");
+    assert(sEditor.querySelector("tr[data-set-row='0'] textarea").getAttribute("aria-invalid") === "true", "dup set member invalid");
+    setNativeInputValue(sEditor.querySelector("tr[data-set-row='1'] textarea"), "m2");
 
     // Switch to zset -> duplicate + NaN score check
     pressKey(typeBtns[2], "ArrowRight");
     const zEditor = await waitFor(() => modal.querySelector('[data-value-editor="zset"]'), "zset editor");
-    setNativeInputValue(zEditor.querySelector("tr[data-zset-row='0'] input[placeholder='Member']"), "z1");
+    setNativeInputValue(zEditor.querySelector("tr[data-zset-row='0'] textarea[placeholder='Member']"), "z1");
     const zScore0 = zEditor.querySelector("tr[data-zset-row='0'] input.is-score");
     setNativeInputValue(zScore0, "NaN");
     await flushFrames(1);
@@ -394,12 +395,12 @@
     // Switch to list -> add + move up reorder
     pressKey(typeBtns[3], "ArrowRight");
     const lEditor = await waitFor(() => modal.querySelector('[data-value-editor="list"]'), "list editor");
-    setNativeInputValue(lEditor.querySelector("tr[data-list-row='0'] input"), "first");
+    setNativeInputValue(lEditor.querySelector("tr[data-list-row='0'] textarea"), "first");
     flushSync(() => lEditor.querySelector(".redis-collection-add-btn").click());
-    setNativeInputValue(lEditor.querySelector("tr[data-list-row='1'] input"), "second");
+    setNativeInputValue(lEditor.querySelector("tr[data-list-row='1'] textarea"), "second");
     const moveUpBtn = lEditor.querySelectorAll("tr[data-list-row='1'] .redis-collection-icon-btn")[0];
     flushSync(() => moveUpBtn.click());
-    assert(lEditor.querySelector("tr[data-list-row='0'] input").value === "second", "list reorder moved second to index 0");
+    assert(lEditor.querySelector("tr[data-list-row='0'] textarea").value === "second", "list reorder moved second to index 0");
 
     // Verify footer remains visible with collection editor open at narrow viewport
     const lFooterRect = modal.querySelector(".redis-edit-footer").getBoundingClientRect();

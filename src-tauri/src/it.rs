@@ -579,9 +579,14 @@ async fn redis_edit_b1_real_server() {
     let hash_id = STANDARD.encode("hash_k");
     let _: () = redis::cmd("HSET").arg("hash_k").arg("f").arg("v").query_async(&mut admin).await.unwrap();
     let hsnap = redis_edit::snapshot(r, 0, &hash_id).await.unwrap();
-    assert!(!hsnap.editable);
-    assert_eq!(hsnap.reason, Some(EditBlockedReason::UnsupportedType));
-    assert!(hsnap.value.is_none());
+    assert!(hsnap.editable);
+    assert_eq!(hsnap.reason, None);
+    assert_eq!(
+        hsnap.value,
+        Some(EditValue::Hash {
+            entries: vec![crate::redis_edit::RedisHashEntry { field: "f".into(), value: "v".into() }],
+        })
+    );
     let ht = redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
         db: 0,
         key_id: hash_id.clone(),
@@ -597,6 +602,13 @@ async fn redis_edit_b1_real_server() {
         confirm_nonce: None,
     }).await.unwrap();
     assert_eq!(redis::cmd("PTTL").arg("hash_k").query_async::<i64>(&mut admin).await.unwrap(), -1);
+
+    let stream_id = STANDARD.encode("stream_k");
+    let _: String = redis::cmd("XADD").arg("stream_k").arg("*").arg("a").arg("1").query_async(&mut admin).await.unwrap();
+    let ssnap = redis_edit::snapshot(r, 0, &stream_id).await.unwrap();
+    assert!(!ssnap.editable);
+    assert_eq!(ssnap.reason, Some(EditBlockedReason::UnsupportedType));
+    assert!(ssnap.value.is_none());
 
     // Verify db selection on dedicated connection leaves session active db unchanged.
     let db1_id = STANDARD.encode("only_in_db1");
@@ -857,8 +869,12 @@ async fn redis_edit_b1_real_server() {
             confirm_nonce: None,
         },
         UpdateHooks {
+            after_cardinality: None,
             after_watch: Some(UpdateHookBarrier { reached: w_reached_tx, proceed: w_proceed_rx }),
+            before_expiry_recheck: None,
+            before_exec: None,
             after_exec: None,
+            version_override: None,
         },
     );
     let race_writer = async {
@@ -896,8 +912,12 @@ async fn redis_edit_b1_real_server() {
             confirm_nonce: None,
         },
         UpdateHooks {
+            after_cardinality: None,
             after_watch: Some(UpdateHookBarrier { reached: d_reached_tx, proceed: d_proceed_rx }),
+            before_expiry_recheck: None,
+            before_exec: None,
             after_exec: None,
+            version_override: None,
         },
     );
     let race_deleter = async {
@@ -927,8 +947,12 @@ async fn redis_edit_b1_real_server() {
             confirm_nonce: None,
         },
         UpdateHooks {
+            after_cardinality: None,
             after_watch: None,
+            before_expiry_recheck: None,
+            before_exec: None,
             after_exec: Some(UpdateHookBarrier { reached: e_reached_tx, proceed: e_proceed_rx }),
+            version_override: None,
         },
     );
     let b_writer = async {
@@ -1063,8 +1087,8 @@ async fn redis_create_b3_real_server() {
         key_id: None,
         value: RedisCreateValue::Zset {
             entries: vec![
-                RedisZsetEntry { member: "m1".into(), score: -1.5 },
-                RedisZsetEntry { member: "m2".into(), score: 42.25 },
+                RedisZsetEntry { member: "m1".into(), score: "-1.5".into() },
+                RedisZsetEntry { member: "m2".into(), score: "42.25".into() },
             ],
         },
         ttl_ms: None,
@@ -1091,7 +1115,7 @@ async fn redis_create_b3_real_server() {
         ("b3:ttl:str", RedisCreateValue::String { text: "v".into() }),
         ("b3:ttl:hash", RedisCreateValue::Hash { entries: vec![RedisHashEntry { field: "f".into(), value: "v".into() }] }),
         ("b3:ttl:set", RedisCreateValue::Set { members: vec!["m".into()] }),
-        ("b3:ttl:zset", RedisCreateValue::Zset { entries: vec![RedisZsetEntry { member: "m".into(), score: 1.0 }] }),
+        ("b3:ttl:zset", RedisCreateValue::Zset { entries: vec![RedisZsetEntry { member: "m".into(), score: "1.0".into() }] }),
         ("b3:ttl:list", RedisCreateValue::List { items: vec!["i".into()] }),
     ] {
         redis_edit::create_key(r, &nonces, sid, RedisCreateKeyRequest {
@@ -1198,8 +1222,12 @@ async fn redis_create_b3_real_server() {
             confirm_nonce: None,
         },
         UpdateHooks {
+            after_cardinality: None,
             after_watch: Some(UpdateHookBarrier { reached: w_reached_tx, proceed: w_proceed_rx }),
+            before_expiry_recheck: None,
+            before_exec: None,
             after_exec: None,
+            version_override: None,
         },
     );
     let race_writer = async {
@@ -1365,4 +1393,861 @@ async fn redis_create_b3_real_server() {
     assert_eq!(bin_prod_res.key_id, bin_prod_id);
     assert_eq!(redis::cmd("GET").arg(bin_prod_bytes.as_slice()).query_async::<String>(&mut admin).await.unwrap(), "raw-prod");
     assert_eq!(redis::cmd("EXISTS").arg([0xefu8, 0xbf, 0xbd].as_slice()).query_async::<i64>(&mut admin).await.unwrap(), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires redis-server in PATH"]
+async fn redis_edit_b4_real_server() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use crate::redis_edit::{
+        self, EditBlockedReason, EditValue, NonceStore, RedisCreateKeyRequest, RedisCreateValue,
+        RedisEditError, RedisHashEntry, RedisUpdateRequest, RedisVersion, RedisWriteOp,
+        RedisWriteOpKind, RedisZsetEntry, UpdateHookBarrier, UpdateHooks,
+        ENTRY_OVERHEAD_BYTES, MAX_CREATE_ITEMS, MAX_EDITABLE_BYTES,
+    };
+
+    let server = TempRedisServer::start().await;
+    let mut admin = server.admin_conn().await;
+    let mut other = server.admin_conn().await;
+
+    let (sess, _ver, _) = open_session(&cfg(Kind::Redis, "127.0.0.1", server.port, "", ""), Secrets::default())
+        .await
+        .unwrap();
+    let Conn::Redis(r) = &sess.conn else { panic!("expected Redis session") };
+    let nonces = NonceStore::default();
+    let sid = "it-b4-dev";
+
+    // 1. Hash: snapshot sorted by field, complete replacement preserves exact TTL, no-op succeeds.
+    let h_id = STANDARD.encode("b4:hash");
+    let _: () = redis::cmd("HSET").arg("b4:hash").arg("z").arg("2").arg("a").arg("1").query_async(&mut admin).await.unwrap();
+    let _: i64 = redis::cmd("PEXPIRE").arg("b4:hash").arg(60_000).query_async(&mut admin).await.unwrap();
+    let hsnap = redis_edit::snapshot(r, 0, &h_id).await.unwrap();
+    let supports_pexpiretime = redis_edit::parse_redis_version(&hsnap.server_version)
+        .is_some_and(RedisVersion::supports_pexpiretime);
+    assert!(hsnap.editable);
+    assert_eq!(hsnap.reason, None);
+    assert_eq!(
+        hsnap.value,
+        Some(EditValue::Hash {
+            entries: vec![
+                RedisHashEntry { field: "a".into(), value: "1".into() },
+                RedisHashEntry { field: "z".into(), value: "2".into() },
+            ],
+        })
+    );
+    let h_updated = redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+        db: 0,
+        key_id: h_id.clone(),
+        token: hsnap.token,
+        op: RedisWriteOp::HashSet {
+            entries: vec![
+                RedisHashEntry { field: "new1".into(), value: "v1\r\nline2".into() },
+                RedisHashEntry { field: "new2".into(), value: "".into() },
+            ],
+        },
+        confirm_nonce: None,
+    }).await.unwrap();
+    let h_pttl: i64 = redis::cmd("PTTL").arg("b4:hash").query_async(&mut admin).await.unwrap();
+    assert!(h_pttl > 30_000 && h_pttl <= 60_000, "hash TTL must be preserved via zero-DEL HSET+HDEL, got {h_pttl}");
+    let h_after = redis_edit::snapshot(r, 0, &h_id).await.unwrap();
+    assert_eq!(h_updated.token, h_after.token);
+    assert_eq!(
+        h_after.value,
+        Some(EditValue::Hash {
+            entries: vec![
+                RedisHashEntry { field: "new1".into(), value: "v1\r\nline2".into() },
+                RedisHashEntry { field: "new2".into(), value: "".into() },
+            ],
+        })
+    );
+    let h_noop = redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+        db: 0,
+        key_id: h_id.clone(),
+        token: h_after.token.clone(),
+        op: RedisWriteOp::HashSet {
+            entries: vec![
+                RedisHashEntry { field: "new2".into(), value: "".into() },
+                RedisHashEntry { field: "new1".into(), value: "v1\r\nline2".into() },
+            ],
+        },
+        confirm_nonce: None,
+    }).await.unwrap();
+    assert_eq!(h_noop.token, h_after.token);
+
+    // 2. Set: snapshot sorted, complete replacement preserves exact TTL.
+    let s_id = STANDARD.encode("b4:set");
+    let _: i64 = redis::cmd("SADD").arg("b4:set").arg("b").arg("a").query_async(&mut admin).await.unwrap();
+    let _: i64 = redis::cmd("PEXPIRE").arg("b4:set").arg(60_000).query_async(&mut admin).await.unwrap();
+    let ssnap = redis_edit::snapshot(r, 0, &s_id).await.unwrap();
+    assert!(ssnap.editable);
+    assert_eq!(ssnap.value, Some(EditValue::Set { members: vec!["a".into(), "b".into()] }));
+    let s_updated = redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+        db: 0,
+        key_id: s_id.clone(),
+        token: ssnap.token,
+        op: RedisWriteOp::SetAdd { members: vec!["c".into(), "".into()] },
+        confirm_nonce: None,
+    }).await.unwrap();
+    let s_pttl: i64 = redis::cmd("PTTL").arg("b4:set").query_async(&mut admin).await.unwrap();
+    assert!(s_pttl > 30_000 && s_pttl <= 60_000, "set TTL must be preserved via zero-DEL SADD+SREM, got {s_pttl}");
+    let s_after = redis_edit::snapshot(r, 0, &s_id).await.unwrap();
+    assert_eq!(s_updated.token, s_after.token);
+    assert_eq!(s_after.value, Some(EditValue::Set { members: vec!["".into(), "c".into()] }));
+
+    // 3. Zset: snapshot in score+member order, complete replacement preserves exact TTL, -0.0 normalized.
+    let z_id = STANDARD.encode("b4:zset");
+    let _: i64 = redis::cmd("ZADD").arg("b4:zset").arg(2.5).arg("b").arg(-0.0).arg("a").query_async(&mut admin).await.unwrap();
+    let _: i64 = redis::cmd("PEXPIRE").arg("b4:zset").arg(60_000).query_async(&mut admin).await.unwrap();
+    let zsnap = redis_edit::snapshot(r, 0, &z_id).await.unwrap();
+    assert!(zsnap.editable);
+    assert_eq!(
+        zsnap.value,
+        Some(EditValue::Zset {
+            entries: vec![
+                RedisZsetEntry { member: "a".into(), score: "0".into() },
+                RedisZsetEntry { member: "b".into(), score: "2.5".into() },
+            ],
+        })
+    );
+    let z_updated = redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+        db: 0,
+        key_id: z_id.clone(),
+        token: zsnap.token,
+        op: RedisWriteOp::ZsetAdd {
+            entries: vec![
+                RedisZsetEntry { member: "d".into(), score: "-3.25".into() },
+                RedisZsetEntry { member: "c".into(), score: "9.5".into() },
+            ],
+        },
+        confirm_nonce: None,
+    }).await.unwrap();
+    let z_pttl: i64 = redis::cmd("PTTL").arg("b4:zset").query_async(&mut admin).await.unwrap();
+    assert!(z_pttl > 30_000 && z_pttl <= 60_000, "zset TTL must be preserved via zero-DEL ZADD+ZREM, got {z_pttl}");
+    let z_after = redis_edit::snapshot(r, 0, &z_id).await.unwrap();
+    assert_eq!(z_updated.token, z_after.token);
+    assert_eq!(
+        z_after.value,
+        Some(EditValue::Zset {
+            entries: vec![
+                RedisZsetEntry { member: "d".into(), score: "-3.25".into() },
+                RedisZsetEntry { member: "c".into(), score: "9.5".into() },
+            ],
+        })
+    );
+
+    // 4. List: exact LRANGE order, complete replacement via RPUSH + LTRIM N -1 preserves exact TTL.
+    let l_id = STANDARD.encode("b4:list");
+    let _: i64 = redis::cmd("RPUSH").arg("b4:list").arg("first").arg("second").query_async(&mut admin).await.unwrap();
+    let _: i64 = redis::cmd("PEXPIRE").arg("b4:list").arg(60_000).query_async(&mut admin).await.unwrap();
+    let lsnap = redis_edit::snapshot(r, 0, &l_id).await.unwrap();
+    assert!(lsnap.editable);
+    assert_eq!(lsnap.value, Some(EditValue::List { items: vec!["first".into(), "second".into()] }));
+    let l_updated = redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+        db: 0,
+        key_id: l_id.clone(),
+        token: lsnap.token,
+        op: RedisWriteOp::ListSet { items: vec!["gamma".into(), "".into(), "alpha".into()] },
+        confirm_nonce: None,
+    }).await.unwrap();
+    let l_pttl: i64 = redis::cmd("PTTL").arg("b4:list").query_async(&mut admin).await.unwrap();
+    assert!(l_pttl > 30_000 && l_pttl <= 60_000, "list TTL must be preserved via RPUSH+LTRIM, got {l_pttl}");
+    let l_after = redis_edit::snapshot(r, 0, &l_id).await.unwrap();
+    assert_eq!(l_updated.token, l_after.token);
+    assert_eq!(l_after.value, Some(EditValue::List { items: vec!["gamma".into(), "".into(), "alpha".into()] }));
+
+    // 5. Concurrent mutation -> Conflict with remote summary; concurrent deletion -> NotFound.
+    let _: i64 = redis::cmd("HSET").arg("b4:hash").arg("other").arg("val").query_async(&mut other).await.unwrap();
+    let h_conflict = redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+        db: 0,
+        key_id: h_id.clone(),
+        token: h_after.token,
+        op: RedisWriteOp::HashSet { entries: vec![RedisHashEntry { field: "stale".into(), value: "x".into() }] },
+        confirm_nonce: None,
+    }).await.unwrap_err();
+    match h_conflict {
+        RedisEditError::Conflict { remote: Some(remote), .. } => {
+            assert!(remote.exists);
+            assert_eq!(remote.key_type, "hash");
+            assert!(remote.ttl_ms > 0);
+            assert_eq!(remote.expire_at_ms.is_some(), supports_pexpiretime);
+        }
+        other_err => panic!("expected Conflict on hash mutation, got {other_err:?}"),
+    }
+    let _: i64 = redis::cmd("DEL").arg("b4:set").query_async(&mut other).await.unwrap();
+    assert!(matches!(
+        redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+            db: 0,
+            key_id: s_id,
+            token: s_after.token,
+            op: RedisWriteOp::SetAdd { members: vec!["never".into()] },
+            confirm_nonce: None,
+        }).await,
+        Err(RedisEditError::NotFound { .. })
+    ));
+
+    // 6. Mid-WATCH race (EXEC Nil) on list -> Conflict with remote summary.
+    let (w_reached_tx, w_reached_rx) = tokio::sync::oneshot::channel();
+    let (w_proceed_tx, w_proceed_rx) = tokio::sync::oneshot::channel();
+    let l_race_fut = redis_edit::update_with_hooks(
+        r,
+        &nonces,
+        sid,
+        RedisUpdateRequest {
+            db: 0,
+            key_id: l_id.clone(),
+            token: l_after.token,
+            op: RedisWriteOp::ListSet { items: vec!["mine".into()] },
+            confirm_nonce: None,
+        },
+        UpdateHooks {
+            after_cardinality: None,
+            after_watch: Some(UpdateHookBarrier { reached: w_reached_tx, proceed: w_proceed_rx }),
+            before_expiry_recheck: None,
+            before_exec: None,
+            after_exec: None,
+            version_override: None,
+        },
+    );
+    let l_race_writer = async {
+        w_reached_rx.await.unwrap();
+        let _: i64 = redis::cmd("RPUSH").arg("b4:list").arg("raced").query_async(&mut other).await.unwrap();
+        w_proceed_tx.send(()).unwrap();
+    };
+    let (l_race_res, ()) = tokio::join!(l_race_fut, l_race_writer);
+    match l_race_res.unwrap_err() {
+        RedisEditError::Conflict { remote: Some(remote), .. } => {
+            assert!(remote.exists);
+            assert_eq!(remote.key_type, "list");
+        }
+        other_err => panic!("expected Conflict on list WATCH race, got {other_err:?}"),
+    }
+
+    // 7. ACL -multi refusal -> AclDenied with zero partial write.
+    let mut nomulti_cmd = redis::cmd("ACL");
+    for token in [
+        "SETUSER", "b4nomulti", "on", ">b4nmpass", "~*",
+        "+watch", "+unwatch", "+type", "+pttl", "+hlen", "+hscan",
+        "+select", "+info", "+ping", "+hset", "+hdel", "-multi",
+    ] {
+        nomulti_cmd.arg(token);
+    }
+    if supports_pexpiretime {
+        nomulti_cmd.arg("+pexpiretime");
+    }
+    let _: () = nomulti_cmd.query_async(&mut admin).await.unwrap();
+    let (nm_sess, _, _) = open_session(&cfg(Kind::Redis, "127.0.0.1", server.port, "b4nomulti", ""), pw("b4nmpass"))
+        .await
+        .unwrap();
+    let Conn::Redis(nm_r) = &nm_sess.conn else { panic!("expected Redis session") };
+    let nm_hsnap = redis_edit::snapshot(nm_r, 0, &h_id).await.unwrap();
+    assert!(matches!(
+        redis_edit::update(nm_r, &nonces, "it-b4-nm", RedisUpdateRequest {
+            db: 0,
+            key_id: h_id.clone(),
+            token: nm_hsnap.token,
+            op: RedisWriteOp::HashSet { entries: vec![RedisHashEntry { field: "escaped".into(), value: "1".into() }] },
+            confirm_nonce: None,
+        }).await,
+        Err(RedisEditError::AclDenied { .. })
+    ));
+    assert_eq!(redis::cmd("HEXISTS").arg("b4:hash").arg("escaped").query_async::<i64>(&mut admin).await.unwrap(), 0);
+
+    // 8. Production nonce enforcement for collection edits.
+    let mut prod_cfg = cfg(Kind::Redis, "127.0.0.1", server.port, "", "");
+    prod_cfg.env = "production".into();
+    let (prod_sess, _, _) = open_session(&prod_cfg, Secrets::default()).await.unwrap();
+    let Conn::Redis(prod_r) = &prod_sess.conn else { panic!("expected Redis session") };
+    let prod_sid = "it-b4-prod";
+    let phsnap = redis_edit::snapshot(prod_r, 0, &h_id).await.unwrap();
+    assert!(matches!(
+        redis_edit::update(prod_r, &nonces, prod_sid, RedisUpdateRequest {
+            db: 0, key_id: h_id.clone(), token: phsnap.token.clone(),
+            op: RedisWriteOp::HashSet { entries: vec![RedisHashEntry { field: "p".into(), value: "1".into() }] },
+            confirm_nonce: None,
+        }).await,
+        Err(RedisEditError::ConfirmationRequired { .. })
+    ));
+    let wrong_op = redis_edit::write_intent(&nonces, prod_sid, 0, &h_id, RedisWriteOpKind::StringSet).unwrap();
+    assert!(matches!(
+        redis_edit::update(prod_r, &nonces, prod_sid, RedisUpdateRequest {
+            db: 0, key_id: h_id.clone(), token: phsnap.token.clone(),
+            op: RedisWriteOp::HashSet { entries: vec![RedisHashEntry { field: "p".into(), value: "1".into() }] },
+            confirm_nonce: Some(wrong_op.nonce),
+        }).await,
+        Err(RedisEditError::ConfirmationRequired { .. })
+    ));
+    let valid_h = redis_edit::write_intent(&nonces, prod_sid, 0, &h_id, RedisWriteOpKind::HashSet).unwrap();
+    let p_updated = redis_edit::update(prod_r, &nonces, prod_sid, RedisUpdateRequest {
+        db: 0, key_id: h_id.clone(), token: phsnap.token,
+        op: RedisWriteOp::HashSet { entries: vec![RedisHashEntry { field: "p".into(), value: "ok".into() }] },
+        confirm_nonce: Some(valid_h.nonce.clone()),
+    }).await.unwrap();
+    assert!(matches!(
+        redis_edit::update(prod_r, &nonces, prod_sid, RedisUpdateRequest {
+            db: 0, key_id: h_id, token: p_updated.token,
+            op: RedisWriteOp::HashSet { entries: vec![RedisHashEntry { field: "p".into(), value: "reuse".into() }] },
+            confirm_nonce: Some(valid_h.nonce),
+        }).await,
+        Err(RedisEditError::ConfirmationRequired { .. })
+    ));
+    assert_eq!(redis::cmd("HGET").arg("b4:hash").arg("p").query_async::<String>(&mut admin).await.unwrap(), "ok");
+
+    // 9. Binary collection: editable=false (reason=binary), value edit blocked, TTL edit allowed!
+    let bin_h_id = STANDARD.encode("b4:binhash");
+    let _: () = redis::cmd("HSET").arg("b4:binhash").arg("f").arg(&[0xffu8, 0xfe][..]).query_async(&mut admin).await.unwrap();
+    let bin_hsnap = redis_edit::snapshot(r, 0, &bin_h_id).await.unwrap();
+    assert!(!bin_hsnap.editable);
+    assert_eq!(bin_hsnap.reason, Some(EditBlockedReason::Binary));
+    assert!(bin_hsnap.value.is_none());
+    assert!(matches!(
+        redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+            db: 0, key_id: bin_h_id.clone(), token: bin_hsnap.token.clone(),
+            op: RedisWriteOp::HashSet { entries: vec![RedisHashEntry { field: "f".into(), value: "text".into() }] },
+            confirm_nonce: None,
+        }).await,
+        Err(RedisEditError::Binary { .. })
+    ));
+    let bin_ttl_resp = redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+        db: 0, key_id: bin_h_id, token: bin_hsnap.token,
+        op: RedisWriteOp::TtlSet { ttl_ms: 30_000 },
+        confirm_nonce: None,
+    }).await.unwrap();
+    assert!(bin_ttl_resp.token.starts_with("v1:0:"));
+
+    // 10. Oversized collections (> MAX_CREATE_ITEMS or > 1 MiB budget) reject value & TTL edits.
+    let big_set_id = STANDARD.encode("b4:bigset");
+    let mut big_sadd = redis::cmd("SADD");
+    big_sadd.arg("b4:bigset");
+    for i in 0..=MAX_CREATE_ITEMS {
+        big_sadd.arg(format!("m{i}"));
+    }
+    let _: i64 = big_sadd.query_async(&mut admin).await.unwrap();
+    let big_set_snap = redis_edit::snapshot(r, 0, &big_set_id).await.unwrap();
+    assert!(!big_set_snap.editable);
+    assert_eq!(big_set_snap.reason, Some(EditBlockedReason::TooLarge));
+    assert!(matches!(
+        redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+            db: 0, key_id: big_set_id, token: big_set_snap.token,
+            op: RedisWriteOp::TtlSet { ttl_ms: 10_000 },
+            confirm_nonce: None,
+        }).await,
+        Err(RedisEditError::TooLarge { .. })
+    ));
+
+    let big_hash_id = STANDARD.encode("b4:bighash");
+    let big_val = "x".repeat(MAX_EDITABLE_BYTES - ENTRY_OVERHEAD_BYTES + 1);
+    let _: () = redis::cmd("HSET").arg("b4:bighash").arg("f").arg(big_val).query_async(&mut admin).await.unwrap();
+    let big_hash_snap = redis_edit::snapshot(r, 0, &big_hash_id).await.unwrap();
+    assert!(!big_hash_snap.editable);
+    assert_eq!(big_hash_snap.reason, Some(EditBlockedReason::TooLarge));
+    assert!(matches!(
+        redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+            db: 0, key_id: big_hash_id, token: big_hash_snap.token,
+            op: RedisWriteOp::TtlPersist,
+            confirm_nonce: None,
+        }).await,
+        Err(RedisEditError::TooLarge { .. })
+    ));
+
+    // 11. B3 P2-1: real ACL -pexpire revoked between queueing PEXPIRE and running EXEC
+    // genuinely reaches "Key was created, but setting expiration failed: ...".
+    let mut p21_acl = redis::cmd("ACL");
+    for token in [
+        "SETUSER", "b3p21", "on", ">b3p21pass", "~*",
+        "+watch", "+unwatch", "+exists", "+select", "+info", "+ping",
+        "+multi", "+exec", "+discard", "+hset", "+pexpire",
+    ] {
+        p21_acl.arg(token);
+    }
+    let _: () = p21_acl.query_async(&mut admin).await.unwrap();
+    let (p21_sess, _, _) = open_session(&cfg(Kind::Redis, "127.0.0.1", server.port, "b3p21", ""), pw("b3p21pass"))
+        .await
+        .unwrap();
+    let Conn::Redis(p21_r) = &p21_sess.conn else { panic!("expected Redis session") };
+    let (be_reached_tx, be_reached_rx) = tokio::sync::oneshot::channel();
+    let (be_proceed_tx, be_proceed_rx) = tokio::sync::oneshot::channel();
+    let p21_fut = redis_edit::create_key_with_hooks(
+        p21_r,
+        &nonces,
+        "it-b3-p21",
+        RedisCreateKeyRequest {
+            db: 0,
+            key: "b3:p21_hash".into(),
+            key_id: None,
+            value: RedisCreateValue::Hash {
+                entries: vec![RedisHashEntry { field: "f".into(), value: "v".into() }],
+            },
+            ttl_ms: Some(60_000),
+            confirm_nonce: None,
+        },
+        UpdateHooks {
+            after_cardinality: None,
+            after_watch: None,
+            before_expiry_recheck: None,
+            before_exec: Some(UpdateHookBarrier { reached: be_reached_tx, proceed: be_proceed_rx }),
+            after_exec: None,
+            version_override: None,
+        },
+    );
+    let p21_revoker = async {
+        be_reached_rx.await.unwrap();
+        let _: () = redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg("b3p21")
+            .arg("-pexpire")
+            .query_async(&mut admin)
+            .await
+            .unwrap();
+        be_proceed_tx.send(()).unwrap();
+    };
+    let (p21_res, ()) = tokio::join!(p21_fut, p21_revoker);
+    let p21_err = p21_res.unwrap_err();
+    match p21_err {
+        RedisEditError::Other { message } => {
+            assert!(
+                message.starts_with("Key was created, but setting expiration failed:"),
+                "expected partial-success expiration failure, got: {message}"
+            );
+            assert!(
+                message.to_ascii_lowercase().contains("noperm"),
+                "expected NOPERM detail in: {message}"
+            );
+        }
+        other_err => panic!("expected Other with expiration failure, got {other_err:?}"),
+    }
+    assert_eq!(redis::cmd("HGET").arg("b3:p21_hash").arg("f").query_async::<String>(&mut admin).await.unwrap(), "v");
+    assert_eq!(redis::cmd("PTTL").arg("b3:p21_hash").query_async::<i64>(&mut admin).await.unwrap(), -1);
+
+    // 12. P1-1 case 1: real Redis 8.12.2 (>= 7.0) aborts EXEC when WATCHed key expires before EXEC
+    // (redis/redis#9194) -> NotFound, key stays deleted (NOT resurrected as permanent {b}).
+    let exp_id = STANDARD.encode("b4:exp_watch");
+    let _: i64 = redis::cmd("SADD").arg("b4:exp_watch").arg("a").query_async(&mut admin).await.unwrap();
+    let _: i64 = redis::cmd("PEXPIRE").arg("b4:exp_watch").arg(120).query_async(&mut admin).await.unwrap();
+    let exp_snap = redis_edit::snapshot(r, 0, &exp_id).await.unwrap();
+    let (ex_reached_tx, ex_reached_rx) = tokio::sync::oneshot::channel();
+    let (ex_proceed_tx, ex_proceed_rx) = tokio::sync::oneshot::channel();
+    let exp_fut = redis_edit::update_with_hooks(
+        r,
+        &nonces,
+        sid,
+        RedisUpdateRequest {
+            db: 0,
+            key_id: exp_id,
+            token: exp_snap.token,
+            op: RedisWriteOp::SetAdd { members: vec!["b".into()] },
+            confirm_nonce: None,
+        },
+        UpdateHooks {
+            after_cardinality: None,
+            after_watch: None,
+            before_expiry_recheck: None,
+            before_exec: Some(UpdateHookBarrier { reached: ex_reached_tx, proceed: ex_proceed_rx }),
+            after_exec: None,
+            version_override: None,
+        },
+    );
+    let exp_waiter = async {
+        ex_reached_rx.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(240)).await;
+        ex_proceed_tx.send(()).unwrap();
+    };
+    let (exp_res, ()) = tokio::join!(exp_fut, exp_waiter);
+    assert!(matches!(exp_res, Err(RedisEditError::NotFound { .. })), "expected NotFound on expired WATCH key, got {exp_res:?}");
+    assert_eq!(redis::cmd("EXISTS").arg("b4:exp_watch").query_async::<i64>(&mut admin).await.unwrap(), 0);
+
+    // 13. P1-1 case 2: simulated Redis 6.0.9 (lacks isWatchedKeyExpired) refuses collection edit
+    // when TTL < 2000ms, while allowing permanent (-1) and long-TTL (60_000ms) edits.
+    let sim_609 = crate::redis_edit::CachedRedisVersion {
+        raw: "6.0.9".into(),
+        parsed: Some(RedisVersion { major: 6, minor: 0, patch: 9 }),
+    };
+    let s609_short_id = STANDARD.encode("b4:s609_short");
+    let _: i64 = redis::cmd("SADD").arg("b4:s609_short").arg("a").query_async(&mut admin).await.unwrap();
+    let _: i64 = redis::cmd("PEXPIRE").arg("b4:s609_short").arg(400).query_async(&mut admin).await.unwrap();
+    let s609_short_snap = redis_edit::snapshot_with_hooks(
+        r,
+        0,
+        &s609_short_id,
+        UpdateHooks { version_override: Some(sim_609.clone()), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    let s609_err = redis_edit::update_with_hooks(
+        r,
+        &nonces,
+        sid,
+        RedisUpdateRequest {
+            db: 0,
+            key_id: s609_short_id,
+            token: s609_short_snap.token,
+            op: RedisWriteOp::SetAdd { members: vec!["resurrected".into()] },
+            confirm_nonce: None,
+        },
+        UpdateHooks { version_override: Some(sim_609.clone()), ..Default::default() },
+    )
+    .await
+    .unwrap_err();
+    match s609_err {
+        RedisEditError::InvalidInput { message } => assert!(
+            message.contains("Key is about to expire"),
+            "unexpected 6.0.9 expiry guard message: {message}"
+        ),
+        other_err => panic!("expected InvalidInput expiry guard, got {other_err:?}"),
+    }
+    assert_eq!(redis::cmd("SISMEMBER").arg("b4:s609_short").arg("a").query_async::<i64>(&mut admin).await.unwrap(), 1);
+    tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+    assert_eq!(redis::cmd("EXISTS").arg("b4:s609_short").query_async::<i64>(&mut admin).await.unwrap(), 0);
+
+    // Permanent & long-TTL (60s) edits still succeed on simulated 6.0.9.
+    let s609_perm_id = STANDARD.encode("b4:s609_perm");
+    let _: i64 = redis::cmd("SADD").arg("b4:s609_perm").arg("p1").query_async(&mut admin).await.unwrap();
+    let s609_perm_snap = redis_edit::snapshot_with_hooks(
+        r,
+        0,
+        &s609_perm_id,
+        UpdateHooks { version_override: Some(sim_609.clone()), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    redis_edit::update_with_hooks(
+        r,
+        &nonces,
+        sid,
+        RedisUpdateRequest {
+            db: 0,
+            key_id: s609_perm_id,
+            token: s609_perm_snap.token,
+            op: RedisWriteOp::SetAdd { members: vec!["p2".into()] },
+            confirm_nonce: None,
+        },
+        UpdateHooks { version_override: Some(sim_609.clone()), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    assert_eq!(redis::cmd("PTTL").arg("b4:s609_perm").query_async::<i64>(&mut admin).await.unwrap(), -1);
+
+    let s609_long_id = STANDARD.encode("b4:s609_long");
+    let _: i64 = redis::cmd("SADD").arg("b4:s609_long").arg("l1").query_async(&mut admin).await.unwrap();
+    let _: i64 = redis::cmd("PEXPIRE").arg("b4:s609_long").arg(60_000).query_async(&mut admin).await.unwrap();
+    let s609_long_snap = redis_edit::snapshot_with_hooks(
+        r,
+        0,
+        &s609_long_id,
+        UpdateHooks { version_override: Some(sim_609.clone()), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    redis_edit::update_with_hooks(
+        r,
+        &nonces,
+        sid,
+        RedisUpdateRequest {
+            db: 0,
+            key_id: s609_long_id,
+            token: s609_long_snap.token,
+            op: RedisWriteOp::SetAdd { members: vec!["l2".into()] },
+            confirm_nonce: None,
+        },
+        UpdateHooks { version_override: Some(sim_609), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    let s609_long_pttl: i64 = redis::cmd("PTTL").arg("b4:s609_long").query_async(&mut admin).await.unwrap();
+    assert!(s609_long_pttl > 30_000 && s609_long_pttl <= 60_000, "unexpected 6.0.9 long TTL: {s609_long_pttl}");
+
+    // 14. P1-2: exact decimal-string ZSet score survives serde_json IPC round-trip and untouched
+    // member `keep` keeps bit-for-bit "1.0000000000000007" (NOT "1.0000000000000009").
+    let zx_id = STANDARD.encode("b4:zexact");
+    let _: i64 = redis::cmd("ZADD")
+        .arg("b4:zexact")
+        .arg("1.0000000000000007")
+        .arg("keep")
+        .arg("2")
+        .arg("other")
+        .query_async(&mut admin)
+        .await
+        .unwrap();
+    let zx_snap_raw = redis_edit::snapshot(r, 0, &zx_id).await.unwrap();
+    let zx_snap_json = serde_json::to_string(&zx_snap_raw).unwrap();
+    let zx_snap: crate::redis_edit::EditSnapshot = serde_json::from_str(&zx_snap_json).unwrap();
+    assert_eq!(
+        zx_snap.value,
+        Some(EditValue::Zset {
+            entries: vec![
+                RedisZsetEntry { member: "keep".into(), score: "1.0000000000000007".into() },
+                RedisZsetEntry { member: "other".into(), score: "2".into() },
+            ],
+        })
+    );
+    let zx_req = RedisUpdateRequest {
+        db: 0,
+        key_id: zx_id,
+        token: zx_snap.token,
+        op: RedisWriteOp::ZsetAdd {
+            entries: vec![
+                RedisZsetEntry { member: "keep".into(), score: "1.0000000000000007".into() },
+                RedisZsetEntry { member: "other".into(), score: "3.5".into() },
+            ],
+        },
+        confirm_nonce: None,
+    };
+    let zx_req_rt: RedisUpdateRequest = serde_json::from_str(&serde_json::to_string(&zx_req).unwrap()).unwrap();
+    redis_edit::update(r, &nonces, sid, zx_req_rt).await.unwrap();
+    let keep_score_raw: Vec<u8> = redis::cmd("ZSCORE")
+        .arg("b4:zexact")
+        .arg("keep")
+        .query_async(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(
+        keep_score_raw,
+        b"1.0000000000000007",
+        "untouched ZSet score rounded: got {}",
+        String::from_utf8_lossy(&keep_score_raw)
+    );
+
+    // 15. P1-3 case 1: concurrent growth ("扩容") past 1 MiB after initial cardinality check aborts early.
+    let grow_id = STANDARD.encode("b4:grow_list");
+    let _: i64 = redis::cmd("RPUSH").arg("b4:grow_list").arg("a").arg("b").query_async(&mut admin).await.unwrap();
+    let (gr_reached_tx, gr_reached_rx) = tokio::sync::oneshot::channel();
+    let (gr_proceed_tx, gr_proceed_rx) = tokio::sync::oneshot::channel();
+    let grow_snap_fut = redis_edit::snapshot_with_hooks(
+        r,
+        0,
+        &grow_id,
+        UpdateHooks {
+            after_cardinality: Some(UpdateHookBarrier { reached: gr_reached_tx, proceed: gr_proceed_rx }),
+            ..Default::default()
+        },
+    );
+    let grower = async {
+        gr_reached_rx.await.unwrap();
+        let big_elem = vec![b'g'; 1_100_000];
+        let _: i64 = redis::cmd("RPUSH").arg("b4:grow_list").arg(big_elem.as_slice()).query_async(&mut other).await.unwrap();
+        gr_proceed_tx.send(()).unwrap();
+    };
+    let (grow_snap_res, ()) = tokio::join!(grow_snap_fut, grower);
+    let grow_snap = grow_snap_res.unwrap();
+    assert!(!grow_snap.editable);
+    assert_eq!(grow_snap.reason, Some(EditBlockedReason::TooLarge));
+    assert!(grow_snap.value.is_none());
+
+    // 16. P1-3 case 2: single oversized element ("巨型单项") with tiny cardinality returns too_large
+    // for both snapshot AND TTL update.
+    let giant_blob = vec![b'x'; 1_100_000];
+    let giant_h_id = STANDARD.encode("b4:giant_hash");
+    let _: () = redis::cmd("HSET").arg("b4:giant_hash").arg("f").arg(giant_blob.as_slice()).query_async(&mut admin).await.unwrap();
+    let giant_h_snap = redis_edit::snapshot(r, 0, &giant_h_id).await.unwrap();
+    assert!(!giant_h_snap.editable);
+    assert_eq!(giant_h_snap.reason, Some(EditBlockedReason::TooLarge));
+    assert!(giant_h_snap.value.is_none());
+    assert!(matches!(
+        redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+            db: 0, key_id: giant_h_id.clone(), token: giant_h_snap.token,
+            op: RedisWriteOp::TtlSet { ttl_ms: 10_000 },
+            confirm_nonce: None,
+        }).await,
+        Err(RedisEditError::TooLarge { .. })
+    ));
+
+    let giant_l_id = STANDARD.encode("b4:giant_list");
+    let _: i64 = redis::cmd("RPUSH").arg("b4:giant_list").arg("tiny").arg(giant_blob.as_slice()).query_async(&mut admin).await.unwrap();
+    let giant_l_snap = redis_edit::snapshot(r, 0, &giant_l_id).await.unwrap();
+    assert!(!giant_l_snap.editable);
+    assert_eq!(giant_l_snap.reason, Some(EditBlockedReason::TooLarge));
+    assert!(matches!(
+        redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+            db: 0, key_id: giant_l_id, token: giant_l_snap.token,
+            op: RedisWriteOp::TtlPersist,
+            confirm_nonce: None,
+        }).await,
+        Err(RedisEditError::TooLarge { .. })
+    ));
+
+    // 17. P2-3: deferred nonce consumption — conflict, too_large, and binary NEVER burn the nonce.
+    let retry_h_id = STANDARD.encode("b4:nonce_retry");
+    let _: () = redis::cmd("HSET").arg("b4:nonce_retry").arg("k").arg("v1").query_async(&mut admin).await.unwrap();
+    let r_snap1 = redis_edit::snapshot(prod_r, 0, &retry_h_id).await.unwrap();
+    let r_nonce = redis_edit::write_intent(&nonces, prod_sid, 0, &retry_h_id, RedisWriteOpKind::HashSet).unwrap();
+    let _: () = redis::cmd("HSET").arg("b4:nonce_retry").arg("k").arg("v2").query_async(&mut other).await.unwrap();
+    assert!(matches!(
+        redis_edit::update(prod_r, &nonces, prod_sid, RedisUpdateRequest {
+            db: 0, key_id: retry_h_id.clone(), token: r_snap1.token,
+            op: RedisWriteOp::HashSet { entries: vec![RedisHashEntry { field: "k".into(), value: "v3".into() }] },
+            confirm_nonce: Some(r_nonce.nonce.clone()),
+        }).await,
+        Err(RedisEditError::Conflict { .. })
+    ));
+    // Same nonce must still be valid on retry with fresh snapshot!
+    let r_snap2 = redis_edit::snapshot(prod_r, 0, &retry_h_id).await.unwrap();
+    redis_edit::update(prod_r, &nonces, prod_sid, RedisUpdateRequest {
+        db: 0, key_id: retry_h_id, token: r_snap2.token,
+        op: RedisWriteOp::HashSet { entries: vec![RedisHashEntry { field: "k".into(), value: "v3".into() }] },
+        confirm_nonce: Some(r_nonce.nonce),
+    }).await.unwrap();
+    assert_eq!(redis::cmd("HGET").arg("b4:nonce_retry").arg("k").query_async::<String>(&mut admin).await.unwrap(), "v3");
+
+    // too_large refusal leaves nonce unconsumed.
+    let tl_nonce = redis_edit::write_intent(&nonces, prod_sid, 0, &giant_h_id, RedisWriteOpKind::TtlSet).unwrap();
+    let prod_giant_snap = redis_edit::snapshot(prod_r, 0, &giant_h_id).await.unwrap();
+    assert!(matches!(
+        redis_edit::update(prod_r, &nonces, prod_sid, RedisUpdateRequest {
+            db: 0, key_id: giant_h_id.clone(), token: prod_giant_snap.token,
+            op: RedisWriteOp::TtlSet { ttl_ms: 10_000 },
+            confirm_nonce: Some(tl_nonce.nonce.clone()),
+        }).await,
+        Err(RedisEditError::TooLarge { .. })
+    ));
+    nonces.peek(Some(&tl_nonce.nonce), prod_sid, 0, &giant_h_id, RedisWriteOpKind::TtlSet).unwrap();
+
+    // binary refusal leaves nonce unconsumed.
+    let bin_h_id2 = STANDARD.encode("b4:binhash");
+    let bin_nonce = redis_edit::write_intent(&nonces, prod_sid, 0, &bin_h_id2, RedisWriteOpKind::HashSet).unwrap();
+    let prod_bin_snap = redis_edit::snapshot(prod_r, 0, &bin_h_id2).await.unwrap();
+    assert!(matches!(
+        redis_edit::update(prod_r, &nonces, prod_sid, RedisUpdateRequest {
+            db: 0, key_id: bin_h_id2.clone(), token: prod_bin_snap.token,
+            op: RedisWriteOp::HashSet { entries: vec![RedisHashEntry { field: "f".into(), value: "text".into() }] },
+            confirm_nonce: Some(bin_nonce.nonce.clone()),
+        }).await,
+        Err(RedisEditError::Binary { .. })
+    ));
+    nonces.peek(Some(&bin_nonce.nonce), prod_sid, 0, &bin_h_id2, RedisWriteOpKind::HashSet).unwrap();
+
+    // 18. Round 3 P1-1: fresh PTTL re-check strictly AFTER collection scan under WATCH and
+    // BEFORE nonce consumption on simulated Redis 6.0.9.
+    let sim_609_r3 = crate::redis_edit::CachedRedisVersion {
+        raw: "6.0.9".into(),
+        parsed: Some(RedisVersion { major: 6, minor: 0, patch: 9 }),
+    };
+    // 18a. Starts > 2000ms (2500ms), drops into 0..1999ms during post-scan hook -> refused & nonce intact.
+    let decay_id = STANDARD.encode("b4:s609_decay");
+    let _: i64 = redis::cmd("SADD").arg("b4:s609_decay").arg("a").query_async(&mut admin).await.unwrap();
+    let _: i64 = redis::cmd("PEXPIRE").arg("b4:s609_decay").arg(2500).query_async(&mut admin).await.unwrap();
+    let decay_snap = redis_edit::snapshot_with_hooks(
+        prod_r,
+        0,
+        &decay_id,
+        UpdateHooks { version_override: Some(sim_609_r3.clone()), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    let decay_nonce = redis_edit::write_intent(&nonces, prod_sid, 0, &decay_id, RedisWriteOpKind::SetAdd).unwrap();
+    let (dc_reached_tx, dc_reached_rx) = tokio::sync::oneshot::channel();
+    let (dc_proceed_tx, dc_proceed_rx) = tokio::sync::oneshot::channel();
+    let decay_fut = redis_edit::update_with_hooks(
+        prod_r,
+        &nonces,
+        prod_sid,
+        RedisUpdateRequest {
+            db: 0,
+            key_id: decay_id.clone(),
+            token: decay_snap.token,
+            op: RedisWriteOp::SetAdd { members: vec!["resurrected".into()] },
+            confirm_nonce: Some(decay_nonce.nonce.clone()),
+        },
+        UpdateHooks {
+            before_expiry_recheck: Some(UpdateHookBarrier { reached: dc_reached_tx, proceed: dc_proceed_rx }),
+            version_override: Some(sim_609_r3.clone()),
+            ..Default::default()
+        },
+    );
+    let decay_waiter = async {
+        dc_reached_rx.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        dc_proceed_tx.send(()).unwrap();
+    };
+    let (decay_res, ()) = tokio::join!(decay_fut, decay_waiter);
+    match decay_res.unwrap_err() {
+        RedisEditError::InvalidInput { message } => assert!(
+            message.contains("Key is about to expire"),
+            "unexpected post-scan expiry guard message: {message}"
+        ),
+        other_err => panic!("expected InvalidInput post-scan expiry guard, got {other_err:?}"),
+    }
+    nonces.peek(Some(&decay_nonce.nonce), prod_sid, 0, &decay_id, RedisWriteOpKind::SetAdd).unwrap();
+    assert_eq!(redis::cmd("SISMEMBER").arg("b4:s609_decay").arg("a").query_async::<i64>(&mut admin).await.unwrap(), 1);
+    assert_eq!(redis::cmd("SISMEMBER").arg("b4:s609_decay").arg("resurrected").query_async::<i64>(&mut admin).await.unwrap(), 0);
+    tokio::time::sleep(std::time::Duration::from_millis(1900)).await;
+    assert_eq!(redis::cmd("EXISTS").arg("b4:s609_decay").query_async::<i64>(&mut admin).await.unwrap(), 0);
+
+    // 18b. Starts > 2000ms (2300ms), expires (-2) before post-scan re-check -> NotFound & nonce intact.
+    let gone_id = STANDARD.encode("b4:s609_gone");
+    let _: i64 = redis::cmd("SADD").arg("b4:s609_gone").arg("a").query_async(&mut admin).await.unwrap();
+    let _: i64 = redis::cmd("PEXPIRE").arg("b4:s609_gone").arg(2300).query_async(&mut admin).await.unwrap();
+    let gone_snap = redis_edit::snapshot_with_hooks(
+        prod_r,
+        0,
+        &gone_id,
+        UpdateHooks { version_override: Some(sim_609_r3.clone()), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    let gone_nonce = redis_edit::write_intent(&nonces, prod_sid, 0, &gone_id, RedisWriteOpKind::SetAdd).unwrap();
+    let (gn_reached_tx, gn_reached_rx) = tokio::sync::oneshot::channel();
+    let (gn_proceed_tx, gn_proceed_rx) = tokio::sync::oneshot::channel();
+    let gone_fut = redis_edit::update_with_hooks(
+        prod_r,
+        &nonces,
+        prod_sid,
+        RedisUpdateRequest {
+            db: 0,
+            key_id: gone_id.clone(),
+            token: gone_snap.token,
+            op: RedisWriteOp::SetAdd { members: vec!["resurrected".into()] },
+            confirm_nonce: Some(gone_nonce.nonce.clone()),
+        },
+        UpdateHooks {
+            before_expiry_recheck: Some(UpdateHookBarrier { reached: gn_reached_tx, proceed: gn_proceed_rx }),
+            version_override: Some(sim_609_r3),
+            ..Default::default()
+        },
+    );
+    let gone_waiter = async {
+        gn_reached_rx.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        gn_proceed_tx.send(()).unwrap();
+    };
+    let (gone_res, ()) = tokio::join!(gone_fut, gone_waiter);
+    assert!(matches!(gone_res, Err(RedisEditError::NotFound { .. })), "expected NotFound on expired post-scan PTTL, got {gone_res:?}");
+    assert_eq!(redis::cmd("EXISTS").arg("b4:s609_gone").query_async::<i64>(&mut admin).await.unwrap(), 0);
+    nonces.peek(Some(&gone_nonce.nonce), prod_sid, 0, &gone_id, RedisWriteOpKind::SetAdd).unwrap();
+
+    // 19. Round 3 P1-2: > MAX_CREATE_ITEMS fails immediately at O(1) SCARD before MEMORY USAGE or scan.
+    let mut bigcard_cmd = redis::cmd("ACL");
+    for token in [
+        "SETUSER", "b4bigcard", "on", ">b4bcpass", "~*",
+        "+select", "+info", "+ping", "+type", "+pttl", "+scard", "-memory", "-sscan",
+    ] {
+        bigcard_cmd.arg(token);
+    }
+    if supports_pexpiretime {
+        bigcard_cmd.arg("+pexpiretime");
+    }
+    let _: () = bigcard_cmd.query_async(&mut admin).await.unwrap();
+    let (bc_sess, _, _) = open_session(&cfg(Kind::Redis, "127.0.0.1", server.port, "b4bigcard", ""), pw("b4bcpass"))
+        .await
+        .unwrap();
+    let Conn::Redis(bc_r) = &bc_sess.conn else { panic!("expected Redis session") };
+    let bc_set_id = STANDARD.encode("b4:bigset");
+    let (bc_reached_tx, mut bc_reached_rx) = tokio::sync::oneshot::channel();
+    let (_bc_proceed_tx, bc_proceed_rx) = tokio::sync::oneshot::channel();
+    let bc_snap = redis_edit::snapshot_with_hooks(
+        bc_r,
+        0,
+        &bc_set_id,
+        UpdateHooks {
+            after_cardinality: Some(UpdateHookBarrier { reached: bc_reached_tx, proceed: bc_proceed_rx }),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!bc_snap.editable);
+    assert_eq!(bc_snap.reason, Some(EditBlockedReason::TooLarge));
+    assert!(
+        matches!(bc_reached_rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed)),
+        "after_cardinality must not fire when O(1) SCARD exceeds MAX_CREATE_ITEMS"
+    );
 }

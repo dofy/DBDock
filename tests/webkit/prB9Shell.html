@@ -1444,7 +1444,7 @@
       assert(document.querySelector(".key-pane").textContent.includes("needle"), `${errMode} must preserve existing value`);
       const liveActions = [...document.querySelectorAll(".redis-key-actions button")];
       assert(liveActions.length === 6, `${errMode} expected 6 action buttons, got ${liveActions.length}`);
-      assert(liveActions[0].disabled, `${errMode} hash key must keep Edit disabled`);
+      assert(!liveActions[0].disabled, `${errMode} hash key must keep Edit enabled in B4`);
       assert(!liveActions[1].disabled, `${errMode} hash key must keep TTL enabled`);
       assert(!liveActions[2].disabled && !liveActions[3].disabled, `${errMode} must keep copy buttons enabled`);
     }

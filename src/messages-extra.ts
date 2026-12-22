@@ -1047,3 +1047,18 @@ Object.assign(extraMessages, {
   'Your draft is preserved below. Close to discard, or recreate the key with your draft.': ['你的草稿已保留在下方。关闭将丢弃，或使用草稿重建该键。', '你的草稿已保留在下方。關閉將捨棄，或使用草稿重建該鍵。', '下書きは保持されています。閉じると破棄するか、下書きでキーを再作成できます。'],
   'Too many items (maximum {max}).': ['项数过多（上限 {max}）。', '項目過多（上限 {max}）。', '項目が多すぎます（上限 {max}）。'],
 });
+
+// 1.6.1 Lane B B4: Redis collection editing (hash/set/zset/list)
+Object.assign(extraMessages, {
+  'Collections over {max} items cannot be edited': ['超过 {max} 项的集合暂不支持编辑', '超過 {max} 項的集合暫不支援編輯', '{max} 件を超えるコレクションは編集できません'],
+  'Collections over {max} items cannot update TTL': ['超过 {max} 项的集合无法更新 TTL', '超過 {max} 項的集合無法更新 TTL', '{max} 件を超えるコレクションは TTL を更新できません'],
+  'Save {type} key ({detail}). Existing TTL is preserved.': ['保存 {type} 键（{detail}），保留现有 TTL。', '儲存 {type} 鍵（{detail}），保留現有 TTL。', '{type} キー（{detail}）を保存します。既存の TTL は保持されます。'],
+  'Overwrite the remote {type} value with your draft ({detail}). Existing TTL is preserved.': ['使用草稿覆盖远端 {type} 值（{detail}），保留现有 TTL。', '使用草稿覆蓋遠端 {type} 值（{detail}），保留現有 TTL。', '下書き（{detail}）でリモートの {type} 値を上書きします。既存の TTL は保持されます。'],
+  'Recreate this {type} key with your draft ({detail})? Original TTL will not be restored automatically.': ['使用你的草稿（{detail}）重建此 {type} 键？原有 TTL 不会自动恢复。', '使用你的草稿（{detail}）重建此 {type} 鍵？原有 TTL 不會自動恢復。', '下書き（{detail}）でこの {type} キーを再作成しますか？元の TTL は自動的に復元されません。'],
+  'Key type changed from {from} to {to}. Reload the latest value to edit the new type.': ['键类型已从 {from} 变为 {to}，请重新加载最新值后再编辑。', '鍵類型已從 {from} 變為 {to}，請重新載入最新值後再編輯。', 'キーの型が {from} から {to} に変わりました。新しい型を編集するには最新値を再読み込みしてください。'],
+  'This collection contains mixed line endings (CRLF, LF, or CR) and cannot be edited safely without altering bytes.': ['此集合包含混合换行符（CRLF、LF 或 CR），为避免改动原始字节暂不支持编辑。', '此集合包含混合換行字元（CRLF、LF 或 CR），為避免變更原始位元組暫不支援編輯。', 'このコレクションには混在した改行コード（CRLF、LF、CR）が含まれており、バイト列を変更せずに安全に編集できません。'],
+  'This collection contains standalone CR line endings and cannot be edited safely without altering bytes.': ['此集合包含独立 CR 换行符，为避免改动原始字节暂不支持编辑。', '此集合包含獨立 CR 換行字元，為避免變更原始位元組暫不支援編輯。', 'このコレクションには単独の CR 改行コードが含まれており、バイト列を変更せずに安全に編集できません。'],
+  '{count} field': ['{count} 个字段', '{count} 個欄位', '{count} フィールド'],
+  '{count} member': ['{count} 个成员', '{count} 個成員', '{count} メンバー'],
+  'Edit {type} key': ['编辑 {type} 键', '編輯 {type} 鍵', '{type} キーを編集'],
+});

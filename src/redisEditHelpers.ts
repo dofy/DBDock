@@ -5,6 +5,7 @@ import type {
   RedisCreateValue,
   RedisEditError,
   RedisEditErrorKind,
+  RedisEditValue,
   RedisHashEntry,
   RedisZsetEntry,
 } from "./api";
@@ -300,13 +301,19 @@ export function getRedisToolbarState(params: RedisToolbarParams): RedisToolbarSt
 
   const showReadOnlyPill = isRedisReadOnlyType(selected.type);
   const serverSupported = isRedisEditServerSupported(serverVersion);
-  const isTooLarge = selected.type === "string" && selected.size > MAX_EDITABLE_BYTES;
+  const isCompoundEditable = REDIS_EDITABLE_COMPOUND_TYPES.has(selected.type);
+  const isTooLarge =
+    selected.type === "string"
+      ? selected.size > MAX_EDITABLE_BYTES
+      : isCompoundEditable
+        ? selected.size > MAX_CREATE_ITEMS
+        : false;
   const isBinary = selected.type === "string" && selected.binary === true;
 
   let editReason: EditDisableReason | null = null;
   if (busy) editReason = "busy";
   else if (!serverSupported) editReason = "server_too_old";
-  else if (selected.type !== "string") editReason = "unsupported_type";
+  else if (selected.type !== "string" && !isCompoundEditable) editReason = "unsupported_type";
   else if (isBinary) editReason = "binary";
   else if (isTooLarge) editReason = "too_large";
 
@@ -416,26 +423,238 @@ export function getRedisCreateKeyState(params: {
   return { disabled: false, reason: null };
 }
 
+export type SafeLineEndingStyle = "lf" | "crlf";
+
 export interface RedisHashDraftRow {
   id: string;
   field: string;
   value: string;
+  fieldLineEnding?: SafeLineEndingStyle;
+  valueLineEnding?: SafeLineEndingStyle;
 }
 
 export interface RedisListDraftRow {
   id: string;
   value: string;
+  valueLineEnding?: SafeLineEndingStyle;
 }
 
 export interface RedisSetDraftRow {
   id: string;
   member: string;
+  memberLineEnding?: SafeLineEndingStyle;
 }
 
 export interface RedisZsetDraftRow {
   id: string;
   member: string;
   score: string;
+  memberLineEnding?: SafeLineEndingStyle;
+}
+
+export function isMultilineCell(text: string): boolean {
+  return text.includes("\n") || text.includes("\r");
+}
+
+export type CollectionLineEndingInspection =
+  | { safe: true; hasCrlf: boolean }
+  | { safe: false; style: "cr" | "mixed" };
+
+export type RedisCollectionEditValue = Exclude<RedisEditValue, { kind: "string" }>;
+
+/**
+ * Inspect every string in a loaded Redis collection snapshot so `<textarea>`
+ * editing never silently alters standalone CR or mixed line endings.
+ */
+export function inspectCollectionLineEndings(value: RedisEditValue): CollectionLineEndingInspection {
+  let hasCrlf = false;
+  let sawCr = false;
+  const check = (text: string): "mixed" | null => {
+    const style = detectLineEndingStyle(text);
+    if (style === "mixed") return "mixed";
+    if (style === "cr") sawCr = true;
+    else if (style === "crlf") hasCrlf = true;
+    return null;
+  };
+  switch (value.kind) {
+    case "string":
+      if (check(value.text) === "mixed") return { safe: false, style: "mixed" };
+      break;
+    case "hash":
+      for (const entry of value.entries) {
+        if (check(entry.field) === "mixed" || check(entry.value) === "mixed") {
+          return { safe: false, style: "mixed" };
+        }
+      }
+      break;
+    case "set":
+      for (const member of value.members) {
+        if (check(member) === "mixed") return { safe: false, style: "mixed" };
+      }
+      break;
+    case "zset":
+      for (const entry of value.entries) {
+        if (check(entry.member) === "mixed") return { safe: false, style: "mixed" };
+      }
+      break;
+    case "list":
+      for (const item of value.items) {
+        if (check(item) === "mixed") return { safe: false, style: "mixed" };
+      }
+      break;
+  }
+  if (sawCr && hasCrlf) return { safe: false, style: "mixed" };
+  if (sawCr) return { safe: false, style: "cr" };
+  return { safe: true, hasCrlf };
+}
+
+function isZeroDecimalMantissa(trimmed: string): boolean {
+  const base = trimmed.split(/[eE]/, 1)[0];
+  const mantissa = base.replace(/^[+-]/, "");
+  let sawDigit = false;
+  for (let i = 0; i < mantissa.length; i++) {
+    const ch = mantissa[i];
+    if (ch === "0") {
+      sawDigit = true;
+    } else if (ch !== ".") {
+      return false;
+    }
+  }
+  return sawDigit;
+}
+
+function normalizeZeroScoreStr(raw: string): string {
+  const trimmed = raw.trim();
+  const n = Number(trimmed);
+  if (Number.isFinite(n) && n === 0 && isZeroDecimalMantissa(trimmed)) return "0";
+  return trimmed;
+}
+
+function cmpCodeUnit(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Canonical equality matching backend token semantics:
+ * - hash/set/zset: order-independent (with `-0 === 0` for zset scores)
+ * - list: exact index-order comparison
+ */
+export function isCollectionValueEqual(a: RedisCollectionEditValue, b: RedisCollectionEditValue): boolean {
+  if (a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case "hash": {
+      const bb = b as Extract<RedisCollectionEditValue, { kind: "hash" }>;
+      if (a.entries.length !== bb.entries.length) return false;
+      const sa = [...a.entries].sort((x, y) => cmpCodeUnit(x.field, y.field) || cmpCodeUnit(x.value, y.value));
+      const sb = [...bb.entries].sort((x, y) => cmpCodeUnit(x.field, y.field) || cmpCodeUnit(x.value, y.value));
+      return sa.every((e, i) => e.field === sb[i].field && e.value === sb[i].value);
+    }
+    case "set": {
+      const bb = b as Extract<RedisCollectionEditValue, { kind: "set" }>;
+      if (a.members.length !== bb.members.length) return false;
+      const sa = [...a.members].sort(cmpCodeUnit);
+      const sb = [...bb.members].sort(cmpCodeUnit);
+      return sa.every((m, i) => m === sb[i]);
+    }
+    case "zset": {
+      const bb = b as Extract<RedisCollectionEditValue, { kind: "zset" }>;
+      if (a.entries.length !== bb.entries.length) return false;
+      const sa = a.entries
+        .map((e) => {
+          const score = normalizeZeroScoreStr(e.score);
+          return { member: e.member, score, num: Number(score) };
+        })
+        .sort((x, y) => {
+          if (Number.isFinite(x.num) && Number.isFinite(y.num) && x.num !== y.num) return x.num - y.num;
+          return cmpCodeUnit(x.member, y.member) || cmpCodeUnit(x.score, y.score);
+        });
+      const sb = bb.entries
+        .map((e) => {
+          const score = normalizeZeroScoreStr(e.score);
+          return { member: e.member, score, num: Number(score) };
+        })
+        .sort((x, y) => {
+          if (Number.isFinite(x.num) && Number.isFinite(y.num) && x.num !== y.num) return x.num - y.num;
+          return cmpCodeUnit(x.member, y.member) || cmpCodeUnit(x.score, y.score);
+        });
+      return sa.every((e, i) => e.member === sb[i].member && e.score === sb[i].score);
+    }
+    case "list": {
+      const bb = b as Extract<RedisCollectionEditValue, { kind: "list" }>;
+      if (a.items.length !== bb.items.length) return false;
+      return a.items.every((item, i) => item === bb.items[i]);
+    }
+  }
+}
+
+export function serializeRedisDraft(value: RedisEditValue): string {
+  if (value.kind === "string") return value.text;
+  return JSON.stringify(value, null, 2);
+}
+
+export function collectionValueToDraftRows(value: RedisCollectionEditValue): {
+  hash: RedisHashDraftRow[];
+  list: RedisListDraftRow[];
+  set: RedisSetDraftRow[];
+  zset: RedisZsetDraftRow[];
+} {
+  const empty = {
+    hash: [] as RedisHashDraftRow[],
+    list: [] as RedisListDraftRow[],
+    set: [] as RedisSetDraftRow[],
+    zset: [] as RedisZsetDraftRow[],
+  };
+  switch (value.kind) {
+    case "hash":
+      empty.hash = value.entries.map((e) => {
+        const fRaw = detectLineEndingStyle(e.field);
+        const vRaw = detectLineEndingStyle(e.value);
+        const fieldLineEnding: SafeLineEndingStyle = fRaw === "crlf" ? "crlf" : "lf";
+        const valueLineEnding: SafeLineEndingStyle = vRaw === "crlf" ? "crlf" : "lf";
+        return {
+          id: nextRedisDraftRowId("h"),
+          field: normalizeForTextarea(e.field, fieldLineEnding),
+          value: normalizeForTextarea(e.value, valueLineEnding),
+          fieldLineEnding,
+          valueLineEnding,
+        };
+      });
+      return empty;
+    case "list":
+      empty.list = value.items.map((item) => {
+        const raw = detectLineEndingStyle(item);
+        const valueLineEnding: SafeLineEndingStyle = raw === "crlf" ? "crlf" : "lf";
+        return {
+          id: nextRedisDraftRowId("l"),
+          value: normalizeForTextarea(item, valueLineEnding),
+          valueLineEnding,
+        };
+      });
+      return empty;
+    case "set":
+      empty.set = value.members.map((member) => {
+        const raw = detectLineEndingStyle(member);
+        const memberLineEnding: SafeLineEndingStyle = raw === "crlf" ? "crlf" : "lf";
+        return {
+          id: nextRedisDraftRowId("s"),
+          member: normalizeForTextarea(member, memberLineEnding),
+          memberLineEnding,
+        };
+      });
+      return empty;
+    case "zset":
+      empty.zset = value.entries.map((e) => {
+        const raw = detectLineEndingStyle(e.member);
+        const memberLineEnding: SafeLineEndingStyle = raw === "crlf" ? "crlf" : "lf";
+        return {
+          id: nextRedisDraftRowId("z"),
+          member: normalizeForTextarea(e.member, memberLineEnding),
+          score: normalizeZeroScoreStr(String(e.score)),
+          memberLineEnding,
+        };
+      });
+      return empty;
+  }
 }
 
 export interface RedisCreateDrafts {
@@ -495,7 +714,8 @@ export function parseZsetScore(raw: string): ZsetScoreParseResult {
   }
   const n = Number(trimmed);
   if (!Number.isFinite(n)) return { ok: false, reason: "invalid" };
-  return { ok: true, score: n };
+  if (n === 0 && !isZeroDecimalMantissa(trimmed)) return { ok: false, reason: "invalid" };
+  return { ok: true, score: n === 0 ? 0 : n };
 }
 
 export type RedisCollectionFormError = "empty_collection" | "too_many_items" | "too_large" | null;
@@ -513,19 +733,24 @@ export function validateRedisHashDraft(rows: RedisHashDraftRow[]): RedisHashVali
   const emptyFieldIds = new Set<string>();
   const duplicateFieldIds = new Set<string>();
   const counts = new Map<string, number>();
+  const entries: RedisHashEntry[] = [];
   let totalBytes = 0;
 
   for (const row of rows) {
-    totalBytes += ENTRY_OVERHEAD_BYTES + utf8ByteLength(row.field) + utf8ByteLength(row.value);
-    if (row.field.length === 0) {
+    const field = restoreLineEndings(row.field, row.fieldLineEnding ?? "lf");
+    const value = restoreLineEndings(row.value, row.valueLineEnding ?? "lf");
+    entries.push({ field, value });
+    totalBytes += ENTRY_OVERHEAD_BYTES + utf8ByteLength(field) + utf8ByteLength(value);
+    if (field.length === 0) {
       emptyFieldIds.add(row.id);
     } else {
-      counts.set(row.field, (counts.get(row.field) ?? 0) + 1);
+      counts.set(field, (counts.get(field) ?? 0) + 1);
     }
   }
-  for (const row of rows) {
-    if (row.field.length > 0 && (counts.get(row.field) ?? 0) > 1) {
-      duplicateFieldIds.add(row.id);
+  for (let i = 0; i < rows.length; i++) {
+    const field = entries[i].field;
+    if (field.length > 0 && (counts.get(field) ?? 0) > 1) {
+      duplicateFieldIds.add(rows[i].id);
     }
   }
 
@@ -541,7 +766,7 @@ export function validateRedisHashDraft(rows: RedisHashDraftRow[]): RedisHashVali
     emptyFieldIds,
     duplicateFieldIds,
     formError,
-    entries: rows.map(({ field, value }) => ({ field, value })),
+    entries,
   };
 }
 
@@ -553,9 +778,12 @@ export interface RedisListValidation {
 }
 
 export function validateRedisListDraft(rows: RedisListDraftRow[]): RedisListValidation {
+  const items: string[] = [];
   let totalBytes = 0;
   for (const row of rows) {
-    totalBytes += ENTRY_OVERHEAD_BYTES + utf8ByteLength(row.value);
+    const value = restoreLineEndings(row.value, row.valueLineEnding ?? "lf");
+    items.push(value);
+    totalBytes += ENTRY_OVERHEAD_BYTES + utf8ByteLength(value);
   }
   let formError: RedisCollectionFormError = null;
   if (rows.length === 0) formError = "empty_collection";
@@ -565,7 +793,7 @@ export function validateRedisListDraft(rows: RedisListDraftRow[]): RedisListVali
     ok: formError === null,
     totalBytes,
     formError,
-    items: rows.map((r) => r.value),
+    items,
   };
 }
 
@@ -580,15 +808,18 @@ export interface RedisSetValidation {
 export function validateRedisSetDraft(rows: RedisSetDraftRow[]): RedisSetValidation {
   const duplicateMemberIds = new Set<string>();
   const counts = new Map<string, number>();
+  const members: string[] = [];
   let totalBytes = 0;
 
   for (const row of rows) {
-    totalBytes += ENTRY_OVERHEAD_BYTES + utf8ByteLength(row.member);
-    counts.set(row.member, (counts.get(row.member) ?? 0) + 1);
+    const member = restoreLineEndings(row.member, row.memberLineEnding ?? "lf");
+    members.push(member);
+    totalBytes += ENTRY_OVERHEAD_BYTES + utf8ByteLength(member);
+    counts.set(member, (counts.get(member) ?? 0) + 1);
   }
-  for (const row of rows) {
-    if ((counts.get(row.member) ?? 0) > 1) {
-      duplicateMemberIds.add(row.id);
+  for (let i = 0; i < rows.length; i++) {
+    if ((counts.get(members[i]) ?? 0) > 1) {
+      duplicateMemberIds.add(rows[i].id);
     }
   }
 
@@ -602,7 +833,7 @@ export function validateRedisSetDraft(rows: RedisSetDraftRow[]): RedisSetValidat
     totalBytes,
     duplicateMemberIds,
     formError,
-    members: rows.map((r) => r.member),
+    members,
   };
 }
 
@@ -623,19 +854,25 @@ export function validateRedisZsetDraft(rows: RedisZsetDraftRow[]): RedisZsetVali
   let totalBytes = 0;
 
   for (const row of rows) {
-    totalBytes += ENTRY_OVERHEAD_BYTES + SCORE_OVERHEAD_BYTES + utf8ByteLength(row.member);
-    counts.set(row.member, (counts.get(row.member) ?? 0) + 1);
+    const member = restoreLineEndings(row.member, row.memberLineEnding ?? "lf");
     const parsed = parseZsetScore(row.score);
+    const normScoreStr = parsed.ok ? normalizeZeroScoreStr(row.score) : row.score.trim();
+    totalBytes +=
+      ENTRY_OVERHEAD_BYTES +
+      SCORE_OVERHEAD_BYTES +
+      utf8ByteLength(member) +
+      (parsed.ok ? utf8ByteLength(normScoreStr) : 0);
+    counts.set(member, (counts.get(member) ?? 0) + 1);
     if (parsed.ok) {
-      entries.push({ member: row.member, score: parsed.score });
+      entries.push({ member, score: normScoreStr });
     } else {
       scoreErrors.set(row.id, parsed.reason);
-      entries.push({ member: row.member, score: NaN });
+      entries.push({ member, score: normScoreStr });
     }
   }
-  for (const row of rows) {
-    if ((counts.get(row.member) ?? 0) > 1) {
-      duplicateMemberIds.add(row.id);
+  for (let i = 0; i < rows.length; i++) {
+    if ((counts.get(entries[i].member) ?? 0) > 1) {
+      duplicateMemberIds.add(rows[i].id);
     }
   }
 

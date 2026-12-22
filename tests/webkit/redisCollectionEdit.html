@@ -1,0 +1,760 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>1.6.1 B4 Redis Collection Editing &amp; P2-2 dbsize</title></head>
+<body>
+<div id="root"></div>
+<script type="module">
+  import { createElement } from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { ToastProvider } from "../../src/components/Toast";
+  import { RedisWorkspace } from "../../src/components/RedisWorkspace";
+  import { encodeUtf8Base64 } from "../../src/redisEditHelpers";
+  import { updateSettings } from "../../src/settings";
+  import "../../src/styles.css";
+
+  const params = new URLSearchParams(location.search);
+  const viewport = params.get("viewport") || "1280x800";
+  const [vw, vh] = viewport.split("x").map(Number);
+
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+
+  function nextTick() {
+    return new Promise((resolve) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => resolve();
+      ch.port2.postMessage(null);
+    });
+  }
+
+  function nextFrame() {
+    return new Promise((resolve) => requestAnimationFrame(resolve));
+  }
+
+  async function flushFrames(count = 2) {
+    for (let i = 0; i < count; i++) {
+      await nextFrame();
+      await nextTick();
+    }
+  }
+
+  async function waitFor(predicate, label, tries = 120) {
+    for (let i = 0; i < tries; i++) {
+      const value = predicate();
+      if (value) return value;
+      await nextTick();
+    }
+    for (let i = 0; i < 20; i++) {
+      const value = predicate();
+      if (value) return value;
+      await nextFrame();
+    }
+    throw new Error(`Timed out waiting for: ${label}`);
+  }
+
+  function setNativeInputValue(input, value) {
+    const proto = input.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const desc = Object.getOwnPropertyDescriptor(proto, "value");
+    desc.set.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  function pressKey(target, key, opts = {}) {
+    const ev = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...opts });
+    flushSync(() => target.dispatchEvent(ev));
+    return ev;
+  }
+
+  function assertRowAligned(els, label, expectedHeight) {
+    assert(els.length > 0, `${label}: expected elements`);
+    const rects = els.map((el) => ({ el, r: el.getBoundingClientRect() }));
+    for (const { el, r } of rects) {
+      assert(r.width > 0 && r.height > 0, `${label}: element "${el.textContent || el.title || el.tagName}" not visible`);
+      if (expectedHeight != null) {
+        assert(
+          Math.abs(r.height - expectedHeight) <= 1.05,
+          `${label}: "${el.textContent || el.title || el.tagName}" height ${r.height.toFixed(2)} != ${expectedHeight}`,
+        );
+      }
+    }
+    const base = rects[0].r;
+    for (const { el, r } of rects.slice(1)) {
+      assert(
+        Math.abs(r.height - base.height) <= 1.05,
+        `${label}: height delta > 1px (${r.height.toFixed(2)} vs ${base.height.toFixed(2)}) on "${el.textContent || el.title}"`,
+      );
+      assert(
+        Math.abs(r.top - base.top) <= 1.05,
+        `${label}: top delta > 1px (${r.top.toFixed(2)} vs ${base.top.toFixed(2)}) on "${el.textContent || el.title}"`,
+      );
+      assert(
+        Math.abs(r.bottom - base.bottom) <= 1.05,
+        `${label}: bottom delta > 1px (${r.bottom.toFixed(2)} vs ${base.bottom.toFixed(2)}) on "${el.textContent || el.title}"`,
+      );
+    }
+  }
+
+  function assertFooterVisible(modalEl, label) {
+    const footer = modalEl.querySelector(".redis-edit-footer");
+    assert(Boolean(footer), `${label}: missing footer`);
+    const r = footer.getBoundingClientRect();
+    assert(r.bottom <= vh + 1 && r.top >= 0 && r.height > 0, `${label}: footer clipped (${r.top.toFixed(1)}..${r.bottom.toFixed(1)} vs vh=${vh})`);
+  }
+
+  function matchGlob(str, pat) {
+    if (!pat || pat === "*") return true;
+    const esc = pat.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+    return new RegExp(`^${esc}$`).test(str);
+  }
+
+  let root = null;
+  let currentDb = 0;
+  let keyRecords = new Map();
+  let ipcLog = [];
+  let snapshotHandler = null;
+  let updateHandler = null;
+  let createHandler = null;
+  let getHandler = null;
+  let copiedText = "";
+  let tokenSeq = 1;
+
+  const nextToken = (db = currentDb) => `v1:${db}:${String(tokenSeq++).padStart(64, "0")}`;
+
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: (text) => {
+        copiedText = text;
+        return Promise.resolve();
+      },
+    },
+  });
+
+  function seedKeys() {
+    currentDb = 0;
+    ipcLog = [];
+    snapshotHandler = null;
+    updateHandler = null;
+    createHandler = null;
+    getHandler = null;
+    copiedText = "";
+    keyRecords = new Map([
+      [
+        encodeUtf8Base64("h:1"),
+        {
+          id: encodeUtf8Base64("h:1"),
+          key: "h:1",
+          type: "hash",
+          ttl: 60_000,
+          size: 2,
+          value: [["a", "1"], ["b", "2"]],
+          editValue: { kind: "hash", entries: [{ field: "a", value: "1" }, { field: "b", value: "2" }] },
+          token: nextToken(0),
+        },
+      ],
+      [
+        encodeUtf8Base64("s:1"),
+        {
+          id: encodeUtf8Base64("s:1"),
+          key: "s:1",
+          type: "set",
+          ttl: 60_000,
+          size: 2,
+          value: ["alpha", "beta"],
+          editValue: { kind: "set", members: ["alpha", "beta"] },
+          token: nextToken(0),
+        },
+      ],
+      [
+        encodeUtf8Base64("z:1"),
+        {
+          id: encodeUtf8Base64("z:1"),
+          key: "z:1",
+          type: "zset",
+          ttl: 60_000,
+          size: 2,
+          value: [["m1", "1.0000000000000007"], ["m2", "3"]],
+          editValue: { kind: "zset", entries: [{ member: "m1", score: "1.0000000000000007" }, { member: "m2", score: "3" }] },
+          token: nextToken(0),
+        },
+      ],
+      [
+        encodeUtf8Base64("l:1"),
+        {
+          id: encodeUtf8Base64("l:1"),
+          key: "l:1",
+          type: "list",
+          ttl: 60_000,
+          size: 2,
+          value: ["first", "second"],
+          editValue: { kind: "list", items: ["first", "second"] },
+          token: nextToken(0),
+        },
+      ],
+      [
+        encodeUtf8Base64("stream:1"),
+        {
+          id: encodeUtf8Base64("stream:1"),
+          key: "stream:1",
+          type: "stream",
+          ttl: -1,
+          size: 1,
+          value: [["1-0", ["k", "v"]]],
+          editValue: null,
+          token: nextToken(0),
+        },
+      ],
+      [
+        encodeUtf8Base64("h:crlf"),
+        {
+          id: encodeUtf8Base64("h:crlf"),
+          key: "h:crlf",
+          type: "hash",
+          ttl: -1,
+          size: 1,
+          value: [["f", "line1\r\nline2"]],
+          editValue: { kind: "hash", entries: [{ field: "f", value: "line1\r\nline2" }] },
+          token: nextToken(0),
+        },
+      ],
+      [
+        encodeUtf8Base64("h:mixed"),
+        {
+          id: encodeUtf8Base64("h:mixed"),
+          key: "h:mixed",
+          type: "hash",
+          ttl: -1,
+          size: 1,
+          value: [["f", "a\r\nb\nc"]],
+          editValue: { kind: "hash", entries: [{ field: "f", value: "a\r\nb\nc" }] },
+          token: nextToken(0),
+        },
+      ],
+      [
+        encodeUtf8Base64("l:cr"),
+        {
+          id: encodeUtf8Base64("l:cr"),
+          key: "l:cr",
+          type: "list",
+          ttl: -1,
+          size: 1,
+          value: ["a\rb"],
+          editValue: { kind: "list", items: ["a\rb"] },
+          token: nextToken(0),
+        },
+      ],
+      [
+        encodeUtf8Base64("k:str"),
+        {
+          id: encodeUtf8Base64("k:str"),
+          key: "k:str",
+          type: "string",
+          ttl: -1,
+          size: 5,
+          value: "hello",
+          editValue: { kind: "string", text: "hello" },
+          token: nextToken(0),
+        },
+      ],
+    ]);
+  }
+
+  window.__TAURI_INTERNALS__ = {
+    invoke: (command, args = {}) => {
+      ipcLog.push({ command, args });
+      switch (command) {
+        case "redis_select": {
+          const targetDb = typeof args.db === "number" ? args.db : currentDb;
+          currentDb = targetDb;
+          return Promise.resolve({ db: currentDb, dbsize: keyRecords.size });
+        }
+        case "redis_scan": {
+          const pat = args.pattern || "*";
+          return Promise.resolve({
+            cursor: 0,
+            keys: [...keyRecords.values()]
+              .filter((k) => !k.missing && matchGlob(k.key, pat))
+              .map((k) => ({ id: k.id, key: k.key, type: k.type, ttl: k.ttl })),
+          });
+        }
+        case "redis_get": {
+          if (getHandler) return getHandler(args);
+          const rec = keyRecords.get(args.key);
+          if (!rec || rec.missing) return Promise.reject(`key ${args.key} does not exist`);
+          return Promise.resolve({
+            id: rec.id,
+            key: rec.key,
+            type: rec.type,
+            ttl: rec.ttl,
+            size: rec.size,
+            value: rec.value,
+            truncated: false,
+          });
+        }
+        case "redis_edit_snapshot": {
+          if (snapshotHandler) return snapshotHandler(args);
+          const rec = keyRecords.get(args.keyId);
+          if (!rec || rec.missing) {
+            return Promise.resolve({
+              db: args.db,
+              keyId: args.keyId,
+              keyType: "none",
+              ttlMs: -2,
+              expireAtMs: null,
+              serverVersion: "7.2.4",
+              editable: false,
+              reason: "not_found",
+              token: nextToken(args.db),
+            });
+          }
+          if (rec.type === "stream") {
+            return Promise.resolve({
+              db: args.db,
+              keyId: args.keyId,
+              keyType: "stream",
+              ttlMs: rec.ttl,
+              expireAtMs: null,
+              serverVersion: "7.2.4",
+              editable: false,
+              reason: "unsupported_type",
+              token: rec.token,
+            });
+          }
+          return Promise.resolve({
+            db: args.db,
+            keyId: args.keyId,
+            keyType: rec.type,
+            ttlMs: rec.ttl,
+            expireAtMs: rec.ttl > 0 ? Date.now() + rec.ttl : -1,
+            serverVersion: "7.2.4",
+            editable: true,
+            value: rec.editValue,
+            token: rec.token,
+          });
+        }
+        case "redis_write_intent":
+          return Promise.resolve({ nonce: `nonce-${args.opKind}-${args.db}-${ipcLog.length}` });
+        case "redis_update": {
+          if (updateHandler) return updateHandler(args);
+          const rec = keyRecords.get(args.req.keyId);
+          if (!rec || rec.missing) return Promise.reject({ kind: "not_found", message: "key no longer exists" });
+          if (rec.token !== args.req.token) {
+            return Promise.reject({
+              kind: "conflict",
+              message: "modified",
+              remote: { exists: true, keyType: rec.type, ttlMs: rec.ttl, expireAtMs: null },
+            });
+          }
+          const op = args.req.op;
+          if (op.kind === "hash_set") {
+            rec.editValue = { kind: "hash", entries: op.entries };
+            rec.value = op.entries.map((e) => [e.field, e.value]);
+            rec.size = op.entries.length;
+          } else if (op.kind === "set_add") {
+            rec.editValue = { kind: "set", members: op.members };
+            rec.value = op.members;
+            rec.size = op.members.length;
+          } else if (op.kind === "zset_add") {
+            rec.editValue = { kind: "zset", entries: op.entries };
+            rec.value = op.entries.map((e) => [e.member, e.score]);
+            rec.size = op.entries.length;
+          } else if (op.kind === "list_set") {
+            rec.editValue = { kind: "list", items: op.items };
+            rec.value = op.items;
+            rec.size = op.items.length;
+          }
+          rec.token = nextToken(args.req.db);
+          return Promise.resolve({ token: rec.token });
+        }
+        case "redis_create_key": {
+          if (createHandler) return createHandler(args);
+          const id = args.keyId || encodeUtf8Base64(args.key);
+          const val = args.value;
+          const size =
+            val.kind === "hash" ? val.entries.length :
+            val.kind === "set" ? val.members.length :
+            val.kind === "zset" ? val.entries.length :
+            val.kind === "list" ? val.items.length :
+            val.text.length;
+          keyRecords.set(id, {
+            id,
+            key: args.key,
+            type: val.kind,
+            ttl: args.ttlMs ?? -1,
+            size,
+            value:
+              val.kind === "hash" ? val.entries.map((e) => [e.field, e.value]) :
+              val.kind === "set" ? val.members :
+              val.kind === "zset" ? val.entries.map((e) => [e.member, e.score]) :
+              val.kind === "list" ? val.items :
+              val.text,
+            editValue: val,
+            token: nextToken(args.db),
+          });
+          return Promise.resolve({ db: args.db, keyId: id, key: args.key, keyType: val.kind });
+        }
+        default:
+          return Promise.resolve(null);
+      }
+    },
+  };
+
+  function mountWorkspace({ env = "", serverVersion = "Redis 7.2.4", sid = "sid-b4" } = {}) {
+    if (!root) root = createRoot(document.getElementById("root"));
+    flushSync(() => {
+      root.render(
+        createElement(
+          ToastProvider,
+          null,
+          createElement(
+            FeedbackDialogProvider,
+            null,
+            createElement(RedisWorkspace, {
+              key: sid,
+              session: {
+                sessionId: sid,
+                kind: "redis",
+                serverVersion,
+                defaultSchema: "0",
+                sqlProtection: "automatic",
+                canCancelQuery: false,
+              },
+              connectionName: env === "production" ? "ProdRedis" : "LocalRedis",
+              env,
+            }),
+          ),
+        ),
+      );
+    });
+  }
+
+  const toolbarButtons = () => [...document.querySelectorAll(".redis-key-actions > button")];
+
+  async function selectKey(keyName) {
+    const id = encodeUtf8Base64(keyName);
+    const btn = await waitFor(() => document.querySelector(`button[data-key-id="${id}"]`), `key button ${keyName}`);
+    flushSync(() => btn.click());
+    await waitFor(() => document.querySelector(".redis-key-title")?.textContent === keyName, `opened ${keyName}`);
+    await flushFrames(2);
+  }
+
+  async function runSuite() {
+    updateSettings({ language: "en", theme: "light", vim: false });
+    seedKeys();
+    mountWorkspace();
+
+    // 1. Toolbar matrix: stream disabled + Read-only pill; all 4 collections Edit enabled
+    await selectKey("stream:1");
+    let btns = toolbarButtons();
+    assert(btns[0].disabled && btns[0].title.includes("stream"), "stream Edit must be disabled");
+    assert(document.querySelector('[data-readonly-pill="true"]')?.textContent === "Read-only", "stream must show Read-only pill");
+
+    for (const k of ["h:1", "s:1", "z:1", "l:1"]) {
+      await selectKey(k);
+      btns = toolbarButtons();
+      assert(!btns[0].disabled, `${k} Edit must be enabled`);
+      assert(!btns[1].disabled, `${k} TTL must be enabled`);
+      assert(!document.querySelector('[data-readonly-pill="true"]'), `${k} must not show Read-only pill`);
+    }
+
+    // 2. Hash full edit flow + validation + dirty/Revert + Escape discard + geometry + focus restore
+    await selectKey("h:1");
+    flushSync(() => toolbarButtons()[0].click());
+    let modal = await waitFor(() => document.querySelector(".redis-edit-modal"), "hash edit modal");
+    await waitFor(() => modal.querySelector("[data-hash-row='0']"), "hash rows loaded");
+    await flushFrames(2);
+    assert(modal.textContent.includes("Existing TTL is preserved"), "TTL preserved note missing");
+    assertFooterVisible(modal, `hash-modal-${viewport}`);
+    assertRowAligned([...modal.querySelectorAll(".redis-edit-footer-right > button")], `hash-footer-${viewport}`, 30);
+    assertRowAligned([...modal.querySelectorAll(".redis-collection-add-btn")], `hash-add-${viewport}`, 28);
+    // Row textarea & icon button alignment (always single-line 28px <textarea>, B4 P2-2)
+    const hRow0 = modal.querySelector("[data-hash-row='0']");
+    assertRowAligned([...hRow0.querySelectorAll("textarea, button")], `hash-row0-${viewport}`, 28);
+
+    const saveBtn = () => [...modal.querySelectorAll(".redis-edit-footer-right > button")][1];
+    assert(saveBtn().disabled, "unmodified hash Save must be disabled");
+
+    // Empty field validation
+    flushSync(() => setNativeInputValue(hRow0.querySelectorAll("textarea")[0], ""));
+    assert(modal.querySelector('[data-dirty-pill="true"]'), "edited hash must be dirty");
+    assert(saveBtn().disabled, "empty hash field must disable Save");
+
+    // Revert restores snapshot
+    const revertBtn = modal.querySelector(".redis-edit-footer-left > button");
+    flushSync(() => revertBtn.click());
+    assert(!modal.querySelector('[data-dirty-pill="true"]'), "Revert must clear dirty pill");
+    assert(modal.querySelector("[data-hash-row='0'] textarea").value === "a", "Revert must restore field");
+
+    // P2-2: pasting multiline text preserves `\n` and deleting last `\n` keeps exact DOM focus node
+    const hVal0 = modal.querySelector("[data-hash-row='0'] textarea[aria-label^='Value']");
+    hVal0.focus();
+    assert(document.activeElement === hVal0, "focus set on hash value textarea");
+    flushSync(() => setNativeInputValue(hVal0, "line1\nline2"));
+    assert(hVal0.value === "line1\nline2", "multiline paste preserved newline");
+    assert(document.activeElement === hVal0, "focus stayed on exact textarea node after adding newline");
+    flushSync(() => setNativeInputValue(hVal0, "line1line2"));
+    assert(document.activeElement === hVal0, "deleting last newline must NOT unmount or steal focus");
+    assert(modal.querySelector("[data-hash-row='0'] textarea[aria-label^='Value']") === hVal0, "exact same DOM node retained");
+
+    // Edit & add field, then test Escape discard guard
+    flushSync(() => setNativeInputValue(hVal0, "updated"));
+    flushSync(() => modal.querySelector(".redis-collection-add-btn").click());
+    const hRow2 = modal.querySelector("[data-hash-row='2']");
+    flushSync(() => setNativeInputValue(hRow2.querySelectorAll("textarea")[0], "c"));
+    flushSync(() => setNativeInputValue(hRow2.querySelectorAll("textarea")[1], "3"));
+    pressKey(modal, "Escape");
+    const discardDlg = await waitFor(() => document.querySelector("[role='alertdialog']"), "discard dialog");
+    flushSync(() => [...discardDlg.querySelectorAll("button")].find((b) => b.textContent.trim() === "Cancel")?.click());
+    await flushFrames(1);
+    assert(Boolean(document.querySelector(".redis-edit-modal")), "Cancel on discard dialog must preserve hash modal");
+
+    ipcLog = [];
+    flushSync(() => saveBtn().click());
+    await waitFor(() => !document.querySelector(".redis-edit-modal"), "hash modal closed after save");
+    const hSaveCall = ipcLog.find((x) => x.command === "redis_update");
+    assert(hSaveCall?.args?.req?.op?.kind === "hash_set", "hash save op kind must be hash_set");
+    assert(hSaveCall.args.req.op.entries.length === 3, "hash save must send 3 entries");
+    await flushFrames(3);
+    assert(document.activeElement === toolbarButtons()[0], "focus must restore to Edit after hash save");
+
+    // 3. Set edit flow (duplicate blocked -> add -> remove -> save)
+    await selectKey("s:1");
+    flushSync(() => toolbarButtons()[0].click());
+    modal = await waitFor(() => document.querySelector(".redis-edit-modal"), "set edit modal");
+    await waitFor(() => modal.querySelector("[data-set-row='0']"), "set rows loaded");
+    flushSync(() => modal.querySelector(".redis-collection-add-btn").click());
+    const sRow2 = modal.querySelector("[data-set-row='2']");
+    flushSync(() => setNativeInputValue(sRow2.querySelector("textarea"), "alpha"));
+    assert(saveBtn().disabled && modal.textContent.includes("Duplicate member."), "dup set member must block Save");
+    flushSync(() => setNativeInputValue(sRow2.querySelector("textarea"), "gamma"));
+    ipcLog = [];
+    flushSync(() => saveBtn().click());
+    await waitFor(() => !document.querySelector(".redis-edit-modal"), "set modal closed");
+    const sSaveCall = ipcLog.find((x) => x.command === "redis_update");
+    assert(sSaveCall?.args?.req?.op?.kind === "set_add", "set save op kind must be set_add");
+    assert(sSaveCall.args.req.op.members.includes("gamma"), "set save must include gamma");
+
+    // 4. Zset edit flow (NaN blocked -> exact decimal score preserved on untouched row -> save)
+    await selectKey("z:1");
+    flushSync(() => toolbarButtons()[0].click());
+    modal = await waitFor(() => document.querySelector(".redis-edit-modal"), "zset edit modal");
+    await waitFor(() => modal.querySelector("[data-zset-row='0']"), "zset rows loaded");
+    const zRow0Score = modal.querySelector("[data-zset-row='0'] input.is-score");
+    const zRow1Score = modal.querySelector("[data-zset-row='1'] input.is-score");
+    assert(zRow0Score.value === "1.0000000000000007", "exact decimal score loaded verbatim");
+    flushSync(() => setNativeInputValue(zRow1Score, "NaN"));
+    assert(saveBtn().disabled && modal.textContent.includes("Score must be a finite number."), "NaN score must block Save");
+    flushSync(() => setNativeInputValue(zRow1Score, "9.25"));
+    ipcLog = [];
+    flushSync(() => saveBtn().click());
+    await waitFor(() => !document.querySelector(".redis-edit-modal"), "zset modal closed");
+    const zSaveCall = ipcLog.find((x) => x.command === "redis_update");
+    assert(zSaveCall?.args?.req?.op?.kind === "zset_add", "zset save op kind must be zset_add");
+    assert(zSaveCall.args.req.op.entries[0].score === "1.0000000000000007", "untouched zset score must remain exact decimal string");
+    assert(zSaveCall.args.req.op.entries[1].score === "9.25", "zset save must send updated score as decimal string");
+
+    // 5. List edit flow (reorder -> save exact order)
+    await selectKey("l:1");
+    flushSync(() => toolbarButtons()[0].click());
+    modal = await waitFor(() => document.querySelector(".redis-edit-modal"), "list edit modal");
+    await waitFor(() => modal.querySelector("[data-list-row='1']"), "list rows loaded");
+    assertRowAligned([...modal.querySelectorAll("[data-list-row='1'] button")], `list-row1-btns-${viewport}`, 28);
+    const moveUpBtn = modal.querySelector("[data-list-row='1'] button[title='Move up']");
+    flushSync(() => moveUpBtn.click());
+    ipcLog = [];
+    flushSync(() => saveBtn().click());
+    await waitFor(() => !document.querySelector(".redis-edit-modal"), "list modal closed");
+    const lSaveCall = ipcLog.find((x) => x.command === "redis_update");
+    assert(lSaveCall?.args?.req?.op?.kind === "list_set", "list save op kind must be list_set");
+    assert(lSaveCall.args.req.op.items[0] === "second" && lSaveCall.args.req.op.items[1] === "first", "list order must match reorder");
+
+    // 6. Multiline CRLF preserved via <textarea>; mixed/CR blocked with 0 write IPCs
+    await selectKey("h:crlf");
+    flushSync(() => toolbarButtons()[0].click());
+    modal = await waitFor(() => document.querySelector(".redis-edit-modal"), "crlf hash modal");
+    const crlfArea = await waitFor(() => modal.querySelector("textarea.redis-cell-textarea[data-line-ending='crlf']"), "crlf textarea");
+    assert(crlfArea.value === "line1\nline2", "CRLF must be normalized for textarea");
+    assert(modal.textContent.includes("CRLF line endings are preserved on save."), "CRLF hint missing");
+    flushSync(() => setNativeInputValue(crlfArea, "line1\nline2\nline3"));
+    ipcLog = [];
+    flushSync(() => saveBtn().click());
+    await waitFor(() => !document.querySelector(".redis-edit-modal"), "crlf modal closed");
+    const crlfSave = ipcLog.find((x) => x.command === "redis_update");
+    assert(crlfSave?.args?.req?.op?.entries?.[0]?.value === "line1\r\nline2\r\nline3", "CRLF must be restored byte-for-byte");
+
+    for (const badKey of ["h:mixed", "l:cr"]) {
+      await selectKey(badKey);
+      ipcLog = [];
+      flushSync(() => toolbarButtons()[0].click());
+      modal = await waitFor(() => document.querySelector(".redis-edit-modal"), `blocked modal ${badKey}`);
+      await waitFor(() => modal.querySelector("[data-line-ending-blocked]"), `line-ending banner ${badKey}`);
+      assert(saveBtn().disabled, `${badKey} Save must be disabled`);
+      assert(!ipcLog.some((x) => x.command === "redis_update" || x.command === "redis_create_key"), `${badKey} must send 0 write IPCs`);
+      pressKey(modal, "Escape");
+      await waitFor(() => !document.querySelector(".redis-edit-modal"), `${badKey} closed`);
+    }
+
+    // 7. Conflict: Copy draft JSON, Overwrite rejects type change, Reload latest
+    await selectKey("h:1");
+    flushSync(() => toolbarButtons()[0].click());
+    modal = await waitFor(() => document.querySelector(".redis-edit-modal"), "conflict hash modal");
+    await waitFor(() => modal.querySelector("[data-hash-row='0']"), "conflict hash loaded");
+    flushSync(() => setNativeInputValue(modal.querySelector("[data-hash-row='0'] textarea[aria-label^='Value']"), "draft-v"));
+    const hRec = keyRecords.get(encodeUtf8Base64("h:1"));
+    hRec.token = nextToken(0);
+    flushSync(() => saveBtn().click());
+    const banner = await waitFor(() => modal.querySelector(".redis-edit-conflict"), "conflict banner");
+    assertRowAligned([...banner.querySelectorAll(".redis-edit-conflict-actions > button")], `conflict-actions-${viewport}`, 28);
+    assert(saveBtn().disabled, "Save must be disabled while conflict banner active");
+
+    // Copy draft copies JSON
+    flushSync(() => [...banner.querySelectorAll("button")].find((b) => b.textContent.includes("Copy draft")).click());
+    await waitFor(() => copiedText.includes('"kind": "hash"'), "copied JSON draft");
+
+    // Overwrite rejects if key switched type before confirm
+    snapshotHandler = () =>
+      Promise.resolve({
+        db: 0,
+        keyId: encodeUtf8Base64("h:1"),
+        keyType: "string",
+        ttlMs: -1,
+        expireAtMs: null,
+        serverVersion: "7.2.4",
+        editable: true,
+        value: { kind: "string", text: "now-a-string" },
+        token: nextToken(0),
+      });
+    ipcLog = [];
+    flushSync(() => [...banner.querySelectorAll("button")].find((b) => b.textContent.includes("Overwrite")).click());
+    await waitFor(() => modal.querySelector(".redis-edit-error-banner")?.textContent?.includes("Key type changed"), "type-change error");
+    assert(!ipcLog.some((x) => x.command === "redis_update"), "type change must abort Overwrite with 0 writes");
+    snapshotHandler = null;
+
+    // Reload latest clears conflict
+    flushSync(() => [...banner.querySelectorAll("button")].find((b) => b.textContent.includes("Reload latest")).click());
+    await waitFor(() => !modal.querySelector(".redis-edit-conflict"), "conflict cleared after reload");
+    pressKey(modal, "Escape");
+    await waitFor(() => !document.querySelector(".redis-edit-modal"), "modal closed");
+
+    // 8. Production confirmation (4 items, Cancel 0 IPCs, Confirm nonce + redis_update)
+    mountWorkspace({ env: "production", sid: "sid-b4-prod" });
+    await selectKey("s:1");
+    flushSync(() => toolbarButtons()[0].click());
+    modal = await waitFor(() => document.querySelector(".redis-edit-modal"), "prod set modal");
+    await waitFor(() => modal.querySelector("[data-set-row='0']"), "prod set loaded");
+    flushSync(() => setNativeInputValue(modal.querySelector("[data-set-row='0'] textarea"), "prod-member"));
+    ipcLog = [];
+    flushSync(() => saveBtn().click());
+    const pDlg = await waitFor(() => document.querySelector("[role='alertdialog']"), "prod confirm");
+    assert(pDlg.textContent.includes("ProdRedis · db0 · s:1"), "prod target missing");
+    assert(pDlg.textContent.includes("Save set key"), "prod action summary missing");
+    flushSync(() => [...pDlg.querySelectorAll("button")].find((b) => b.textContent.trim() === "Cancel").click());
+    await flushFrames(1);
+    assert(!ipcLog.some((x) => x.command === "redis_update" || x.command === "redis_write_intent"), "prod Cancel must send 0 IPCs");
+
+    flushSync(() => saveBtn().click());
+    const pDlg2 = await waitFor(() => document.querySelector("[role='alertdialog']"), "prod confirm 2");
+    flushSync(() => [...pDlg2.querySelectorAll("button")].find((b) => b.textContent.trim() === "Save changes").click());
+    await waitFor(() => !document.querySelector(".redis-edit-modal"), "prod modal closed");
+    const prodIntent = ipcLog.find((x) => x.command === "redis_write_intent");
+    const prodUpdate = ipcLog.find((x) => x.command === "redis_update");
+    assert(prodIntent?.args?.opKind === "set_add", "prod intent opKind=set_add");
+    assert(Boolean(prodUpdate?.args?.req?.confirmNonce), "prod update must include confirmNonce");
+
+    // 9. B3 P2-2 regression: filtered-out selected key deleted remotely -> Recreate NEVER inflates dbsize!
+    seedKeys();
+    mountWorkspace({ sid: "sid-b4-p22" });
+    const initialCount = keyRecords.size;
+    await waitFor(() => document.querySelector(".redis-db-count")?.textContent === `${initialCount} keys`, "initial dbsize");
+    await selectKey("k:str");
+
+    // Filter sidebar so k:str is hidden from keysRef.current
+    const filterInput = document.querySelector("aside input.search");
+    assert(Boolean(filterInput), "sidebar filter input missing");
+    flushSync(() => setNativeInputValue(filterInput, "h:*"));
+    const scanSubmitBtn = filterInput.closest("form")?.querySelector("button[type='submit']");
+    assert(Boolean(scanSubmitBtn), "sidebar scan submit button missing");
+    flushSync(() => scanSubmitBtn.click());
+    await waitFor(() => !document.querySelector(`button[data-key-id="${encodeUtf8Base64("k:str")}"]`), "k:str filtered out");
+    assert(document.querySelector(".redis-db-count")?.textContent === `${initialCount} keys`, "dbsize unchanged by filter");
+
+    // Open Edit on the still-selected filtered-out key k:str, simulate remote delete -> Recreate
+    flushSync(() => toolbarButtons()[0].click());
+    modal = await waitFor(() => document.querySelector(".redis-edit-modal"), "filtered edit modal");
+    await waitFor(() => modal.querySelector("textarea"), "filtered string textarea loaded");
+    flushSync(() => setNativeInputValue(modal.querySelector("textarea"), "recreated-val"));
+    updateHandler = () => {
+      keyRecords.get(encodeUtf8Base64("k:str")).missing = true;
+      return Promise.reject({ kind: "not_found", message: "key no longer exists" });
+    };
+    flushSync(() => [...modal.querySelectorAll(".redis-edit-footer-right > button")][1].click());
+    const delBanner = await waitFor(() => modal.querySelector(".redis-edit-conflict.is-deleted"), "filtered deleted banner");
+    updateHandler = null;
+    await flushFrames(2);
+    // Since k:str was hidden by filter, dbsize was NOT decremented — stays initialCount
+    assert(document.querySelector(".redis-db-count")?.textContent === `${initialCount} keys`, "filtered delete did not decrement dbsize");
+
+    // Recreate k:str -> dbsize MUST stay initialCount (NEVER initialCount + 1!)
+    flushSync(() => [...delBanner.querySelectorAll("button")].find((b) => b.textContent.includes("Recreate key")).click());
+    const rDlg = await waitFor(() => document.querySelector("[role='alertdialog']"), "filtered recreate confirm");
+    assert(rDlg.textContent.includes("Original TTL will not be restored automatically."), "recreate must warn about TTL");
+    flushSync(() => [...rDlg.querySelectorAll("button")].find((b) => b.textContent.trim() === "Recreate key").click());
+    await waitFor(() => !document.querySelector(".redis-edit-modal"), "filtered recreate closed");
+    await flushFrames(3);
+    assert(
+      document.querySelector(".redis-db-count")?.textContent === `${initialCount} keys`,
+      `B3 P2-2: dbsize inflated after filtered-key recreate (got ${document.querySelector(".redis-db-count")?.textContent})`,
+    );
+
+    // 10. B4 P2-1 regression: Recreate on visible key consumes marker immediately before async reload,
+    // so a failed post-Recreate redis_get + key switch never leaks or double-adjusts dbsize!
+    seedKeys();
+    mountWorkspace({ sid: "sid-b4-p21-marker" });
+    const visCount = keyRecords.size;
+    await waitFor(() => document.querySelector(".redis-db-count")?.textContent === `${visCount} keys`, "initial vis dbsize");
+    await selectKey("k:str");
+    flushSync(() => toolbarButtons()[0].click());
+    modal = await waitFor(() => document.querySelector(".redis-edit-modal"), "vis edit modal");
+    await waitFor(() => modal.querySelector("textarea"), "vis string textarea");
+    flushSync(() => setNativeInputValue(modal.querySelector("textarea"), "recreated-vis"));
+    updateHandler = () => {
+      keyRecords.get(encodeUtf8Base64("k:str")).missing = true;
+      return Promise.reject({ kind: "not_found", message: "key no longer exists" });
+    };
+    flushSync(() => [...modal.querySelectorAll(".redis-edit-footer-right > button")][1].click());
+    const visDelBanner = await waitFor(() => modal.querySelector(".redis-edit-conflict.is-deleted"), "vis deleted banner");
+    updateHandler = null;
+    await waitFor(() => document.querySelector(".redis-db-count")?.textContent === `${visCount - 1} keys`, "vis delete decremented dbsize");
+
+    // Force post-Recreate redis_get to fail transiently while Recreate itself succeeds
+    getHandler = (args) => {
+      if (args.key === encodeUtf8Base64("k:str")) return Promise.reject("transient network error");
+      const rec = keyRecords.get(args.key);
+      return Promise.resolve({ id: rec.id, key: rec.key, type: rec.type, ttl: rec.ttl, size: rec.size, value: rec.value, truncated: false });
+    };
+    flushSync(() => [...visDelBanner.querySelectorAll("button")].find((b) => b.textContent.includes("Recreate key")).click());
+    const visDlg = await waitFor(() => document.querySelector("[role='alertdialog']"), "vis recreate confirm");
+    flushSync(() => [...visDlg.querySelectorAll("button")].find((b) => b.textContent.trim() === "Recreate key").click());
+    await waitFor(() => !document.querySelector(".redis-edit-modal"), "vis recreate closed");
+    await waitFor(() => document.querySelector(".redis-db-count")?.textContent === `${visCount} keys`, "dbsize immediately restored even when post-Recreate reload failed");
+    getHandler = null;
+    await selectKey("h:1");
+    await flushFrames(2);
+    assert(
+      document.querySelector(".redis-db-count")?.textContent === `${visCount} keys`,
+      `B4 P2-1: dbsize leaked or double-adjusted after failed reload + key switch (got ${document.querySelector(".redis-db-count")?.textContent})`,
+    );
+  }
+
+  try {
+    await runSuite();
+    window.webkit.messageHandlers.result.postMessage("ok");
+  } catch (error) {
+    window.webkit.messageHandlers.result.postMessage(`${error?.message || error}\n${error?.stack || ""}`);
+  }
+</script>
+</body>
+</html>
