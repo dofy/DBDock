@@ -463,7 +463,8 @@ async fn redis_edit_b1_real_server() {
     use base64::Engine;
     use crate::redis_edit::{
         self, EditBlockedReason, EditValue, NonceStore, RedisEditError, RedisUpdateRequest,
-        RedisWriteOp, RedisWriteOpKind, MAX_EDITABLE_BYTES,
+        RedisVersion, RedisWriteOp, RedisWriteOpKind, UpdateHookBarrier, UpdateHooks,
+        MAX_EDITABLE_BYTES,
     };
 
     let server = TempRedisServer::start().await;
@@ -481,9 +482,11 @@ async fn redis_edit_b1_real_server() {
     let race_id = STANDARD.encode("race_k");
     let _: () = redis::cmd("SET").arg("race_k").arg("v1").arg("PX").arg(60_000).query_async(&mut admin).await.unwrap();
     let snap = redis_edit::snapshot(r, 0, &race_id).await.unwrap();
+    let supports_pexpiretime = redis_edit::parse_redis_version(&snap.server_version)
+        .is_some_and(RedisVersion::supports_pexpiretime);
     assert!(snap.editable);
     assert_eq!(snap.value, Some(EditValue::String { text: "v1".into() }));
-    assert!(snap.expire_at_ms.is_some());
+    assert_eq!(snap.expire_at_ms.is_some(), supports_pexpiretime);
 
     let _: () = redis::cmd("SET").arg("race_k").arg("v2").arg("PX").arg(50_000).query_async(&mut other).await.unwrap();
     let err = redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
@@ -498,7 +501,7 @@ async fn redis_edit_b1_real_server() {
             assert!(remote.exists);
             assert_eq!(remote.key_type, "string");
             assert!(remote.ttl_ms > 0);
-            assert!(remote.expire_at_ms.is_some());
+            assert_eq!(remote.expire_at_ms.is_some(), supports_pexpiretime);
         }
         other => panic!("expected Conflict with remote summary, got {other:?}"),
     }
@@ -739,10 +742,13 @@ async fn redis_edit_b1_real_server() {
     let mut acl_cmd = redis::cmd("ACL");
     for token in [
         "SETUSER", "ro", "on", ">ropass", "~*",
-        "+getrange", "+type", "+pttl", "+pexpiretime", "+info",
-        "+select", "+watch", "+unwatch", "+multi", "+exec", "+ping", "-@write",
+        "+getrange", "+type", "+pttl", "+info",
+        "+select", "+watch", "+unwatch", "+multi", "+exec", "+discard", "+ping", "-@write",
     ] {
         acl_cmd.arg(token);
+    }
+    if supports_pexpiretime {
+        acl_cmd.arg("+pexpiretime");
     }
     let _: () = acl_cmd.query_async(&mut admin).await.unwrap();
     let (ro_sess, _, _) = open_session(&cfg(Kind::Redis, "127.0.0.1", server.port, "ro", ""), pw("ropass"))
@@ -766,4 +772,181 @@ async fn redis_edit_b1_real_server() {
         other => panic!("expected AclDenied, got {other:?}"),
     }
     assert_eq!(redis::cmd("GET").arg("acl_k").query_async::<String>(&mut admin).await.unwrap(), "immutable");
+
+    // 8. P0-1: ACL -multi user must return acl_denied without writing value or TTL.
+    let mut nomulti_cmd = redis::cmd("ACL");
+    for token in [
+        "SETUSER", "nomulti", "on", ">nomultipass", "~*",
+        "+watch", "+unwatch", "+type", "+pttl", "+getrange",
+        "+select", "+info", "+ping", "+set", "+pexpire", "+persist", "-multi",
+    ] {
+        nomulti_cmd.arg(token);
+    }
+    if supports_pexpiretime {
+        nomulti_cmd.arg("+pexpiretime");
+    }
+    let _: () = nomulti_cmd.query_async(&mut admin).await.unwrap();
+    let (nm_sess, _, _) = open_session(&cfg(Kind::Redis, "127.0.0.1", server.port, "nomulti", ""), pw("nomultipass"))
+        .await
+        .unwrap();
+    let Conn::Redis(nm_r) = &nm_sess.conn else { panic!("expected Redis session") };
+    let nm_id = STANDARD.encode("nomulti_k");
+    let _: () = redis::cmd("SET").arg("nomulti_k").arg("safe").arg("PX").arg(60_000).query_async(&mut admin).await.unwrap();
+    let nm_snap = redis_edit::snapshot(nm_r, 0, &nm_id).await.unwrap();
+    let nm_err = redis_edit::update(nm_r, &nonces, "it-nm-sid", RedisUpdateRequest {
+        db: 0, key_id: nm_id.clone(), token: nm_snap.token.clone(),
+        op: RedisWriteOp::StringSet { text: "escaped".into() },
+        confirm_nonce: None,
+    }).await.unwrap_err();
+    assert!(matches!(nm_err, RedisEditError::AclDenied { .. }), "expected AclDenied for -multi StringSet, got {nm_err:?}");
+    let nm_ttl_err = redis_edit::update(nm_r, &nonces, "it-nm-sid", RedisUpdateRequest {
+        db: 0, key_id: nm_id, token: nm_snap.token,
+        op: RedisWriteOp::TtlSet { ttl_ms: 5_000 },
+        confirm_nonce: None,
+    }).await.unwrap_err();
+    assert!(matches!(nm_ttl_err, RedisEditError::AclDenied { .. }), "expected AclDenied for -multi TtlSet, got {nm_ttl_err:?}");
+    assert_eq!(redis::cmd("GET").arg("nomulti_k").query_async::<String>(&mut admin).await.unwrap(), "safe");
+    let nm_pttl: i64 = redis::cmd("PTTL").arg("nomulti_k").query_async(&mut admin).await.unwrap();
+    assert!(nm_pttl > 30_000 && nm_pttl <= 60_000, "expected TTL unchanged after -multi rejection, got {nm_pttl}");
+
+    // 9. P1-4: oversized (> 1 MiB) string with same GETRANGE prefix (0..=1_048_576)
+    // and different tail byte (index 1_048_577) rejects ttl_set & ttl_persist even
+    // when KEEPTTL keeps token identical.
+    let mut over_a = vec![b'z'; MAX_EDITABLE_BYTES + 2];
+    over_a[MAX_EDITABLE_BYTES + 1] = b'A';
+    let over_id = STANDARD.encode("over_ttl_k");
+    let _: () = redis::cmd("SET").arg("over_ttl_k").arg(over_a.as_slice()).arg("PX").arg(60_000).query_async(&mut admin).await.unwrap();
+    let over_snap = redis_edit::snapshot(r, 0, &over_id).await.unwrap();
+    assert!(!over_snap.editable);
+    assert_eq!(over_snap.reason, Some(EditBlockedReason::TooLarge));
+    let mut over_b = over_a;
+    over_b[MAX_EDITABLE_BYTES + 1] = b'B';
+    let _: () = redis::cmd("SET").arg("over_ttl_k").arg(over_b.as_slice()).arg("KEEPTTL").query_async(&mut other).await.unwrap();
+    assert!(matches!(
+        redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+            db: 0, key_id: over_id.clone(), token: over_snap.token.clone(),
+            op: RedisWriteOp::TtlSet { ttl_ms: 5_000 }, confirm_nonce: None,
+        }).await,
+        Err(RedisEditError::TooLarge { .. })
+    ));
+    assert!(matches!(
+        redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+            db: 0, key_id: over_id, token: over_snap.token,
+            op: RedisWriteOp::TtlPersist, confirm_nonce: None,
+        }).await,
+        Err(RedisEditError::TooLarge { .. })
+    ));
+    let over_pttl: i64 = redis::cmd("PTTL").arg("over_ttl_k").query_async(&mut admin).await.unwrap();
+    assert!(over_pttl > 30_000 && over_pttl <= 60_000, "expected oversized TTL unchanged, got {over_pttl}");
+
+    // 10. P1-5: mid-WATCH concurrent value write -> real EXEC Nil -> Conflict with remote summary.
+    let mid_id = STANDARD.encode("mid_watch_k");
+    let _: () = redis::cmd("SET").arg("mid_watch_k").arg("initial").arg("PX").arg(60_000).query_async(&mut admin).await.unwrap();
+    let mid_snap = redis_edit::snapshot(r, 0, &mid_id).await.unwrap();
+    let (w_reached_tx, w_reached_rx) = tokio::sync::oneshot::channel();
+    let (w_proceed_tx, w_proceed_rx) = tokio::sync::oneshot::channel();
+    let update_fut = redis_edit::update_with_hooks(
+        r,
+        &nonces,
+        sid,
+        RedisUpdateRequest {
+            db: 0,
+            key_id: mid_id.clone(),
+            token: mid_snap.token,
+            op: RedisWriteOp::StringSet { text: "client-a".into() },
+            confirm_nonce: None,
+        },
+        UpdateHooks {
+            after_watch: Some(UpdateHookBarrier { reached: w_reached_tx, proceed: w_proceed_rx }),
+            after_exec: None,
+        },
+    );
+    let race_writer = async {
+        w_reached_rx.await.unwrap();
+        let _: () = redis::cmd("SET").arg("mid_watch_k").arg("raced-value").arg("PX").arg(40_000).query_async(&mut other).await.unwrap();
+        w_proceed_tx.send(()).unwrap();
+    };
+    let (mid_res, ()) = tokio::join!(update_fut, race_writer);
+    match mid_res.unwrap_err() {
+        RedisEditError::Conflict { remote: Some(remote), .. } => {
+            assert!(remote.exists);
+            assert_eq!(remote.key_type, "string");
+            assert!(remote.ttl_ms > 0);
+            assert_eq!(remote.expire_at_ms.is_some(), supports_pexpiretime);
+        }
+        other_err => panic!("expected Conflict on EXEC Nil, got {other_err:?}"),
+    }
+    assert_eq!(redis::cmd("GET").arg("mid_watch_k").query_async::<String>(&mut admin).await.unwrap(), "raced-value");
+
+    // 11. P1-5: mid-WATCH DEL -> real EXEC Nil -> NotFound (key stays deleted).
+    let del_id = STANDARD.encode("mid_del_k");
+    let _: () = redis::cmd("SET").arg("mid_del_k").arg("temp").query_async(&mut admin).await.unwrap();
+    let del_snap = redis_edit::snapshot(r, 0, &del_id).await.unwrap();
+    let (d_reached_tx, d_reached_rx) = tokio::sync::oneshot::channel();
+    let (d_proceed_tx, d_proceed_rx) = tokio::sync::oneshot::channel();
+    let del_update_fut = redis_edit::update_with_hooks(
+        r,
+        &nonces,
+        sid,
+        RedisUpdateRequest {
+            db: 0,
+            key_id: del_id,
+            token: del_snap.token,
+            op: RedisWriteOp::StringSet { text: "never-reborn".into() },
+            confirm_nonce: None,
+        },
+        UpdateHooks {
+            after_watch: Some(UpdateHookBarrier { reached: d_reached_tx, proceed: d_proceed_rx }),
+            after_exec: None,
+        },
+    );
+    let race_deleter = async {
+        d_reached_rx.await.unwrap();
+        let _: i64 = redis::cmd("DEL").arg("mid_del_k").query_async(&mut other).await.unwrap();
+        d_proceed_tx.send(()).unwrap();
+    };
+    let (del_res, ()) = tokio::join!(del_update_fut, race_deleter);
+    assert!(matches!(del_res, Err(RedisEditError::NotFound { .. })), "expected NotFound on mid-WATCH DEL, got {del_res:?}");
+    assert_eq!(redis::cmd("EXISTS").arg("mid_del_k").query_async::<i64>(&mut admin).await.unwrap(), 0);
+
+    // 12. P1-2: post-EXEC concurrent write must NOT leak client B's token into client A's response.
+    let post_id = STANDARD.encode("post_exec_k");
+    let _: () = redis::cmd("SET").arg("post_exec_k").arg("orig").query_async(&mut admin).await.unwrap();
+    let post_snap = redis_edit::snapshot(r, 0, &post_id).await.unwrap();
+    let (e_reached_tx, e_reached_rx) = tokio::sync::oneshot::channel();
+    let (e_proceed_tx, e_proceed_rx) = tokio::sync::oneshot::channel();
+    let a_update_fut = redis_edit::update_with_hooks(
+        r,
+        &nonces,
+        sid,
+        RedisUpdateRequest {
+            db: 0,
+            key_id: post_id.clone(),
+            token: post_snap.token,
+            op: RedisWriteOp::StringSet { text: "from-a".into() },
+            confirm_nonce: None,
+        },
+        UpdateHooks {
+            after_watch: None,
+            after_exec: Some(UpdateHookBarrier { reached: e_reached_tx, proceed: e_proceed_rx }),
+        },
+    );
+    let b_writer = async {
+        e_reached_rx.await.unwrap();
+        let _: () = redis::cmd("SET").arg("post_exec_k").arg("from-b").query_async(&mut other).await.unwrap();
+        e_proceed_tx.send(()).unwrap();
+    };
+    let (a_res, ()) = tokio::join!(a_update_fut, b_writer);
+    let a_token = a_res.unwrap().token;
+    let b_snap = redis_edit::snapshot(r, 0, &post_id).await.unwrap();
+    assert_ne!(a_token, b_snap.token, "A must receive its own EXEC token, never B's");
+    let second_a = redis_edit::update(r, &nonces, sid, RedisUpdateRequest {
+        db: 0,
+        key_id: post_id,
+        token: a_token,
+        op: RedisWriteOp::StringSet { text: "overwrite-b".into() },
+        confirm_nonce: None,
+    }).await.unwrap_err();
+    assert!(matches!(second_a, RedisEditError::Conflict { .. }), "expected Conflict when A saves again with its pre-B token, got {second_a:?}");
+    assert_eq!(redis::cmd("GET").arg("post_exec_k").query_async::<String>(&mut admin).await.unwrap(), "from-b");
 }

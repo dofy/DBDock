@@ -26,8 +26,17 @@ use crate::redis_db::RedisConn;
 /// Maximum editable string size in bytes (1 MiB).
 pub(crate) const MAX_EDITABLE_BYTES: usize = 1_048_576;
 
+/// Upper bound for `ttlMs` (2^53 - 1) to avoid Redis 6.0.9 `now + ttl_ms` overflow deletion.
+pub(crate) const MAX_TTL_MS: i64 = 9_007_199_254_740_991;
+
 /// Lifetime of a single-use production confirmation nonce.
 pub(crate) const NONCE_TTL: Duration = Duration::from_secs(60);
+
+/// Maximum active confirmation nonces retained per session.
+pub(crate) const MAX_NONCES_PER_SESSION: usize = 64;
+
+/// Maximum active confirmation nonces retained globally across all sessions.
+pub(crate) const MAX_TOTAL_NONCES: usize = 1024;
 
 /// Minimum supported Redis version for editing (6.0.9).
 const MIN_REDIS_VERSION: RedisVersion = RedisVersion { major: 6, minor: 0, patch: 9 };
@@ -395,6 +404,27 @@ pub(crate) fn map_redis_error(err: RedisError) -> RedisEditError {
     map_error_message(None, &message)
 }
 
+pub(crate) fn map_anyhow_error(err: anyhow::Error) -> RedisEditError {
+    match err.downcast::<RedisError>() {
+        Ok(redis_err) => map_redis_error(redis_err),
+        Err(other) => RedisEditError::other(other.to_string()),
+    }
+}
+
+fn is_wrongtype_error(err: &RedisError) -> bool {
+    err.code()
+        .is_some_and(|c| c.eq_ignore_ascii_case("WRONGTYPE"))
+        || err
+            .to_string()
+            .split_ascii_whitespace()
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case("WRONGTYPE"))
+}
+
+pub(crate) fn is_oversized_string(key_type: &str, bytes: Option<&[u8]>) -> bool {
+    key_type == "string" && bytes.is_some_and(|b| b.len() > MAX_EDITABLE_BYTES)
+}
+
 // ---------------------------------------------------------------------------
 // Key decoding, string classification, and optimistic locking token
 // ---------------------------------------------------------------------------
@@ -521,8 +551,10 @@ pub(crate) fn validate_update_request(req: &RedisUpdateRequest) -> Result<Vec<u8
             }
         }
         RedisWriteOp::TtlSet { ttl_ms } => {
-            if *ttl_ms <= 0 {
-                return Err(RedisEditError::invalid_input("ttlMs must be greater than 0"));
+            if !(1..=MAX_TTL_MS).contains(ttl_ms) {
+                return Err(RedisEditError::invalid_input(format!(
+                    "ttlMs must be between 1 and {MAX_TTL_MS}"
+                )));
             }
         }
         RedisWriteOp::TtlPersist => {}
@@ -556,14 +588,21 @@ pub(crate) fn validate_update_request(req: &RedisUpdateRequest) -> Result<Vec<u8
 struct NonceEntry {
     sid: String,
     db: u32,
-    key_id: String,
+    key_id_hash: [u8; 32],
     op_kind: RedisWriteOpKind,
     expires_at: Instant,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct NonceStoreInner {
+    entries: HashMap<String, NonceEntry>,
+    next_seq: u64,
 }
 
 #[derive(Default)]
 pub(crate) struct NonceStore {
-    entries: Mutex<HashMap<String, NonceEntry>>,
+    inner: Mutex<NonceStoreInner>,
 }
 
 impl NonceStore {
@@ -588,16 +627,45 @@ impl NonceStore {
         let mut raw = [0u8; 32];
         OsRng.fill_bytes(&mut raw);
         let nonce = hex_encode(&raw);
-        let mut map = self.entries.lock().unwrap();
-        map.retain(|_, entry| entry.expires_at > now);
-        map.insert(
+        let key_id_hash = sha256(key_id.as_bytes());
+        let mut inner = self.inner.lock().unwrap();
+        inner.entries.retain(|_, entry| entry.expires_at > now);
+        while inner.entries.values().filter(|entry| entry.sid == sid).count() >= MAX_NONCES_PER_SESSION {
+            let oldest = inner
+                .entries
+                .iter()
+                .filter(|(_, entry)| entry.sid == sid)
+                .min_by_key(|(_, entry)| (entry.expires_at, entry.seq))
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                inner.entries.remove(&k);
+            } else {
+                break;
+            }
+        }
+        while inner.entries.len() >= MAX_TOTAL_NONCES {
+            let oldest = inner
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| (entry.expires_at, entry.seq))
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                inner.entries.remove(&k);
+            } else {
+                break;
+            }
+        }
+        let seq = inner.next_seq;
+        inner.next_seq = inner.next_seq.wrapping_add(1);
+        inner.entries.insert(
             nonce.clone(),
             NonceEntry {
                 sid,
                 db,
-                key_id,
+                key_id_hash,
                 op_kind,
                 expires_at: now + NONCE_TTL,
+                seq,
             },
         );
         WriteIntent { nonce }
@@ -629,30 +697,46 @@ impl NonceStore {
                 "production write requires confirmation nonce",
             ));
         };
-        let mut map = self.entries.lock().unwrap();
-        map.retain(|_, entry| entry.expires_at > now);
-        let Some(entry) = map.get(nonce) else {
+        let key_id_hash = sha256(key_id.as_bytes());
+        let mut inner = self.inner.lock().unwrap();
+        inner.entries.retain(|_, entry| entry.expires_at > now);
+        let Some(entry) = inner.entries.get(nonce) else {
             return Err(RedisEditError::confirmation_required(
                 "confirmation nonce is missing, expired, or already used",
             ));
         };
-        if entry.sid != sid || entry.db != db || entry.key_id != key_id || entry.op_kind != op_kind {
+        if entry.sid != sid
+            || entry.db != db
+            || entry.key_id_hash != key_id_hash
+            || entry.op_kind != op_kind
+        {
             return Err(RedisEditError::confirmation_required(
                 "confirmation nonce does not match requested operation",
             ));
         }
-        map.remove(nonce);
+        inner.entries.remove(nonce);
         Ok(())
     }
 
     pub(crate) fn remove_session(&self, sid: &str) {
-        let mut map = self.entries.lock().unwrap();
-        map.retain(|_, entry| entry.sid != sid);
+        let mut inner = self.inner.lock().unwrap();
+        inner.entries.retain(|_, entry| entry.sid != sid);
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.entries.lock().unwrap().len()
+        self.inner.lock().unwrap().entries.len()
+    }
+
+    #[cfg(test)]
+    fn session_len(&self, sid: &str) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .filter(|entry| entry.sid == sid)
+            .count()
     }
 }
 
@@ -774,20 +858,40 @@ async fn read_key_state(
     version: &CachedRedisVersion,
     read_string_value: bool,
 ) -> Result<KeyState, RedisEditError> {
-    let meta = read_key_meta(conn, key, version.supports_pexpiretime()).await?;
-    let ttl_mode = TtlTokenMode::from_version(version, meta.ttl_ms, meta.expire_at_ms);
-    let string_bytes = if read_string_value && meta.exists() && meta.key_type == "string" {
-        let bytes: Vec<u8> = redis::cmd("GETRANGE")
+    let mut meta = read_key_meta(conn, key, version.supports_pexpiretime()).await?;
+    let mut string_bytes = None;
+    if read_string_value && meta.exists() && meta.key_type == "string" {
+        let getrange_res: Result<Vec<u8>, RedisError> = redis::cmd("GETRANGE")
             .arg(key)
             .arg(0isize)
             .arg(MAX_EDITABLE_BYTES as isize)
             .query_async(conn)
-            .await
-            .map_err(map_redis_error)?;
-        Some(bytes)
-    } else {
-        None
-    };
+            .await;
+        match getrange_res {
+            Ok(bytes) if bytes.is_empty() => {
+                // Re-read metadata to distinguish a genuinely empty string from a
+                // key that vanished or changed type between TYPE/PTTL and GETRANGE.
+                let meta2 = read_key_meta(conn, key, version.supports_pexpiretime()).await?;
+                meta = meta2;
+                if meta.exists() && meta.key_type == "string" {
+                    string_bytes = Some(bytes);
+                }
+            }
+            Ok(bytes) => {
+                string_bytes = Some(bytes);
+            }
+            Err(e) if is_wrongtype_error(&e) => {
+                let meta2 = read_key_meta(conn, key, version.supports_pexpiretime()).await?;
+                if !meta2.exists() || meta2.key_type != "string" {
+                    meta = meta2;
+                } else {
+                    return Err(map_redis_error(e));
+                }
+            }
+            Err(e) => return Err(map_redis_error(e)),
+        }
+    }
+    let ttl_mode = TtlTokenMode::from_version(version, meta.ttl_ms, meta.expire_at_ms);
     let value_input = match &string_bytes {
         Some(bytes) => ValueTokenInput::StringBytes {
             bytes,
@@ -803,6 +907,73 @@ async fn unwatch_best_effort(conn: &mut MultiplexedConnection) {
     let _: Result<(), RedisError> = redis::cmd("UNWATCH").query_async(conn).await;
 }
 
+async fn discard_best_effort(conn: &mut MultiplexedConnection) {
+    let _: Result<(), RedisError> = redis::cmd("DISCARD").query_async(conn).await;
+}
+
+async fn begin_multi(conn: &mut MultiplexedConnection) -> Result<(), RedisEditError> {
+    let reply = match redis::cmd("MULTI").query_async::<RValue>(conn).await {
+        Ok(v) => v,
+        Err(e) => {
+            unwatch_best_effort(conn).await;
+            return Err(map_redis_error(e));
+        }
+    };
+    match reply {
+        RValue::Okay => Ok(()),
+        RValue::SimpleString(s) if s.eq_ignore_ascii_case("OK") => Ok(()),
+        other => {
+            unwatch_best_effort(conn).await;
+            Err(RedisEditError::other(format!(
+                "unexpected MULTI response: {other:?}"
+            )))
+        }
+    }
+}
+
+async fn queue_tx_cmd(conn: &mut MultiplexedConnection, cmd: &redis::Cmd) -> Result<(), RedisEditError> {
+    let reply = match cmd.query_async::<RValue>(conn).await {
+        Ok(v) => v,
+        Err(e) => {
+            discard_best_effort(conn).await;
+            return Err(map_redis_error(e));
+        }
+    };
+    match reply {
+        RValue::SimpleString(s) if s.eq_ignore_ascii_case("QUEUED") => Ok(()),
+        other => {
+            discard_best_effort(conn).await;
+            Err(RedisEditError::other(format!(
+                "unexpected QUEUED response: {other:?}"
+            )))
+        }
+    }
+}
+
+fn redis_reply_to_type_string(value: Option<RValue>) -> Result<String, RedisEditError> {
+    match value {
+        Some(RValue::SimpleString(s)) => Ok(s),
+        Some(RValue::BulkString(b)) => String::from_utf8(b)
+            .map_err(|e| RedisEditError::other(format!("invalid UTF-8 TYPE response: {e}"))),
+        other => Err(RedisEditError::other(format!(
+            "unexpected TYPE response: {other:?}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct UpdateHookBarrier {
+    pub(crate) reached: tokio::sync::oneshot::Sender<()>,
+    pub(crate) proceed: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct UpdateHooks {
+    pub(crate) after_watch: Option<UpdateHookBarrier>,
+    pub(crate) after_exec: Option<UpdateHookBarrier>,
+}
+
 pub(crate) async fn snapshot(
     redis_conn: &RedisConn,
     db: u32,
@@ -812,7 +983,7 @@ pub(crate) async fn snapshot(
     let mut conn = redis_conn
         .open_dedicated()
         .await
-        .map_err(|e| RedisEditError::other(e.to_string()))?;
+        .map_err(map_anyhow_error)?;
     select_db(&mut conn, db).await?;
     let version = ensure_server_version(redis_conn, &mut conn).await?;
 
@@ -894,6 +1065,35 @@ pub(crate) async fn update(
     sid: &str,
     req: RedisUpdateRequest,
 ) -> Result<RedisUpdateResponse, RedisEditError> {
+    update_inner(
+        redis_conn,
+        nonces,
+        sid,
+        req,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn update_with_hooks(
+    redis_conn: &RedisConn,
+    nonces: &NonceStore,
+    sid: &str,
+    req: RedisUpdateRequest,
+    hooks: UpdateHooks,
+) -> Result<RedisUpdateResponse, RedisEditError> {
+    update_inner(redis_conn, nonces, sid, req, Some(hooks)).await
+}
+
+async fn update_inner(
+    redis_conn: &RedisConn,
+    nonces: &NonceStore,
+    sid: &str,
+    req: RedisUpdateRequest,
+    #[cfg(test)] mut hooks: Option<UpdateHooks>,
+) -> Result<RedisUpdateResponse, RedisEditError> {
     // 1 & 2. Validate op, bounds, base64 keyId, and token db before touching Redis or nonces.
     let key = validate_update_request(&req)?;
 
@@ -904,7 +1104,7 @@ pub(crate) async fn update(
         let mut dedicated = redis_conn
             .open_dedicated()
             .await
-            .map_err(|e| RedisEditError::other(e.to_string()))?;
+            .map_err(map_anyhow_error)?;
         select_db(&mut dedicated, req.db).await?;
         let fetched = ensure_server_version(redis_conn, &mut dedicated).await?;
         (fetched, Some(dedicated))
@@ -935,7 +1135,7 @@ pub(crate) async fn update(
             let mut dedicated = redis_conn
                 .open_dedicated()
                 .await
-                .map_err(|e| RedisEditError::other(e.to_string()))?;
+                .map_err(map_anyhow_error)?;
             select_db(&mut dedicated, req.db).await?;
             dedicated
         }
@@ -969,6 +1169,16 @@ pub(crate) async fn update(
         ));
     }
 
+    // Reject oversized (> 1 MiB) strings for ALL write ops (including ttl_set/ttl_persist)
+    // because GETRANGE 0 1048576 cannot detect mutations past 1 MiB + 1 byte.
+    if is_oversized_string(&state.meta.key_type, state.string_bytes.as_deref()) {
+        unwatch_best_effort(&mut conn).await;
+        return Err(RedisEditError::too_large(format!(
+            "current string value exceeds {} bytes limit",
+            MAX_EDITABLE_BYTES
+        )));
+    }
+
     if matches!(req.op, RedisWriteOp::StringSet { .. }) {
         if state.meta.key_type != "string" {
             unwatch_best_effort(&mut conn).await;
@@ -978,103 +1188,170 @@ pub(crate) async fn update(
             )));
         }
         let bytes = state.string_bytes.as_deref().unwrap_or(&[]);
-        match classify_string_bytes(bytes) {
-            StringClassification::ValidUtf8(_) => {}
-            StringClassification::TooLarge => {
-                unwatch_best_effort(&mut conn).await;
-                return Err(RedisEditError::too_large(format!(
-                    "current string value exceeds {} bytes limit",
-                    MAX_EDITABLE_BYTES
-                )));
-            }
-            StringClassification::Binary => {
-                unwatch_best_effort(&mut conn).await;
-                return Err(RedisEditError::binary(
-                    "current string value is binary (invalid UTF-8)",
-                ));
-            }
+        if matches!(classify_string_bytes(bytes), StringClassification::Binary) {
+            unwatch_best_effort(&mut conn).await;
+            return Err(RedisEditError::binary(
+                "current string value is binary (invalid UTF-8)",
+            ));
         }
     }
 
-    // 8. Execute atomic MULTI + single typed command + EXEC.
-    let mut pipe = redis::pipe();
-    pipe.atomic();
+    #[cfg(test)]
+    if let Some(barrier) = hooks.as_mut().and_then(|h| h.after_watch.take()) {
+        let _ = barrier.reached.send(());
+        let _ = barrier.proceed.await;
+    }
+
+    // 8. Step-by-step MULTI -> queued commands (each verified QUEUED) -> EXEC.
+    // Never uses Pipeline::atomic() so a rejected MULTI (e.g. ACL -multi) can never
+    // send a write command outside a transaction or trigger redis-rs pipeline panics.
+    let pre_ttl_mode = TtlTokenMode::from_version(&version, state.meta.ttl_ms, state.meta.expire_at_ms);
+    let pre_value_input = match &state.string_bytes {
+        Some(bytes) => ValueTokenInput::StringBytes {
+            bytes,
+            too_large: bytes.len() > MAX_EDITABLE_BYTES,
+        },
+        None => ValueTokenInput::None,
+    };
+
+    let mut tx_cmds: Vec<redis::Cmd> = Vec::with_capacity(2);
     match &req.op {
         RedisWriteOp::StringSet { text } => {
-            pipe.cmd("SET").arg(&key).arg(text.as_bytes()).arg("XX").arg("KEEPTTL");
+            let mut set_cmd = redis::cmd("SET");
+            set_cmd.arg(&key).arg(text.as_bytes()).arg("XX").arg("KEEPTTL");
+            tx_cmds.push(set_cmd);
         }
         RedisWriteOp::TtlSet { ttl_ms } => {
-            pipe.cmd("PEXPIRE").arg(&key).arg(*ttl_ms);
+            let mut pexpire_cmd = redis::cmd("PEXPIRE");
+            pexpire_cmd.arg(&key).arg(*ttl_ms);
+            tx_cmds.push(pexpire_cmd);
+            if version.supports_pexpiretime() {
+                let mut pexpiretime_cmd = redis::cmd("PEXPIRETIME");
+                pexpiretime_cmd.arg(&key);
+                tx_cmds.push(pexpiretime_cmd);
+            }
         }
         RedisWriteOp::TtlPersist => {
-            pipe.cmd("PERSIST").arg(&key);
+            let mut persist_cmd = redis::cmd("PERSIST");
+            persist_cmd.arg(&key);
+            tx_cmds.push(persist_cmd);
+            let mut type_cmd = redis::cmd("TYPE");
+            type_cmd.arg(&key);
+            tx_cmds.push(type_cmd);
         }
         _ => unreachable!("unsupported ops rejected in validate_update_request"),
     }
 
-    let exec_result: RValue = pipe
+    begin_multi(&mut conn).await?;
+    for cmd in &tx_cmds {
+        queue_tx_cmd(&mut conn, cmd).await?;
+    }
+
+    let exec_result: RValue = redis::cmd("EXEC")
         .query_async(&mut conn)
         .await
         .map_err(map_redis_error)?;
 
-    match exec_result {
+    // 9. Derive post-write token strictly from WATCH-protected pre-state and atomic
+    // EXEC replies (zero post-EXEC reads on commit).
+    let next_token = match exec_result {
         // WATCH conflict: EXEC returned RESP Null Array, which redis-rs maps to Value::Nil.
         RValue::Nil => {
-            let remote = read_key_meta(&mut conn, &key, version.supports_pexpiretime())
-                .await
-                .ok()
-                .map(|m| m.to_remote_summary());
+            let meta = read_key_meta(&mut conn, &key, version.supports_pexpiretime()).await?;
+            if !meta.exists() {
+                return Err(RedisEditError::not_found("key no longer exists"));
+            }
             return Err(RedisEditError::conflict(
                 "key was modified concurrently",
-                remote,
+                Some(meta.to_remote_summary()),
             ));
         }
         RValue::Array(items) => {
-            let Some(first) = items.into_iter().next() else {
-                return Err(RedisEditError::other("empty EXEC response"));
-            };
+            let mut iter = items.into_iter();
             match &req.op {
-                RedisWriteOp::StringSet { .. } => match first {
-                    RValue::Nil => {
+                RedisWriteOp::StringSet { text } => match iter.next() {
+                    Some(RValue::Nil) => {
                         return Err(RedisEditError::not_found("key no longer exists"));
                     }
-                    RValue::Okay | RValue::SimpleString(_) => {}
+                    Some(RValue::Okay) | Some(RValue::SimpleString(_)) => compute_token(
+                        req.db,
+                        &req.key_id,
+                        "string",
+                        ValueTokenInput::StringBytes {
+                            bytes: text.as_bytes(),
+                            too_large: false,
+                        },
+                        pre_ttl_mode,
+                    ),
                     other => {
                         return Err(RedisEditError::other(format!(
                             "unexpected SET response: {other:?}"
                         )));
                     }
                 },
-                RedisWriteOp::TtlSet { .. } => match first {
-                    RValue::Int(0) => {
+                RedisWriteOp::TtlSet { ttl_ms } => match iter.next() {
+                    Some(RValue::Int(0)) => {
                         return Err(RedisEditError::not_found("key no longer exists"));
                     }
-                    RValue::Int(1) => {}
+                    Some(RValue::Int(1)) => {
+                        let new_ttl_mode = if version.supports_pexpiretime() {
+                            match iter.next() {
+                                Some(RValue::Int(new_expire_at_ms)) => {
+                                    TtlTokenMode::ExpireAtMs(new_expire_at_ms)
+                                }
+                                other => {
+                                    return Err(RedisEditError::other(format!(
+                                        "unexpected PEXPIRETIME response: {other:?}"
+                                    )));
+                                }
+                            }
+                        } else {
+                            TtlTokenMode::HasTtl(*ttl_ms)
+                        };
+                        compute_token(
+                            req.db,
+                            &req.key_id,
+                            &state.meta.key_type,
+                            pre_value_input,
+                            new_ttl_mode,
+                        )
+                    }
                     other => {
                         return Err(RedisEditError::other(format!(
                             "unexpected PEXPIRE response: {other:?}"
                         )));
                     }
                 },
-                RedisWriteOp::TtlPersist => match first {
-                    RValue::Int(1) => {}
-                    RValue::Int(0) => {
-                        // Distinguish missing key from key that was already permanent.
-                        let kind: String = redis::cmd("TYPE")
-                            .arg(&key)
-                            .query_async(&mut conn)
-                            .await
-                            .map_err(map_redis_error)?;
-                        if kind == "none" {
-                            return Err(RedisEditError::not_found("key no longer exists"));
+                RedisWriteOp::TtlPersist => {
+                    let persist_res = iter.next();
+                    let type_res = iter.next();
+                    match persist_res {
+                        Some(RValue::Int(1)) => {}
+                        Some(RValue::Int(0)) => {
+                            let kind = redis_reply_to_type_string(type_res)?;
+                            if kind == "none" {
+                                return Err(RedisEditError::not_found("key no longer exists"));
+                            }
+                        }
+                        other => {
+                            return Err(RedisEditError::other(format!(
+                                "unexpected PERSIST response: {other:?}"
+                            )));
                         }
                     }
-                    other => {
-                        return Err(RedisEditError::other(format!(
-                            "unexpected PERSIST response: {other:?}"
-                        )));
-                    }
-                },
+                    let new_ttl_mode = if version.supports_pexpiretime() {
+                        TtlTokenMode::ExpireAtMs(-1)
+                    } else {
+                        TtlTokenMode::HasTtl(-1)
+                    };
+                    compute_token(
+                        req.db,
+                        &req.key_id,
+                        &state.meta.key_type,
+                        pre_value_input,
+                        new_ttl_mode,
+                    )
+                }
                 _ => unreachable!("unsupported ops rejected in validate_update_request"),
             }
         }
@@ -1083,11 +1360,15 @@ pub(crate) async fn update(
                 "unexpected EXEC response: {other:?}"
             )));
         }
+    };
+
+    #[cfg(test)]
+    if let Some(barrier) = hooks.as_mut().and_then(|h| h.after_exec.take()) {
+        let _ = barrier.reached.send(());
+        let _ = barrier.proceed.await;
     }
 
-    // 9. Re-read latest metadata on the same dedicated connection to compute new token.
-    let updated = read_key_state(&mut conn, req.db, &req.key_id, &key, &version, true).await?;
-    Ok(RedisUpdateResponse { token: updated.token })
+    Ok(RedisUpdateResponse { token: next_token })
 }
 
 // ---------------------------------------------------------------------------
@@ -1467,8 +1748,9 @@ mod tests {
             );
         }
 
-        // ttlMs <= 0 -> invalid_input.
-        for bad_ttl in [0, -1, -1000] {
+        // ttlMs bounds: 0, -1, i64::MIN, MAX_TTL_MS + 1, i64::MAX -> invalid_input;
+        // 1 and MAX_TTL_MS -> accepted.
+        for bad_ttl in [0, -1, -1000, i64::MIN, MAX_TTL_MS + 1, i64::MAX] {
             let req = RedisUpdateRequest {
                 db: 0,
                 key_id: key_id.clone(),
@@ -1476,7 +1758,20 @@ mod tests {
                 op: RedisWriteOp::TtlSet { ttl_ms: bad_ttl },
                 confirm_nonce: None,
             };
-            assert!(matches!(validate_update_request(&req), Err(RedisEditError::InvalidInput { .. })));
+            assert!(
+                matches!(validate_update_request(&req), Err(RedisEditError::InvalidInput { .. })),
+                "expected InvalidInput for ttl_ms={bad_ttl}"
+            );
+        }
+        for good_ttl in [1, MAX_TTL_MS] {
+            let req = RedisUpdateRequest {
+                db: 0,
+                key_id: key_id.clone(),
+                token: token.clone(),
+                op: RedisWriteOp::TtlSet { ttl_ms: good_ttl },
+                confirm_nonce: None,
+            };
+            assert!(validate_update_request(&req).is_ok(), "expected Ok for ttl_ms={good_ttl}");
         }
 
         // Invalid base64 keyId -> invalid_input.
@@ -1561,5 +1856,110 @@ mod tests {
                 serde_json::json!({ "kind": expected_kind, "message": "m" })
             );
         }
+    }
+
+    #[test]
+    fn nonce_store_enforces_session_and_global_caps() {
+        let store = NonceStore::default();
+        let t0 = Instant::now();
+
+        // Per-session cap: issuing MAX_NONCES_PER_SESSION + 1 evicts the oldest entry.
+        let mut session_nonces = Vec::with_capacity(MAX_NONCES_PER_SESSION + 1);
+        for i in 0..=MAX_NONCES_PER_SESSION {
+            let intent = store.issue_at(
+                "s-cap".into(),
+                0,
+                format!("k-{i}"),
+                RedisWriteOpKind::StringSet,
+                t0,
+            );
+            session_nonces.push(intent.nonce);
+        }
+        assert_eq!(store.session_len("s-cap"), MAX_NONCES_PER_SESSION);
+        assert!(matches!(
+            store.consume_at(Some(&session_nonces[0]), "s-cap", 0, "k-0", RedisWriteOpKind::StringSet, t0),
+            Err(RedisEditError::ConfirmationRequired { .. })
+        ));
+        store
+            .consume_at(
+                Some(&session_nonces[MAX_NONCES_PER_SESSION]),
+                "s-cap",
+                0,
+                &format!("k-{MAX_NONCES_PER_SESSION}"),
+                RedisWriteOpKind::StringSet,
+                t0,
+            )
+            .unwrap();
+
+        // Global cap across many sessions: oldest entry is evicted.
+        let global_store = NonceStore::default();
+        let mut global_nonces = Vec::with_capacity(MAX_TOTAL_NONCES + 1);
+        for i in 0..=MAX_TOTAL_NONCES {
+            let intent = global_store.issue_at(
+                format!("gs-{i}"),
+                0,
+                "k".into(),
+                RedisWriteOpKind::TtlSet,
+                t0,
+            );
+            global_nonces.push(intent.nonce);
+        }
+        assert_eq!(global_store.len(), MAX_TOTAL_NONCES);
+        assert!(matches!(
+            global_store.consume_at(Some(&global_nonces[0]), "gs-0", 0, "k", RedisWriteOpKind::TtlSet, t0),
+            Err(RedisEditError::ConfirmationRequired { .. })
+        ));
+        global_store
+            .consume_at(
+                Some(&global_nonces[MAX_TOTAL_NONCES]),
+                &format!("gs-{MAX_TOTAL_NONCES}"),
+                0,
+                "k",
+                RedisWriteOpKind::TtlSet,
+                t0,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn oversized_string_helper_and_error_downcast() {
+        let exact = vec![b'a'; MAX_EDITABLE_BYTES];
+        let over = vec![b'a'; MAX_EDITABLE_BYTES + 1];
+        assert!(!is_oversized_string("string", Some(&exact)));
+        assert!(is_oversized_string("string", Some(&over)));
+        assert!(!is_oversized_string("hash", Some(&over)));
+        assert!(!is_oversized_string("string", None));
+
+        let noperm = anyhow::Error::from(redis::make_extension_error(
+            "NOPERM".into(),
+            Some("denied".into()),
+        ));
+        assert!(matches!(map_anyhow_error(noperm), RedisEditError::AclDenied { ref message } if message.contains("denied")));
+
+        let readonly = anyhow::Error::from(redis::make_extension_error(
+            "READONLY".into(),
+            Some("replica".into()),
+        ));
+        assert!(matches!(map_anyhow_error(readonly), RedisEditError::Readonly { ref message } if message.contains("replica")));
+
+        let moved = anyhow::Error::from(redis::make_extension_error(
+            "MOVED".into(),
+            Some("3999 127.0.0.1:6381".into()),
+        ));
+        assert!(matches!(map_anyhow_error(moved), RedisEditError::Moved { ref message } if message.contains("3999")));
+
+        let timeout = anyhow::anyhow!("Redis connect timed out");
+        assert_eq!(
+            map_anyhow_error(timeout),
+            RedisEditError::Other { message: "Redis connect timed out".into() }
+        );
+
+        let wrongtype = redis::make_extension_error(
+            "WRONGTYPE".into(),
+            Some("Operation against a key holding the wrong kind of value".into()),
+        );
+        assert!(is_wrongtype_error(&wrongtype));
+        let other = redis::make_extension_error("NOPERM".into(), Some("nope".into()));
+        assert!(!is_wrongtype_error(&other));
     }
 }
