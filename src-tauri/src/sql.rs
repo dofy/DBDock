@@ -901,6 +901,26 @@ impl SqlPool {
         Ok(sql)
     }
 
+    pub(crate) fn ordered_table_source(
+        &self,
+        schema: &str,
+        table: &str,
+        filter: Option<&str>,
+        visual_filter: Option<TableFilter>,
+        order_by: Option<&str>,
+        order_desc: bool,
+    ) -> Result<String> {
+        let mut sql = self.table_rows_source(schema, table, filter, visual_filter)?;
+        if let Some(col) = order_by.filter(|c| !c.is_empty()) {
+            sql.push_str(&format!(
+                " ORDER BY {} {}",
+                self.quote_ident(col),
+                if order_desc { "DESC" } else { "ASC" }
+            ));
+        }
+        Ok(sql)
+    }
+
     pub(crate) async fn table_count(
         &self,
         schema: &str,
@@ -938,14 +958,14 @@ impl SqlPool {
         capture_versions: bool,
     ) -> Result<TableData> {
         anyhow::ensure!((1..=1000).contains(&limit), "Invalid table page size");
-        let mut sql = self.table_rows_source(schema, table, filter.as_deref(), visual_filter)?;
-        if let Some(col) = order_by.filter(|c| !c.is_empty()) {
-            sql.push_str(&format!(
-                " ORDER BY {} {}",
-                self.quote_ident(&col),
-                if order_desc { "DESC" } else { "ASC" }
-            ));
-        }
+        let sql = self.ordered_table_source(
+            schema,
+            table,
+            filter.as_deref(),
+            visual_filter,
+            order_by.as_deref(),
+            order_desc,
+        )?;
         let shown = format!("SELECT *{sql} LIMIT {limit} OFFSET {offset}");
         let version_column = if capture_versions {
             let expression = self.row_version_expression(schema, table).await?;

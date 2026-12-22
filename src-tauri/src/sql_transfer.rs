@@ -8,11 +8,13 @@ use anyhow::{Context, Result, ensure};
 use futures::TryStreamExt;
 use serde::Deserialize;
 use serde_json::Value;
-use sqlx::{AssertSqlSafe, Column, Executor, Row, SqlSafeStr, TypeInfo, ValueRef};
+use sqlx::{AssertSqlSafe, Column, Executor, Row, SqlSafeStr, Statement, TypeInfo, ValueRef};
 use tokio::io::{AsyncWriteExt, BufWriter};
 
 use crate::{
     sql::{MAX_ROWS, SqlPool, decode_lite, decode_my, decode_pg},
+    sql_browser::TableFilter,
+    sql_protection::{Token, is_single_read, table_predicate_tokens},
     sql_schema::identifier,
     store::Kind,
 };
@@ -26,6 +28,20 @@ const D1_IMPORT_BYTES: usize = 90_000;
 pub enum ExportFormat {
     Csv,
     Json,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct FilteredExport {
+    pub(crate) filter: Option<String>,
+    visual_filter: Option<TableFilter>,
+    order_by: Option<String>,
+    order_desc: bool,
+}
+
+struct ExportSelect {
+    sql: String,
+    required_columns: Vec<String>,
 }
 
 impl SqlPool {
@@ -167,17 +183,98 @@ impl SqlPool {
         Ok(count)
     }
 
-    pub async fn export_table(
+    fn table_export_select(
+        &self,
+        schema: &str,
+        table: &str,
+        scope: Option<FilteredExport>,
+    ) -> Result<ExportSelect> {
+        identifier(schema)?;
+        identifier(table)?;
+        let Some(scope) = scope else {
+            return Ok(ExportSelect {
+                sql: format!("SELECT * FROM {}", self.table_ref(schema, table)),
+                required_columns: Vec::new(),
+            });
+        };
+        ensure!(
+            !matches!(self, Self::D1(_)),
+            "Filtered export is unavailable for D1"
+        );
+        let FilteredExport {
+            filter,
+            visual_filter,
+            order_by,
+            order_desc,
+        } = scope;
+        ensure!(
+            (filter.is_some() || visual_filter.is_some() || order_by.is_some())
+                && !(filter.is_some() && visual_filter.is_some())
+                && (!order_desc || order_by.is_some()),
+            "Invalid table export scope"
+        );
+        let mut required_columns = Vec::new();
+        if let Some(name) = &order_by {
+            identifier(name)?;
+            required_columns.push(name.clone());
+        }
+        if let Some(visual) = &visual_filter {
+            ensure!(!visual.conditions.is_empty(), "Empty visual filter");
+            for condition in &visual.conditions {
+                identifier(&condition.column)?;
+                required_columns.push(condition.column.clone());
+            }
+        }
+        let predicate = if let Some(raw) = filter.as_deref().map(str::trim) {
+            let tokens = table_predicate_tokens(raw, self.dialect())
+                .context("Cannot export this SQL filter")?;
+            // SQLite can interpret a missing double-quoted column as a string.
+            if matches!(self, Self::Lite(_)) {
+                for (i, token) in tokens.iter().enumerate() {
+                    if let Token::Quoted(name) = token
+                        && name.starts_with('"')
+                        && tokens.get(i + 1) != Some(&Token::Symbol(b'.'))
+                    {
+                        required_columns.push(name[1..name.len() - 1].replace("\"\"", "\""));
+                    }
+                }
+            }
+            Some(format!("({raw})"))
+        } else {
+            None
+        };
+        let source = self.ordered_table_source(
+            schema,
+            table,
+            predicate.as_deref(),
+            visual_filter,
+            order_by.as_deref(),
+            order_desc,
+        )?;
+        let sql = format!("SELECT *{source}");
+        if predicate.is_some() {
+            ensure!(
+                is_single_read(&sql, self.dialect()),
+                "Cannot export this SQL filter"
+            );
+        }
+        Ok(ExportSelect {
+            sql,
+            required_columns,
+        })
+    }
+
+    pub(crate) async fn stage_table_export(
         &self,
         schema: &str,
         table: &str,
         path: &Path,
         format: ExportFormat,
-    ) -> Result<u64> {
-        identifier(schema)?;
-        identifier(table)?;
-        let sql = format!("SELECT * FROM {}", self.table_ref(schema, table));
-        self.export_rows(sql, path, format, Some((schema, table)), |_| {})
+        scope: Option<FilteredExport>,
+        progress: impl FnMut(u64),
+    ) -> Result<PendingExport> {
+        let select = self.table_export_select(schema, table, scope)?;
+        self.export_rows(select, path, format, Some((schema, table)), progress)
             .await
     }
 
@@ -192,32 +289,62 @@ impl SqlPool {
             self.exportable(&sql),
             "Only a single ordinary read can be exported."
         );
-        self.export_rows(sql, path, format, None, progress).await
+        let select = ExportSelect {
+            sql,
+            required_columns: Vec::new(),
+        };
+        self.export_rows(select, path, format, None, progress)
+            .await?
+            .publish()
+            .await
     }
 
     async fn export_rows(
         &self,
-        sql: String,
+        select: ExportSelect,
         path: &Path,
         format: ExportFormat,
         table: Option<(&str, &str)>,
         mut progress: impl FnMut(u64),
-    ) -> Result<u64> {
+    ) -> Result<PendingExport> {
+        let ExportSelect {
+            sql,
+            required_columns,
+        } = select;
         let mut output = TableWriter::new(path, format).await?;
         macro_rules! stream {
             ($pool:expr, $decode:ident) => {{
                 let mut conn = $pool.acquire().await?;
-                let described = (&mut *conn)
-                    .describe(AssertSqlSafe(sql.as_str()).into_sql_str())
+                // SQLite describe can step a read to infer column types.
+                let statement = (&mut *conn)
+                    .prepare(AssertSqlSafe(sql.as_str()).into_sql_str())
                     .await?;
-                let columns = described
+                let columns = statement
                     .columns()
                     .iter()
                     .map(|col| col.name().to_string())
                     .collect::<Vec<_>>();
+                ensure!(
+                    required_columns
+                        .iter()
+                        .all(|name| columns.iter().any(|col| {
+                            col == name
+                                || (matches!(self, Self::Lite(_)) && col.eq_ignore_ascii_case(name))
+                        })),
+                    "Export columns have changed. Reload the table."
+                );
                 output.header(&columns).await?;
                 let mut rows = sqlx::raw_sql(AssertSqlSafe(sql.as_str())).fetch(&mut *conn);
                 while let Some(row) = rows.try_next().await? {
+                    if output.rows == 0 {
+                        ensure!(
+                            row.columns()
+                                .iter()
+                                .map(|c| c.name())
+                                .eq(columns.iter().map(String::as_str)),
+                            "Export columns have changed. Reload the table."
+                        );
+                    }
                     let values = (0..row.len())
                         .map(|i| {
                             let raw = row.try_get_raw(i)?;
@@ -295,6 +422,19 @@ impl Drop for TemporaryExport {
     }
 }
 
+pub(crate) struct PendingExport {
+    temp: TemporaryExport,
+    destination: PathBuf,
+    rows: u64,
+}
+
+impl PendingExport {
+    pub(crate) async fn publish(self) -> Result<u64> {
+        tokio::fs::rename(&self.temp.0, &self.destination).await?;
+        Ok(self.rows)
+    }
+}
+
 struct TableWriter {
     file: BufWriter<tokio::fs::File>,
     temp: TemporaryExport,
@@ -306,14 +446,20 @@ impl TableWriter {
     async fn new(destination: &Path, format: ExportFormat) -> Result<Self> {
         let parent = destination.parent().context("Invalid export path")?;
         let path = parent.join(format!(".dbdock-export-{}.tmp", uuid::Uuid::new_v4()));
-        let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let file = options.open(&path).await?;
+        // Keep creation and guard ownership together even if the await is cancelled.
+        let (file, temp) = tokio::task::spawn_blocking(move || {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            options
+                .open(&path)
+                .map(|file| (file, TemporaryExport(path)))
+        })
+        .await??;
         Ok(Self {
-            file: BufWriter::new(file),
-            temp: TemporaryExport(path),
+            file: BufWriter::new(tokio::fs::File::from_std(file)),
+            temp,
             format,
             rows: 0,
         })
@@ -361,14 +507,17 @@ impl TableWriter {
         Ok(())
     }
 
-    async fn finish(mut self, destination: &Path) -> Result<u64> {
+    async fn finish(mut self, destination: &Path) -> Result<PendingExport> {
         if matches!(self.format, ExportFormat::Json) {
             self.file.write_all(b"\n]}\n").await?;
         }
         self.file.flush().await?;
         self.file.get_ref().sync_all().await?;
-        tokio::fs::rename(&self.temp.0, destination).await?;
-        Ok(self.rows)
+        Ok(PendingExport {
+            temp: self.temp,
+            destination: destination.to_owned(),
+            rows: self.rows,
+        })
     }
 }
 
@@ -408,6 +557,19 @@ mod tests {
         let path = std::env::temp_dir().join(format!("dbdock-transfer-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&path).unwrap();
         path
+    }
+
+    async fn entire_table(
+        db: &SqlPool,
+        schema: &str,
+        table: &str,
+        path: &Path,
+        format: ExportFormat,
+    ) -> Result<u64> {
+        db.stage_table_export(schema, table, path, format, None, |_| {})
+            .await?
+            .publish()
+            .await
     }
 
     async fn change(db: &SqlPool, schema: &str, table: &str, draft: Value) {
@@ -485,7 +647,7 @@ mod tests {
         let dir = temp_dir();
         let path = dir.join("result.json");
         assert_eq!(
-            db.export_table(schema, table, &path, ExportFormat::Json)
+            entire_table(&db, schema, table, &path, ExportFormat::Json)
                 .await
                 .unwrap(),
             1
@@ -498,7 +660,7 @@ mod tests {
         );
         change(&db, schema, table, json!({"op":"drop","column":"state"})).await;
         assert!(
-            db.export_table(schema, "no such table", &path, ExportFormat::Json)
+            entire_table(&db, schema, "no such table", &path, ExportFormat::Json)
                 .await
                 .is_err()
         );
@@ -521,6 +683,308 @@ mod tests {
         exercise(SqlPool::Lite(pool), "main").await;
     }
 
+    fn filtered(scope: Value) -> Option<FilteredExport> {
+        Some(serde_json::from_value(scope).unwrap())
+    }
+
+    #[tokio::test]
+    async fn filtered_select_matches_the_browser_without_paging_or_versions() {
+        let mysql = SqlPool::BrowserMy(
+            MySqlPoolOptions::new().connect_lazy_with(sqlx::mysql::MySqlConnectOptions::new()),
+        );
+        let postgres = SqlPool::BrowserPg(
+            PgPoolOptions::new()
+                .connect_lazy_with(sqlx::postgres::PgConnectOptions::new_without_pgpass()),
+        );
+        let sqlite = SqlPool::Lite(
+            SqlitePoolOptions::new()
+                .connect_lazy("sqlite::memory:")
+                .unwrap(),
+        );
+        let name = "a`b\"c";
+        for (db, table, column, cast) in [
+            (mysql, "`s`.`t`", "`a``b\"c`", "CHAR"),
+            (postgres, "\"s\".\"t\"", "\"a`b\"\"c\"", "TEXT"),
+            (sqlite, "\"s\".\"t\"", "\"a`b\"\"c\"", "TEXT"),
+        ] {
+            let visual = json!({"matchAny":true,"conditions":[
+                {"column":name,"operator":"contains","value":"o'%_!"},
+                {"column":name,"operator":"isNull","value":""}
+            ]});
+            let scope = filtered(json!({"visualFilter":visual,"orderBy":name,"orderDesc":false}));
+            let select = db.table_export_select("s", "t", scope).unwrap();
+            let source = db
+                .ordered_table_source(
+                    "s",
+                    "t",
+                    None,
+                    Some(serde_json::from_value(visual).unwrap()),
+                    Some(name),
+                    false,
+                )
+                .unwrap();
+            assert_eq!(select.sql, format!("SELECT *{source}"));
+            assert_eq!(
+                select.sql,
+                format!(
+                    "SELECT * FROM {table} WHERE CAST({column} AS {cast}) LIKE '%o''!%!_!!%' ESCAPE '!' OR {column} IS NULL ORDER BY {column} ASC"
+                )
+            );
+            let literal = "o'\\%";
+            let scope = filtered(json!({"orderDesc":false,"visualFilter":{"matchAny":false,
+                "conditions":[{"column":name,"operator":"equals","value":literal}]
+            }}));
+            assert_eq!(
+                db.table_export_select("s", "t", scope).unwrap().sql,
+                format!(
+                    "SELECT * FROM {table} WHERE {column} = {}",
+                    db.quote_lit(literal)
+                )
+            );
+            let raw = "id IN (1, 2) AND (id > 0 OR label = 'LIMIT; --')";
+            let scope = filtered(json!({"filter":raw,"orderBy":name,"orderDesc":true}));
+            let select = db.table_export_select("s", "t", scope).unwrap();
+            assert_eq!(
+                select.sql,
+                format!("SELECT * FROM {table} WHERE ({raw}) ORDER BY {column} DESC")
+            );
+            assert!(is_single_read(&select.sql, db.dialect()));
+            let all = db.table_export_select("s", "t", None).unwrap();
+            assert_eq!(all.sql, format!("SELECT * FROM {table}"));
+            for raw in [
+                " ",
+                "-- only a comment",
+                "id = 1 /* hidden */",
+                "id > 0 -- hidden",
+                "id > 0 # hidden",
+                "id=1) OR (id=2",
+                "id=1) ORDER BY (id",
+                "id > 0) LIMIT 1 --",
+                "id IN (1, 2",
+                "id=1; SELECT 2",
+                "id=1 UNION SELECT * FROM t",
+                "id=1 ORDER BY id",
+                "id=1 LIMIT 2",
+                "id=1 OFFSET 2",
+                "id=1 GROUP BY id",
+                "id=1 FOR UPDATE",
+                "id IN (SELECT id FROM t)",
+                "id = ?",
+                "SELECT 1",
+                "custom_function(id)",
+                "id = 'bad",
+                "id=1 /*! LIMIT 1 */",
+            ] {
+                let scope = filtered(json!({"filter":raw,"orderBy":name,"orderDesc":true}));
+                assert!(db.table_export_select("s", "t", scope).is_err(), "{raw}");
+            }
+        }
+        let d1 =
+            SqlPool::D1(crate::d1::D1Client::new("fixture", "db", Some("fixture".into())).unwrap());
+        let scope = filtered(json!({"orderBy":"id","orderDesc":true}));
+        assert!(d1.table_export_select("main", "sample", scope).is_err());
+        assert_eq!(
+            d1.table_export_select("main", "sample", None).unwrap().sql,
+            "SELECT * FROM \"sample\""
+        );
+    }
+
+    async fn sample_db() -> SqlPool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let db = SqlPool::Lite(pool);
+        db.execute(
+            "CREATE TABLE sample(id INTEGER, label TEXT); \
+             WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM nums WHERE n<5003) \
+             INSERT INTO sample SELECT n, CASE WHEN n>2 THEN 'a%_!' ELSE 'axb' END FROM nums"
+                .into(),
+        )
+        .await
+        .unwrap();
+        db
+    }
+
+    #[tokio::test]
+    async fn sqlite_filtered_csv_and_json_stream_zero_and_5001_matches_with_progress() {
+        let db = sample_db().await;
+        let dir = temp_dir();
+        let path = dir.join("result");
+        let visual = json!({"matchAny":false,"conditions":[
+            {"column":"label","operator":"contains","value":"%_!"},
+            {"column":"id","operator":"isNotNull","value":""}
+        ]});
+        let page = db
+            .table_data(
+                "main",
+                "sample",
+                2,
+                0,
+                Some("id".into()),
+                true,
+                None,
+                Some(serde_json::from_value(visual.clone()).unwrap()),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(page.has_more);
+        assert_eq!(page.row_versions.len(), 2);
+        for format in [ExportFormat::Csv, ExportFormat::Json] {
+            for (scope, expected) in [
+                (json!({"filter":"id < 0","orderDesc":false}), 0),
+                (
+                    json!({"visualFilter":visual,"orderBy":"id","orderDesc":true}),
+                    5001,
+                ),
+            ] {
+                std::fs::write(&path, "previous").unwrap();
+                let mut progress = Vec::new();
+                let pending = db
+                    .stage_table_export("main", "sample", &path, format, filtered(scope), |n| {
+                        progress.push(n)
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
+                assert_eq!(pending.publish().await.unwrap(), expected);
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+                if expected == 0 {
+                    assert_eq!(progress, [0]);
+                } else {
+                    assert_eq!(progress, [1000, 2000, 3000, 4000, 5000, 5001]);
+                }
+                let data = std::fs::read_to_string(&path).unwrap();
+                match format {
+                    ExportFormat::Csv => {
+                        let mut lines = data.lines();
+                        assert_eq!(lines.next(), Some("\"id\",\"label\""));
+                        for n in 0..expected {
+                            assert_eq!(lines.next().unwrap(), format!("\"{}\",\"a%_!\"", 5003 - n));
+                        }
+                        assert_eq!(lines.next(), None);
+                    }
+                    ExportFormat::Json => {
+                        let value: Value = serde_json::from_str(&data).unwrap();
+                        assert_eq!(value["columns"], json!(["id", "label"]));
+                        let rows = value["rows"].as_array().unwrap();
+                        assert_eq!(rows.len(), expected as usize);
+                        if expected > 0 {
+                            assert_eq!(
+                                &rows[..2],
+                                json!(page.result.rows).as_array().unwrap().as_slice()
+                            );
+                            assert_eq!(rows[5000], json!([3, "a%_!"]));
+                        }
+                    }
+                }
+            }
+        }
+        for (scope, count, first) in [
+            (
+                json!({"filter":"\"id\" <= 2","orderBy":"id","orderDesc":false}),
+                2,
+                1,
+            ),
+            (json!({"orderBy":"id","orderDesc":true}), 5003, 5003),
+        ] {
+            let pending = db
+                .stage_table_export(
+                    "main",
+                    "sample",
+                    &path,
+                    ExportFormat::Json,
+                    filtered(scope),
+                    |_| {},
+                )
+                .await
+                .unwrap();
+            assert_eq!(pending.publish().await.unwrap(), count);
+            let result: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(result["rows"][0][0], first);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_scopes_query_and_write_failures_preserve_the_destination() {
+        let db = sample_db().await;
+        let dir = temp_dir();
+        let path = dir.join("result");
+        std::fs::write(&path, "previous").unwrap();
+        let unchanged = || {
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        };
+        let condition = json!({"column":"id","operator":"equals","value":"1"});
+        let visual = json!({"matchAny":false,"conditions":[condition]});
+        for scope in [
+            json!({"orderDesc":false}),
+            json!({"filter":"id>0","orderDesc":true}),
+            json!({"filter":"  ","orderBy":"id","orderDesc":false}),
+            json!({"filter":"id=1","visualFilter":visual,"orderDesc":false}),
+            json!({"filter":"","visualFilter":visual,"orderDesc":false}),
+            json!({"orderBy":" ","orderDesc":false}),
+            json!({"orderBy":"bad\n","orderDesc":false}),
+            json!({"orderBy":"gone","orderDesc":false}),
+            json!({"orderBy":"id DESC","orderDesc":false}),
+            json!({"orderBy":"id","orderDesc":true,"visualFilter":{"matchAny":true,"conditions":[]}}),
+            json!({"orderDesc":false,"visualFilter":{"matchAny":false,"conditions":vec![condition;21]}}),
+            json!({"orderDesc":false,"visualFilter":{"matchAny":false,"conditions":[
+                {"column":"  ","operator":"equals","value":"1"}
+            ]}}),
+            json!({"orderDesc":false,"visualFilter":{"matchAny":false,"conditions":[
+                {"column":"gone","operator":"isNotNull","value":""}
+            ]}}),
+            json!({"orderDesc":false,"visualFilter":{"matchAny":false,"conditions":[
+                {"column":"label","operator":"contains","value":"\0"}
+            ]}}),
+            json!({"filter":"id=1) UNION SELECT * FROM sample --","orderDesc":false}),
+            json!({"filter":"id >","orderDesc":false}),
+            json!({"filter":"\"gone\" IS NOT NULL","orderDesc":false}),
+            json!({"filter":"gone = 1","orderDesc":false}),
+            json!({"filter":"id < 3000 OR abs(-9223372036854775808) > 0","orderDesc":false}),
+        ] {
+            let result = db
+                .stage_table_export(
+                    "main",
+                    "sample",
+                    &path,
+                    ExportFormat::Csv,
+                    filtered(scope.clone()),
+                    |_| {},
+                )
+                .await;
+            assert!(result.is_err(), "{scope}");
+            unchanged();
+        }
+        let mut output = TableWriter::new(&path, ExportFormat::Csv).await.unwrap();
+        output.file = BufWriter::new(tokio::fs::File::open(&output.temp.0).await.unwrap());
+        output.row(&[json!("buffered")]).await.unwrap();
+        assert!(output.finish(&path).await.is_err());
+        unchanged();
+        let target_dir = dir.join("target");
+        std::fs::create_dir(&target_dir).unwrap();
+        let scope = filtered(json!({"filter":"id=1","orderDesc":false}));
+        let pending = db
+            .stage_table_export(
+                "main",
+                "sample",
+                &target_dir,
+                ExportFormat::Json,
+                scope,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert!(pending.publish().await.is_err());
+        std::fs::remove_dir(target_dir).unwrap();
+        unchanged();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn cancelling_a_query_export_preserves_the_destination_and_removes_partial_data() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -535,7 +999,8 @@ mod tests {
         db.execute(
             "CREATE TABLE amounts(n INTEGER); \
              WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM nums WHERE n<5001) \
-             INSERT INTO amounts SELECT n FROM nums".into(),
+             INSERT INTO amounts SELECT n FROM nums"
+                .into(),
         )
         .await
         .unwrap();
@@ -579,7 +1044,7 @@ mod tests {
         let dir = temp_dir();
         let path = dir.join("table.csv");
         assert_eq!(
-            db.export_table("main", "sample", &path, ExportFormat::Csv)
+            entire_table(&db, "main", "sample", &path, ExportFormat::Csv)
                 .await
                 .unwrap(),
             0
@@ -590,7 +1055,7 @@ mod tests {
         );
         db.execute("WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n<5001) INSERT INTO sample SELECT n, '=formula' FROM rows".into()).await.unwrap();
         assert_eq!(
-            db.export_table("main", "sample", &path, ExportFormat::Csv)
+            entire_table(&db, "main", "sample", &path, ExportFormat::Csv)
                 .await
                 .unwrap(),
             5001

@@ -10,6 +10,10 @@ pub(crate) enum Token<'a> {
 }
 
 pub(crate) fn tokens(sql: &str, dialect: Kind) -> Option<Vec<Token<'_>>> {
+    tokenize(sql, dialect, true)
+}
+
+fn tokenize(sql: &str, dialect: Kind, allow_comments: bool) -> Option<Vec<Token<'_>>> {
     let bytes = sql.as_bytes();
     let mut result = Vec::new();
     let mut i = 0;
@@ -22,13 +26,17 @@ pub(crate) fn tokens(sql: &str, dialect: Kind) -> Option<Vec<Token<'_>>> {
             && (dialect != Kind::Mysql || tail.get(2).is_none_or(u8::is_ascii_whitespace)))
             || (byte == b'#' && dialect == Kind::Mysql)
         {
+            if !allow_comments {
+                return None;
+            }
             i += tail
                 .iter()
                 .position(|b| matches!(b, b'\n' | b'\r'))
                 .unwrap_or(tail.len());
         } else if let Some(comment) = tail.strip_prefix(b"/*") {
             // MySQL and MariaDB can execute the contents of versioned comments.
-            if comment.starts_with(b"!")
+            if !allow_comments
+                || comment.starts_with(b"!")
                 || comment
                     .get(..2)
                     .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"M!"))
@@ -321,6 +329,30 @@ pub(crate) fn is_single_read(sql: &str, dialect: Kind) -> bool {
     tokens(sql, dialect).is_some_and(|tokens| {
         !tokens.contains(&Token::Symbol(b';')) && ordinary_read(&tokens)
     })
+}
+
+// Keep the entire expression inside our WHERE parentheses. The database
+// checks expression syntax; is_single_read checks the assembled statement.
+pub(crate) fn table_predicate_tokens(raw: &str, dialect: Kind) -> Option<Vec<Token<'_>>> {
+    let tokens = tokenize(raw, dialect, false)?;
+    let mut depth = 0usize;
+    for token in &tokens {
+        match token {
+            Token::Symbol(b'(') => depth += 1,
+            Token::Symbol(b')') => depth = depth.checked_sub(1)?,
+            Token::Symbol(b';' | b'?') => return None,
+            Token::Symbol(b':') if dialect != Kind::Postgres => return None,
+            Token::Symbol(b',') if depth == 0 => return None,
+            Token::Word(word) => match word.to_ascii_uppercase().as_str() {
+                "SELECT" | "WITH" | "VALUES" | "UNION" | "INTERSECT" | "EXCEPT" | "JOIN"
+                | "GROUP" | "HAVING" | "WINDOW" | "QUALIFY" | "ORDER" | "LIMIT" | "OFFSET"
+                | "FETCH" | "FOR" | "INTO" | "PROCEDURE" | "RETURNING" => return None,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    (!tokens.is_empty() && depth == 0).then_some(tokens)
 }
 
 pub(crate) fn can_append_limit(sql: &str, dialect: Kind) -> bool {
