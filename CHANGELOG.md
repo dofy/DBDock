@@ -62,6 +62,8 @@
 
 > [!WARNING]
 > **Avoid editing MongoDB documents with field names starting with `$` in DBDock 1.5.1.** Saving these documents can still drop sibling fields. A fix has not yet been released.
+>
+> **Update:** Before editing these documents, upgrade to [DBDock 1.6.0](https://github.com/dofy/DBDock/releases/tag/v1.6.0), which fixes the loss of sibling fields on save.
 
 ### Data grid
 
@@ -71,6 +73,8 @@
 
 > [!WARNING]
 > **请避免在 DBDock 1.5.1 中编辑包含 `$` 前缀字段的 MongoDB 文档。** 保存这类文档仍可能丢失同级字段，修复尚未发布。
+>
+> **后续更新：** [DBDock 1.6.0](https://github.com/dofy/DBDock/releases/tag/v1.6.0) 已修复保存这类文档时可能丢失同级字段的问题，请先升级再编辑。
 
 #### 数据网格
 
@@ -80,6 +84,8 @@
 
 > [!WARNING]
 > **Avoid editing MongoDB documents with field names starting with `$` in DBDock 1.5.0.** Opening and saving them again can drop sibling fields. For example, `{"x":{"$date":0,"s":1}}` may be read as a single date at `x`, losing `s`. This is a pre-existing issue and a high priority for 1.6.0.
+>
+> **Update:** Before editing these documents, upgrade to [DBDock 1.6.0](https://github.com/dofy/DBDock/releases/tag/v1.6.0), which fixes the loss of sibling fields on save.
 
 ### SSH credentials
 
@@ -124,6 +130,8 @@
 
 > [!WARNING]
 > **请避免在 DBDock 1.5.0 中编辑含有以 `$` 开头的字段名的 MongoDB 文档。** 打开后再次保存可能丢失同级字段。例如，读取 `{"x":{"$date":0,"s":1}}` 时，`x` 可能被当作单个日期，导致 `s` 丢失。这是既有问题，列为 1.6.0 高优先级修复项。
+>
+> **后续更新：** [DBDock 1.6.0](https://github.com/dofy/DBDock/releases/tag/v1.6.0) 已修复保存这类文档时可能丢失同级字段的问题，请先升级再编辑。
 
 #### SSH 凭据
 

@@ -2,10 +2,10 @@
 
 <h1 align="center">DBDock</h1>
 
-<p align="center"><strong>データベースのための使いやすい作業空間。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.5.1</p>
+<p align="center"><strong>データベースのための使いやすい作業空間。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.6.0</p>
 
 <p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · 日本語<br />
-<a href="https://dbdock.phpz.org/">公式サイト</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/releases">ダウンロードとリリースノート</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
+<a href="https://dbdock.phpz.org/">公式サイト</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/releases/download/v1.6.0/DBDock-1.6.0-macos-arm64.dmg">DMG をダウンロード（Apple Silicon）</a> · <a href="https://github.com/dofy/DBDock/releases/tag/v1.6.0">リリースノート</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Mac-Apple%20Silicon-536b83?style=flat-square" alt="Mac: Apple Silicon" />
@@ -18,7 +18,9 @@
 DBDock は **MySQL、PostgreSQL、SQLite、Redis、MongoDB、Cloudflare D1** に対応するデスクトップデータベースクライアントです。SSH トンネル、接続グループ、環境タグ、Vim 対応エディターを備えています。
 
 > [!WARNING]
-> **DBDock 1.5.1 では、名前が `$` で始まるフィールドを含む MongoDB ドキュメントの編集は避けてください。** 保存すると同じ階層のフィールドが失われることがあります。修正版はまだリリースされていません。
+> **名前が `$` で始まるフィールドを含む MongoDB ドキュメントを編集する前に、DBDock 1.6.0 にアップグレードしてください。** 旧版では保存時に同じ階層のフィールドが失われることがありました。1.6.0 でこの問題を修正しましたが、失われたデータは復元できません。最上位のフィールド名が `$` で始まる場合、MongoDB サーバーが引き続き書き込みを拒否することがあります。
+>
+> 複合 `_id` に数字だけのフィールド名がある場合は、ドキュメントの編集を避けてください。フィールドの順序が変わると、別のドキュメントに一致することがあります。複合 `_id` 内にネストされた `NaN` があると、保存に失敗することがあります。シェルでは引き続き `$numberDouble` と `$numberLong` のラッパーが表示されます。
 
 <p align="center"><img src="docs/images/connections.png" alt="DBDock connection groups and environment tags" width="900" /></p>
 

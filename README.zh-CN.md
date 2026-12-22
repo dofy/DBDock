@@ -2,10 +2,10 @@
 
 <h1 align="center">DBDock</h1>
 
-<p align="center"><strong>给数据库找个顺手的家。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.5.1</p>
+<p align="center"><strong>给数据库找个顺手的家。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.6.0</p>
 
 <p align="center"><a href="README.md">English</a> · 简体中文 · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a><br />
-<a href="https://dbdock.phpz.org/zh-Hans/">官网</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/releases">下载与更新说明</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
+<a href="https://dbdock.phpz.org/zh-Hans/">官网</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/releases/download/v1.6.0/DBDock-1.6.0-macos-arm64.dmg">下载 DMG（Apple Silicon）</a> · <a href="https://github.com/dofy/DBDock/releases/tag/v1.6.0">更新说明</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Mac-Apple%20Silicon-536b83?style=flat-square" alt="Mac: Apple Silicon" />
@@ -18,7 +18,9 @@
 DBDock 是一款桌面数据库客户端，支持 **MySQL、PostgreSQL、SQLite、Redis、MongoDB 和 Cloudflare D1**，内置 SSH 隧道、连接分组、环境标签和支持 Vim 的编辑器。
 
 > [!WARNING]
-> **请避免在 DBDock 1.5.1 中编辑包含 `$` 前缀字段的 MongoDB 文档。** 保存这类文档仍可能丢失同级字段，修复尚未发布。
+> **编辑含 `$` 前缀字段的 MongoDB 文档前，请先升级到 DBDock 1.6.0。** 旧版在保存时可能丢失同级字段。1.6.0 已修复此问题，但升级无法恢复已丢失的数据。如果顶层字段名以 `$` 开头，MongoDB 服务端仍可能拒绝写入。
+>
+> 如果复合 `_id` 中有以数字命名的字段，请避免编辑该文档：字段顺序改变后，可能会匹配到其他文档。复合 `_id` 中嵌套的 `NaN` 仍可能导致保存失败。Shell 仍会显示 `$numberDouble` 和 `$numberLong` 包装。
 
 <p align="center"><img src="docs/images/connections.png" alt="DBDock connection groups and environment tags" width="900" /></p>
 
