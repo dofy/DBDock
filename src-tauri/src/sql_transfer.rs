@@ -506,7 +506,7 @@ impl SqlPool {
                         self.quote_lit(table)
                     );
                     sqlx::raw_sql(AssertSqlSafe(pragma))
-                        .fetch_one(&mut *conn)
+                        .fetch_optional(&mut *conn)
                         .await?;
                 }
                 stream!(conn, decode_lite);
@@ -817,6 +817,32 @@ mod tests {
             .await
             .unwrap();
         exercise(SqlPool::Lite(pool), "main").await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_entire_table_preserves_missing_table_error() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let legacy = pool
+            .describe(r#"SELECT * FROM "main"."missing""#.into_sql_str())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            legacy,
+            "error returned from database: (code: 1) no such table: main.missing"
+        );
+        let dir = temp_dir();
+        let path = dir.join("rows.json");
+        let db = SqlPool::Lite(pool);
+        let error = entire_table(&db, "main", "missing", &path, ExportFormat::Json)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), legacy);
+        std::fs::remove_dir(dir).unwrap();
     }
 
     pub(super) fn filtered(scope: Value) -> Option<FilteredExport> {
