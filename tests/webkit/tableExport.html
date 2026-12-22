@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Table export</title></head>
+<body>
+<div id="root"></div>
+<script type="module">
+  import { createElement as h } from "react";
+  import { flushSync } from "react-dom";
+  import { createRoot } from "react-dom/client";
+  import { EditorView } from "@codemirror/view";
+  import { Channel } from "@tauri-apps/api/core";
+  import { FeedbackDialogProvider } from "../../src/components/FeedbackDialog";
+  import { ToastProvider } from "../../src/components/Toast";
+  import { TableView } from "../../src/components/TableView";
+  import { updateSettings } from "../../src/settings";
+  import "../../src/styles.css";
+
+  const find = selector => document.querySelector(selector);
+  const assert = (ok, message) => { if (!ok) throw Error(message); };
+  async function wait(check, message) {
+    for (let i = 0; i < 150; i++) {
+      if (check()) return;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    throw Error(message);
+  }
+  const root = createRoot(find("#root"));
+  const render = (kind, props = {}) => flushSync(() => root.render(h(ToastProvider, null,
+    h(FeedbackDialogProvider, null, h("div", { className: "sql-workspace", style: { height: "100vh", display: "flex", flexDirection: "column" } },
+      h(TableView, {
+        key: kind, sessionId: "session", schema: "main", table: "items", kind,
+        isView: false, sidePanelOpen: false, protection: kind === "sqlite" ? "confirm" : "automatic",
+        connectionName: "demo", env: "local", dark: false,
+        onRowToggle() {}, onSchemaChanged() {}, onReconnected() {}, onDirtyChange() {}, ...props,
+      }))))));
+  const click = node => {
+    assert(node && !node.disabled, "Expected enabled control: " + node?.textContent);
+    flushSync(() => node.click());
+  };
+  const fill = (node, value) => flushSync(() => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), "value").set.call(node, value);
+    node.dispatchEvent(new Event(node.matches("select") ? "change" : "input", { bubbles: true }));
+  });
+  const enter = node => flushSync(() => node.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })));
+  const draft = value => {
+    const editor = EditorView.findFromDOM(find(".filter .cm-editor"));
+    flushSync(() => editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: value } }));
+    return editor;
+  };
+  const button = label => [...document.querySelectorAll(".table-tool button")].find(b => b.textContent.trim() === label);
+  const open = () => click(find('[aria-label="Export table data"]'));
+  const all = () => button("Entire table");
+  const matching = () => button("All matching rows");
+  const selected = node => node?.getAttribute("aria-pressed") === "true";
+  const primary = () => find(".table-tool .primary");
+  const idle = () => find('.table-tool[aria-busy="false"]');
+  const status = () => find(".table-tool")?.textContent ?? "";
+  const error = () => find(".table-tool [role=alert]")?.textContent ?? "";
+  const success = () => find('.toast[data-feedback-kind="ok"] .toast-text')?.textContent;
+  const keys = obj => Object.keys(obj).sort().join(",");
+
+  const reads = [], counts = [], saves = [], writes = [], starts = [], cancels = [], unexpected = [];
+  const defer = (list, args) => new Promise((resolve, reject) => list.push({ args, resolve, reject }));
+  let heldRead;
+  window.__TAURI_INTERNALS__ = {
+    transformCallback() { return 1; },
+    async invoke(name, args) {
+      switch (name) {
+        case "begin_browser_request": return starts.push(args.requestId);
+        case "cancel_browser_request": return cancels.push(args.requestId);
+        case "sql_structure": return { columns: ["column", "type", "key"], rows: [["id", "integer", "PRI"], ["name", "text", ""]] };
+        case "sql_table_data": {
+          reads.push(args);
+          if (args.filter === "bad") return new Promise((_, reject) => { heldRead = reject; });
+          const rows = args.filter === "id < 0" ? [] : [[args.offset + 11, "original"]];
+          return { sql: "page", hasMore: !!args.filter && !!rows.length, rowVersions: rows.map(() => "v1"),
+            result: { columns: ["id", "name"], rows, rowsAffected: null, truncated: false, elapsedMs: 1 } };
+        }
+        case "sql_table_count": return defer(counts, args);
+        case "plugin:dialog|save": return defer(saves, args);
+        case "sql_export_table": return defer(writes, args);
+        default: unexpected.push(name); throw Error("Unexpected IPC: " + name);
+      }
+    },
+  };
+  async function load(action) {
+    const n = reads.length;
+    action();
+    await wait(() => reads.length > n && find(".table-content:not([data-reloading])"), "Table read did not settle");
+  }
+  const sort = () => load(() => click(find(".grid-sort")));
+  const apply = sql => load(() => enter(draft(sql).contentDOM));
+  async function pick() {
+    const n = saves.length;
+    const submit = primary();
+    flushSync(() => { submit.click(); submit.click(); });
+    await wait(() => saves.length > n, "Missing save picker");
+    assert(saves.length === n + 1 && submit.disabled && find(".table-tool select").disabled && !button("Cancel export"), "Picker lock failed");
+    return saves[n];
+  }
+  async function write(picker, path = "fixture.csv") {
+    const n = writes.length;
+    picker.resolve(path);
+    await wait(() => writes.length > n && button("Cancel export"), "Export not cancellable");
+    const { args } = writes[n];
+    assert(writes.length === n + 1 && args.path === path && args.requestId && starts.at(-1) === args.requestId, "Wrong request registration");
+    if (args.source === "filtered") {
+      assert(keys(args) === "filtered,format,path,progress,requestId,schema,sessionId,source,table" && args.progress instanceof Channel, "Invalid filtered IPC");
+    } else {
+      assert(keys(args) === "format,path,requestId,schema,sessionId,table", "Legacy IPC changed");
+    }
+    return writes[n];
+  }
+  async function reject(job, reason, expected) {
+    job.reject(reason);
+    await wait(() => idle() && error().includes(expected), "Missing export error: " + expected);
+    assert(!success() && document.activeElement === find(".table-tool [role=alert]"), "Failure succeeded or lost focus");
+  }
+
+  async function scopes() {
+    for (const kind of ["d1", "mongodb"]) {
+      await load(() => render(kind));
+      await apply("id < 0");
+      open();
+      assert(!matching() && !all() && !primary().disabled, kind + " offered filtered export");
+      click(button("Close"));
+    }
+    await load(() => render("mysql"));
+    await sort();
+    draft("id > 10");
+    open();
+    assert(selected(all()) && matching().disabled, "Sort or draft enabled matching rows");
+    click(button("Close"));
+    await apply("id > 10");
+    await wait(() => counts.length === 1, "Missing filtered count");
+    open();
+    click(matching());
+    assert(status().includes("Counting…") && !primary().disabled, "Pending count was treated as zero");
+    counts[0].reject("count unavailable");
+    await wait(() => status().includes("Total unavailable"), "Failed count was treated as zero");
+    assert(counts.length === 1 && !primary().disabled, "Count failure blocked export or started another count");
+
+    enter(draft("bad").contentDOM);
+    await wait(() => heldRead && matching().disabled, "Pending filter used the previous result");
+    heldRead("filter failed");
+    await wait(() => find("pre.error"), "Filter failure missing");
+    assert(selected(matching()) && matching().disabled && primary().disabled && !saves.length, "Invalidated scope fell back to entire table");
+    click(button("Close"));
+    open();
+    assert(matching().disabled && selected(all()), "Failed filter was treated as applied");
+    click(button("Close"));
+    await apply("id < 0");
+    open();
+    click(matching());
+    assert(status().includes("Matching rows: 0") && counts.length === 1, "Empty result did not reuse exact zero");
+    const job = await write(await pick());
+    job.args.progress.onmessage(0);
+    await wait(() => status().includes("Rows processed: 0"), "Missing zero progress");
+    assert(!success(), "Zero progress announced success");
+    job.resolve(0);
+    await wait(() => !find(".table-tool") && success()?.includes("Exported 0"), "Zero-row publication not reported");
+  }
+
+  async function raw() {
+    await load(() => render("postgres"));
+    await apply("id > 10");
+    await wait(() => counts.length === 1, "Missing filtered count");
+    counts[0].resolve("12345");
+    await sort();
+    await sort();
+    await load(() => click(find('[aria-label="Next page"]')));
+    assert(reads.at(-1).offset === 100 && reads.at(-1).orderDesc, "Missing sorted second page");
+    let expectedDraft = "id > 200";
+    const editor = draft(expectedDraft);
+    flushSync(() => find("tbody td:nth-child(3)").dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    fill(find(".cell-input"), "unsaved");
+    enter(find(".cell-input"));
+    const draftsIntact = () => editor.state.doc.toString() === expectedDraft && find("td.dirty")?.textContent.includes("unsaved") && find(".pending-bar");
+    assert(draftsIntact(), "Fixture drafts missing");
+    const pages = reads.length;
+    open();
+    assert(selected(all()) && !selected(matching()) && status().includes("Matching rows: 12,345"), "Default or matching total incorrect");
+    const legacy = await write(await pick());
+    assert(!legacy.args.source && legacy.args.format === "csv", "Default no longer exports the whole table");
+    await reject(legacy, "legacy write failed", "legacy write failed");
+    click(matching());
+    assert(status().includes("Reads the database again") && status().includes("unsaved grid edits"), "Missing reread warning");
+    fill(find(".table-tool select"), "json");
+    (await pick()).resolve(null);
+    await wait(idle, "Picker cancellation stayed busy");
+    assert(writes.length === 1 && selected(matching()) && !success() && draftsIntact(), "Picker cancellation changed state");
+
+    const picker = await pick();
+    expectedDraft = "id > 300";
+    draft(expectedDraft);
+    const job = await write(picker, "fixture.json");
+    const { filtered, requestId, progress, format } = job.args;
+    assert(format === "json" && keys(filtered) === "filter,orderBy,orderDesc" && filtered.filter === "id > 10"
+      && filtered.orderBy === "id" && filtered.orderDesc === true, "Sent draft, paging data or wrong sort");
+    progress.onmessage(1000);
+    await wait(() => status().includes("Rows processed: 1,000"), "Progress missing");
+    click(button("Cancel export"));
+    await wait(() => cancels.includes(requestId), "Cancelled wrong request");
+    assert(primary().disabled && !button("Cancel export"), "Cancellation allowed a concurrent retry");
+    job.reject({ kind: "cancelled", message: "Table export cancelled." });
+    await wait(idle, "Cancelled export stayed busy");
+    assert(!success() && !error() && selected(matching()) && draftsIntact(), "Cancellation lost drafts or reported success");
+
+    const retry = await write(await pick(), "retry.json");
+    retry.args.progress.onmessage(12345);
+    progress.onmessage(77777);
+    await wait(() => status().includes("Rows processed: 12,345"), "Old progress overwrote retry");
+    assert(!success() && primary().disabled, "Final progress published early");
+    await reject(retry, { kind: "io", message: "rename failed" }, "rename failed");
+    assert(selected(matching()) && !status().includes("Rows processed:"), "Publication failure reset scope or retained progress");
+    const final = await write(await pick(), "final.json");
+    final.args.progress.onmessage(12000);
+    final.resolve(12001);
+    await wait(() => !find(".table-tool") && success()?.includes("12001"), "Success ignored command result");
+    assert(reads.length === pages && counts.length === 1 && writes.length === 4 && draftsIntact(), "Export paged, recounted or discarded drafts");
+  }
+
+  async function visual() {
+    await load(() => render("sqlite"));
+    click(find(".table-filter-bar button"));
+    fill(find('.visual-filter [aria-label="Match conditions"]'), "any");
+    fill(find(".visual-filter input"), "11");
+    await load(() => click(find(".visual-filter .primary")));
+    await sort();
+    await sort();
+    await sort();
+    const applied = reads.at(-1).visualFilter;
+    click(find(".table-filter-bar button"));
+    fill(find(".visual-filter input"), "draft");
+    open();
+    click(matching());
+    for (const [kind, hint] of [
+      ["transaction_active", "Commit or roll back the transaction in the SQLite editor"],
+      ["unsupported", "Filtered export is unavailable"], ["filter_rejected", "Check the applied filter"],
+      ["protection_denied", "Use visual filters"], ["other", "Cannot export matching rows"],
+    ]) {
+      const job = await write(await pick());
+      assert(job.args.source === "filtered" && job.args.filtered.visualFilter.conditions[0].value === "11", "Visual draft leaked");
+      await reject(job, { kind, message: "fixture detail" }, hint);
+      assert(selected(matching()) && error().includes("fixture detail") && find(".visual-filter input").value === "draft", "Rejection lost scope, detail or draft");
+    }
+    const picker = await pick();
+    assert(all().disabled && matching().disabled, "Scope not locked during save");
+    applied.conditions[0].value = "changed after picker opened";
+    applied.matchAny = false;
+    await load(() => render("sqlite", { sessionId: "next", schema: "other", table: "new_table" }));
+    assert(status().includes("main.items") && !status().includes("new_table"), "Picker switched the displayed destination");
+    const { args, resolve } = await write(picker);
+    assert(args.sessionId === "session" && args.schema === "main" && args.table === "items" && args.format === "csv", "Changed export target");
+    const { filtered } = args;
+    assert(keys(filtered) === "orderDesc,visualFilter" && filtered.orderDesc === false, "Sort-off sent stale direction or extra fields");
+    const { conditions, matchAny } = filtered.visualFilter;
+    assert(matchAny && conditions.length === 1 && conditions[0].column === "id" && conditions[0].operator === "equals" && conditions[0].value === "11",
+      "Visual scope was not frozen before save");
+    resolve(1);
+    await wait(() => success()?.includes("Exported 1"), "Visual export never completed");
+  }
+
+  async function stale() {
+    await load(() => render("postgres"));
+    await apply("id < 0");
+    open();
+    click(matching());
+    const pending = await pick();
+    await load(() => render("mysql"));
+    pending.resolve("abandoned.csv");
+    await apply("id < 0");
+    assert(!writes.length, "Unmounted picker started an export");
+    open();
+    click(matching());
+    const job = await write(await pick());
+    await load(() => render("sqlite"));
+    assert(cancels.includes(job.args.requestId), "Unmount did not cancel its own export");
+    open();
+    job.args.progress.onmessage(99);
+    job.resolve(99);
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    assert(idle() && !success() && !status().includes("99"), "Old export affected a new dialog");
+  }
+
+  try {
+    updateSettings({ language: "en", theme: "light", vim: false });
+    await ({ scopes, raw, visual, stale })[new URLSearchParams(location.search).get("case")]();
+    assert(!unexpected.length, "Unexpected IPC: " + unexpected.join(", "));
+    window.webkit.messageHandlers.result.postMessage("ok");
+  } catch (e) {
+    window.webkit.messageHandlers.result.postMessage(e.message + "\n" + e.stack);
+  }
+</script>
+</body>
+</html>

@@ -4,7 +4,7 @@ import { useFeedbackDialog } from "./FeedbackDialog";
 import { useToast } from "./Toast";
 import { Modal } from "./Modal";
 import { isImeKey, topLayer } from "../layers";
-import { api, cancellableBrowserRequest, errorDiagnostic, errText, type Cell, type Change, type Kind, type MetadataKind, type QueryResult, type SqlProtection, type TableData, type TableFilter } from "../api";
+import { api, cancellableBrowserRequest, errorDiagnostic, errText, type Cell, type Change, type FilteredExport, type Kind, type MetadataKind, type QueryResult, type SqlProtection, type TableData, type TableFilter } from "../api";
 import { DataGrid, ResultEmpty, type DataGridExportSelection, type DataGridExportSelectionHandle, type GridEditing, type GridSelectionSummary, type RowState, type Selection } from "./DataGrid";
 import { SelectionExportButton } from "./SelectionExportButton";
 import { RowDetails } from "./RowDetails";
@@ -112,6 +112,8 @@ export function TableView({ sessionId, connectionId, database, kind, schema, tab
   const currentRead = useRef<{ cancel: () => void } | null>(null);
   const countScope = useMemo(() => ({ sessionId, schema, table, filter: filter || undefined, visualFilter }),
     [sessionId, schema, table, filter, visualFilter]);
+  const queryScope = useMemo(() => ({ ...countScope, orderBy, orderDesc }), [countScope, orderBy, orderDesc]);
+  const [loadedScope, setLoadedScope] = useState<typeof queryScope>();
   const currentCount = useRef<{ scope: typeof countScope; cancel?: () => void } | null>(null);
   const [total, setTotal] = useState<{ scope: typeof countScope; result: string; error?: string }>();
 
@@ -144,8 +146,9 @@ export function TableView({ sessionId, connectionId, database, kind, schema, tab
     currentRead.current?.cancel();
     if (recount || (currentCount.current && currentCount.current.scope !== countScope)) resetTotal();
     const offset = page * limit;
-    const read = cancellableBrowserRequest((requestId) => api.tableData({ ...countScope, requestId, limit, offset, orderBy, orderDesc, captureVersions: !isView && protection !== "browseOnly" }));
+    const read = cancellableBrowserRequest((requestId) => api.tableData({ ...queryScope, requestId, limit, offset, captureVersions: !isView && protection !== "browseOnly" }));
     currentRead.current = read;
+    setLoadedScope(undefined);
     setLoading(true);
     setError(null);
     setConflict(false);
@@ -153,6 +156,7 @@ export function TableView({ sessionId, connectionId, database, kind, schema, tab
       const d = await read.promise;
       if (current !== request.current) return;
       setData(d);
+      setLoadedScope(queryScope);
       setSel(null);
       setLoadedOffset(offset);
       clearPending();
@@ -180,7 +184,7 @@ export function TableView({ sessionId, connectionId, database, kind, schema, tab
     } finally {
       if (current === request.current) { currentRead.current = null; setLoading(false); }
     }
-  }, [countScope, kind, limit, page, orderBy, orderDesc, isView, protection, resetTotal]);
+  }, [countScope, queryScope, kind, limit, page, isView, protection, resetTotal]);
 
   useEffect(() => {
     void load();
@@ -675,8 +679,18 @@ export function TableView({ sessionId, connectionId, database, kind, schema, tab
   const range = baseRows
     ? `${(loadedOffset + 1).toLocaleString(locale)}–${(loadedOffset + baseRows).toLocaleString(locale)}`
     : "0";
-  const totalBig = count && !count.error ? BigInt(count.result) : undefined;
+  const totalBig = count?.result && !count.error ? BigInt(count.result) : undefined;
   const totalText = totalBig !== undefined ? totalBig.toLocaleString(locale) : undefined;
+  const unknownTotal = count || error ? "Total unavailable" : "Counting…";
+  const allowMatchingExport = operation === "export" && (kind === "mysql" || kind === "postgres" || kind === "sqlite");
+  // A failed or pending read can leave the previous grid on screen.
+  let exportScope: FilteredExport | undefined;
+  if (allowMatchingExport && data && loadedScope === queryScope) {
+    const { filter, visualFilter, orderBy, orderDesc } = loadedScope;
+    const exportOrder = orderBy === undefined ? { orderDesc: false } : { orderBy, orderDesc };
+    if (filter?.trim() && !visualFilter && protection === "automatic") exportScope = { filter, ...exportOrder };
+    if (!filter && visualFilter?.conditions.length) exportScope = { visualFilter, ...exportOrder };
+  }
   const totalPages = totalBig !== undefined
     ? Math.max(1, Number((totalBig + BigInt(limit - 1)) / BigInt(limit)))
     : undefined;
@@ -812,7 +826,7 @@ export function TableView({ sessionId, connectionId, database, kind, schema, tab
           <button onClick={() => void confirmDiscard()} disabled={busy || loading}><Undo2 size={14} />{t("Discard")}</button>
           <button className="primary" onClick={() => void commit()} disabled={busy}>
             <Check size={14} />
-            {working ? t("Committing…") : t("Commit ⌘S")}
+            {working && operation !== "export" ? t("Committing…") : t("Commit ⌘S")}
           </button>
         </div>
       )}
@@ -882,7 +896,7 @@ export function TableView({ sessionId, connectionId, database, kind, schema, tab
           </button>
           <span className="table-row-count" aria-live="polite" title={count?.error}>
             {data ? rangeText : "—"}
-            {data && totalText === undefined && ` · ${t(count?.error || error ? "Total unavailable" : "Counting…")}`}
+            {data && totalText === undefined && ` · ${t(unknownTotal)}`}
           </span>
           <button type="button" disabled={!data?.hasMore || loading || busy} title={t("Next page")} aria-label={t("Next page")} onClick={() => changePage((p) => p + 1)}>
             <ChevronRight size={14} />
@@ -1012,6 +1026,9 @@ export function TableView({ sessionId, connectionId, database, kind, schema, tab
       />}
       {(operation === "import" || operation === "export") && <TableTransfer sessionId={sessionId} schema={schema} table={table}
         connectionName={connectionName} env={env} columns={colNames} mode={operation} onBusy={setBusy} onClose={() => setOperation(undefined)}
+        matching={allowMatchingExport ? {
+          scope: exportScope, total: totalText === undefined ? t(unknownTotal) : tf("Matching rows: {count}", { count: totalText }),
+        } : undefined}
         onImported={() => { setOperation(undefined); void load(true); }} />}
 
       {preview && (

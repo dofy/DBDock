@@ -2,10 +2,10 @@ import { Modal } from "./Modal";
 import { useFeedbackDialog } from "./FeedbackDialog";
 import { EnvBadge } from "./Home";
 import { useConnectionAction } from "./connectionActions";
-import { useId, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { FileDown, FileUp } from "lucide-react";
-import { api, cancellableBrowserRequest } from "../api";
+import { api, cancellableBrowserRequest, type FilteredExport } from "../api";
 import { t, tf } from "../i18n";
 import type { ExportFormat } from "../sqlResultExport";
 import { parseTableFile, type TableFile } from "../tableImport";
@@ -17,12 +17,37 @@ interface Props extends TableActionTarget {
   table: string;
   columns: string[];
   mode: "import" | "export";
+  matching?: { scope?: FilteredExport; total: string };
   onClose: () => void;
   onBusy: (busy: boolean) => void;
   onImported: () => void;
 }
 
-export function TableTransfer({ sessionId, schema, table, connectionName, env, columns, mode, onClose, onBusy, onImported }: Props) {
+function copyScope(scope: FilteredExport): FilteredExport {
+  if (!scope.visualFilter) return { ...scope };
+  const { matchAny, conditions } = scope.visualFilter;
+  return { ...scope, visualFilter: { matchAny, conditions: conditions.map(condition => ({ ...condition })) } };
+}
+
+function exportMessage(error: { kind: unknown; message?: unknown }) {
+  let source: string;
+  switch (error.kind) {
+    case "transaction_active": source = "Commit or roll back the transaction in the SQLite editor before exporting matching rows."; break;
+    case "unsupported": source = "Filtered export is unavailable for this database."; break;
+    case "filter_rejected": source = "Check the applied filter and sort before exporting matching rows."; break;
+    case "protection_denied": source = "Use visual filters on protected connections"; break;
+    case "cancelled": source = "Table export cancelled."; break;
+    case "io": source = "Cannot write the export file."; break;
+    default: source = "Cannot export matching rows.";
+  }
+  const detail = typeof error.message === "string" ? error.message.trim() : "";
+  return detail && detail !== source ? `${t(source)}\n${detail}` : t(source);
+}
+
+export function TableTransfer(props: Props) {
+  const [snapshot, setSnapshot] = useState<TableActionTarget & Pick<Props, "table" | "matching">>();
+  const { sessionId, connectionName, env, schema, table, matching } = snapshot ?? props;
+  const { columns, mode, onClose, onBusy, onImported } = props;
   const importing = mode === "import";
   const action = t(importing ? "Import table data" : "Export table data");
   const [format, setFormat] = useState<ExportFormat>("csv");
@@ -30,8 +55,14 @@ export function TableTransfer({ sessionId, schema, table, connectionName, env, c
   const [mapping, setMapping] = useState<string[]>([]);
   const id = useId();
   const { run, busy, error, errorRef, setError } = useConnectionAction();
-  const [canStop, setCanStop] = useState(false);
+  const [matchingOnly, setMatchingOnly] = useState(false);
+  const [phase, setPhase] = useState<"running" | "stopping">();
+  const [progress, setProgress] = useState<number>();
   const cancel = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => () => {
+    cancel.current?.();
+    cancel.current = null;
+  }, []);
   const toast = useToast();
   const { ask } = useFeedbackDialog();
   const mapped = mapping.filter(Boolean);
@@ -70,34 +101,64 @@ export function TableTransfer({ sessionId, schema, table, connectionName, env, c
   });
 
   const applyExport = () => run("export", async () => {
-    onBusy(true);
+    const frozen = matching?.scope ? { ...matching, scope: copyScope(matching.scope) } : matching;
+    const scope = matchingOnly ? frozen?.scope : undefined;
+    if (matchingOnly && !scope) return;
+    setSnapshot({ sessionId, connectionName, env, schema, table, matching: frozen });
     let stopped = false;
+    let read: ReturnType<typeof api.exportFilteredTable> | undefined;
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      read?.cancel();
+    };
+    cancel.current = stop;
+    onBusy(true);
     try {
       const fileName = table.replace(/[/:\\\x00-\x1F]/g, "_");
       const path = await save({ defaultPath: `${fileName}.${format}`, filters: [{ name: format.toUpperCase(), extensions: [format] }] });
-      if (!path) return;
-      const read = cancellableBrowserRequest((requestId) => api.exportTable(sessionId, schema, table, path, format, requestId));
-      cancel.current = () => { stopped = true; setCanStop(false); read.cancel(); };
-      setCanStop(true);
+      if (!path || stopped) return;
+      if (scope) {
+        setProgress(0);
+        read = api.exportFilteredTable(sessionId, schema, table, path, format, scope, rows => {
+          if (cancel.current === stop && !stopped) setProgress(rows);
+        });
+      } else {
+        read = cancellableBrowserRequest(requestId => api.exportTable(sessionId, schema, table, path, format, requestId));
+      }
+      setPhase("running");
       const count = await read.promise;
+      if (stopped) return;
       toast("ok", tf("Exported {count} row(s)", { count }));
       onClose();
     } catch (e) {
-      if (!stopped) throw e;
+      if (cancel.current !== stop) return;
+      if (scope && typeof e === "object" && e && "kind" in e) {
+        if (e.kind === "cancelled") toast("info", exportMessage(e));
+        else setError(exportMessage(e));
+      } else if (!stopped) throw e;
     } finally {
-      cancel.current = null;
-      setCanStop(false);
-      onBusy(false);
+      if (cancel.current === stop) {
+        cancel.current = null;
+        setSnapshot(undefined);
+        setPhase(undefined);
+        setProgress(undefined);
+        onBusy(false);
+      }
     }
   });
 
   return <Modal className="wide table-tool" title={action} busy={busy} onClose={onClose} footer={<>
       <span className="spacer" />
       <button disabled={busy} onClick={onClose}>{t("Close")}</button>
-      {canStop && <button onClick={() => cancel.current?.()}>{t("Cancel export")}</button>}
+      {phase && <button disabled={phase === "stopping"} onClick={() => { setPhase("stopping"); cancel.current?.(); }}>
+        {t(phase === "stopping" ? "Stopping…" : "Cancel export")}
+      </button>}
       {importing
         ? <button className="primary" disabled={!loaded || !!issue || busy} onClick={() => void applyImport()}>{t(busy ? "Working…" : "Import")}</button>
-        : <button className="primary" disabled={busy} onClick={() => void applyExport()}><FileDown size={14} />{t(busy ? "Exporting…" : "Export")}</button>}
+        : <button className="primary" disabled={busy || (matchingOnly && !matching?.scope)} onClick={() => void applyExport()}>
+            <FileDown size={14} />{t(phase ? "Exporting…" : "Export")}
+          </button>}
     </>}>
       <p className="sql-dialog-target" data-production={env === "production"}><EnvBadge env={env} />
         {connectionName} / {target}
@@ -129,10 +190,25 @@ export function TableTransfer({ sessionId, schema, table, connectionName, env, c
           </div>
         </>}
       </> : <>
-        <p className="muted">{t("Export the entire table, without filters or pending grid edits.")}</p>
-        <label className="row" htmlFor={id}>{t("Export format")} <select id={id} value={format} disabled={busy} onChange={(e) => setFormat(e.target.value as ExportFormat)}>
-          <option value="csv">CSV</option><option value="json">JSON</option>
-        </select></label>
+        {matching && <div className="row">
+          <div className="seg" role="group" aria-label={t("Export scope")}>
+            <button disabled={busy} aria-pressed={!matchingOnly} onClick={() => { setMatchingOnly(false); setError(""); }}>{t("Entire table")}</button>
+            <button disabled={busy || !matching.scope} aria-pressed={matchingOnly} aria-describedby={id + "-total"}
+              onClick={() => { setMatchingOnly(true); setError(""); }}>{t("All matching rows")}</button>
+          </div>
+          <span className="muted" id={id + "-total"} role="status">{matching.scope ? matching.total : t("Apply a filter to export matching rows.")}</span>
+        </div>}
+        <p className="muted">{t(matchingOnly
+          ? "Reads the database again and excludes unsaved grid edits."
+          : "Export the entire table, without filters or pending grid edits.")}</p>
+        <div className="row">
+          <label htmlFor={id}>{t("Export format")}</label>
+          <select id={id} value={format} disabled={busy} onChange={(e) => setFormat(e.target.value as ExportFormat)}>
+            <option value="csv">CSV</option><option value="json">JSON</option>
+          </select>
+          <span className="spacer" />
+          {progress !== undefined && <span role="status">{tf("Rows processed: {count}", { count: progress.toLocaleString(document.documentElement.lang || undefined) })}</span>}
+        </div>
       </>}
   </Modal>;
 }
