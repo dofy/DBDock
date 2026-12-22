@@ -85,23 +85,32 @@ async fn check_sqlite_export(conn: &mut sqlx::SqliteConnection) -> Result<()> {
     Ok(())
 }
 
-async fn filtered_prepare_error(
-    error: sqlx::Error,
-    sqlite: Option<&mut sqlx::SqliteConnection>,
-) -> anyhow::Error {
+fn sqlite_filter_rejected(code: Option<&str>, message: &str) -> bool {
+    // SQLITE_ERROR is generic. Only recognize known SQLite parser diagnostics.
+    if code != Some("1") {
+        return false;
+    }
+    let detail = |prefix: &str, suffix: &str| {
+        message
+            .strip_prefix(prefix)
+            .and_then(|s| s.strip_suffix(suffix))
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    message == "syntax error"
+        || detail("near \"", "\": syntax error")
+        || detail("no such column: ", "")
+        || detail("unrecognized token: \"", "\"")
+        || detail("no such function: ", "")
+        || detail("misuse of aggregate: ", "()")
+        || detail("misuse of aggregate function ", "()")
+}
+
+fn filtered_prepare_error(error: sqlx::Error) -> anyhow::Error {
     let Some(db) = error.as_database_error() else {
         return error.into();
     };
-    let rejected = if let Some(conn) = sqlite {
-        // SQLITE_ERROR alone also covers missing tables. Require a specific SQL token.
-        if db.code().as_deref() == Some("1")
-            && let Ok(mut handle) = conn.lock_handle().await
-        {
-            // SAFETY: the same lease and handle lock exclude other SQLite calls after prepare.
-            unsafe { libsqlite3_sys::sqlite3_error_offset(handle.as_raw_handle().as_ptr()) >= 0 }
-        } else {
-            false
-        }
+    let rejected = if db.try_downcast_ref::<sqlx::sqlite::SqliteError>().is_some() {
+        sqlite_filter_rejected(db.code().as_deref(), db.message())
     } else if let Some(mysql) = db.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>() {
         // MySQL uses SQLSTATE 42000 for both syntax errors and access denial.
         matches!(mysql.number(), 1052 | 1054 | 1064)
@@ -392,7 +401,7 @@ impl SqlPool {
         } = select;
         let mut output = TableWriter::new(path, format).await?;
         macro_rules! stream {
-            ($conn:ident, $decode:ident, $sqlite:expr) => {{
+            ($conn:ident, $decode:ident) => {{
                 // Cached prepare metadata can predate DDL, even when the stream is empty.
                 $conn.clear_cached_statements().await?;
                 let statement = match (&mut *$conn)
@@ -400,7 +409,7 @@ impl SqlPool {
                     .await
                 {
                     Ok(statement) => statement,
-                    Err(e) if filtered => return Err(filtered_prepare_error(e, $sqlite).await),
+                    Err(e) if filtered => return Err(filtered_prepare_error(e)),
                     Err(e) => return Err(e.into()),
                 };
                 let columns = statement
@@ -464,7 +473,7 @@ impl SqlPool {
             ($pool:expr, $decode:ident) => {{
                 let mut lease = BrowserLease::new($pool.acquire().await?);
                 let conn = &mut *lease.conn;
-                stream!(conn, $decode, None);
+                stream!(conn, $decode);
                 lease.finish();
             }};
         }
@@ -474,11 +483,11 @@ impl SqlPool {
             // Query exports use the editor session, which may own an open transaction.
             Self::My(p) => {
                 let mut conn = p.acquire().await?;
-                stream!(conn, decode_my, None);
+                stream!(conn, decode_my);
             }
             Self::Pg(p) => {
                 let mut conn = p.acquire().await?;
-                stream!(conn, decode_pg, None);
+                stream!(conn, decode_pg);
             }
             Self::Lite(p) => {
                 let mut conn = if filtered {
@@ -489,7 +498,18 @@ impl SqlPool {
                 } else {
                     p.acquire().await?
                 };
-                stream!(conn, decode_lite, Some(&mut *conn));
+                if let Some((schema, table)) = table {
+                    // Step a metadata read so SQLite checks the schema cookie after external DDL.
+                    let pragma = format!(
+                        "PRAGMA {}.table_xinfo({})",
+                        self.quote_ident(schema),
+                        self.quote_lit(table)
+                    );
+                    sqlx::raw_sql(AssertSqlSafe(pragma))
+                        .fetch_one(&mut *conn)
+                        .await?;
+                }
+                stream!(conn, decode_lite);
             }
             Self::D1(c) => {
                 let (schema, table) = table.context("Streaming export is unavailable for D1")?;
@@ -803,6 +823,50 @@ mod tests {
         Some(serde_json::from_value(scope).unwrap())
     }
 
+    #[test]
+    fn sqlite_filter_rejection_requires_a_known_parser_diagnostic_and_code() {
+        for message in [
+            "syntax error",
+            "near \")\": syntax error",
+            "no such column: missing",
+            "unrecognized token: \"@\"",
+            "no such function: missing",
+            "misuse of aggregate: sum()",
+            "misuse of aggregate function count()",
+        ] {
+            assert!(sqlite_filter_rejected(Some("1"), message), "{message}");
+            for code in [None, Some("5"), Some("6"), Some("23"), Some("257")] {
+                assert!(
+                    !sqlite_filter_rejected(code, message),
+                    "{code:?}: {message}"
+                );
+            }
+        }
+        for message in [
+            "incomplete input",
+            "no such table: sample",
+            "database is locked",
+            "database table is locked",
+            "not authorized",
+            "access to sample.id is prohibited",
+            "unknown diagnostic",
+            "(code: 1) no such column: missing",
+            "no such table: near \"x\": syntax error",
+            "prefix no such function: missing",
+            "near \"x\": syntax error in trigger",
+            "near x: syntax error",
+            "near \"\": syntax error",
+            "unrecognized token: @",
+            "unrecognized token: \"@\" trailing",
+            "no such column: ",
+            "no such function: ",
+            "misuse of aggregate: ()",
+            "misuse of aggregate function",
+        ] {
+            assert!(!sqlite_filter_rejected(Some("1"), message), "{message}");
+        }
+    }
+
     async fn check_export_after_alter(matches: bool) {
         for use_filter in [true, false] {
             let pool = SqlitePoolOptions::new()
@@ -876,6 +940,106 @@ mod tests {
     #[tokio::test]
     async fn sqlite_export_refreshes_cached_columns_after_alter_without_rows() {
         check_export_after_alter(false).await;
+    }
+
+    async fn check_export_after_external_rename(use_filter: bool, matches: bool) {
+        let dir = temp_dir();
+        let file = dir.join("fixture.db");
+        let path = dir.join("export.json");
+        let mut writer = sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&file)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        let cfg = serde_json::from_value(json!({"name":"fixture", "kind":"sqlite", "file":file}))
+            .unwrap();
+        let db = crate::sql::connect(&cfg, "", 0, None, false)
+            .await
+            .unwrap()
+            .pool;
+        let SqlPool::Lite(pool) = &db else {
+            panic!("expected SQLite")
+        };
+        assert_eq!(pool.options().get_max_connections(), 1);
+        let table = "sam\"ple's";
+        let target = db.table_ref("main", table);
+        db.editor_results(&format!(
+            "CREATE TEMP TABLE marker AS SELECT 42 AS value; \
+             CREATE TABLE {target}(id INTEGER, old_label TEXT)"
+        ))
+        .await
+        .unwrap();
+        if matches {
+            db.editor_results(&format!("INSERT INTO {target} VALUES (7, 'keep')"))
+                .await
+                .unwrap();
+        }
+        if use_filter {
+            db.editor_results(&format!("INSERT INTO {target} VALUES (-1, 'skip')"))
+                .await
+                .unwrap();
+        }
+
+        let export = || {
+            let scope = if use_filter {
+                filtered(json!({"filter":"id > 0","orderDesc":false}))
+            } else {
+                None
+            };
+            db.stage_table_export("main", table, &path, ExportFormat::Json, scope, |_| {})
+        };
+        let expected = if matches {
+            json!([[7, "keep"]])
+        } else {
+            json!([])
+        };
+        for label in ["old_label", "new_label"] {
+            if label == "new_label" {
+                // No intervening SQL on the reader after the independent DDL commits.
+                sqlx::raw_sql(AssertSqlSafe(format!(
+                    "BEGIN; ALTER TABLE {target} RENAME COLUMN old_label TO new_label; COMMIT"
+                )))
+                .execute(&mut writer)
+                .await
+                .unwrap();
+            }
+            let count = export().await.unwrap().publish().await.unwrap();
+            let data: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(count, u64::from(matches));
+            assert_eq!(data["columns"], json!(["id", label]));
+            assert_eq!(data["rows"], expected);
+        }
+        // Only the original physical connection has this TEMP table.
+        let marker = db
+            .editor_results("SELECT value FROM temp.marker")
+            .await
+            .unwrap();
+        assert_eq!(marker[0].rows[0][0], 42);
+        writer.close().await.unwrap();
+        pool.close().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_table_export_after_external_rename_with_rows() {
+        check_export_after_external_rename(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_table_export_after_external_rename_without_rows() {
+        check_export_after_external_rename(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_filtered_export_after_external_rename_with_rows() {
+        check_export_after_external_rename(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_filtered_export_after_external_rename_without_rows() {
+        check_export_after_external_rename(true, false).await;
     }
 
     #[tokio::test]
