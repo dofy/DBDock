@@ -50,6 +50,9 @@ pub struct KeyValue {
     pub size: i64,
     pub value: Value,
     pub truncated: bool,
+    /// Present and `true` when a string value is not valid UTF-8 (previewed as hex).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary: Option<bool>,
 }
 
 async fn open(host: &str, port: u16, user: &str, password: &Option<String>, db: i64) -> Result<MultiplexedConnection> {
@@ -228,47 +231,48 @@ impl RedisConn {
             cmd.arg(&key);
             cmd
         };
-        let (size, value): (i64, Value) = match kind.as_str() {
+        let (size, value, binary): (i64, Value, Option<bool>) = match kind.as_str() {
             "string" => {
                 let v: Vec<u8> = q("GET").query_async(&mut c).await?;
-                (v.len() as i64, crate::sql::bytes_preview(v))
+                let is_binary = std::str::from_utf8(&v).is_err();
+                (v.len() as i64, crate::sql::bytes_preview(v), is_binary.then_some(true))
             }
             "list" => {
                 let n: i64 = q("LLEN").query_async(&mut c).await?;
                 let v: Vec<Vec<u8>> = q("LRANGE").arg(0).arg(PREVIEW - 1).query_async(&mut c).await?;
-                (n, json!(v.iter().map(|b| text(b)).collect::<Vec<_>>()))
+                (n, json!(v.iter().map(|b| text(b)).collect::<Vec<_>>()), None)
             }
             "hash" => {
                 let n: i64 = q("HLEN").query_async(&mut c).await?;
                 let (_, v): (u64, Vec<(Vec<u8>, Vec<u8>)>) =
                     q("HSCAN").arg(0).arg("COUNT").arg(PREVIEW).query_async(&mut c).await?;
-                (n, json!(v.iter().map(|(f, x)| [text(f), text(x)]).collect::<Vec<_>>()))
+                (n, json!(v.iter().map(|(f, x)| [text(f), text(x)]).collect::<Vec<_>>()), None)
             }
             "set" => {
                 let n: i64 = q("SCARD").query_async(&mut c).await?;
                 let (_, v): (u64, Vec<Vec<u8>>) =
                     q("SSCAN").arg(0).arg("COUNT").arg(PREVIEW).query_async(&mut c).await?;
-                (n, json!(v.iter().map(|b| text(b)).collect::<Vec<_>>()))
+                (n, json!(v.iter().map(|b| text(b)).collect::<Vec<_>>()), None)
             }
             "zset" => {
                 let n: i64 = q("ZCARD").query_async(&mut c).await?;
                 let v: Vec<(Vec<u8>, f64)> =
                     q("ZRANGE").arg(0).arg(PREVIEW - 1).arg("WITHSCORES").query_async(&mut c).await?;
-                (n, json!(v.iter().map(|(m, s)| json!([text(m), s])).collect::<Vec<_>>()))
+                (n, json!(v.iter().map(|(m, s)| json!([text(m), s])).collect::<Vec<_>>()), None)
             }
             "stream" => {
                 let n: i64 = q("XLEN").query_async(&mut c).await?;
                 let v: RValue = q("XREVRANGE").arg("+").arg("-").arg("COUNT").arg(200).query_async(&mut c).await?;
-                (n, to_json(v))
+                (n, to_json(v), None)
             }
             "none" => anyhow::bail!("key {} does not exist", text(&key)),
-            other => (0, Value::String(format!("type {other} not previewable; use the console"))),
+            other => (0, Value::String(format!("type {other} not previewable; use the console")), None),
         };
         let truncated = match &value {
             Value::Array(a) => (a.len() as i64) < size,
             _ => false,
         };
-        Ok(KeyValue { key: text(&key), id: id.to_string(), kind, ttl, size, value, truncated })
+        Ok(KeyValue { key: text(&key), id: id.to_string(), kind, ttl, size, value, truncated, binary })
     }
 
     pub async fn delete(&self, id: &str) -> Result<i64> {

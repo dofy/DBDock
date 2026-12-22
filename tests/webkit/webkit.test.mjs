@@ -157,6 +157,8 @@ for (const [fixture, name, opts] of [
   ["lazyEntries.html?case=workspaces", "lazy-loads and switches SQL, Redis, and Mongo workspaces plus inline settings without unmounting active sessions"],
   ["lazyEntries.html?case=isolation-and-parallel", "isolates lazy chunk errors with retry/disconnect and coordinates parallel connect and cold-start MCP drafts"],
   ["lazyEntries.html?case=row-details-invalid-json", "preserves RowDetails unedited invalid-JSON danger border and dirty border precedence after lazy SqlWorkspace CSS"],
+  ["redisStringAndTtlEdit.html?viewport=1280x800", "supports Redis string editing, independent TTL, conflicts, production confirmation and geometry at 1280x800", { width: 1280, height: 800 }],
+  ["redisStringAndTtlEdit.html?viewport=760x480", "supports Redis string editing, independent TTL, narrow layout and geometry at 760x480", { width: 760, height: 480 }],
 ]) {
   test("WebKit " + name, { skip: !macOS }, async () => {
     const path = fixture.includes(".html") ? fixture : "workspaceLifecycle.html?case=" + fixture;

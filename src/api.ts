@@ -164,6 +164,8 @@ export interface KeyValue extends KeyInfo {
   size: number;
   value: unknown;
   truncated: boolean;
+  /** Present and true when a string value is not valid UTF-8 (previewed as hex). */
+  binary?: boolean;
 }
 
 export const DEFAULT_PORT: Record<Kind, number> = {
