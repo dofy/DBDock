@@ -303,20 +303,25 @@ export const api = {
         __TAURI_INTERNALS__: { callbacks?: ReadonlyMap<number, unknown>; unregisterCallback(id: number): void };
       }).__TAURI_INTERNALS__;
       let received = false;
-      const progress = new Channel<number>(rows => {
-        received = true;
-        onProgress(rows);
-      });
-      const { id } = progress;
-      const owner = bridge.callbacks?.get(id);
+      let id: number | undefined;
+      let owner: unknown;
       try {
+        const progress = new Channel<number>(rows => {
+          received = true;
+          onProgress(rows);
+        });
+        id = progress.id;
+        owner = bridge.callbacks?.get(id);
         return await invoke<number>("sql_export_table", {
           sessionId, schema, table, path, format, requestId, source: "filtered", filtered, progress,
         });
       } catch (error) {
-        // A rejected send may never reach channel_on. Leave active channels to Tauri's ordered end.
+        // Setup or dispatch may fail before Rust consumes the registration.
+        void Promise.resolve().then(() => invoke<void>("cancel_browser_request", { requestId })).catch(() => {});
         try {
-          if (!received && (!bridge.callbacks || bridge.callbacks.get(id) === owner)) bridge.unregisterCallback(id);
+          if (!received && id !== undefined && (!bridge.callbacks || bridge.callbacks.get(id) === owner)) {
+            bridge.unregisterCallback(id);
+          }
         } catch { /* Preserve the original IPC error. */ }
         throw error;
       }

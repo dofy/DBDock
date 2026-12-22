@@ -385,10 +385,13 @@
       [false, { kind: "filter_rejected", message: "rejected before stage" }]]) {
       sendFailure = { sync, reason };
       const count = attempts.length;
+      const cancelled = cancels.length;
       const failure = await start().promise.catch(error => error);
       const id = attempts[count]?.progress.id;
       assert(failure === reason && id !== undefined && attempts.length === count + 1 && !writes.length, "Send failure was replaced or retried");
       assert(removed.at(-1) === id && !runtime.runCallback(id, { index: 0, message: 88 }), "Unowned channel left registered");
+      assert(cancels.length === cancelled + 1 && cancels.at(-1) === attempts[count].requestId
+        && cancels.at(-1) === starts.at(-1), "Failed send cancelled the wrong registration");
       unchanged("failed send");
     }
     const live = start();
@@ -415,6 +418,60 @@
     emit(replacement, 0, 3000);
     assert(seen.at(-1) === 3000, "Old rejection unregistered a new owner");
     end(replacement, 1);
+
+    const { transformCallback, invoke, unregisterCallback } = runtime;
+    const setupError = new Error("channel creation failed");
+    const registered = starts.length, sent = attempts.length, held = [];
+    try {
+      runtime.transformCallback = () => { throw setupError; };
+      runtime.invoke = (name, args) => name === "cancel_browser_request" ? defer(held, args) : invoke(name, args);
+      const result = await Promise.race([start().promise.catch(error => error), tick()]);
+      assert(result === setupError && attempts.length === sent, "Channel failure was delayed, replaced or sent");
+      assert(starts.length === registered + 1 && held.length === 1 && held[0].args.requestId === starts[registered],
+        "Channel failure did not cancel its own registration");
+      unchanged("channel creation failed");
+    } finally {
+      runtime.transformCallback = transformCallback;
+      runtime.invoke = invoke;
+      for (const request of held) request.resolve();
+    }
+
+    const sendError = new Error("send failed without debug map");
+    try {
+      delete runtime.callbacks;
+      runtime.unregisterCallback = id => { unregisterCallback(id); throw Error("cleanup failed"); };
+      runtime.invoke = (name, args) => {
+        const result = invoke(name, args);
+        return name === "cancel_browser_request" ? Promise.reject(Error("cancel failed")) : result;
+      };
+      sendFailure = { sync: false, reason: sendError };
+      assert(await start().promise.catch(error => error) === sendError, "Cleanup replaced the send error");
+      const { progress, requestId } = attempts.at(-1);
+      assert(removed.at(-1) === progress.id && cancels.at(-1) === requestId, "Missing cleanup without debug map");
+      unchanged("hidden callback table");
+    } finally {
+      runtime.callbacks = callbacks;
+      runtime.unregisterCallback = unregisterCallback;
+      runtime.invoke = invoke;
+    }
+
+    const early = start();
+    await wait(() => writes.length === 3, "Missing pre-progress rejection");
+    const abandoned = writes[2].args.progress.id;
+    writes[2].reject(refusal);
+    assert(await early.promise.catch(error => error) === refusal, "Early rejection lost");
+    unchanged("rejected before first progress");
+    const retry = start();
+    await wait(() => writes.length === 4, "Missing retry");
+    const current = writes[3].args.progress;
+    assert(!runtime.runCallback(abandoned, { index: 0, message: 99 }), "Late progress reached a retired callback");
+    assert(!runtime.runCallback(abandoned, { index: 1, end: true }), "Late end reached a retired callback");
+    emit(current, 0, 4000);
+    end(current, 1);
+    writes[3].resolve(4000);
+    assert(await retry.promise === 4000 && seen.join(",") === "1000,2000,3000,4000"
+      && !cancels.includes(writes[3].args.requestId), "Late callbacks interfered with retry");
+    unchanged("retry ended");
   }
 
   async function expectCount(expected) {
