@@ -121,6 +121,10 @@ export type MetadataKind = "indexes" | "foreignKeys";
 export type FilterOperator = "equals" | "notEquals" | "contains" | "greater" | "less" | "isNull" | "isNotNull";
 export type FilterCondition = { column: string; operator: FilterOperator; value: string };
 export type TableFilter = { matchAny: boolean; conditions: FilterCondition[] };
+export type FilteredExport = (
+  | { filter: string; visualFilter?: never }
+  | { visualFilter: TableFilter; filter?: never }
+) & { orderBy?: string; orderDesc: boolean };
 
 export type ColumnType = "integer" | "bigint" | "decimal" | "real" | "boolean" | "text" | "varchar" | "date" | "timestamp" | "json" | "binary";
 export interface ColumnDraft {
@@ -295,6 +299,35 @@ export const api = {
     invoke<number>("sql_import_rows", { sessionId, schema, table, columns, rows, confirmed }),
   exportTable: (sessionId: string, schema: string, table: string, path: string, format: "csv" | "json", requestId: string) =>
     invoke<number>("sql_export_table", { sessionId, schema, table, path, format, requestId }),
+  exportFilteredTable: (sessionId: string, schema: string, table: string, path: string, format: "csv" | "json",
+    filtered: FilteredExport, onProgress: (rows: number) => void) => cancellableBrowserRequest(async requestId => {
+      const bridge = (window as typeof window & {
+        __TAURI_INTERNALS__: { callbacks?: ReadonlyMap<number, unknown>; unregisterCallback(id: number): void };
+      }).__TAURI_INTERNALS__;
+      let received = false;
+      let id: number | undefined;
+      let owner: unknown;
+      try {
+        const progress = new Channel<number>(rows => {
+          received = true;
+          onProgress(rows);
+        });
+        id = progress.id;
+        owner = bridge.callbacks?.get(id);
+        return await invoke<number>("sql_export_table", {
+          sessionId, schema, table, path, format, requestId, source: "filtered", filtered, progress,
+        });
+      } catch (error) {
+        // Setup or dispatch may fail before Rust consumes the registration.
+        void Promise.resolve().then(() => invoke<void>("cancel_browser_request", { requestId })).catch(() => {});
+        try {
+          if (!received && id !== undefined && (!bridge.callbacks || bridge.callbacks.get(id) === owner)) {
+            bridge.unregisterCallback(id);
+          }
+        } catch { /* Preserve the original IPC error. */ }
+        throw error;
+      }
+    }),
 
   mongoDatabases: (sessionId: string) => invoke<string[]>("mongo_databases", { sessionId }),
   mongoCollections: (sessionId: string, db: string) => invoke<string[]>("mongo_collections", { sessionId, db }),
