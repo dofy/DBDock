@@ -27,7 +27,9 @@ final class FixtureWatchdog: NSObject, WKNavigationDelegate {
     private var phase: Phase = .idle
     private var navState = "init"
     private var startupStartNs: UInt64 = 0
+    private var startupDeadlineNs: UInt64 = 0
     private var executionStartNs: UInt64 = 0
+    private var executionDeadlineNs: UInt64 = 0
     private var startupTimer: DispatchWorkItem?
     private var executionTimer: DispatchWorkItem?
     private var finished = false
@@ -39,14 +41,17 @@ final class FixtureWatchdog: NSObject, WKNavigationDelegate {
 
     func start() {
         guard !finished, phase == .idle else { return }
-        startupStartNs = DispatchTime.now().uptimeNanoseconds
+        let start = DispatchTime.now()
+        let deadline = start + .milliseconds(startupTimeoutMs)
+        startupStartNs = start.uptimeNanoseconds
+        startupDeadlineNs = deadline.uptimeNanoseconds
         phase = .startupLoad
         navState = "init"
         let item = DispatchWorkItem { [weak self] in
             self?.handleTimeout(expectedPhase: .startupLoad)
         }
         startupTimer = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(startupTimeoutMs), execute: item)
+        DispatchQueue.main.asyncAfter(deadline: deadline, execute: item)
     }
 
     func markLoadRequested() {
@@ -56,19 +61,37 @@ final class FixtureWatchdog: NSObject, WKNavigationDelegate {
 
     private func transitionToExecutionIfLoading() {
         guard !finished, phase == .startupLoad else { return }
+        let now = DispatchTime.now()
+        if startupDeadlineNs > 0 && now.uptimeNanoseconds >= startupDeadlineNs {
+            handleTimeout(expectedPhase: .startupLoad, atNs: now.uptimeNanoseconds)
+            return
+        }
         startupTimer?.cancel()
         startupTimer = nil
+        let deadline = now + .milliseconds(executionTimeoutMs)
         phase = .execution
-        executionStartNs = DispatchTime.now().uptimeNanoseconds
+        executionStartNs = now.uptimeNanoseconds
+        executionDeadlineNs = deadline.uptimeNanoseconds
         let item = DispatchWorkItem { [weak self] in
             self?.handleTimeout(expectedPhase: .execution)
         }
         executionTimer = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(executionTimeoutMs), execute: item)
+        DispatchQueue.main.asyncAfter(deadline: deadline, execute: item)
     }
 
     func complete(body: Any) {
         guard !finished else { return }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let activeDeadlineNs: UInt64
+        switch phase {
+        case .startupLoad: activeDeadlineNs = startupDeadlineNs
+        case .execution: activeDeadlineNs = executionDeadlineNs
+        case .idle: activeDeadlineNs = 0
+        }
+        if activeDeadlineNs > 0 && nowNs >= activeDeadlineNs {
+            handleTimeout(expectedPhase: phase, atNs: nowNs)
+            return
+        }
         finished = true
         cancelTimers()
         print(body)
@@ -83,12 +106,11 @@ final class FixtureWatchdog: NSObject, WKNavigationDelegate {
         executionTimer = nil
     }
 
-    private func handleTimeout(expectedPhase: Phase) {
+    private func handleTimeout(expectedPhase: Phase, atNs: UInt64 = DispatchTime.now().uptimeNanoseconds) {
         guard !finished, phase == expectedPhase else { return }
         finished = true
         cancelTimers()
-        let now = DispatchTime.now().uptimeNanoseconds
-        let totalElapsed = Self.elapsedMs(from: startupStartNs, to: now)
+        let totalElapsed = Self.elapsedMs(from: startupStartNs, to: atNs)
         switch expectedPhase {
         case .startupLoad:
             fputs(
@@ -96,7 +118,7 @@ final class FixtureWatchdog: NSObject, WKNavigationDelegate {
                 stderr
             )
         case .execution:
-            let phaseElapsed = Self.elapsedMs(from: executionStartNs, to: now)
+            let phaseElapsed = Self.elapsedMs(from: executionStartNs, to: atNs)
             fputs(
                 "Timed out during WebKit test execution phase after \(phaseElapsed)ms (limit: \(executionTimeoutMs)ms, total: \(totalElapsed)ms, nav: \(navState))\n",
                 stderr

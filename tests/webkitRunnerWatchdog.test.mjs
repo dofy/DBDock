@@ -147,8 +147,10 @@ test(
       "3000",
     ]);
     assert.equal(result.killed, false, `Runner must self-exit, not be killed: ${result.stderr}`);
-    assert.notEqual(result.code, 0);
-    assert.match(result.stderr, /startup\/load/i);
+    assert.equal(result.code, 1, `Expected timeout exit code 1, got ${result.code}: ${result.stderr}`);
+    assert.equal(result.stdout.trim(), "");
+    assert.match(result.stderr, /Timed out during WebKit startup\/load phase/);
+    assert.match(result.stderr, /limit: 600ms/);
     assert.doesNotMatch(result.stderr, /execution/i);
   },
 );
@@ -164,8 +166,10 @@ test(
       "300",
     ]);
     assert.equal(result.killed, false, `Runner must self-exit, not be killed: ${result.stderr}`);
-    assert.notEqual(result.code, 0);
-    assert.match(result.stderr, /execution/i);
+    assert.equal(result.code, 1, `Expected timeout exit code 1, got ${result.code}: ${result.stderr}`);
+    assert.equal(result.stdout.trim(), "");
+    assert.match(result.stderr, /Timed out during WebKit test execution phase/);
+    assert.match(result.stderr, /limit: 300ms/);
     assert.doesNotMatch(result.stderr, /startup\/load/i);
   },
 );
@@ -174,15 +178,19 @@ test(
   "WebKit runner gives full execution budget after slow load within startup budget",
   { skip: !macOS },
   async () => {
+    const startedAt = performance.now();
     const result = await runFixture("/slow-load-fast-done", [
       "--startup-timeout-ms",
       "10000",
       "--execution-timeout-ms",
       "500",
     ]);
+    const elapsedMs = performance.now() - startedAt;
     assert.equal(result.killed, false, `Runner must not be killed: ${result.stderr}`);
     assert.equal(result.code, 0, result.stderr);
     assert.equal(result.stdout.trim(), "ok");
+    assert.doesNotMatch(result.stderr, /Timed out|WebKit fixture/);
+    assert.ok(elapsedMs >= 800, `Expected slow load (> 500ms execution budget), finished in ${elapsedMs.toFixed(0)}ms`);
   },
 );
 
@@ -194,5 +202,6 @@ test(
     assert.equal(result.killed, false, `Runner must not be killed: ${result.stderr}`);
     assert.equal(result.code, 0, result.stderr);
     assert.equal(result.stdout.trim(), "ok");
+    assert.doesNotMatch(result.stderr, /Timed out|WebKit fixture/);
   },
 );
