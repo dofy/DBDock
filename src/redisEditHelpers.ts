@@ -23,6 +23,9 @@ export const ENTRY_OVERHEAD_BYTES = 16;
 /** Fixed score byte overhead charged per sorted-set entry, matching Rust backend. */
 export const SCORE_OVERHEAD_BYTES = 8;
 
+/** Maximum length in characters/bytes of a trimmed raw sorted-set score string, matching Rust backend. */
+export const MAX_ZSET_SCORE_STR_LEN = 64;
+
 /** Upper bound for TTL in milliseconds (2^53 - 1), matching Rust backend. */
 export const MAX_TTL_MS = 9_007_199_254_740_991;
 
@@ -709,6 +712,7 @@ export type ZsetScoreParseResult =
 export function parseZsetScore(raw: string): ZsetScoreParseResult {
   const trimmed = raw.trim();
   if (!trimmed) return { ok: false, reason: "empty" };
+  if (trimmed.length > MAX_ZSET_SCORE_STR_LEN) return { ok: false, reason: "invalid" };
   if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)) {
     return { ok: false, reason: "invalid" };
   }
@@ -716,6 +720,14 @@ export function parseZsetScore(raw: string): ZsetScoreParseResult {
   if (!Number.isFinite(n)) return { ok: false, reason: "invalid" };
   if (n === 0 && !isZeroDecimalMantissa(trimmed)) return { ok: false, reason: "invalid" };
   return { ok: true, score: n === 0 ? 0 : n };
+}
+
+/**
+ * Canonical byte budget charged for a sorted-set score using ECMA-262 §6.1.6.1.20
+ * shortest decimal representation (`Number.prototype.toString(10)`), matching Rust backend.
+ */
+export function canonicalZsetScoreBudgetBytes(score: number): number {
+  return SCORE_OVERHEAD_BYTES + String(score === 0 ? 0 : score).length;
 }
 
 export type RedisCollectionFormError = "empty_collection" | "too_many_items" | "too_large" | null;
@@ -859,9 +871,8 @@ export function validateRedisZsetDraft(rows: RedisZsetDraftRow[]): RedisZsetVali
     const normScoreStr = parsed.ok ? normalizeZeroScoreStr(row.score) : row.score.trim();
     totalBytes +=
       ENTRY_OVERHEAD_BYTES +
-      SCORE_OVERHEAD_BYTES +
       utf8ByteLength(member) +
-      (parsed.ok ? utf8ByteLength(normScoreStr) : 0);
+      (parsed.ok ? canonicalZsetScoreBudgetBytes(parsed.score) : SCORE_OVERHEAD_BYTES);
     counts.set(member, (counts.get(member) ?? 0) + 1);
     if (parsed.ok) {
       entries.push({ member, score: normScoreStr });
