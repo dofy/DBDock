@@ -10,6 +10,12 @@ import { createServer } from "vite";
 
 const exec = promisify(execFile);
 const macOS = process.platform === "darwin";
+// Match Runner.swift two-phase budgets (20s startup/load + 12s execution) plus bounded teardown margin.
+const WEBKIT_STARTUP_TIMEOUT_MS = 20_000;
+const WEBKIT_EXECUTION_TIMEOUT_MS = 12_000;
+const WEBKIT_PROCESS_TIMEOUT_MARGIN_MS = 10_000;
+const WEBKIT_PROCESS_TIMEOUT_MS =
+  WEBKIT_STARTUP_TIMEOUT_MS + WEBKIT_EXECUTION_TIMEOUT_MS + WEBKIT_PROCESS_TIMEOUT_MARGIN_MS;
 let scratch, runner, server;
 
 // Share compilation and static assets only. Each case gets a new process,
@@ -168,7 +174,7 @@ for (const [fixture, name, opts] of [
     const args = [`http://127.0.0.1:${port}/tests/webkit/${path}`];
     if (opts?.width) args.push("--width", String(opts.width));
     if (opts?.height) args.push("--height", String(opts.height));
-    const { stdout } = await exec(runner, args, { timeout: 30_000 });
+    const { stdout } = await exec(runner, args, { timeout: WEBKIT_PROCESS_TIMEOUT_MS });
     assert.equal(stdout.trim(), "ok");
   });
 }
