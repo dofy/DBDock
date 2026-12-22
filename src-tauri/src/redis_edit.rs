@@ -29,6 +29,15 @@ pub(crate) const MAX_EDITABLE_BYTES: usize = 1_048_576;
 /// Maximum UTF-8 key name length in bytes (1 MiB sanity bound).
 pub(crate) const MAX_KEY_BYTES: usize = MAX_EDITABLE_BYTES;
 
+/// Maximum number of entries/items/members accepted when creating a collection key.
+pub(crate) const MAX_CREATE_ITEMS: usize = 10_000;
+
+/// Fixed per-entry overhead charged against `MAX_EDITABLE_BYTES` when creating collections.
+pub(crate) const ENTRY_OVERHEAD_BYTES: usize = 16;
+
+/// Fixed score byte overhead charged per sorted-set entry against `MAX_EDITABLE_BYTES`.
+pub(crate) const SCORE_OVERHEAD_BYTES: usize = 8;
+
 /// Upper bound for `ttlMs` (2^53 - 1) to avoid Redis 6.0.9 `now + ttl_ms` overflow deletion.
 pub(crate) const MAX_TTL_MS: i64 = 9_007_199_254_740_991;
 
@@ -231,13 +240,24 @@ impl RedisCreateValue {
     }
 }
 
+/// Request for atomic NX key creation.
+///
+/// When `key_id` is `Some`, it takes precedence over `key` so callers (such as
+/// deleted-key Recreate) can create non-UTF-8 raw-byte keys losslessly.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RedisCreateKeyRequest {
     pub(crate) db: u32,
     pub(crate) key: String,
+    pub(crate) key_id: Option<String>,
     pub(crate) value: RedisCreateValue,
     pub(crate) ttl_ms: Option<u64>,
     pub(crate) confirm_nonce: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValidatedCreateKey {
+    pub(crate) key_bytes: Vec<u8>,
+    pub(crate) key_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -647,15 +667,40 @@ pub(crate) fn validate_update_request(req: &RedisUpdateRequest) -> Result<Vec<u8
 
 /// Validates a `redis_create_key` request before consuming any production nonce
 /// or touching Redis.
-pub(crate) fn validate_create_request(req: &RedisCreateKeyRequest) -> Result<String, RedisEditError> {
-    if req.key.is_empty() {
-        return Err(RedisEditError::invalid_input("key name cannot be empty"));
-    }
-    if req.key.len() > MAX_KEY_BYTES {
-        return Err(RedisEditError::invalid_input(format!(
-            "key name exceeds {MAX_KEY_BYTES} bytes limit"
-        )));
-    }
+///
+/// When `req.key_id` is `Some`, it takes precedence over `req.key`, is strictly
+/// decoded as base64, and must decode to `1..=MAX_KEY_BYTES` raw bytes.
+pub(crate) fn validate_create_request(
+    req: &RedisCreateKeyRequest,
+) -> Result<ValidatedCreateKey, RedisEditError> {
+    let (key_bytes, key_id) = match &req.key_id {
+        Some(raw_key_id) => {
+            let decoded = decode_key_id(raw_key_id)?;
+            if decoded.is_empty() {
+                return Err(RedisEditError::invalid_input("decoded keyId cannot be empty"));
+            }
+            if decoded.len() > MAX_KEY_BYTES {
+                return Err(RedisEditError::invalid_input(format!(
+                    "key name exceeds {MAX_KEY_BYTES} bytes limit"
+                )));
+            }
+            let canonical_id = STANDARD.encode(&decoded);
+            (decoded, canonical_id)
+        }
+        None => {
+            if req.key.is_empty() {
+                return Err(RedisEditError::invalid_input("key name cannot be empty"));
+            }
+            if req.key.len() > MAX_KEY_BYTES {
+                return Err(RedisEditError::invalid_input(format!(
+                    "key name exceeds {MAX_KEY_BYTES} bytes limit"
+                )));
+            }
+            let bytes = req.key.as_bytes().to_vec();
+            let id = STANDARD.encode(&bytes);
+            (bytes, id)
+        }
+    };
     if let Some(ms) = req.ttl_ms {
         let max_ttl = MAX_TTL_MS as u64;
         if ms == 0 || ms > max_ttl {
@@ -677,6 +722,11 @@ pub(crate) fn validate_create_request(req: &RedisCreateKeyRequest) -> Result<Str
             if entries.is_empty() {
                 return Err(RedisEditError::invalid_input("hash requires at least one field"));
             }
+            if entries.len() > MAX_CREATE_ITEMS {
+                return Err(RedisEditError::too_large(format!(
+                    "hash exceeds {MAX_CREATE_ITEMS} entries limit"
+                )));
+            }
             let mut seen = HashSet::with_capacity(entries.len());
             let mut total_bytes: usize = 0;
             for entry in entries {
@@ -690,6 +740,7 @@ pub(crate) fn validate_create_request(req: &RedisCreateKeyRequest) -> Result<Str
                     )));
                 }
                 total_bytes = total_bytes
+                    .saturating_add(ENTRY_OVERHEAD_BYTES)
                     .saturating_add(entry.field.len())
                     .saturating_add(entry.value.len());
             }
@@ -703,9 +754,16 @@ pub(crate) fn validate_create_request(req: &RedisCreateKeyRequest) -> Result<Str
             if items.is_empty() {
                 return Err(RedisEditError::invalid_input("list requires at least one item"));
             }
+            if items.len() > MAX_CREATE_ITEMS {
+                return Err(RedisEditError::too_large(format!(
+                    "list exceeds {MAX_CREATE_ITEMS} items limit"
+                )));
+            }
             let mut total_bytes: usize = 0;
             for item in items {
-                total_bytes = total_bytes.saturating_add(item.len());
+                total_bytes = total_bytes
+                    .saturating_add(ENTRY_OVERHEAD_BYTES)
+                    .saturating_add(item.len());
             }
             if total_bytes > MAX_EDITABLE_BYTES {
                 return Err(RedisEditError::too_large(format!(
@@ -717,6 +775,11 @@ pub(crate) fn validate_create_request(req: &RedisCreateKeyRequest) -> Result<Str
             if members.is_empty() {
                 return Err(RedisEditError::invalid_input("set requires at least one member"));
             }
+            if members.len() > MAX_CREATE_ITEMS {
+                return Err(RedisEditError::too_large(format!(
+                    "set exceeds {MAX_CREATE_ITEMS} members limit"
+                )));
+            }
             let mut seen = HashSet::with_capacity(members.len());
             let mut total_bytes: usize = 0;
             for member in members {
@@ -725,7 +788,9 @@ pub(crate) fn validate_create_request(req: &RedisCreateKeyRequest) -> Result<Str
                         "duplicate set member: {member}"
                     )));
                 }
-                total_bytes = total_bytes.saturating_add(member.len());
+                total_bytes = total_bytes
+                    .saturating_add(ENTRY_OVERHEAD_BYTES)
+                    .saturating_add(member.len());
             }
             if total_bytes > MAX_EDITABLE_BYTES {
                 return Err(RedisEditError::too_large(format!(
@@ -738,6 +803,11 @@ pub(crate) fn validate_create_request(req: &RedisCreateKeyRequest) -> Result<Str
                 return Err(RedisEditError::invalid_input(
                     "sorted set requires at least one member",
                 ));
+            }
+            if entries.len() > MAX_CREATE_ITEMS {
+                return Err(RedisEditError::too_large(format!(
+                    "sorted set exceeds {MAX_CREATE_ITEMS} members limit"
+                )));
             }
             let mut seen = HashSet::with_capacity(entries.len());
             let mut total_bytes: usize = 0;
@@ -754,7 +824,10 @@ pub(crate) fn validate_create_request(req: &RedisCreateKeyRequest) -> Result<Str
                         entry.member
                     )));
                 }
-                total_bytes = total_bytes.saturating_add(entry.member.len());
+                total_bytes = total_bytes
+                    .saturating_add(ENTRY_OVERHEAD_BYTES)
+                    .saturating_add(SCORE_OVERHEAD_BYTES)
+                    .saturating_add(entry.member.len());
             }
             if total_bytes > MAX_EDITABLE_BYTES {
                 return Err(RedisEditError::too_large(format!(
@@ -764,7 +837,7 @@ pub(crate) fn validate_create_request(req: &RedisCreateKeyRequest) -> Result<Str
         }
     }
 
-    Ok(STANDARD.encode(req.key.as_bytes()))
+    Ok(ValidatedCreateKey { key_bytes, key_id })
 }
 
 // ---------------------------------------------------------------------------
@@ -1281,9 +1354,18 @@ fn validate_create_exec_reply(
     if has_ttl {
         match iter.next() {
             Some(RValue::Int(1)) => {}
+            Some(RValue::ServerError(server_err)) => {
+                let detail = match server_err.details() {
+                    Some(d) => format!("{} {d}", server_err.code()),
+                    None => server_err.code().to_string(),
+                };
+                return Err(RedisEditError::other(format!(
+                    "Key was created, but setting expiration failed: {detail}"
+                )));
+            }
             other => {
                 return Err(RedisEditError::other(format!(
-                    "unexpected PEXPIRE response: expected 1, got {other:?}"
+                    "Key was created, but setting expiration failed: unexpected PEXPIRE response: expected 1, got {other:?}"
                 )));
             }
         }
@@ -1327,7 +1409,7 @@ async fn create_key_inner(
     #[cfg(test)] mut hooks: Option<UpdateHooks>,
 ) -> Result<RedisCreateKeyResult, RedisEditError> {
     // 1. Validate key, ttlMs, and value bounds before consuming nonce or touching Redis.
-    let key_id = validate_create_request(&req)?;
+    let ValidatedCreateKey { key_bytes, key_id } = validate_create_request(&req)?;
 
     // 2. Active session DB must match requested DB before consuming nonce or writing.
     let active_db = redis_conn.db().await;
@@ -1382,7 +1464,8 @@ async fn create_key_inner(
         }
     };
 
-    let key_bytes = req.key.as_bytes();
+    let key_raw = key_bytes;
+    let key_bytes = key_raw.as_slice();
     let key_type = req.value.key_type().to_string();
 
     // 6. Atomic NX creation with optional initial TTL (zero retries, zero cluster routing).
@@ -1491,9 +1574,8 @@ async fn create_key_inner(
 
             match exec_result {
                 RValue::Nil => {
-                    return Err(RedisEditError::conflict(
-                        "key was created or modified concurrently",
-                        None,
+                    return Err(RedisEditError::already_exists(
+                        "key already exists (created concurrently)",
                     ));
                 }
                 RValue::Array(items) => {
@@ -1511,7 +1593,7 @@ async fn create_key_inner(
     Ok(RedisCreateKeyResult {
         db: req.db,
         key_id,
-        key: req.key,
+        key: String::from_utf8_lossy(key_bytes).into_owned(),
         key_type,
     })
 }
@@ -2707,6 +2789,7 @@ mod tests {
         let mk = |key: &str, value: RedisCreateValue, ttl_ms: Option<u64>| RedisCreateKeyRequest {
             db: 0,
             key: key.to_string(),
+            key_id: None,
             value,
             ttl_ms,
             confirm_nonce: None,
@@ -2723,7 +2806,48 @@ mod tests {
         ));
         // Spaces, colons, UTF-8 allowed.
         let special = validate_create_request(&mk("user profile:1 / 你好", RedisCreateValue::String { text: "".into() }, None)).unwrap();
-        assert_eq!(special, STANDARD.encode("user profile:1 / 你好"));
+        assert_eq!(special.key_id, STANDARD.encode("user profile:1 / 你好"));
+        assert_eq!(special.key_bytes, "user profile:1 / 你好".as_bytes());
+
+        // P1-1: key_id takes precedence over lossy key and preserves exact raw bytes (e.g. 0xFF).
+        let bin_id = STANDARD.encode([0xffu8]);
+        let bin_req = RedisCreateKeyRequest {
+            db: 0,
+            key: "\u{FFFD}".into(),
+            key_id: Some(bin_id.clone()),
+            value: RedisCreateValue::String { text: "raw".into() },
+            ttl_ms: None,
+            confirm_nonce: None,
+        };
+        let validated_bin = validate_create_request(&bin_req).unwrap();
+        assert_eq!(validated_bin.key_bytes, vec![0xffu8]);
+        assert_eq!(validated_bin.key_id, bin_id);
+        for bad_id in ["", "!!!not-base64!!!"] {
+            let req = RedisCreateKeyRequest {
+                db: 0,
+                key: "ignored".into(),
+                key_id: Some(bad_id.into()),
+                value: RedisCreateValue::String { text: "v".into() },
+                ttl_ms: None,
+                confirm_nonce: None,
+            };
+            assert!(
+                matches!(validate_create_request(&req), Err(RedisEditError::InvalidInput { .. })),
+                "expected InvalidInput for key_id={bad_id:?}"
+            );
+        }
+        let oversized_id = STANDARD.encode(vec![0xffu8; MAX_KEY_BYTES + 1]);
+        assert!(matches!(
+            validate_create_request(&RedisCreateKeyRequest {
+                db: 0,
+                key: "ignored".into(),
+                key_id: Some(oversized_id),
+                value: RedisCreateValue::String { text: "v".into() },
+                ttl_ms: None,
+                confirm_nonce: None,
+            }),
+            Err(RedisEditError::InvalidInput { .. })
+        ));
 
         // ttlMs bounds checked (including 0 and MAX_TTL_MS + 1).
         for bad_ttl in [0, (MAX_TTL_MS as u64) + 1, u64::MAX] {
@@ -2742,6 +2866,7 @@ mod tests {
         let bad_req = RedisCreateKeyRequest {
             db: 0,
             key: "k".into(),
+            key_id: None,
             value: RedisCreateValue::String { text: "v".into() },
             ttl_ms: Some(0),
             confirm_nonce: Some(intent.nonce.clone()),
@@ -2841,6 +2966,35 @@ mod tests {
             ] }, None)),
             Err(RedisEditError::TooLarge { .. })
         ));
+
+        // P2-4: synchronized MAX_CREATE_ITEMS cap and per-entry/score overhead byte accounting.
+        assert!(matches!(
+            validate_create_request(&mk("l", RedisCreateValue::List {
+                items: vec!["".into(); MAX_CREATE_ITEMS + 1],
+            }, None)),
+            Err(RedisEditError::TooLarge { .. })
+        ));
+        assert!(validate_create_request(&mk("l", RedisCreateValue::List {
+            items: vec!["".into(); MAX_CREATE_ITEMS],
+        }, None)).is_ok());
+        assert!(validate_create_request(&mk("h", RedisCreateValue::Hash {
+            entries: vec![RedisHashEntry { field: "f".into(), value: "x".repeat(MAX_EDITABLE_BYTES - ENTRY_OVERHEAD_BYTES - 1) }],
+        }, None)).is_ok());
+        assert!(matches!(
+            validate_create_request(&mk("h", RedisCreateValue::Hash {
+                entries: vec![RedisHashEntry { field: "f".into(), value: "x".repeat(MAX_EDITABLE_BYTES - ENTRY_OVERHEAD_BYTES) }],
+            }, None)),
+            Err(RedisEditError::TooLarge { .. })
+        ));
+        assert!(validate_create_request(&mk("z", RedisCreateValue::Zset {
+            entries: vec![RedisZsetEntry { member: "x".repeat(MAX_EDITABLE_BYTES - ENTRY_OVERHEAD_BYTES - SCORE_OVERHEAD_BYTES), score: 1.0 }],
+        }, None)).is_ok());
+        assert!(matches!(
+            validate_create_request(&mk("z", RedisCreateValue::Zset {
+                entries: vec![RedisZsetEntry { member: "x".repeat(MAX_EDITABLE_BYTES - ENTRY_OVERHEAD_BYTES - SCORE_OVERHEAD_BYTES + 1), score: 1.0 }],
+            }, None)),
+            Err(RedisEditError::TooLarge { .. })
+        ));
     }
 
     #[test]
@@ -2873,6 +3027,29 @@ mod tests {
             validate_create_exec_reply(vec![RValue::Int(2), RValue::Int(1)], 2, false),
             Err(RedisEditError::Other { .. })
         ));
+        // P2-1: PEXPIRE ServerError after write succeeded returns explicit partial-success message.
+        let pexpire_err = redis::ServerError::try_from(redis::make_extension_error(
+            "NOPERM".into(),
+            Some("no permissions to run 'pexpire'".into()),
+        ))
+        .unwrap();
+        let err = validate_create_exec_reply(
+            vec![RValue::Int(2), RValue::ServerError(pexpire_err)],
+            2,
+            true,
+        )
+        .unwrap_err();
+        match err {
+            RedisEditError::Other { message } => {
+                assert!(
+                    message.starts_with("Key was created, but setting expiration failed: "),
+                    "unexpected message: {message}"
+                );
+                assert!(message.contains("NOPERM"), "missing code in {message}");
+                assert!(message.contains("no permissions to run 'pexpire'"), "missing detail in {message}");
+            }
+            other => panic!("expected Other with explicit expiration failure, got {other:?}"),
+        }
 
         let res = RedisCreateKeyResult {
             db: 2,

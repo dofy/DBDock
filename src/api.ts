@@ -347,6 +347,7 @@ export interface RedisCreateKeyArgs {
   sid: string;
   db: number;
   key: string;
+  keyId?: string | null;
   value: RedisCreateValue;
   ttlMs?: number | null;
   confirmNonce?: string | null;

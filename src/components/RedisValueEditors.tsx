@@ -4,6 +4,7 @@ import { t, tf } from "../i18n";
 import { isImeKey } from "../layers";
 import {
   formatJsonText,
+  MAX_CREATE_ITEMS,
   MAX_EDITABLE_BYTES,
   nextRedisDraftRowId,
   utf8ByteLength,
@@ -223,6 +224,11 @@ export function RedisHashValueEditor({
           {t("At least one field is required.")}
         </p>
       )}
+      {validation.formError === "too_many_items" && (
+        <p className="redis-edit-inline-err" role="alert">
+          {tf("Too many items (maximum {max}).", { max: MAX_CREATE_ITEMS })}
+        </p>
+      )}
       {isOverLimit && (
         <p className="redis-edit-inline-err" role="alert">
           {tf("Value exceeds 1 MiB limit ({count} bytes).", { count: validation.totalBytes })}
@@ -342,6 +348,11 @@ export function RedisListValueEditor({
           {t("At least one item is required.")}
         </p>
       )}
+      {validation.formError === "too_many_items" && (
+        <p className="redis-edit-inline-err" role="alert">
+          {tf("Too many items (maximum {max}).", { max: MAX_CREATE_ITEMS })}
+        </p>
+      )}
       {isOverLimit && (
         <p className="redis-edit-inline-err" role="alert">
           {tf("Value exceeds 1 MiB limit ({count} bytes).", { count: validation.totalBytes })}
@@ -438,6 +449,11 @@ export function RedisSetValueEditor({
       {validation.formError === "empty_collection" && (
         <p className="redis-edit-inline-err" role="alert">
           {t("At least one member is required.")}
+        </p>
+      )}
+      {validation.formError === "too_many_items" && (
+        <p className="redis-edit-inline-err" role="alert">
+          {tf("Too many items (maximum {max}).", { max: MAX_CREATE_ITEMS })}
         </p>
       )}
       {isOverLimit && (
@@ -559,6 +575,11 @@ export function RedisZsetValueEditor({
       {validation.formError === "empty_collection" && (
         <p className="redis-edit-inline-err" role="alert">
           {t("At least one member is required.")}
+        </p>
+      )}
+      {validation.formError === "too_many_items" && (
+        <p className="redis-edit-inline-err" role="alert">
+          {tf("Too many items (maximum {max}).", { max: MAX_CREATE_ITEMS })}
         </p>
       )}
       {isOverLimit && (

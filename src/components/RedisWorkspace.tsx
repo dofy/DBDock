@@ -573,6 +573,7 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
     scanSeqRef.current++;
     pendingFocusIdRef.current = null;
     pendingFocusRestoreRef.current = null;
+    keysRef.current = [];
     setKeys([]);
     setCursor(null);
     setActiveKey(null);
@@ -945,6 +946,11 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
       };
       const existed = keysRef.current.some((k) => k.id === result.keyId);
       if (!existed) {
+        keysRef.current = mergeRedisKeys(
+          keysRef.current,
+          [{ key: result.key, id: result.keyId, type: result.keyType, ttl: -1 }],
+          false,
+        );
         setDbsize((n) => (n == null ? n : n + 1));
       }
       setKeys((prev) => {
@@ -985,6 +991,11 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
           }
           const existed = keysRef.current.some((k) => k.id === kv.id);
           if (recreated && !existed) {
+            keysRef.current = mergeRedisKeys(
+              keysRef.current,
+              [{ key: kv.key, id: kv.id, type: kv.type, ttl: kv.ttl }],
+              false,
+            );
             setDbsize((n) => (n == null ? n : n + 1));
           }
           setKeys((prev) => {
@@ -1009,6 +1020,11 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
             return;
           }
           if (isRedisKeyMissingError(e)) {
+            const existed = keysRef.current.some((k) => k.id === keyId);
+            if (existed) {
+              keysRef.current = keysRef.current.filter((k) => k.id !== keyId);
+              setDbsize((n) => (n == null ? n : Math.max(0, n - 1)));
+            }
             setKeys((prev) => prev.filter((k) => k.id !== keyId));
             if (selected?.id === keyId || activeKey?.id === keyId) {
               setSelected(null);
@@ -1031,6 +1047,11 @@ export function RedisWorkspace({ session, connectionName, env }: Props) {
 
   const handleDeletedRemotely = useCallback((keyId: string, modalGen: number) => {
     if (dbGenRef.current !== modalGen || !dbKnownRef.current) return;
+    const existed = keysRef.current.some((k) => k.id === keyId);
+    if (existed) {
+      keysRef.current = keysRef.current.filter((k) => k.id !== keyId);
+      setDbsize((n) => (n == null ? n : Math.max(0, n - 1)));
+    }
     setKeys((prev) => prev.filter((k) => k.id !== keyId));
     if (activeKey?.id === keyId || selected?.id === keyId) {
       setSelected(null);

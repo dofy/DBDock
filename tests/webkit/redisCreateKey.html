@@ -204,7 +204,7 @@
         }
         case "redis_create_key": {
           if (createHandler) return createHandler(args);
-          const id = encodeUtf8Base64(args.key);
+          const id = args.keyId ?? encodeUtf8Base64(args.key);
           if (keyRecords.has(id) && !keyRecords.get(id).missing) {
             return Promise.reject({ kind: "already_exists", message: "key already exists" });
           }
@@ -486,10 +486,11 @@
     assert(intentCall?.args?.opKind === "create_key", "prod intent opKind=create_key");
     assert(Boolean(createCall?.args?.confirmNonce), "prod create includes confirmNonce");
 
-    // 6. Deleted-key Recreate key in Edit String modal (preserves CRLF & ttlMs: null)
+    // 6. Deleted-key Recreate key in Edit String modal (preserves CRLF, ttlMs: null, keyId, and dbsize symmetry)
     seedKeys();
     mountWorkspace();
     const kABtn = await waitFor(() => document.querySelector(`button[data-key-id="${encodeUtf8Base64("k:a")}"]`), "k:a button");
+    assert(document.querySelector(".redis-db-count")?.textContent === "2 keys", "initial dbsize 2 keys");
     flushSync(() => kABtn.click());
     const editBtn = await waitFor(() => [...document.querySelectorAll(".redis-key-actions > button")][0], "Edit button");
     await flushFrames(2);
@@ -503,6 +504,7 @@
     };
     flushSync(() => [...eModal.querySelectorAll(".redis-edit-footer-right button")][1].click());
     const delBanner = await waitFor(() => eModal.querySelector(".redis-edit-conflict.is-deleted"), "deleted banner");
+    await waitFor(() => document.querySelector(".redis-db-count")?.textContent === "1 key", "dbsize decremented on remote delete");
     assertRowAligned([...delBanner.querySelectorAll(".redis-edit-conflict-actions > button")], `deleted-actions-${viewport}`, 28);
     const recreateBtn = [...delBanner.querySelectorAll(".redis-edit-conflict-actions > button")].find((b) => b.textContent.includes("Recreate key"));
     assert(Boolean(recreateBtn), "Recreate key button shown");
@@ -516,7 +518,7 @@
     assert(eModal.querySelector("textarea").value === "recreated\nline2", "recreate draft preserved on already_exists");
     createHandler = null;
 
-    // Now succeed and verify ttlMs: null + preserved CRLF bytes
+    // Now succeed and verify ttlMs: null + exact keyId + preserved CRLF bytes + dbsize symmetry
     flushSync(() => recreateBtn.click());
     const rDlg = await waitFor(() => document.querySelector("[role='alertdialog']"), "recreate confirm");
     assert(rDlg.textContent.includes("Original TTL will not be restored automatically."), "must warn about original TTL");
@@ -524,8 +526,60 @@
     flushSync(() => [...rDlg.querySelectorAll("button")].find((b) => b.textContent.trim() === "Recreate key").click());
     await waitFor(() => !document.querySelector(".redis-edit-modal"), "recreate closed modal");
     const recCall = ipcLog.find((x) => x.command === "redis_create_key");
+    assert(recCall?.args?.keyId === encodeUtf8Base64("k:a"), "recreate must pass exact keyId");
     assert(recCall?.args?.ttlMs === null, "recreate must send ttlMs: null");
     assert(recCall?.args?.value?.text === "recreated\r\nline2", "recreate must preserve CRLF bytes");
+    await waitFor(() => document.querySelector(".redis-db-count")?.textContent === "2 keys", "dbsize restored to 2 keys after recreate");
+
+    // 6b & 6c. P1-1: Binary (0xFF) key Recreate in BOTH non-production and production passes exact keyId ("/w==")
+    for (const isProdCase of [false, true]) {
+      const binKeyId = "/w==";
+      seedKeys([
+        [binKeyId, { id: binKeyId, key: "\uFFFD", type: "string", ttl: 60_000, size: 3, value: "old", fullText: "old", truncated: false, token: "v1:0:" + "9".repeat(64) }],
+      ]);
+      mountWorkspace({ env: isProdCase ? "production" : "local", connectionName: isProdCase ? "Prod Redis" : "Local Redis" });
+      const binBtn = await waitFor(() => document.querySelector(`button[data-key-id="${binKeyId}"]`), `bin key btn (${isProdCase})`);
+      flushSync(() => binBtn.click());
+      const binEditBtn = await waitFor(() => [...document.querySelectorAll(".redis-key-actions > button")][0], `bin edit btn (${isProdCase})`);
+      await flushFrames(2);
+      flushSync(() => binEditBtn.click());
+      const binModal = await waitFor(() => document.querySelector(".redis-edit-modal"), `bin edit modal (${isProdCase})`);
+      const binTa = await waitFor(() => binModal.querySelector("textarea"), `bin textarea (${isProdCase})`);
+      setNativeTextareaValue(binTa, isProdCase ? "prod-bin" : "dev-bin");
+      updateHandler = () => {
+        keyRecords.get(binKeyId).missing = true;
+        return Promise.reject({ kind: "not_found", message: "key no longer exists" });
+      };
+      if (isProdCase) {
+        flushSync(() => [...binModal.querySelectorAll(".redis-edit-footer-right button")][1].click());
+        const binSaveDlg = await waitFor(() => document.querySelector("[role='alertdialog']"), "bin prod save confirm");
+        flushSync(() => [...binSaveDlg.querySelectorAll("button")].find((b) => b.textContent.trim() === "Save changes").click());
+      } else {
+        flushSync(() => [...binModal.querySelectorAll(".redis-edit-footer-right button")][1].click());
+      }
+      const binDelBanner = await waitFor(() => binModal.querySelector(".redis-edit-conflict.is-deleted"), `bin deleted banner (${isProdCase})`);
+      const binRecreateBtn = [...binDelBanner.querySelectorAll(".redis-edit-conflict-actions > button")].find((b) => b.textContent.includes("Recreate key"));
+      assert(Boolean(binRecreateBtn), `bin recreate btn (${isProdCase})`);
+      ipcLog = [];
+      flushSync(() => binRecreateBtn.click());
+      const binDlg = await waitFor(() => document.querySelector("[role='alertdialog']"), `bin recreate confirm (${isProdCase})`);
+      if (isProdCase) {
+        assert(binDlg.textContent.includes("[0xff]"), "prod binary recreate confirm must include [0xff] hex disambiguation");
+      } else {
+        assert(!binDlg.textContent.includes("[0xff]"), "non-prod binary recreate confirm stays clean without [0xff]");
+      }
+      flushSync(() => [...binDlg.querySelectorAll("button")].find((b) => b.textContent.trim() === "Recreate key").click());
+      await waitFor(() => !document.querySelector(".redis-edit-modal"), `bin recreate closed (${isProdCase})`);
+      const binCreateCall = ipcLog.find((x) => x.command === "redis_create_key");
+      assert(binCreateCall?.args?.keyId === binKeyId, `binary recreate must pass exact keyId /w== (${isProdCase})`);
+      assert(binCreateCall?.args?.ttlMs === null, `binary recreate must send ttlMs: null (${isProdCase})`);
+      if (isProdCase) {
+        const binIntentCall = ipcLog.find((x) => x.command === "redis_write_intent");
+        assert(binIntentCall?.args?.keyId === binKeyId && binIntentCall?.args?.opKind === "create_key", "prod binary intent must bind exact keyId");
+        assert(Boolean(binCreateCall?.args?.confirmNonce), "prod binary recreate must include confirmNonce");
+      }
+      assert(keyRecords.has(binKeyId) && !keyRecords.get(binKeyId).missing, `binary key restored under /w== (${isProdCase})`);
+    }
 
     // 7. B2 P2-1 regression: saving key A then switching to key B does NOT steal focus onto B's Edit button
     seedKeys();

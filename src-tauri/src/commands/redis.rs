@@ -125,6 +125,7 @@ pub(crate) async fn redis_create_key(
     sid: String,
     db: u32,
     key: String,
+    key_id: Option<String>,
     value: RedisCreateValue,
     ttl_ms: Option<u64>,
     confirm_nonce: Option<String>,
@@ -134,6 +135,7 @@ pub(crate) async fn redis_create_key(
     let req = RedisCreateKeyRequest {
         db,
         key,
+        key_id,
         value,
         ttl_ms,
         confirm_nonce,

@@ -231,6 +231,66 @@ test("5-type create validation covers empty, duplicate, non-finite score, 1 MiB,
   );
 });
 
+test("P2-4: MAX_CREATE_ITEMS cap and per-entry/score overhead byte accounting match Rust", () => {
+  assert.equal(helpers.MAX_CREATE_ITEMS, 10_000);
+  assert.equal(helpers.ENTRY_OVERHEAD_BYTES, 16);
+  assert.equal(helpers.SCORE_OVERHEAD_BYTES, 8);
+
+  const overItems = Array.from({ length: helpers.MAX_CREATE_ITEMS + 1 }, (_, i) => ({
+    id: `l-${i}`,
+    value: "",
+  }));
+  assert.equal(helpers.validateRedisListDraft(overItems).formError, "too_many_items");
+  const exactItems = overItems.slice(0, helpers.MAX_CREATE_ITEMS);
+  assert.equal(helpers.validateRedisListDraft(exactItems).ok, true);
+  assert.equal(
+    helpers.validateRedisListDraft(exactItems).totalBytes,
+    helpers.MAX_CREATE_ITEMS * helpers.ENTRY_OVERHEAD_BYTES,
+  );
+
+  // Hash overhead: 16 + field(1) + value
+  assert.equal(
+    helpers.validateRedisHashDraft([
+      { id: "1", field: "f", value: "x".repeat(helpers.MAX_EDITABLE_BYTES - helpers.ENTRY_OVERHEAD_BYTES - 1) },
+    ]).ok,
+    true,
+  );
+  assert.equal(
+    helpers.validateRedisHashDraft([
+      { id: "1", field: "f", value: "x".repeat(helpers.MAX_EDITABLE_BYTES - helpers.ENTRY_OVERHEAD_BYTES) },
+    ]).formError,
+    "too_large",
+  );
+
+  // Set overhead: 16 + member
+  assert.equal(
+    helpers.validateRedisSetDraft([
+      { id: "1", member: "x".repeat(helpers.MAX_EDITABLE_BYTES - helpers.ENTRY_OVERHEAD_BYTES) },
+    ]).ok,
+    true,
+  );
+  assert.equal(
+    helpers.validateRedisSetDraft([
+      { id: "1", member: "x".repeat(helpers.MAX_EDITABLE_BYTES - helpers.ENTRY_OVERHEAD_BYTES + 1) },
+    ]).formError,
+    "too_large",
+  );
+
+  // Zset overhead: 16 + 8 (score) + member
+  assert.equal(
+    helpers.validateRedisZsetDraft([
+      { id: "1", member: "x".repeat(helpers.MAX_EDITABLE_BYTES - helpers.ENTRY_OVERHEAD_BYTES - helpers.SCORE_OVERHEAD_BYTES), score: "1" },
+    ]).ok,
+    true,
+  );
+  assert.equal(
+    helpers.validateRedisZsetDraft([
+      { id: "1", member: "x".repeat(helpers.MAX_EDITABLE_BYTES - helpers.ENTRY_OVERHEAD_BYTES - helpers.SCORE_OVERHEAD_BYTES + 1), score: "1" },
+    ]).formError,
+    "too_large",
+  );
+});
+
 test("isRedisCreateDraftDirty tracks user edits without false positives", () => {
   const drafts = helpers.createEmptyRedisDrafts();
   assert.equal(
@@ -294,6 +354,7 @@ test("B3 UI i18n keys exist across all 4 locales", () => {
     "Recreate this key with your draft ({count} bytes)? Original TTL will not be restored automatically.",
     "Your draft is preserved below. Close to discard, or recreate the key with your draft.",
     "Wait for the current operation to finish.",
+    "Too many items (maximum {max}).",
   ];
   for (const language of ["zh-CN", "zh-TW", "ja"]) {
     updateSettings({ language });

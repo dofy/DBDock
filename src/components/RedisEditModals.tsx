@@ -631,6 +631,7 @@ export function RedisEditStringModal({
         sid,
         db,
         key: keyName,
+        keyId,
         value: { kind: "string", text: restoredValue },
         ttlMs: null,
         confirmNonce,

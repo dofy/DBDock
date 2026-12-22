@@ -1032,4 +1032,5 @@ Object.assign(extraMessages, {
   'Original TTL will not be restored automatically.': ['原有 TTL 不会自动恢复。', '原有 TTL 不會自動恢復。', '元の TTL は自動的に復元されません。'],
   'Recreate this key with your draft ({count} bytes)? Original TTL will not be restored automatically.': ['使用你的草稿（{count} 字节）重建此键？原有 TTL 不会自动恢复。', '使用你的草稿（{count} 位元組）重建此鍵？原有 TTL 不會自動恢復。', '下書き（{count} バイト）でこのキーを再作成しますか？元の TTL は自動的に復元されません。'],
   'Your draft is preserved below. Close to discard, or recreate the key with your draft.': ['你的草稿已保留在下方。关闭将丢弃，或使用草稿重建该键。', '你的草稿已保留在下方。關閉將捨棄，或使用草稿重建該鍵。', '下書きは保持されています。閉じると破棄するか、下書きでキーを再作成できます。'],
+  'Too many items (maximum {max}).': ['项数过多（上限 {max}）。', '項目過多（上限 {max}）。', '項目が多すぎます（上限 {max}）。'],
 });

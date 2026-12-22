@@ -13,6 +13,15 @@ import { tryFormatJson } from "./tableViewHelpers";
 /** Maximum editable string size in bytes (1 MiB), matching Rust backend. */
 export const MAX_EDITABLE_BYTES = 1_048_576;
 
+/** Maximum number of entries/items/members when creating a collection key, matching Rust backend. */
+export const MAX_CREATE_ITEMS = 10_000;
+
+/** Fixed per-entry overhead charged against `MAX_EDITABLE_BYTES`, matching Rust backend. */
+export const ENTRY_OVERHEAD_BYTES = 16;
+
+/** Fixed score byte overhead charged per sorted-set entry, matching Rust backend. */
+export const SCORE_OVERHEAD_BYTES = 8;
+
 /** Upper bound for TTL in milliseconds (2^53 - 1), matching Rust backend. */
 export const MAX_TTL_MS = 9_007_199_254_740_991;
 
@@ -489,12 +498,14 @@ export function parseZsetScore(raw: string): ZsetScoreParseResult {
   return { ok: true, score: n };
 }
 
+export type RedisCollectionFormError = "empty_collection" | "too_many_items" | "too_large" | null;
+
 export interface RedisHashValidation {
   ok: boolean;
   totalBytes: number;
   emptyFieldIds: Set<string>;
   duplicateFieldIds: Set<string>;
-  formError: "empty_collection" | "too_large" | null;
+  formError: RedisCollectionFormError;
   entries: RedisHashEntry[];
 }
 
@@ -505,7 +516,7 @@ export function validateRedisHashDraft(rows: RedisHashDraftRow[]): RedisHashVali
   let totalBytes = 0;
 
   for (const row of rows) {
-    totalBytes += utf8ByteLength(row.field) + utf8ByteLength(row.value);
+    totalBytes += ENTRY_OVERHEAD_BYTES + utf8ByteLength(row.field) + utf8ByteLength(row.value);
     if (row.field.length === 0) {
       emptyFieldIds.add(row.id);
     } else {
@@ -518,8 +529,9 @@ export function validateRedisHashDraft(rows: RedisHashDraftRow[]): RedisHashVali
     }
   }
 
-  let formError: RedisHashValidation["formError"] = null;
+  let formError: RedisCollectionFormError = null;
   if (rows.length === 0) formError = "empty_collection";
+  else if (rows.length > MAX_CREATE_ITEMS) formError = "too_many_items";
   else if (totalBytes > MAX_EDITABLE_BYTES) formError = "too_large";
 
   const ok = formError === null && emptyFieldIds.size === 0 && duplicateFieldIds.size === 0;
@@ -536,17 +548,18 @@ export function validateRedisHashDraft(rows: RedisHashDraftRow[]): RedisHashVali
 export interface RedisListValidation {
   ok: boolean;
   totalBytes: number;
-  formError: "empty_collection" | "too_large" | null;
+  formError: RedisCollectionFormError;
   items: string[];
 }
 
 export function validateRedisListDraft(rows: RedisListDraftRow[]): RedisListValidation {
   let totalBytes = 0;
   for (const row of rows) {
-    totalBytes += utf8ByteLength(row.value);
+    totalBytes += ENTRY_OVERHEAD_BYTES + utf8ByteLength(row.value);
   }
-  let formError: RedisListValidation["formError"] = null;
+  let formError: RedisCollectionFormError = null;
   if (rows.length === 0) formError = "empty_collection";
+  else if (rows.length > MAX_CREATE_ITEMS) formError = "too_many_items";
   else if (totalBytes > MAX_EDITABLE_BYTES) formError = "too_large";
   return {
     ok: formError === null,
@@ -560,7 +573,7 @@ export interface RedisSetValidation {
   ok: boolean;
   totalBytes: number;
   duplicateMemberIds: Set<string>;
-  formError: "empty_collection" | "too_large" | null;
+  formError: RedisCollectionFormError;
   members: string[];
 }
 
@@ -570,7 +583,7 @@ export function validateRedisSetDraft(rows: RedisSetDraftRow[]): RedisSetValidat
   let totalBytes = 0;
 
   for (const row of rows) {
-    totalBytes += utf8ByteLength(row.member);
+    totalBytes += ENTRY_OVERHEAD_BYTES + utf8ByteLength(row.member);
     counts.set(row.member, (counts.get(row.member) ?? 0) + 1);
   }
   for (const row of rows) {
@@ -579,8 +592,9 @@ export function validateRedisSetDraft(rows: RedisSetDraftRow[]): RedisSetValidat
     }
   }
 
-  let formError: RedisSetValidation["formError"] = null;
+  let formError: RedisCollectionFormError = null;
   if (rows.length === 0) formError = "empty_collection";
+  else if (rows.length > MAX_CREATE_ITEMS) formError = "too_many_items";
   else if (totalBytes > MAX_EDITABLE_BYTES) formError = "too_large";
 
   return {
@@ -597,7 +611,7 @@ export interface RedisZsetValidation {
   totalBytes: number;
   duplicateMemberIds: Set<string>;
   scoreErrors: Map<string, "empty" | "invalid">;
-  formError: "empty_collection" | "too_large" | null;
+  formError: RedisCollectionFormError;
   entries: RedisZsetEntry[];
 }
 
@@ -609,7 +623,7 @@ export function validateRedisZsetDraft(rows: RedisZsetDraftRow[]): RedisZsetVali
   let totalBytes = 0;
 
   for (const row of rows) {
-    totalBytes += utf8ByteLength(row.member);
+    totalBytes += ENTRY_OVERHEAD_BYTES + SCORE_OVERHEAD_BYTES + utf8ByteLength(row.member);
     counts.set(row.member, (counts.get(row.member) ?? 0) + 1);
     const parsed = parseZsetScore(row.score);
     if (parsed.ok) {
@@ -625,8 +639,9 @@ export function validateRedisZsetDraft(rows: RedisZsetDraftRow[]): RedisZsetVali
     }
   }
 
-  let formError: RedisZsetValidation["formError"] = null;
+  let formError: RedisCollectionFormError = null;
   if (rows.length === 0) formError = "empty_collection";
+  else if (rows.length > MAX_CREATE_ITEMS) formError = "too_many_items";
   else if (totalBytes > MAX_EDITABLE_BYTES) formError = "too_large";
 
   return {
