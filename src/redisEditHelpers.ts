@@ -36,6 +36,7 @@ const MIN_REDIS_VERSION: ParsedRedisVersion = { major: 6, minor: 0, patch: 9 };
 const KNOWN_ERROR_KINDS = new Set<RedisEditErrorKind>([
   "conflict",
   "not_found",
+  "already_exists",
   "confirmation_required",
   "db_mismatch",
   "too_large",

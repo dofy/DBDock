@@ -980,3 +980,307 @@ async fn redis_edit_b1_real_server() {
         Err(other_err) => panic!("unexpected error on 1ms PEXPIRE: {other_err:?}"),
     }
 }
+
+#[tokio::test]
+#[ignore = "requires redis-server in PATH"]
+async fn redis_create_b3_real_server() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use crate::redis_edit::{
+        self, NonceStore, RedisCreateKeyRequest, RedisCreateValue, RedisEditError,
+        RedisHashEntry, RedisVersion, RedisWriteOpKind, RedisZsetEntry, UpdateHookBarrier,
+        UpdateHooks,
+    };
+
+    let server = TempRedisServer::start().await;
+    let mut admin = server.admin_conn().await;
+    let mut other = server.admin_conn().await;
+
+    let (sess, _ver, _) = open_session(&cfg(Kind::Redis, "127.0.0.1", server.port, "", ""), Secrets::default())
+        .await
+        .unwrap();
+    let Conn::Redis(r) = &sess.conn else { panic!("expected Redis session") };
+    let nonces = NonceStore::default();
+    let sid = "it-b3-dev";
+
+    // 1. All 5 types without TTL (PTTL == -1).
+    let str_res = redis_edit::create_key(r, &nonces, sid, RedisCreateKeyRequest {
+        db: 0,
+        key: "b3:str space".into(),
+        value: RedisCreateValue::String { text: "hello\r\nworld".into() },
+        ttl_ms: None,
+        confirm_nonce: None,
+    }).await.unwrap();
+    assert_eq!(str_res.key_type, "string");
+    assert_eq!(str_res.key_id, STANDARD.encode("b3:str space"));
+    assert_eq!(redis::cmd("GET").arg("b3:str space").query_async::<String>(&mut admin).await.unwrap(), "hello\r\nworld");
+    assert_eq!(redis::cmd("PTTL").arg("b3:str space").query_async::<i64>(&mut admin).await.unwrap(), -1);
+
+    let empty_str_res = redis_edit::create_key(r, &nonces, sid, RedisCreateKeyRequest {
+        db: 0,
+        key: "b3:empty".into(),
+        value: RedisCreateValue::String { text: "".into() },
+        ttl_ms: None,
+        confirm_nonce: None,
+    }).await.unwrap();
+    assert_eq!(empty_str_res.key_type, "string");
+    assert_eq!(redis::cmd("GET").arg("b3:empty").query_async::<String>(&mut admin).await.unwrap(), "");
+
+    let hash_res = redis_edit::create_key(r, &nonces, sid, RedisCreateKeyRequest {
+        db: 0,
+        key: "b3:hash".into(),
+        value: RedisCreateValue::Hash {
+            entries: vec![
+                RedisHashEntry { field: "a".into(), value: "1".into() },
+                RedisHashEntry { field: "b".into(), value: "".into() },
+            ],
+        },
+        ttl_ms: None,
+        confirm_nonce: None,
+    }).await.unwrap();
+    assert_eq!(hash_res.key_type, "hash");
+    assert_eq!(redis::cmd("HLEN").arg("b3:hash").query_async::<i64>(&mut admin).await.unwrap(), 2);
+    assert_eq!(redis::cmd("PTTL").arg("b3:hash").query_async::<i64>(&mut admin).await.unwrap(), -1);
+
+    let set_res = redis_edit::create_key(r, &nonces, sid, RedisCreateKeyRequest {
+        db: 0,
+        key: "b3:set".into(),
+        value: RedisCreateValue::Set { members: vec!["x".into(), "".into()] },
+        ttl_ms: None,
+        confirm_nonce: None,
+    }).await.unwrap();
+    assert_eq!(set_res.key_type, "set");
+    assert_eq!(redis::cmd("SCARD").arg("b3:set").query_async::<i64>(&mut admin).await.unwrap(), 2);
+    assert_eq!(redis::cmd("PTTL").arg("b3:set").query_async::<i64>(&mut admin).await.unwrap(), -1);
+
+    let zset_res = redis_edit::create_key(r, &nonces, sid, RedisCreateKeyRequest {
+        db: 0,
+        key: "b3:zset".into(),
+        value: RedisCreateValue::Zset {
+            entries: vec![
+                RedisZsetEntry { member: "m1".into(), score: -1.5 },
+                RedisZsetEntry { member: "m2".into(), score: 42.25 },
+            ],
+        },
+        ttl_ms: None,
+        confirm_nonce: None,
+    }).await.unwrap();
+    assert_eq!(zset_res.key_type, "zset");
+    assert_eq!(redis::cmd("ZCARD").arg("b3:zset").query_async::<i64>(&mut admin).await.unwrap(), 2);
+    assert_eq!(redis::cmd("PTTL").arg("b3:zset").query_async::<i64>(&mut admin).await.unwrap(), -1);
+
+    let list_res = redis_edit::create_key(r, &nonces, sid, RedisCreateKeyRequest {
+        db: 0,
+        key: "b3:list".into(),
+        value: RedisCreateValue::List { items: vec!["first".into(), "".into(), "first".into()] },
+        ttl_ms: None,
+        confirm_nonce: None,
+    }).await.unwrap();
+    assert_eq!(list_res.key_type, "list");
+    assert_eq!(redis::cmd("LRANGE").arg("b3:list").arg(0).arg(-1).query_async::<Vec<String>>(&mut admin).await.unwrap(), vec!["first", "", "first"]);
+    assert_eq!(redis::cmd("PTTL").arg("b3:list").query_async::<i64>(&mut admin).await.unwrap(), -1);
+
+    // 2. All 5 types WITH atomic initial TTL.
+    for (key, value) in [
+        ("b3:ttl:str", RedisCreateValue::String { text: "v".into() }),
+        ("b3:ttl:hash", RedisCreateValue::Hash { entries: vec![RedisHashEntry { field: "f".into(), value: "v".into() }] }),
+        ("b3:ttl:set", RedisCreateValue::Set { members: vec!["m".into()] }),
+        ("b3:ttl:zset", RedisCreateValue::Zset { entries: vec![RedisZsetEntry { member: "m".into(), score: 1.0 }] }),
+        ("b3:ttl:list", RedisCreateValue::List { items: vec!["i".into()] }),
+    ] {
+        redis_edit::create_key(r, &nonces, sid, RedisCreateKeyRequest {
+            db: 0,
+            key: key.into(),
+            value,
+            ttl_ms: Some(60_000),
+            confirm_nonce: None,
+        }).await.unwrap();
+        let pttl: i64 = redis::cmd("PTTL").arg(key).query_async(&mut admin).await.unwrap();
+        assert!(pttl > 30_000 && pttl <= 60_000, "expected atomic TTL on {key}, got {pttl}");
+    }
+
+    // 3. NX guard: existing key of same or different type is NEVER overwritten or merged.
+    assert!(matches!(
+        redis_edit::create_key(r, &nonces, sid, RedisCreateKeyRequest {
+            db: 0,
+            key: "b3:str space".into(),
+            value: RedisCreateValue::String { text: "overwrite".into() },
+            ttl_ms: None,
+            confirm_nonce: None,
+        }).await,
+        Err(RedisEditError::AlreadyExists { .. })
+    ));
+    assert_eq!(redis::cmd("GET").arg("b3:str space").query_async::<String>(&mut admin).await.unwrap(), "hello\r\nworld");
+
+    assert!(matches!(
+        redis_edit::create_key(r, &nonces, sid, RedisCreateKeyRequest {
+            db: 0,
+            key: "b3:hash".into(),
+            value: RedisCreateValue::Hash { entries: vec![RedisHashEntry { field: "c".into(), value: "3".into() }] },
+            ttl_ms: None,
+            confirm_nonce: None,
+        }).await,
+        Err(RedisEditError::AlreadyExists { .. })
+    ));
+    assert_eq!(redis::cmd("HLEN").arg("b3:hash").query_async::<i64>(&mut admin).await.unwrap(), 2);
+    assert!(matches!(
+        redis_edit::create_key(r, &nonces, sid, RedisCreateKeyRequest {
+            db: 0,
+            key: "b3:hash".into(),
+            value: RedisCreateValue::String { text: "clobber".into() },
+            ttl_ms: None,
+            confirm_nonce: None,
+        }).await,
+        Err(RedisEditError::AlreadyExists { .. })
+    ));
+    assert_eq!(redis::cmd("TYPE").arg("b3:hash").query_async::<String>(&mut admin).await.unwrap(), "hash");
+
+    // 4. Active session DB mismatch rejected before any write.
+    assert!(matches!(
+        redis_edit::create_key(r, &nonces, sid, RedisCreateKeyRequest {
+            db: 1,
+            key: "b3:wrongdb".into(),
+            value: RedisCreateValue::String { text: "nope".into() },
+            ttl_ms: None,
+            confirm_nonce: None,
+        }).await,
+        Err(RedisEditError::DbMismatch { .. })
+    ));
+    assert_eq!(redis::cmd("EXISTS").arg("b3:wrongdb").query_async::<i64>(&mut admin).await.unwrap(), 0);
+
+    // 5. Concurrent WATCH race while creating a hash -> EXEC Nil -> Conflict with ZERO merge.
+    let (w_reached_tx, w_reached_rx) = tokio::sync::oneshot::channel();
+    let (w_proceed_tx, w_proceed_rx) = tokio::sync::oneshot::channel();
+    let create_fut = redis_edit::create_key_with_hooks(
+        r,
+        &nonces,
+        sid,
+        RedisCreateKeyRequest {
+            db: 0,
+            key: "b3:race_hash".into(),
+            value: RedisCreateValue::Hash { entries: vec![RedisHashEntry { field: "ours".into(), value: "1".into() }] },
+            ttl_ms: Some(60_000),
+            confirm_nonce: None,
+        },
+        UpdateHooks {
+            after_watch: Some(UpdateHookBarrier { reached: w_reached_tx, proceed: w_proceed_rx }),
+            after_exec: None,
+        },
+    );
+    let race_writer = async {
+        w_reached_rx.await.unwrap();
+        let _: () = redis::cmd("HSET").arg("b3:race_hash").arg("theirs").arg("2").query_async(&mut other).await.unwrap();
+        w_proceed_tx.send(()).unwrap();
+    };
+    let (race_res, ()) = tokio::join!(create_fut, race_writer);
+    assert!(matches!(race_res, Err(RedisEditError::Conflict { .. })), "expected Conflict on EXEC Nil, got {race_res:?}");
+    assert_eq!(redis::cmd("HLEN").arg("b3:race_hash").query_async::<i64>(&mut admin).await.unwrap(), 1);
+    assert_eq!(redis::cmd("HGET").arg("b3:race_hash").arg("theirs").query_async::<String>(&mut admin).await.unwrap(), "2");
+    assert_eq!(redis::cmd("PTTL").arg("b3:race_hash").query_async::<i64>(&mut admin).await.unwrap(), -1);
+
+    // 6. ACL -multi refusal -> zero partial write.
+    let snap = redis_edit::snapshot(r, 0, &str_res.key_id).await.unwrap();
+    let supports_pexpiretime = redis_edit::parse_redis_version(&snap.server_version)
+        .is_some_and(RedisVersion::supports_pexpiretime);
+    let mut nomulti_cmd = redis::cmd("ACL");
+    for token in [
+        "SETUSER", "b3nomulti", "on", ">b3nmpass", "~*",
+        "+watch", "+unwatch", "+exists", "+select", "+info", "+ping",
+        "+hset", "+pexpire", "-multi",
+    ] {
+        nomulti_cmd.arg(token);
+    }
+    if supports_pexpiretime {
+        nomulti_cmd.arg("+pexpiretime");
+    }
+    let _: () = nomulti_cmd.query_async(&mut admin).await.unwrap();
+    let (nm_sess, _, _) = open_session(&cfg(Kind::Redis, "127.0.0.1", server.port, "b3nomulti", ""), pw("b3nmpass"))
+        .await
+        .unwrap();
+    let Conn::Redis(nm_r) = &nm_sess.conn else { panic!("expected Redis session") };
+    assert!(matches!(
+        redis_edit::create_key(nm_r, &nonces, "it-b3-nm", RedisCreateKeyRequest {
+            db: 0,
+            key: "b3:nomulti_hash".into(),
+            value: RedisCreateValue::Hash { entries: vec![RedisHashEntry { field: "f".into(), value: "v".into() }] },
+            ttl_ms: Some(30_000),
+            confirm_nonce: None,
+        }).await,
+        Err(RedisEditError::AclDenied { .. })
+    ));
+    assert_eq!(redis::cmd("EXISTS").arg("b3:nomulti_hash").query_async::<i64>(&mut admin).await.unwrap(), 0);
+
+    // 7. ACL NOPERM read-only user.
+    let mut ro_acl_cmd = redis::cmd("ACL");
+    for token in [
+        "SETUSER", "b3ro", "on", ">b3ropass", "~*",
+        "+info", "+select", "+watch", "+unwatch", "+exists",
+        "+multi", "+exec", "+discard", "+ping", "-@write",
+    ] {
+        ro_acl_cmd.arg(token);
+    }
+    let _: () = ro_acl_cmd.query_async(&mut admin).await.unwrap();
+    let (ro_sess, _, _) = open_session(&cfg(Kind::Redis, "127.0.0.1", server.port, "b3ro", ""), pw("b3ropass"))
+        .await
+        .unwrap();
+    let Conn::Redis(ro_r) = &ro_sess.conn else { panic!("expected Redis session") };
+    assert!(matches!(
+        redis_edit::create_key(ro_r, &nonces, "it-b3-ro", RedisCreateKeyRequest {
+            db: 0,
+            key: "b3:ro_str".into(),
+            value: RedisCreateValue::String { text: "nope".into() },
+            ttl_ms: None,
+            confirm_nonce: None,
+        }).await,
+        Err(RedisEditError::AclDenied { .. })
+    ));
+    assert_eq!(redis::cmd("EXISTS").arg("b3:ro_str").query_async::<i64>(&mut admin).await.unwrap(), 0);
+
+    // 8. Production confirmation nonce enforcement (invalid ttlMs does not burn valid nonce).
+    let mut prod_cfg = cfg(Kind::Redis, "127.0.0.1", server.port, "", "");
+    prod_cfg.env = "production".into();
+    let (prod_sess, _, _) = open_session(&prod_cfg, Secrets::default()).await.unwrap();
+    let Conn::Redis(prod_r) = &prod_sess.conn else { panic!("expected Redis session") };
+    let prod_sid = "it-b3-prod";
+    let prod_key_id = STANDARD.encode("b3:prod_k");
+
+    assert!(matches!(
+        redis_edit::create_key(prod_r, &nonces, prod_sid, RedisCreateKeyRequest {
+            db: 0, key: "b3:prod_k".into(), value: RedisCreateValue::String { text: "no".into() },
+            ttl_ms: None, confirm_nonce: None,
+        }).await,
+        Err(RedisEditError::ConfirmationRequired { .. })
+    ));
+    let wrong_op = redis_edit::write_intent(&nonces, prod_sid, 0, &prod_key_id, RedisWriteOpKind::StringSet).unwrap();
+    assert!(matches!(
+        redis_edit::create_key(prod_r, &nonces, prod_sid, RedisCreateKeyRequest {
+            db: 0, key: "b3:prod_k".into(), value: RedisCreateValue::String { text: "no".into() },
+            ttl_ms: None, confirm_nonce: Some(wrong_op.nonce),
+        }).await,
+        Err(RedisEditError::ConfirmationRequired { .. })
+    ));
+
+    let valid = redis_edit::write_intent(&nonces, prod_sid, 0, &prod_key_id, RedisWriteOpKind::CreateKey).unwrap();
+    // Invalid ttlMs rejected BEFORE consuming valid nonce.
+    assert!(matches!(
+        redis_edit::create_key(prod_r, &nonces, prod_sid, RedisCreateKeyRequest {
+            db: 0, key: "b3:prod_k".into(), value: RedisCreateValue::String { text: "ok".into() },
+            ttl_ms: Some(0), confirm_nonce: Some(valid.nonce.clone()),
+        }).await,
+        Err(RedisEditError::InvalidInput { .. })
+    ));
+    // Now valid nonce still succeeds once.
+    redis_edit::create_key(prod_r, &nonces, prod_sid, RedisCreateKeyRequest {
+        db: 0, key: "b3:prod_k".into(), value: RedisCreateValue::String { text: "ok".into() },
+        ttl_ms: Some(30_000), confirm_nonce: Some(valid.nonce.clone()),
+    }).await.unwrap();
+    assert_eq!(redis::cmd("GET").arg("b3:prod_k").query_async::<String>(&mut admin).await.unwrap(), "ok");
+    // Reuse fails.
+    assert!(matches!(
+        redis_edit::create_key(prod_r, &nonces, prod_sid, RedisCreateKeyRequest {
+            db: 0, key: "b3:prod_k".into(), value: RedisCreateValue::String { text: "again".into() },
+            ttl_ms: None, confirm_nonce: Some(valid.nonce),
+        }).await,
+        Err(RedisEditError::ConfirmationRequired { .. })
+    ));
+}

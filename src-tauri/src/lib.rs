@@ -201,6 +201,7 @@ pub fn run() {
             commands::redis::redis_edit_snapshot,
             commands::redis::redis_write_intent,
             commands::redis::redis_update,
+            commands::redis::redis_create_key,
             commands::mongo::mongo_databases,
             commands::mongo::mongo_collections,
             commands::mongo::mongo_find,
