@@ -63,7 +63,7 @@ export const AUTH_BOUNDARIES = [
   "被测安装包：机主另行批准、预构建并校验摘要（scope.appSha256），只复制到专用测试账户 HOME；不得在测试机上运行 pnpm install:local 或构建来准备",
   "N7：只在本轮新建的合成 PostgreSQL/MySQL 容器中建表写入并删除，文件只落在 <run>/work；不触达用户数据",
   "N4：只读项；准备阶段仅在本轮合成容器内创建只读账户（管理员写入限于该容器），探针不执行写入",
-  "N4W：合成写入须单独授权并确认 synthetic-write-target，不能借 N4 授权扩大；Redis 写入只落在本轮容器内本轮随机前缀的键，结束时删除",
+  "N4W：合成写入须单独授权并确认 synthetic-write-target，不能借 N4 授权扩大；Redis 写入只落在本轮容器内本轮随机前缀的键，结束时删除；生产确认只借指向本轮容器、标记为 production 的合成会话",
   "N2：系统剪贴板须在授权中单独设 scope.clipboard=true；开始时覆盖原剪贴板且不恢复；网格暂存从不提交，脚本只读打开本轮合成 SQLite 核对底层数据",
   "N5：Docker 写入仅限本轮合成 Redis 容器中的一个键；VoiceOver 朗读采集须另设 scope.voiceOverCapture=true，否则仅人工见证",
 ];
@@ -986,7 +986,7 @@ export const ITEMS = [
     id: "N4W",
     title: "真实协议合成写入",
     section8:
-      "仅在本轮新建的合成容器内验证写入路径，须单独授权并确认 synthetic-write-target，不得借 N4 授权扩大。1.6.0：MongoDB $ 前缀字段读写（#21）；1.6.1：Redis 编辑 CRLF、TTL、冲突与 PERSIST（#35、#37、#39、#40）及偏斜列表（#42），String/Hash/Set/ZSet/List 五型经产品后端编辑路径的值与 TTL 编辑、新建与删除后重建（不含编辑弹窗 UI）；EXPLAIN 与 ANALYZE 区分。分组：无人值守（单独授权）",
+      "仅在本轮新建的合成容器内验证写入路径，须单独授权并确认 synthetic-write-target，不得借 N4 授权扩大。1.6.0：MongoDB $ 前缀字段读写（#21）；1.6.1：Redis 编辑 CRLF、TTL、冲突与 PERSIST（#35、#37、#39、#40）及偏斜列表（#42），String/Hash/Set/ZSet/List 五型经产品后端编辑路径的值与 TTL 编辑、新建、删除后重建与生产确认（N4W 无桌面，编辑弹窗、草稿、确认框与 Recreate 按钮无真实 UI 写入见证，需另立项授权）；EXPLAIN 与 ANALYZE 区分。分组：无人值守（单独授权）",
     group: "unattended",
     needs: { docker: true, desktop: false },
     prerequisites: [...DOCKER_PRE, "授权 acknowledgements 含 synthetic-write-target"],
@@ -1016,9 +1016,12 @@ export const ITEMS = [
       cargo("mongo-driver", "it::mongo", ["mongo-port"], "MongoDB 驱动读写与 $ 前缀字段", "随机库中插入、替换、Shell 读取均无损，结束时删除该库"),
       cargo("redis-edit", "it::native_redis_edit", [],
         "Redis 编辑：CRLF 保真、TTL 保留、并发冲突与 PERSIST", "编辑后 TTL 仍在；过期 token 返回 Conflict 且保留远端值；PERSIST 后 PTTL=-1；删除测试键"),
-      cargo("redis-types", "it::native_redis_types", [],
-        "Redis 五型编辑、新建与删除后重建（产品后端编辑路径）",
-        "按 api.ts 的 IPC 载荷形状构造请求，经 redis_create_key / redis_update / redis_delete 背后的同一函数在本轮 Redis 中写本轮随机前缀键：String 含 CRLF 的值编辑保留绝对过期时间，TTL 设置与移除不改值；Hash 字段、Set 成员、ZSet 成员与分数、List 元素的整体替换后完整值与期望逐项相等（含未改动元素与 CRLF），类型与 PEXPIRETIME 不变；并发改动返回 Conflict 且保留远端值；删除后保存返回 NotFound 且不重建，Recreate 写回草稿且不恢复 TTL，再次新建返回 AlreadyExists；无关键值与过期时间不变；结束时删除全部测试键"),
+      {
+        ...cargo("redis-types", "it::native_redis_types", [],
+          "Redis 五型编辑、新建、删除后重建与生产确认（产品后端编辑路径）",
+          "update 请求由 api.redisUpdate 的 IPC JSON 完整反序列化；create 只有 value 按 api.redisCreateKey 的形状经 serde，db、key、keyId、ttlMs 与确认值等顶层参数直接构造。经 redis_create_key / redis_update / redis_delete / redis_write_intent 背后的同一函数在本轮 Redis 中写本轮随机前缀键：String 含 CRLF 的值编辑保留绝对过期时间，TTL 设置与移除不改值；Hash 字段、Set 成员、ZSet 成员与分数、List 元素的整体替换后完整值与期望逐项相等（含未改动元素与 CRLF），类型与 PEXPIRETIME 不变；并发改动返回 Conflict 且保留远端值；删除后保存返回 NotFound 且不重建，Recreate 写回草稿且不恢复 TTL，再次新建返回 AlreadyExists；同一回环容器上 env 标记为 production 的合成会话（仅启用产品确认逻辑，不读生产配置、不改连接目标）：create 与 update 缺确认、确认的操作、键名或 db 不符时均返回 ConfirmationRequired 且键仍不存在或值与过期不变，正确的一次性确认写入成功，已用确认再用被拒且不写入；无关键值与过期时间不变"),
+        cleanup: "正常结束时测试显式 DEL 全部本轮前缀键并逐个回读为 none；失败或中断时不逐键清理，随本轮 Redis 容器删除回收（容器删除由账本回读核验）",
+      },
       cargo("redis-skewed", "it::redis_edit_skewed_list_real_server", ["redis-addr"],
         "Redis 偏斜列表编辑", "900 项列表可编辑，PEXPIRETIME 不变，结束时删除测试键"),
       {
@@ -1035,9 +1038,9 @@ export const ITEMS = [
     ],
     limitations: [
       ...COMMON_LIMITS,
-      "it::redis_edit_b1/b3/b4 需要 PATH 中的 redis-server，不在容器方案内，未纳入；其中五型编辑、新建与删除后重建的主路径由 it::native_redis_types 在本轮容器中覆盖",
-      "Redis 五型只验证后端编辑函数与 IPC 载荷形状（底层实库检查），未经 Tauri 命令外壳与 WebView；编辑弹窗、草稿、确认框与 Recreate 按钮属于桌面写入，未见证，需另立项并单独授权",
-      "生产确认 nonce、ACL 拒绝、二进制与超限键只在需要 redis-server 的 b1/b3/b4 用例中覆盖",
+      "it::redis_edit_b1/b3/b4 需要 PATH 中的 redis-server，不在容器方案内，未纳入；其中五型编辑、新建与删除后重建、生产确认的主路径由 it::native_redis_types 在本轮容器中覆盖",
+      "N4W 无桌面：Redis 五型只验证后端编辑函数（update 完整反序列化 IPC JSON，create 仅 value 经 serde）与底层实库回读，未经 Tauri 命令外壳与 WebView；编辑弹窗、草稿、确认框与 Recreate 按钮的真实 UI 写入未见证，需另立项并单独授权",
+      "ACL 拒绝、二进制键与超限值只在需要 redis-server 的 b1/b3/b4 用例中覆盖",
     ],
   },
   {

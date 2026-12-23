@@ -3411,5 +3411,62 @@ test("L2 static: native_redis_types edits five types through redis_edit; raw wri
     const helper = it.slice(from, it.indexOf("\n}\n", from));
     for (const m of helper.matchAll(/redis::cmd\("([A-Z]+)"\)/g)) assert.ok(["TYPE", "GET", "HGETALL", "SMEMBERS", "ZRANGE", "LRANGE", "PEXPIRETIME"].includes(m[1]), `${name} only reads: ${m[1]}`);
   }
-  assert.match(it.slice(it.indexOf("fn native_update("), it.indexOf("fn native_create(")), /"keyId": key_id, "token": token, "op": op/);
+  assert.match(it.slice(it.indexOf("fn native_confirmed_update("), it.indexOf("fn native_create(")), /"keyId": key_id, "token": token, "op": op, "confirmNonce": confirm/);
+});
+
+test("L2 static: native_redis_types checks production confirmation on a marked session of the same container and never prints a nonce", async () => {
+  const it = await readFile(join(ROOT, "src-tauri/src/it.rs"), "utf8");
+  const start = it.indexOf("async fn native_redis_types()");
+  const body = it.slice(start, it.indexOf("\n}\n", start));
+  const at = body.indexOf('prod_cfg.env = "production"');
+  assert.ok(at > 0, "a production-marked session exists");
+  const prod = body.slice(at);
+  assert.match(body, /let mut prod_cfg = cfg\(Kind::Redis, "127\.0\.0\.1", port, "", ""\);\s*prod_cfg\.env = "production"\.into\(\);\s*run\.ensure_active\(\);\s*let \(prod_sess, _, _\) = open_session\(&prod_cfg, Secrets::default\(\)\)/,
+    "same loopback port from the session, only the marker changes");
+  assert.ok(prod.includes("pr.is_production() && !r.is_production()"));
+  assert.doesNotMatch(body, /std::env|connections\.json|load_connections|keyring/, "no production config is read");
+
+  for (const verb of ["create", "update"]) {
+    for (const what of ["without confirmation", "confirmed for another operation", "confirmed for another key", "confirmed for another db", "with a used confirmation"]) {
+      assert.ok(prod.includes(`"${verb} ${what}"`), `${verb} ${what}`);
+    }
+  }
+  assert.equal(prod.match(/native_refused\(/g)?.length, 4, "two refusal loops and two reuse checks");
+  assert.equal(prod.match(/intent\(1, /g)?.length, 2, "a db-mismatched confirmation for each path");
+  for (const kind of ["CreateKey", "StringSet", "TtlSet"]) assert.ok(prod.includes(`RedisWriteOpKind::${kind}`), kind);
+  assert.equal(prod.match(/"requires confirmation"/g)?.length, 2);
+  assert.equal(prod.match(/"does not match"/g)?.length, 6);
+  assert.equal(prod.match(/"already used"/g)?.length, 2);
+  for (const readback of ['"{label}: nothing is created"', '"{label}: the value is unchanged"', '"{label}: the expiry is unchanged"', '"a used confirmation creates nothing"', '"a used confirmation writes nothing"']) {
+    assert.ok(prod.includes(readback), readback);
+  }
+  assert.ok(prod.indexOf("r.delete(&id(&pc))") < prod.indexOf('"create with a used confirmation"'), "reuse meets an absent key, so AlreadyExists cannot stand in for the refusal");
+  assert.equal(prod.match(/&snap\.token/g)?.length, 2, "refusals and the success share one snapshot token");
+  const reuse = prod.indexOf('"update with a used confirmation"');
+  assert.ok(prod.slice(reuse, reuse + 300).includes("&fresh.token"), "reuse sends a fresh token, so it cannot be a conflict");
+  assert.match(prod, /for key in \[&bystander, &s, &h, &st, &z, &l, &pc, &pu\]/, "both production keys are cleaned up");
+
+  const helper = it.slice(it.indexOf("fn native_refused<T>("), it.indexOf("fn native_prod_create("));
+  assert.match(helper, /ConfirmationRequired \{ message \}\) => \{\s*assert!\(message\.contains\(why\)/);
+  assert.match(helper, /Ok\(_\) => panic!/);
+  const native = it.slice(it.indexOf("fn native_update("), it.indexOf("\n}\n", start));
+  assert.doesNotMatch(native, /println!|eprintln!|dbg!/);
+  for (const m of native.matchAll(/"[^"\n]*\{([a-z_]*)[^}]*\}[^"\n]*"/g)) assert.ok(!/nonce|confirm/.test(m[1]), `a message formats a confirmation: ${m[0]}`);
+});
+
+test("L2 N4W text: production confirmation is no longer waived; no desktop witness; cleanup on success and on failure", () => {
+  const N4W = getItem("N4W");
+  const step = N4W.steps.find((s) => s.id === "redis-types");
+  assert.ok(!N4W.limitations.some((l) => l.includes("生产确认") && l.includes("b1/b3/b4") && !l.includes("native_redis_types")), "no waiver for production confirmation");
+  assert.ok(N4W.limitations.some((l) => l.includes("ACL") && l.includes("b1/b3/b4")));
+  assert.match(step.title, /生产确认/);
+  for (const needle of ["ConfirmationRequired", "一次性确认", "已用确认", "update 请求由 api.redisUpdate 的 IPC JSON 完整反序列化", "create 只有 value", "顶层参数直接构造", "不改连接目标"]) {
+    assert.ok(step.expected.includes(needle), needle);
+  }
+  assert.match(step.cleanup, /正常结束时测试显式 DEL/);
+  assert.match(step.cleanup, /失败或中断时.*随本轮 Redis 容器删除回收/);
+  assert.match(N4W.section8, /N4W 无桌面，编辑弹窗、草稿、确认框与 Recreate 按钮无真实 UI 写入见证，需另立项授权/);
+  assert.ok(N4W.limitations.some((l) => l.startsWith("N4W 无桌面") && l.includes("create 仅 value 经 serde")));
+  assert.equal(N4W.needs.desktop, false);
+  assert.deepEqual(N4W.touches.windows, []);
 });
