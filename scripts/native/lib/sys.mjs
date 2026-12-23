@@ -187,6 +187,17 @@ export function createSystem({ stdin = process.stdin, stdout = process.stdout } 
       }
     },
 
+    // Read-only: compares what is stored with what the grid shows, never writes.
+    async sqliteRows(path) {
+      const { DatabaseSync } = await import("node:sqlite");
+      const db = new DatabaseSync(path, { readOnly: true });
+      try {
+        return db.prepare("SELECT id, label, qty, note FROM native_items ORDER BY id").all().map((r) => [r.id, r.label, r.qty, r.note]);
+      } finally {
+        db.close();
+      }
+    },
+
     readBanner(port, timeoutMs) {
       return new Promise((resolve) => {
         const socket = createConnection({ host: "127.0.0.1", port });

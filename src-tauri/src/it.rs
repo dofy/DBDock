@@ -2696,6 +2696,338 @@ async fn native_redis_edit() {
     let _: i64 = redis::cmd("DEL").arg(&key).query_async(&mut admin).await.unwrap();
 }
 
+/// `redis_update` input, deserialized in full from the JSON `api.redisUpdate` sends over IPC.
+fn native_update(key_id: &str, token: &str, op: serde_json::Value) -> crate::redis_edit::RedisUpdateRequest {
+    native_confirmed_update(key_id, token, op, None)
+}
+
+fn native_confirmed_update(key_id: &str, token: &str, op: serde_json::Value, confirm: Option<String>) -> crate::redis_edit::RedisUpdateRequest {
+    serde_json::from_value(serde_json::json!({ "db": 0, "keyId": key_id, "token": token, "op": op, "confirmNonce": confirm }))
+        .expect("api.redisUpdate payload")
+}
+
+/// `redis_create_key` arguments: only `value` goes through serde in the shape `api.redisCreateKey` sends;
+/// the top-level arguments are set directly, as the command receives them. Only Recreate passes a key id.
+fn native_create(key: &str, key_id: Option<&str>, value: serde_json::Value, ttl_ms: Option<u64>) -> crate::redis_edit::RedisCreateKeyRequest {
+    crate::redis_edit::RedisCreateKeyRequest {
+        db: 0,
+        key: key.into(),
+        key_id: key_id.map(Into::into),
+        value: serde_json::from_value(value).expect("api.redisCreateKey value"),
+        ttl_ms,
+        confirm_nonce: None,
+    }
+}
+
+/// TYPE and the complete value read straight from the server: sets sorted, hashes by field, zsets with scores.
+async fn native_value(admin: &mut redis::aio::MultiplexedConnection, key: &str) -> (String, Vec<String>) {
+    let kind: String = redis::cmd("TYPE").arg(key).query_async(admin).await.unwrap();
+    let items = match kind.as_str() {
+        "none" => Vec::new(),
+        "string" => vec![redis::cmd("GET").arg(key).query_async(admin).await.unwrap()],
+        "hash" => {
+            let all: BTreeMap<String, String> = redis::cmd("HGETALL").arg(key).query_async(admin).await.unwrap();
+            all.into_iter().flat_map(|(f, v)| [f, v]).collect()
+        }
+        "set" => {
+            let mut members: Vec<String> = redis::cmd("SMEMBERS").arg(key).query_async(admin).await.unwrap();
+            members.sort();
+            members
+        }
+        "zset" => redis::cmd("ZRANGE").arg(key).arg(0).arg(-1).arg("WITHSCORES").query_async(admin).await.unwrap(),
+        "list" => redis::cmd("LRANGE").arg(key).arg(0).arg(-1).query_async(admin).await.unwrap(),
+        other => panic!("unexpected type {other} for {key}"),
+    };
+    (kind, items)
+}
+
+async fn native_expire_at(admin: &mut redis::aio::MultiplexedConnection, key: &str) -> i64 {
+    redis::cmd("PEXPIRETIME").arg(key).query_async(admin).await.unwrap()
+}
+
+fn native_typed(kind: &str, items: &[&str]) -> (String, Vec<String>) {
+    (kind.into(), items.iter().map(|s| (*s).to_string()).collect())
+}
+
+/// The refusal must be the confirmation check, for the expected reason; never print the nonce.
+fn native_refused<T>(label: &str, res: Result<T, crate::redis_edit::RedisEditError>, why: &str) {
+    match res {
+        Err(crate::redis_edit::RedisEditError::ConfirmationRequired { message }) => {
+            assert!(message.contains(why), "{label}: refused for another reason: {message}")
+        }
+        Err(other) => panic!("{label}: expected ConfirmationRequired, got {other:?}"),
+        Ok(_) => panic!("{label}: expected ConfirmationRequired, but the write went through"),
+    }
+}
+
+fn native_prod_create(key: &str, confirm: Option<String>) -> crate::redis_edit::RedisCreateKeyRequest {
+    let mut req = native_create(key, None, serde_json::json!({ "kind": "string", "text": "prod\r\nnew" }), Some(600_000));
+    req.confirm_nonce = confirm;
+    req
+}
+
+#[tokio::test]
+#[ignore = "native item N4W; run through scripts/native/cli.mjs"]
+async fn native_redis_types() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use crate::redis_edit::{self, EditValue, NonceStore, RedisEditError, RedisVersion, RedisWriteOpKind};
+    use serde_json::json;
+
+    let run = native_gate("N4W", "it::native_redis_types");
+    let port = run.port("redis");
+    let client = redis::Client::open(format!("redis://127.0.0.1:{port}/")).unwrap();
+    run.ensure_active();
+    let mut admin = client.get_multiplexed_async_connection().await.unwrap();
+    run.ensure_active();
+    let (sess, _, _) = open_session(&cfg(Kind::Redis, "127.0.0.1", port, "", ""), Secrets::default()).await.unwrap();
+    let Conn::Redis(r) = &sess.conn else { panic!("expected Redis session") };
+    let nonces = NonceStore::default();
+    let sid = "native-types";
+    let prefix = format!("native:types:{}", uuid::Uuid::new_v4().simple());
+    let [bystander, s, h, st, z, l] = ["bystander", "string", "hash", "set", "zset", "list"].map(|name| format!("{prefix}:{name}"));
+    let id = |key: &str| STANDARD.encode(key);
+
+    // A key no step touches; its value and absolute expiry are compared at the end.
+    run.ensure_active();
+    let _: () = redis::cmd("SET").arg(&bystander).arg("keep\r\n").arg("PX").arg(600_000).query_async(&mut admin).await.unwrap();
+    let bystander_expiry = native_expire_at(&mut admin, &bystander).await;
+
+    // String: new key with TTL, value edit with CRLF keeps the absolute expiry, then TTL set and removal.
+    run.ensure_active();
+    let created = redis_edit::create_key(r, &nonces, sid, native_create(&s, None, json!({ "kind": "string", "text": "one\r\ntwo" }), Some(600_000)))
+        .await
+        .unwrap();
+    assert_eq!((created.key_type.as_str(), created.key_id.as_str()), ("string", id(&s).as_str()));
+    assert_eq!(native_value(&mut admin, &s).await, native_typed("string", &["one\r\ntwo"]));
+    let s_expiry = native_expire_at(&mut admin, &s).await;
+    assert!(s_expiry > 0, "a key created with ttlMs must expire, got {s_expiry}");
+    let snap = redis_edit::snapshot(r, 0, &id(&s)).await.unwrap();
+    assert!(
+        redis_edit::parse_redis_version(&snap.server_version).is_some_and(RedisVersion::supports_pexpiretime),
+        "N4W runs Redis 7.4, which reports PEXPIRETIME"
+    );
+    assert_eq!(snap.value, Some(EditValue::String { text: "one\r\ntwo".into() }));
+    run.ensure_active();
+    redis_edit::update(r, &nonces, sid, native_update(&id(&s), &snap.token, json!({ "kind": "string_set", "text": "three\r\n\r\nfour\r\n" })))
+        .await
+        .unwrap();
+    assert_eq!(native_value(&mut admin, &s).await, native_typed("string", &["three\r\n\r\nfour\r\n"]));
+    assert_eq!(native_expire_at(&mut admin, &s).await, s_expiry, "a value edit keeps the absolute expiry");
+
+    let snap = redis_edit::snapshot(r, 0, &id(&s)).await.unwrap();
+    run.ensure_active();
+    redis_edit::update(r, &nonces, sid, native_update(&id(&s), &snap.token, json!({ "kind": "ttl_set", "ttlMs": 120_000 }))).await.unwrap();
+    let pttl: i64 = redis::cmd("PTTL").arg(&s).query_async(&mut admin).await.unwrap();
+    assert!(pttl > 0 && pttl <= 120_000, "ttl_set must set the new TTL, got {pttl}");
+    assert_eq!(native_value(&mut admin, &s).await, native_typed("string", &["three\r\n\r\nfour\r\n"]), "ttl_set keeps the value");
+    let snap = redis_edit::snapshot(r, 0, &id(&s)).await.unwrap();
+    run.ensure_active();
+    redis_edit::update(r, &nonces, sid, native_update(&id(&s), &snap.token, json!({ "kind": "ttl_persist" }))).await.unwrap();
+    assert_eq!(native_expire_at(&mut admin, &s).await, -1, "ttl_persist removes the expiry");
+    assert_eq!(native_value(&mut admin, &s).await, native_typed("string", &["three\r\n\r\nfour\r\n"]), "ttl_persist keeps the value");
+
+    // Hash: edit one field, drop one, add one; the untouched field, the type and the expiry stay.
+    run.ensure_active();
+    redis_edit::create_key(r, &nonces, sid, native_create(&h, None, json!({ "kind": "hash", "entries": [
+        { "field": "keep", "value": "1" }, { "field": "edit", "value": "old\r\nline" }, { "field": "drop", "value": "x" },
+    ] }), Some(600_000)))
+    .await
+    .unwrap();
+    assert_eq!(native_value(&mut admin, &h).await, native_typed("hash", &["drop", "x", "edit", "old\r\nline", "keep", "1"]));
+    let h_expiry = native_expire_at(&mut admin, &h).await;
+    let snap = redis_edit::snapshot(r, 0, &id(&h)).await.unwrap();
+    assert!(matches!(&snap.value, Some(EditValue::Hash { entries }) if entries.len() == 3));
+    run.ensure_active();
+    redis_edit::update(r, &nonces, sid, native_update(&id(&h), &snap.token, json!({ "kind": "hash_set", "entries": [
+        { "field": "keep", "value": "1" }, { "field": "edit", "value": "new\r\n" }, { "field": "add", "value": "" },
+    ] })))
+    .await
+    .unwrap();
+    let h_edited = native_typed("hash", &["add", "", "edit", "new\r\n", "keep", "1"]);
+    assert_eq!(native_value(&mut admin, &h).await, h_edited);
+    assert_eq!(native_expire_at(&mut admin, &h).await, h_expiry, "a hash edit keeps the absolute expiry");
+
+    // A concurrent change after the snapshot is a conflict, and the remote value survives untouched.
+    let snap = redis_edit::snapshot(r, 0, &id(&h)).await.unwrap();
+    run.ensure_active();
+    let _: i64 = redis::cmd("HSET").arg(&h).arg("remote").arg("theirs").query_async(&mut admin).await.unwrap();
+    let err = redis_edit::update(r, &nonces, sid, native_update(&id(&h), &snap.token, json!({ "kind": "hash_set", "entries": [
+        { "field": "keep", "value": "mine" },
+    ] })))
+    .await
+    .unwrap_err();
+    match err {
+        RedisEditError::Conflict { remote: Some(remote), .. } => assert_eq!(remote.key_type, "hash"),
+        other => panic!("expected a conflict with a remote summary, got {other:?}"),
+    }
+    assert_eq!(native_value(&mut admin, &h).await, native_typed("hash", &["add", "", "edit", "new\r\n", "keep", "1", "remote", "theirs"]));
+    assert_eq!(native_expire_at(&mut admin, &h).await, h_expiry);
+
+    // Set: drop one member, add one; empty and CRLF members are kept byte for byte.
+    run.ensure_active();
+    redis_edit::create_key(r, &nonces, sid, native_create(&st, None, json!({ "kind": "set", "members": ["keep", "drop", "", "crlf\r\n"] }), Some(600_000)))
+        .await
+        .unwrap();
+    assert_eq!(native_value(&mut admin, &st).await, native_typed("set", &["", "crlf\r\n", "drop", "keep"]));
+    let st_expiry = native_expire_at(&mut admin, &st).await;
+    let snap = redis_edit::snapshot(r, 0, &id(&st)).await.unwrap();
+    run.ensure_active();
+    redis_edit::update(r, &nonces, sid, native_update(&id(&st), &snap.token, json!({ "kind": "set_add", "members": ["keep", "", "crlf\r\n", "add"] })))
+        .await
+        .unwrap();
+    assert_eq!(native_value(&mut admin, &st).await, native_typed("set", &["", "add", "crlf\r\n", "keep"]));
+    assert_eq!(native_expire_at(&mut admin, &st).await, st_expiry, "a set edit keeps the absolute expiry");
+
+    // ZSet: change one score, drop one member, add one; the untouched member keeps its score.
+    run.ensure_active();
+    redis_edit::create_key(r, &nonces, sid, native_create(&z, None, json!({ "kind": "zset", "entries": [
+        { "member": "keep", "score": "1" }, { "member": "edit", "score": "2.5" }, { "member": "drop", "score": "-3" },
+    ] }), Some(600_000)))
+    .await
+    .unwrap();
+    assert_eq!(native_value(&mut admin, &z).await, native_typed("zset", &["drop", "-3", "keep", "1", "edit", "2.5"]));
+    let z_expiry = native_expire_at(&mut admin, &z).await;
+    let snap = redis_edit::snapshot(r, 0, &id(&z)).await.unwrap();
+    run.ensure_active();
+    redis_edit::update(r, &nonces, sid, native_update(&id(&z), &snap.token, json!({ "kind": "zset_add", "entries": [
+        { "member": "keep", "score": "1" }, { "member": "edit", "score": "10.25" }, { "member": "add", "score": "4" },
+    ] })))
+    .await
+    .unwrap();
+    assert_eq!(native_value(&mut admin, &z).await, native_typed("zset", &["keep", "1", "add", "4", "edit", "10.25"]));
+    assert_eq!(native_expire_at(&mut admin, &z).await, z_expiry, "a zset edit keeps the absolute expiry");
+
+    // List: change one element, append one; duplicates, order and CRLF are kept.
+    run.ensure_active();
+    redis_edit::create_key(r, &nonces, sid, native_create(&l, None, json!({ "kind": "list", "items": ["a", "", "a", "crlf\r\n"] }), Some(600_000)))
+        .await
+        .unwrap();
+    assert_eq!(native_value(&mut admin, &l).await, native_typed("list", &["a", "", "a", "crlf\r\n"]));
+    let l_expiry = native_expire_at(&mut admin, &l).await;
+    let snap = redis_edit::snapshot(r, 0, &id(&l)).await.unwrap();
+    run.ensure_active();
+    redis_edit::update(r, &nonces, sid, native_update(&id(&l), &snap.token, json!({ "kind": "list_set", "items": ["a", "mid", "a", "crlf\r\n", "tail"] })))
+        .await
+        .unwrap();
+    assert_eq!(native_value(&mut admin, &l).await, native_typed("list", &["a", "mid", "a", "crlf\r\n", "tail"]));
+    assert_eq!(native_expire_at(&mut admin, &l).await, l_expiry, "a list edit keeps the absolute expiry");
+
+    // Delete through the key list, then save the open draft: NotFound and nothing is recreated.
+    // Recreate writes the draft without the old TTL; creating again is refused and merges nothing.
+    let drafts = [
+        (&s, "string_set", json!({ "kind": "string", "text": "draft\r\n" }), native_typed("string", &["draft\r\n"])),
+        (&h, "hash_set", json!({ "kind": "hash", "entries": [{ "field": "f", "value": "v\r\n" }] }), native_typed("hash", &["f", "v\r\n"])),
+        (&st, "set_add", json!({ "kind": "set", "members": ["m", ""] }), native_typed("set", &["", "m"])),
+        (&z, "zset_add", json!({ "kind": "zset", "entries": [{ "member": "m", "score": "-1.5" }] }), native_typed("zset", &["m", "-1.5"])),
+        (&l, "list_set", json!({ "kind": "list", "items": ["x", "x"] }), native_typed("list", &["x", "x"])),
+    ];
+    for (key, op_kind, draft, expected) in drafts {
+        let kind = expected.0.clone();
+        let stale = redis_edit::snapshot(r, 0, &id(key)).await.unwrap();
+        run.ensure_active();
+        assert_eq!(r.delete(&id(key)).await.unwrap(), 1, "{kind}: the key list deletes exactly this key");
+        assert_eq!(native_value(&mut admin, key).await.0, "none");
+        let mut op = draft.clone();
+        op["kind"] = json!(op_kind);
+        let err = redis_edit::update(r, &nonces, sid, native_update(&id(key), &stale.token, op)).await.unwrap_err();
+        assert!(matches!(err, RedisEditError::NotFound { .. }), "{kind}: saving a deleted key must report NotFound, got {err:?}");
+        assert_eq!(native_value(&mut admin, key).await.0, "none", "{kind}: a failed save never recreates the key");
+
+        run.ensure_active();
+        let res = redis_edit::create_key(r, &nonces, sid, native_create(key, Some(id(key).as_str()), draft, None)).await.unwrap();
+        assert_eq!((res.key_type.as_str(), res.key_id.as_str()), (kind.as_str(), id(key).as_str()));
+        assert_eq!(native_value(&mut admin, key).await, expected, "{kind}: Recreate writes the draft");
+        assert_eq!(native_expire_at(&mut admin, key).await, -1, "{kind}: Recreate does not restore the old TTL");
+        let again = redis_edit::create_key(r, &nonces, sid, native_create(key, Some(id(key).as_str()), json!({ "kind": "string", "text": "clobber" }), None))
+            .await
+            .unwrap_err();
+        assert!(matches!(again, RedisEditError::AlreadyExists { .. }), "{kind}: creating an existing key must be refused, got {again:?}");
+        assert_eq!(native_value(&mut admin, key).await, expected, "{kind}: a refused create leaves the key as it was");
+    }
+
+    // Production confirmation: the same loopback container, with only the session marked production so the
+    // product's confirmation check applies; no production config is read and the target does not change.
+    // Each refusal sends the request that later succeeds, so it cannot come from a stale token, an existing
+    // key or invalid input.
+    let mut prod_cfg = cfg(Kind::Redis, "127.0.0.1", port, "", "");
+    prod_cfg.env = "production".into();
+    run.ensure_active();
+    let (prod_sess, _, _) = open_session(&prod_cfg, Secrets::default()).await.unwrap();
+    let Conn::Redis(pr) = &prod_sess.conn else { panic!("expected Redis session") };
+    assert!(pr.is_production() && !r.is_production(), "only the production marker differs");
+    let psid = "native-types-prod";
+    let [pc, pu] = ["prod-create", "prod-update"].map(|name| format!("{prefix}:{name}"));
+    let intent = |db: u32, key: &str, kind: RedisWriteOpKind| redis_edit::write_intent(&nonces, psid, db, &id(key), kind).unwrap().nonce;
+
+    let create_refusals = [
+        ("create without confirmation", None, "requires confirmation"),
+        ("create confirmed for another operation", Some(intent(0, &pc, RedisWriteOpKind::StringSet)), "does not match"),
+        ("create confirmed for another key", Some(intent(0, &pu, RedisWriteOpKind::CreateKey)), "does not match"),
+        ("create confirmed for another db", Some(intent(1, &pc, RedisWriteOpKind::CreateKey)), "does not match"),
+    ];
+    for (label, confirm, why) in create_refusals {
+        run.ensure_active();
+        native_refused(label, redis_edit::create_key(pr, &nonces, psid, native_prod_create(&pc, confirm)).await, why);
+        assert_eq!(native_value(&mut admin, &pc).await.0, "none", "{label}: nothing is created");
+    }
+    let confirmed = intent(0, &pc, RedisWriteOpKind::CreateKey);
+    run.ensure_active();
+    let res = redis_edit::create_key(pr, &nonces, psid, native_prod_create(&pc, Some(confirmed.clone()))).await.unwrap();
+    assert_eq!((res.key_type.as_str(), res.key_id.as_str()), ("string", id(&pc).as_str()));
+    assert_eq!(native_value(&mut admin, &pc).await, native_typed("string", &["prod\r\nnew"]));
+    assert!(native_expire_at(&mut admin, &pc).await > 0, "the confirmed create applies its TTL");
+    // Deleted first, so reusing the confirmation can only be refused by the check, never meet AlreadyExists.
+    run.ensure_active();
+    assert_eq!(r.delete(&id(&pc)).await.unwrap(), 1);
+    native_refused("create with a used confirmation", redis_edit::create_key(pr, &nonces, psid, native_prod_create(&pc, Some(confirmed))).await, "already used");
+    assert_eq!(native_value(&mut admin, &pc).await.0, "none", "a used confirmation creates nothing");
+
+    run.ensure_active();
+    redis_edit::create_key(r, &nonces, sid, native_create(&pu, None, json!({ "kind": "string", "text": "before\r\n" }), Some(600_000)))
+        .await
+        .unwrap();
+    let before = native_typed("string", &["before\r\n"]);
+    let pu_expiry = native_expire_at(&mut admin, &pu).await;
+    let snap = redis_edit::snapshot(pr, 0, &id(&pu)).await.unwrap();
+    let set_after = json!({ "kind": "string_set", "text": "after\r\n" });
+    let update_refusals = [
+        ("update without confirmation", None, "requires confirmation"),
+        ("update confirmed for another operation", Some(intent(0, &pu, RedisWriteOpKind::TtlSet)), "does not match"),
+        ("update confirmed for another key", Some(intent(0, &pc, RedisWriteOpKind::StringSet)), "does not match"),
+        ("update confirmed for another db", Some(intent(1, &pu, RedisWriteOpKind::StringSet)), "does not match"),
+    ];
+    for (label, confirm, why) in update_refusals {
+        run.ensure_active();
+        native_refused(label, redis_edit::update(pr, &nonces, psid, native_confirmed_update(&id(&pu), &snap.token, set_after.clone(), confirm)).await, why);
+        assert_eq!(native_value(&mut admin, &pu).await, before, "{label}: the value is unchanged");
+        assert_eq!(native_expire_at(&mut admin, &pu).await, pu_expiry, "{label}: the expiry is unchanged");
+    }
+    // The same snapshot token succeeds here, so none of the refusals above was a stale-token conflict.
+    let confirmed = intent(0, &pu, RedisWriteOpKind::StringSet);
+    run.ensure_active();
+    redis_edit::update(pr, &nonces, psid, native_confirmed_update(&id(&pu), &snap.token, set_after, Some(confirmed.clone()))).await.unwrap();
+    let after = native_typed("string", &["after\r\n"]);
+    assert_eq!(native_value(&mut admin, &pu).await, after);
+    assert_eq!(native_expire_at(&mut admin, &pu).await, pu_expiry, "the confirmed edit keeps the expiry");
+    let fresh = redis_edit::snapshot(pr, 0, &id(&pu)).await.unwrap();
+    run.ensure_active();
+    native_refused(
+        "update with a used confirmation",
+        redis_edit::update(pr, &nonces, psid, native_confirmed_update(&id(&pu), &fresh.token, json!({ "kind": "string_set", "text": "again" }), Some(confirmed))).await,
+        "already used",
+    );
+    assert_eq!(native_value(&mut admin, &pu).await, after, "a used confirmation writes nothing");
+
+    assert_eq!(native_value(&mut admin, &bystander).await, native_typed("string", &["keep\r\n"]));
+    assert_eq!(native_expire_at(&mut admin, &bystander).await, bystander_expiry, "an untouched key keeps its expiry");
+    run.ensure_active();
+    for key in [&bystander, &s, &h, &st, &z, &l, &pc, &pu] {
+        let _: i64 = redis::cmd("DEL").arg(key).query_async(&mut admin).await.unwrap();
+        assert_eq!(native_value(&mut admin, key).await.0, "none");
+    }
+}
+
 /// The SSH items must never reach ~/.ssh, an agent or a user config. Returns the
 /// known_hosts file the production code will read, which must be one of the run's own.
 fn native_ssh_isolation(run: &NativeRun) -> (std::path::PathBuf, &'static str) {
