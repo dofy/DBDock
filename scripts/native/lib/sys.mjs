@@ -1,53 +1,107 @@
-// The only module that touches processes, files, sockets and the terminal.
-// cli.mjs imports it dynamically, and only for `run`.
+// The only module that touches processes, files and sockets (prompt.mjs owns the
+// terminal). cli.mjs imports it dynamically, and only for `run`.
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { openSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { constants, openSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import { userInfo } from "node:os";
-import { createInterface } from "node:readline/promises";
+import { ask } from "./prompt.mjs";
 import { pgFixtureFeed } from "./pgfixture.mjs";
 
-export function createSystem() {
-  const rl = createInterface({ input: process.stdin, output: process.stdout });
+const within = (promise, ms) => Promise.race([promise.then(() => true), new Promise((r) => setTimeout(() => r(false), ms))]);
+
+export function createSystem({ stdin = process.stdin, stdout = process.stdout } = {}) {
+  // Every child runs in its own process group so a timeout or abort stops its whole subtree.
+  const children = new Map();
   const minimalEnv = () => ({ PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: process.env.HOME, LANG: "en_US.UTF-8" });
-  return {
+  const signalGroup = (pid, signal) => {
+    try {
+      process.kill(-pid, signal);
+    } catch {
+      // Already gone.
+    }
+  };
+  const stop = async (pid, closed) => {
+    signalGroup(pid, "SIGTERM");
+    if (await within(closed, 5000)) return;
+    signalGroup(pid, "SIGKILL");
+    await within(closed, 2000);
+  };
+
+  const sys = {
     env: process.env,
     platform: process.platform,
-    isTTY: Boolean(process.stdin.isTTY && process.stdout.isTTY),
+    isTTY: Boolean(stdin.isTTY && stdout.isTTY),
     proc: process,
     now: () => Date.now(),
     random: (bytes) => randomBytes(bytes).toString("hex"),
     userInfo: () => userInfo(),
-    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-    out: (line) => process.stdout.write(`${line}\n`),
-    prompt: (question) => rl.question(question),
-    close: () => rl.close(),
+    sleep: (ms, signal) => new Promise((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      signal?.addEventListener("abort", () => {
+        clearTimeout(timer);
+        resolve();
+      }, { once: true });
+    }),
+    out: (line) => stdout.write(`${line}\n`),
+    prompt: (question, { signal, timeoutMs } = {}) => ask({
+      input: stdin, output: stdout, question, signal, timeoutMs,
+      onInterrupt: (name) => process.kill(process.pid, name),
+    }),
 
-    exec(cmd, args, { env, input, timeoutMs = 120000 } = {}) {
+    exec(cmd, args, { env, input, timeoutMs = 120000, signal } = {}) {
       return new Promise((resolve) => {
-        const child = spawn(cmd, args, { env: env ?? minimalEnv(), shell: false, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
+        if (signal?.aborted) return resolve({ code: 130, stdout: "", stderr: "aborted before start", aborted: true });
+        const child = spawn(cmd, args, {
+          env: env ?? minimalEnv(), shell: false, detached: true,
+          stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+        });
         let stdout = "";
         let stderr = "";
-        const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+        let timedOut = false;
+        let aborted = false;
+        const closed = new Promise((r) => {
+          child.once("close", (code) => r(code));
+          child.once("error", (error) => {
+            stderr += error.message;
+            r(null);
+          });
+        });
+        if (child.pid) children.set(child.pid, closed);
+        const timer = setTimeout(() => {
+          timedOut = true;
+          stop(child.pid, closed);
+        }, timeoutMs);
+        const onAbort = () => {
+          aborted = true;
+          stop(child.pid, closed);
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
         child.stdout.on("data", (d) => (stdout += d));
         child.stderr.on("data", (d) => (stderr += d));
-        child.on("error", (error) => {
+        if (input !== undefined) {
+          child.stdin.on("error", () => {});
+          child.stdin.end(input);
+        }
+        closed.then((code) => {
           clearTimeout(timer);
-          resolve({ code: 127, stdout, stderr: `${stderr}${error.message}` });
+          signal?.removeEventListener("abort", onAbort);
+          children.delete(child.pid);
+          resolve({ code: timedOut ? 124 : aborted ? 130 : code ?? 127, stdout, stderr, timedOut, aborted });
         });
-        child.on("close", (code) => {
-          clearTimeout(timer);
-          resolve({ code: code ?? 1, stdout, stderr });
-        });
-        if (input !== undefined) child.stdin.end(input);
       });
+    },
+
+    /** Stops every running child subtree and waits for it; returns PIDs that would not exit. */
+    async killAll() {
+      await Promise.all([...children].map(([pid, closed]) => stop(pid, closed)));
+      return [...children.keys()];
     },
 
     async spawnApp(exe, { env, logPath }) {
       const fd = openSync(logPath, "a", 0o600);
-      const child = spawn(exe, [], { env, shell: false, stdio: ["ignore", fd, fd] });
+      const child = spawn(exe, [], { env, shell: false, detached: true, stdio: ["ignore", fd, fd] });
       child.unref();
       return child.pid;
     },
@@ -62,8 +116,8 @@ export function createSystem() {
     },
 
     async processPath(pid) {
-      const r = await this.exec("ps", ["-o", "comm=", "-p", String(pid)]);
-      return r.stdout.trim();
+      const r = await sys.exec("ps", ["-o", "comm=", "-p", String(pid)]);
+      return r.code === 0 ? r.stdout.trim() : "";
     },
 
     async kill(pid, signal) {
@@ -71,10 +125,33 @@ export function createSystem() {
     },
 
     fs: {
-      exists: (p) => fsp.access(p).then(() => true, () => false),
+      /** null when the path does not exist; other errors propagate. */
+      async lstat(p) {
+        try {
+          const s = await fsp.lstat(p);
+          return { symlink: s.isSymbolicLink(), dir: s.isDirectory(), file: s.isFile(), socket: s.isSocket(), mode: s.mode & 0o777 };
+        } catch (error) {
+          if (error.code === "ENOENT") return null;
+          throw error;
+        }
+      },
+      exists: async (p) => (await sys.fs.lstat(p)) !== null,
+      async isExecutable(p) {
+        try {
+          await fsp.access(p, constants.X_OK);
+          return true;
+        } catch {
+          return false;
+        }
+      },
       readFile: (p) => fsp.readFile(p, "utf8"),
+      async hashFile(p) {
+        return createHash("sha256").update(await fsp.readFile(p)).digest("hex");
+      },
       writeFile: (p, data) => fsp.writeFile(p, data, { mode: 0o600 }),
+      writeFileExclusive: (p, data) => fsp.writeFile(p, data, { mode: 0o600, flag: "wx" }),
       mkdir: (p, opts) => fsp.mkdir(p, opts),
+      mkdirExclusive: (p) => fsp.mkdir(p, { mode: 0o700 }),
       readdir: (p) => fsp.readdir(p),
       rm: (p, opts) => fsp.rm(p, opts),
       chmod: (p, mode) => fsp.chmod(p, mode),
@@ -99,25 +176,48 @@ export function createSystem() {
       return new Promise((resolve) => {
         const socket = createConnection({ host: "127.0.0.1", port });
         let data = "";
-        const done = (value) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
           socket.destroy();
-          resolve(value);
+          resolve(data.split("\n")[0].trim());
         };
-        socket.setTimeout(timeoutMs, () => done(data));
+        socket.setTimeout(timeoutMs, done);
         socket.on("data", (d) => {
           data += d;
-          if (data.includes("\n")) done(data.split("\n")[0]);
+          if (data.includes("\n")) done();
         });
-        socket.on("error", () => done(""));
+        socket.on("end", done);
+        socket.on("close", done);
+        socket.on("error", done);
       });
     },
 
-    fakePostgres: () => fakePostgres(),
+    fakePostgres: (message) => fakePostgres(message),
+    closingListener: () => closingListener(),
   };
+  return sys;
 }
 
-/** Loopback PostgreSQL stand-in: counts connections and records cleartext passwords, then refuses. */
-export function fakePostgres() {
+function listen(server, stats, sockets) {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      resolve({
+        port: server.address().port,
+        stats: () => ({ accepts: stats.accepts, passwords: [...(stats.passwords ?? [])] }),
+        close: () => new Promise((done) => {
+          for (const s of sockets) s.destroy();
+          server.close(() => done());
+        }),
+      });
+    });
+  });
+}
+
+/** Loopback PostgreSQL stand-in: counts connections, keeps received passwords in memory, then refuses. */
+export function fakePostgres(message) {
   const stats = { accepts: 0, passwords: [] };
   const sockets = new Set();
   const server = createServer((socket) => {
@@ -126,7 +226,7 @@ export function fakePostgres() {
     socket.setTimeout(10000, () => socket.destroy());
     socket.on("close", () => sockets.delete(socket));
     socket.on("error", () => {});
-    const state = { buffer: Buffer.alloc(0), stage: "startup" };
+    const state = { buffer: Buffer.alloc(0), stage: "startup", message };
     socket.on("data", (chunk) => {
       const { replies, password, end } = pgFixtureFeed(state, chunk);
       if (password !== undefined) stats.passwords.push(password);
@@ -134,17 +234,17 @@ export function fakePostgres() {
       if (end) socket.end();
     });
   });
-  return new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      resolve({
-        port: server.address().port,
-        stats: () => ({ accepts: stats.accepts, passwords: [...stats.passwords] }),
-        close: () => new Promise((done) => {
-          for (const s of sockets) s.destroy();
-          server.close(() => done());
-        }),
-      });
-    });
+  return listen(server, stats, sockets);
+}
+
+/** Loopback endpoint that accepts and immediately closes, for a synthetic connection error. */
+export function closingListener() {
+  const stats = { accepts: 0 };
+  const sockets = new Set();
+  const server = createServer((socket) => {
+    stats.accepts++;
+    socket.on("error", () => {});
+    socket.destroy();
   });
+  return listen(server, stats, sockets);
 }

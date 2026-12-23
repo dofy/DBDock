@@ -26,7 +26,7 @@ export function pgFixtureFeed(state, chunk) {
       if (state.buffer.length < length + 1) break;
       const password = state.buffer[0] === 0x70 ? state.buffer.subarray(5, length + 1).toString("utf8").replace(/\0$/, "") : undefined;
       state.stage = "done";
-      return { replies: [...replies, errorResponse()], password, end: true };
+      return { replies: [...replies, errorResponse(state.message)], password, end: true };
     } else {
       break;
     }
@@ -34,8 +34,8 @@ export function pgFixtureFeed(state, chunk) {
   return { replies, end: state.stage === "done" };
 }
 
-function errorResponse() {
-  const fields = Buffer.from("SFATAL\0C28P01\0Mnative fixture refuses\0\0");
+function errorResponse(message = "native fixture refuses") {
+  const fields = Buffer.from(`SFATAL\0C28P01\0M${String(message).replace(/\0/g, "")}\0\0`);
   const head = Buffer.alloc(5);
   head.write("E", 0);
   head.writeInt32BE(fields.length + 4, 1);

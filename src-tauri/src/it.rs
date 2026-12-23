@@ -2378,40 +2378,57 @@ async fn redis_edit_skewed_list_real_server() {
 // Native verification items (docs/ui-upgrade/regression-1.5.0.md §8). Each test is
 // started only by `scripts/native/cli.mjs run` after an owner grant for that item.
 
-const NATIVE_RUN_MARKER: &str = ".dbdock-native-owner";
+const NATIVE_SESSION_FILE: &str = ".dbdock-native-session";
 
-/// Panics unless the harness started this process for `item` inside its run directory.
-pub(crate) fn native_gate(item: &str) -> std::path::PathBuf {
-    for ci in ["CI", "GITHUB_ACTIONS", "BUILDKITE", "GITLAB_CI", "TF_BUILD", "JENKINS_URL"] {
+/// An active harness run: its canonical directory and the loopback ports it started.
+pub(crate) struct NativeRun {
+    pub(crate) dir: std::path::PathBuf,
+    ports: Vec<u16>,
+}
+
+impl NativeRun {
+    pub(crate) fn port(&self, name: &str) -> u16 {
+        let port: u16 = native_env(name).parse().unwrap_or_else(|_| panic!("{name} must be a port"));
+        assert!(port != 0 && self.ports.contains(&port), "{name} is not an endpoint of this run");
+        port
+    }
+
+    pub(crate) fn url(&self, name: &str) -> String {
+        let raw = native_env(name);
+        let url = url::Url::parse(&raw).unwrap_or_else(|_| panic!("{name} must be a URL"));
+        assert_eq!(url.host_str(), Some("127.0.0.1"), "{name} must point at 127.0.0.1");
+        assert!(url.port().is_some_and(|p| self.ports.contains(&p)), "{name} is not an endpoint of this run");
+        raw
+    }
+}
+
+/// Panics unless the harness is running `item` right now. The session file is
+/// deleted when the run ends, so a stale environment cannot reopen it.
+pub(crate) fn native_gate(item: &str) -> NativeRun {
+    for ci in ["CI", "GITHUB_ACTIONS", "BUILDKITE", "GITLAB_CI", "TF_BUILD", "JENKINS_URL", "CIRCLECI", "TRAVIS"] {
         assert!(std::env::var_os(ci).is_none(), "{item} refuses to run when {ci} is set");
     }
-    let grant = std::env::var("DBDOCK_NATIVE_GRANT").unwrap_or_default();
-    let digest = grant.split_once(':').and_then(|(id, digest)| {
-        (id == item && digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())).then_some(digest)
-    });
-    let Some(digest) = digest else {
-        panic!("{item} is a native verification item; start it with scripts/native/cli.mjs run");
+    let session = std::env::var("DBDOCK_NATIVE_SESSION").unwrap_or_default();
+    let key = match session.split_once(':') {
+        Some((id, key)) if id == item && key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) => key.to_string(),
+        _ => panic!("{item} is a native verification item; start it with scripts/native/cli.mjs run"),
     };
-    let run = std::path::PathBuf::from(std::env::var_os("DBDOCK_NATIVE_RUN_DIR").unwrap_or_default());
-    let marker = std::fs::read_to_string(run.join(NATIVE_RUN_MARKER)).unwrap_or_default();
-    let mut lines = marker.lines();
-    assert!(
-        run.is_absolute()
-            && lines.next() == Some(format!("item={item}").as_str())
-            && lines.next() == Some(format!("grant={digest}").as_str()),
-        "{item} needs the run directory created by scripts/native/cli.mjs"
-    );
-    run
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().canonicalize().unwrap();
+    let dir = std::path::PathBuf::from(std::env::var_os("DBDOCK_NATIVE_RUN_DIR").unwrap_or_default())
+        .canonicalize()
+        .unwrap_or_else(|_| panic!("{item} needs the run directory created by scripts/native/cli.mjs"));
+    assert_eq!(dir.parent(), Some(repo.join("native").join(item).as_path()), "{item} run directory is outside native/{item}");
+    let text = std::fs::read_to_string(dir.join(NATIVE_SESSION_FILE)).unwrap_or_default();
+    let field = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix('=')).unwrap_or("").to_string();
+    assert!(field("item") == item && field("key") == key, "{item} has no active session in this run directory");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+    assert!(field("expires").parse::<u128>().is_ok_and(|expires| now < expires), "{item} session expired");
+    let ports = field("ports").split(',').filter_map(|p| p.parse().ok()).collect();
+    NativeRun { dir, ports }
 }
 
 fn native_env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("set {name}"))
-}
-
-fn native_port(name: &str) -> u16 {
-    let port: u16 = native_env(name).parse().unwrap_or_else(|_| panic!("{name} must be a port"));
-    assert_ne!(port, 0, "{name} must be a port");
-    port
 }
 
 /// Loopback forwarder whose links can be cut to simulate a dropped connection.
@@ -2456,18 +2473,31 @@ impl Drop for LoopbackProxy {
 #[ignore = "native item N4; run through scripts/native/cli.mjs"]
 async fn native_sql_probe() {
     use std::time::{Duration, Instant};
-    native_gate("N4");
+    let run = native_gate("N4");
+    let user = native_env("DBDOCK_NATIVE_DB_USER");
     let password = native_env("DBDOCK_NATIVE_DB_PASSWORD");
-    for (kind, var, user, db, sleep) in [
-        (Kind::Postgres, "DBDOCK_NATIVE_PG_PORT", "postgres", "postgres", "SELECT pg_sleep(30)"),
-        (Kind::Mysql, "DBDOCK_NATIVE_MY_PORT", "root", "dbdock_test", "SELECT SLEEP(30)"),
+    assert!(!["postgres", "root"].contains(&user.as_str()), "N4 must use the read-only account");
+    for (kind, var, db, sleep) in [
+        (Kind::Postgres, "DBDOCK_NATIVE_PG_PORT", "postgres", "SELECT pg_sleep(30)"),
+        (Kind::Mysql, "DBDOCK_NATIVE_MY_PORT", "dbdock_test", "SELECT SLEEP(30)"),
     ] {
-        let proxy = LoopbackProxy::start(native_port(var)).await;
-        let config = cfg(kind, "127.0.0.1", proxy.port, user, db);
+        let proxy = LoopbackProxy::start(run.port(var)).await;
+        let config = cfg(kind, "127.0.0.1", proxy.port, &user, db);
         let (sess, version, _) = open_session(&config, pw(&password)).await.expect("connect");
         assert!(!version.is_empty(), "{kind:?} reported no server version");
         let Conn::Sql(conn) = &sess.conn else { panic!("expected SQL session") };
         let p = &conn.pool;
+        // Privileges are read, never exercised: N4 issues no writes.
+        if kind == Kind::Postgres {
+            let mode = p.execute("SELECT current_setting('transaction_read_only') AS ro".into()).await.unwrap();
+            assert_eq!(mode[0].rows[0][0], serde_json::Value::from("on"), "the N4 role must default to read-only transactions");
+        } else {
+            let grants = p.execute("SHOW GRANTS".into()).await.unwrap();
+            for row in &grants[0].rows {
+                let grant = row[0].as_str().unwrap_or_default();
+                assert!(grant.starts_with("GRANT USAGE ON") || grant.starts_with("GRANT SELECT ON"), "unexpected grant {grant}");
+            }
+        }
         assert_eq!(p.execute("SELECT 1 AS one".into()).await.unwrap()[0].rows.len(), 1);
         assert!(conn.can_cancel_query(), "{kind:?} must support query cancellation");
 
@@ -2478,9 +2508,12 @@ async fn native_sql_probe() {
         });
         cancelled.expect("cancel request");
         assert!(started.elapsed() < Duration::from_secs(15), "{kind:?} cancel did not stop the query");
-        // A bare MySQL SLEEP reports cancellation as a result value.
         if kind == Kind::Postgres {
             assert!(result.is_err(), "cancelled PostgreSQL query must fail");
+        } else {
+            // An interrupted MySQL SLEEP returns 1 instead of an error.
+            let value = &result.expect("interrupted MySQL SLEEP returns a row")[0].rows[0][0];
+            assert!(value == &serde_json::Value::from(1) || value == &serde_json::Value::from("1"), "interrupted SLEEP returned {value}");
         }
         assert_eq!(p.execute("SELECT 2 AS two".into()).await.unwrap().len(), 1);
 
@@ -2496,14 +2529,14 @@ async fn native_sql_probe() {
 }
 
 #[tokio::test]
-#[ignore = "native item N4; run through scripts/native/cli.mjs"]
+#[ignore = "native item N4W; run through scripts/native/cli.mjs"]
 async fn native_redis_edit() {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
     use crate::redis_edit::{self, EditValue, NonceStore, RedisEditError, RedisUpdateRequest, RedisWriteOp};
 
-    native_gate("N4");
-    let port = native_port("DBDOCK_NATIVE_REDIS_PORT");
+    let run = native_gate("N4W");
+    let port = run.port("DBDOCK_NATIVE_REDIS_PORT");
     let client = redis::Client::open(format!("redis://127.0.0.1:{port}/")).unwrap();
     let mut admin = client.get_multiplexed_async_connection().await.unwrap();
     let (sess, _, _) = open_session(&cfg(Kind::Redis, "127.0.0.1", port, "", ""), Secrets::default()).await.unwrap();
@@ -2541,21 +2574,21 @@ async fn native_redis_edit() {
 }
 
 /// The SSH items must never reach ~/.ssh, an agent or a user config.
-fn native_ssh_isolation(run: &std::path::Path) {
+fn native_ssh_isolation(run: &NativeRun) {
     assert!(std::env::var_os("SSH_AUTH_SOCK").is_none(), "N6 refuses to run with SSH_AUTH_SOCK set");
     let home = std::path::PathBuf::from(native_env("HOME"));
-    assert!(home.starts_with(run), "N6 needs HOME inside the run directory");
+    assert!(home.starts_with(&run.dir), "N6 needs HOME inside the run directory");
     assert!(!home.join(".ssh").exists(), "N6 needs a HOME without .ssh");
     for name in ["DBDOCK_IT_KNOWN_HOSTS", "DBDOCK_IT_KEY"] {
-        assert!(std::path::Path::new(&native_env(name)).starts_with(run), "{name} must be inside the run directory");
+        assert!(std::path::Path::new(&native_env(name)).starts_with(&run.dir), "{name} must be inside the run directory");
     }
 }
 
-fn native_ssh(auth: SshAuth) -> SshConfig {
+fn native_ssh(run: &NativeRun, auth: SshAuth) -> SshConfig {
     SshConfig {
         enabled: true,
         host: "127.0.0.1".into(),
-        port: native_port("DBDOCK_NATIVE_SSH_PORT"),
+        port: run.port("DBDOCK_NATIVE_SSH_PORT"),
         user: "tunnel".into(),
         auth,
         key_path: native_env("DBDOCK_IT_KEY"),
@@ -2577,7 +2610,7 @@ async fn native_ssh_tunnel() {
         (SshAuth::Password, Secrets { ssh_password: Some(ssh_password.clone()), ..Default::default() }),
     ] {
         let mut c = cfg(Kind::Redis, &target, 6379, "", "");
-        c.ssh = native_ssh(auth);
+        c.ssh = native_ssh(&run, auth);
         let (sess, version, _) = open_session(&c, secrets).await.expect("Redis through the SSH tunnel");
         assert!(!version.is_empty());
         let Conn::Redis(r) = &sess.conn else { panic!("expected Redis session") };
@@ -2585,12 +2618,12 @@ async fn native_ssh_tunnel() {
     }
 
     let mut c = cfg(Kind::Redis, &target, 6379, "", "");
-    c.ssh = native_ssh(SshAuth::Password);
+    c.ssh = native_ssh(&run, SshAuth::Password);
     let bad = Secrets { ssh_password: Some(format!("{ssh_password}-wrong")), ..Default::default() };
     let e = open_session(&c, bad).await.err().expect("wrong SSH password must fail");
     assert!(format!("{e:#}").contains("SSH authentication failed"), "{e:#}");
 
-    let tunnel = crate::ssh::open(&native_ssh(SshAuth::Key), None, None, target.clone(), 6379).await.unwrap();
+    let tunnel = crate::ssh::open(&native_ssh(&run, SshAuth::Key), None, None, target.clone(), 6379).await.unwrap();
     let local = tunnel.local_port;
     let mut link = tokio::net::TcpStream::connect(("127.0.0.1", local)).await.unwrap();
     link.write_all(b"PING\r\n").await.unwrap();
@@ -2612,9 +2645,24 @@ async fn native_ssh_rejects_unpinned_host() {
     let run = native_gate("N6");
     native_ssh_isolation(&run);
     let target = native_env("DBDOCK_NATIVE_SSH_TARGET");
-    let e = crate::ssh::open(&native_ssh(SshAuth::Key), None, None, target, 6379).await.err()
-        .expect("a host key that is not pinned must be refused");
-    assert!(format!("{e:#}").contains("Verify the host key"), "{e:#}");
+    let unpinned = native_env("DBDOCK_IT_KNOWN_HOSTS");
+    let pinned = native_env("DBDOCK_NATIVE_PINNED_KNOWN_HOSTS");
+    assert!(std::path::Path::new(&pinned).starts_with(&run.dir) && pinned != unpinned);
+    let open = |known_hosts: &str| {
+        // SAFETY: the harness runs one test per process with --test-threads=1 on a
+        // current-thread runtime, so nothing reads the environment concurrently.
+        unsafe { std::env::set_var("DBDOCK_IT_KNOWN_HOSTS", known_hosts) };
+        let (ssh, target) = (native_ssh(&run, SshAuth::Key), target.clone());
+        async move { crate::ssh::open(&ssh, None, None, target, 6379).await }
+    };
+    // The same endpoint accepts the pinned key before and after, so the refusal
+    // comes from the host key check rather than an unreachable server.
+    drop(open(&pinned).await.expect("the pinned host key must connect"));
+    let e = open(&unpinned).await.err().expect("a host key that is not pinned must be refused");
+    let chain = format!("{e:#}");
+    assert!(chain.contains("Unknown server key") && !chain.contains("authentication"), "{chain}");
+    drop(open(&pinned).await.expect("the pinned host key must still connect"));
+    unsafe { std::env::set_var("DBDOCK_IT_KNOWN_HOSTS", &unpinned) };
 }
 
 #[tokio::test]
@@ -2627,7 +2675,7 @@ async fn native_ssh_timeout_and_cancel() {
     native_ssh_isolation(&run);
     // A loopback peer that accepts but never sends an SSH banner.
     let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut ssh = native_ssh(SshAuth::Key);
+    let mut ssh = native_ssh(&run, SshAuth::Key);
     ssh.port = silent.local_addr().unwrap().port();
 
     let started = Instant::now();

@@ -1,14 +1,20 @@
-// Native verification items N1–N7 (docs/ui-upgrade/regression-1.5.0.md §8).
+// Native verification items (docs/ui-upgrade/regression-1.5.0.md §8).
 // Pure data: importing this module never touches the system.
 
+export const REPO = "dofy/DBDock";
 export const BUNDLE_ID = "xyz.phpz.app.dbdock";
 export const KEYRING_SERVICE = "xyz.phpz.app.dbdock";
+export const AI_KEYRING_SERVICE = "xyz.phpz.app.dbdock.ai";
 export const VAULT_ACCOUNT = "__dbdock_vault_v2";
 export const TEST_ACCOUNT_PREFIX = "dbdock-native";
 export const TEST_ACCOUNT_MARKER = ".dbdock-native-test-account";
 export const RUN_MARKER = ".dbdock-native-owner";
+export const SESSION_FILE = ".dbdock-native-session";
+export const LOCK_FILE = ".dbdock-native-lock";
+export const CLAIMS_DIR = "native/.claims";
+export const SAMPLE_AFTER_MS = 20000;
 
-// Images must already exist locally; runs use --pull=never and never build.
+// Images must already exist locally; runs use --pull=never and never pull or build.
 export const IMAGES = {
   pg: "postgres:16-alpine",
   mysql: "mysql:8.4",
@@ -32,34 +38,46 @@ export const GROUPS = {
   unattended: {
     id: "unattended",
     title: "无人值守",
-    summary: "不启动 App，不触达桌面、窗口、焦点、剪贴板、钥匙串或辅助功能。只在本机回环临时容器与本轮目录内运行 Rust 忽略测试。",
-    items: ["N4", "N6", "N7"],
+    summary:
+      "不启动 App，不触达桌面、窗口、焦点、剪贴板、钥匙串或辅助功能。只在本机回环临时容器与本轮目录内运行 Rust 忽略测试。建议顺序 N7 → N4 → N6；N4W 写入需另行授权，不随组排期。",
+    items: ["N4", "N4W", "N6", "N7"],
   },
   "mac-idle": {
     id: "mac-idle",
     title: "需要 Mac 空闲",
-    summary: "在专用 macOS 测试账户的图形会话中启动 App，占用前台、窗口与焦点，需要操作者按提示实操。不能在机主账户运行。",
+    summary:
+      "在专用 macOS 测试账户的图形会话中启动 App，占用前台、窗口与焦点，操作者全程在场按提示实操。不能在机主账户运行。建议顺序 N1 → N2 → N3 → N5（N5 另需 Docker）。",
     items: ["N1", "N2", "N3", "N5"],
   },
 };
 
 const DESKTOP_PRE = [
-  "专用 macOS 测试账户（名称以 dbdock-native 开头，HOME 下有 .dbdock-native-test-account 标记）且已登录图形会话",
-  "该账户默认钥匙串和搜索列表仅为授权文件声明的 dbdock-native-*.keychain-db，由机主在开通账户时设置，脚本不修改",
-  "授权声明的 DBDock.app 需为 xyz.phpz.app.dbdock，Info.plist 含 DBDockLocalSigningIdentity（应用内更新停用）",
-  "该账户中没有运行中的 DBDock，DBDock 的应用数据、WebKit、缓存、偏好与窗口恢复目录均不存在",
-  "Mac 在整个运行期间空闲，仅操作者按提示操作；不使用任何全局输入模拟",
+  "专用 macOS 测试账户（名称以 dbdock-native 开头，HOME 为 /Users/<账户>，HOME 下有 .dbdock-native-test-account 标记）且当前图形控制台属于该账户",
+  "该账户默认钥匙串和搜索列表仅为授权声明的全新 dbdock-native-*.keychain-db（无任何条目），由机主在开通账户时设置，脚本不修改",
+  "授权声明的 DBDock.app 位于测试账户 HOME 内，为 xyz.phpz.app.dbdock，Info.plist 含 DBDockLocalSigningIdentity（应用内更新停用）",
+  "该账户中没有运行中的 DBDock 与 VoiceOver，DBDock 的应用数据、WebKit、缓存、偏好与窗口恢复目录均不存在",
+  "已安装 Xcode 命令行工具（swiftc 编译本轮辅助程序）",
+  "Mac 在整个运行期间空闲，操作者在场按提示操作；不使用任何全局输入模拟",
 ];
 
 const DOCKER_PRE = [
-  "本机 Docker 上下文为 unix 套接字，未设置远程 DOCKER_HOST",
-  "所需镜像已在本机（运行使用 --pull=never，不联网拉取或构建）",
+  "未设置 DOCKER_HOST 与 DOCKER_CONTEXT；当前 Docker 上下文端点为本机 unix 套接字（运行中固定该端点）",
+  "所需镜像已由机主离线预置（运行使用 --pull=never，不联网拉取或构建）",
   "cargo 依赖已在本机缓存（cargo 使用 --locked --offline）",
 ];
 
 const CLEAN_WORK = "删除 <work>（校验 <run>/.dbdock-native-owner 中的本轮 ID 后）";
-const CLEAN_CONTAINERS = "按本轮 owner 标签核验后 docker rm -f -v 本轮容器与网络，其它容器一律不动";
-const CLEAN_APP = "核验进程路径后结束本轮启动的 DBDock；删除运行前不存在、本轮创建的 App 状态目录与偏好";
+const CLEAN_CONTAINERS = "按容器 ID 与 owner 标签核验后 docker rm -f -v，并回读容器与卷均已不存在；查询出错记为失败而非“已不存在”";
+const CLEAN_APP = "确认本轮 PID 已退出且账户内无其它 DBDock 实例后，删除运行前不存在、本轮创建的 App 状态（不跟随符号链接）";
+
+const DESKTOP_TOUCHES = {
+  files: [
+    `测试账户 ~/Library/* 下的 ${BUNDLE_ID} 状态目录与偏好（本轮新建后删除；含 App 启动时创建的 MCP 套接字与锁）`,
+    "测试账户 ~/.dbdock-native-lock（账户独占锁，内容与本轮一致才删除）",
+    "<work>/bin（swiftc 编译的辅助程序）、<work>/tmp（App 与编译器 TMPDIR）",
+  ],
+  processes: ["DBDock（本轮 PID，进程组独立）", "swiftc", "<work>/bin/windows <pid>（仅该 PID 的窗口 ID 与前台状态）", "security（只查询属性：默认钥匙串、搜索列表、条目是否存在）", "pgrep -U <uid>"],
+};
 
 function cargo(id, test, env, title, expected) {
   return {
@@ -68,9 +86,9 @@ function cargo(id, test, env, title, expected) {
     kind: "auto",
     title,
     action: { type: "cargo", test, env },
-    input: `cargo test --locked --offline --lib ${test} -- --ignored --exact --test-threads=1（环境白名单：${env.join(", ")}）`,
+    input: `cargo test --locked --offline --lib ${test} -- --ignored --exact --test-threads=1（环境白名单：${env.join(", ")}；另带本轮会话 DBDOCK_NATIVE_SESSION 与 DBDOCK_NATIVE_RUN_DIR）`,
     expected,
-    verify: `输出中须有 "test ${test} ... ok" 且 "1 passed; 0 failed"；0 个匹配或被忽略均判失败`,
+    verify: `输出中须有 "test ${test} ... ok" 且 "1 passed; 0 failed"；0 个匹配或被忽略均判失败；失败时完整输出脱敏存入 <run>/evidence/`,
     cleanup: "测试内自建的表、键和临时目录由测试删除；残留由后续核验步骤检查",
   };
 }
@@ -91,20 +109,21 @@ function container(id, spec, title, expected) {
     kind: "auto",
     title,
     action: { type: "container", spec },
-    input: `docker run -d --pull=never --label dbdock.native.run=<runId> --label dbdock.native.owner=<nonce>；${CONTAINER_INPUT[spec]}；口令经 CLI 环境传入，不出现在进程参数中`,
+    input: `docker run -d --pull=never --label dbdock.native.run=<runId> --label dbdock.native.owner=<nonce>；${CONTAINER_INPUT[spec]}；口令经固定端点的 CLI 环境传入，不出现在进程参数中；发布端口的容器位于 Docker 默认 bridge 网络`,
     expected,
-    verify: "docker inspect 核对 owner 标签；docker port 核对只绑定 127.0.0.1（私有容器不得发布端口）；轮询就绪探针，120 秒超时判失败",
+    verify: "按 docker run 返回的容器 ID 核对 owner 标签；docker port 核对只绑定 127.0.0.1（私有容器不得发布端口）；轮询就绪探针，120 秒超时判失败",
     cleanup: CLEAN_CONTAINERS,
   };
 }
 
+// Work directories come before the build so cargo never sees a missing HOME or TMPDIR.
 const BUILD = {
   id: "build",
   phase: "setup",
   kind: "auto",
   title: "预编译测试二进制",
   action: { type: "build-tests" },
-  input: "cargo test --locked --offline --manifest-path src-tauri/Cargo.toml --lib --no-run",
+  input: "cargo test --locked --offline --manifest-path src-tauri/Cargo.toml --lib --no-run（HOME=<work>/home，TMPDIR=<work>/tmp）",
   expected: "退出码 0；不执行任何测试",
   verify: "退出码与 Finished 行",
   cleanup: "编译产物留在 src-tauri/target，属于常规构建缓存",
@@ -124,6 +143,32 @@ function workDir(id, name, purpose) {
   };
 }
 
+function helpers(names) {
+  return {
+    id: "helpers",
+    phase: "setup",
+    kind: "auto",
+    title: "编译本轮辅助程序",
+    action: { type: "helpers", names },
+    input: `swiftc -O -module-cache-path <work>/tmp/swift scripts/native/helpers/<name>.swift -o <work>/bin/<name>（${names.join("、")}）`,
+    expected: "全部编译成功",
+    verify: "退出码 0 且产物可执行",
+    cleanup: CLEAN_WORK,
+  };
+}
+
+const SQLITE = {
+  id: "sqlite",
+  phase: "setup",
+  kind: "auto",
+  title: "生成合成 SQLite 数据库",
+  action: { type: "sqlite-seed" },
+  input: "node:sqlite 在 <work>/data/native.sqlite 写 native_items(id,label,qty,note) 1200 行合成数据；id=2 的 label 含制表符与双引号",
+  expected: "行数 1200",
+  verify: "回读 COUNT(*)",
+  cleanup: CLEAN_WORK,
+};
+
 function desktopSetup(connections) {
   return [
     {
@@ -132,7 +177,7 @@ function desktopSetup(connections) {
       kind: "auto",
       title: "写入合成连接到全新的应用数据目录",
       action: { type: "app-data", connections },
-      input: `在测试账户 ~/Library/Application Support/${BUNDLE_ID}/ 写 connections.json（仅合成连接：${connections.join("、")}）和 .dbdock-native-owner`,
+      input: `确认各 App 状态路径仍不存在后登记清理；在测试账户 ~/Library/Application Support/${BUNDLE_ID}/ 独占创建 connections.json（仅合成连接：${connections.join("、")}）和 .dbdock-native-owner`,
       expected: "目录此前不存在，本轮新建",
       verify: "写入后回读 JSON 与本轮 ID",
       cleanup: CLEAN_APP,
@@ -142,10 +187,10 @@ function desktopSetup(connections) {
       phase: "setup",
       kind: "auto",
       title: "启动授权声明的 DBDock.app",
-      action: { type: "launch-app" },
-      input: "直接执行 <app>/Contents/MacOS/<CFBundleExecutable>，记录 PID；环境仅保留 PATH、HOME、USER、LANG、TMPDIR",
-      expected: "20 秒内出现 1 个属于该 PID 的窗口",
-      verify: "helpers/windows.swift 只统计该 PID 的 0 层窗口数量与是否前台，不读取其他窗口标题或内容",
+      action: { type: "launch-app", record: "main" },
+      input: "确认账户内无 DBDock 实例后直接执行 <app>/Contents/MacOS/<CFBundleExecutable>，记录 PID；环境仅保留 PATH、HOME、USER、LANG、TMPDIR",
+      expected: "20 秒内出现恰好 1 个属于该 PID 的窗口，记为主窗口 ID",
+      verify: "<work>/bin/windows 只返回该 PID 的 0 层窗口 ID（按前后顺序）与是否前台，不读取标题或内容",
       cleanup: CLEAN_APP,
     },
   ];
@@ -158,18 +203,20 @@ const QUIT = {
   title: "退出 App 并确认进程与窗口释放",
   action: {
     type: "manual",
-    instructions: ["切到 DBDock，按 ⌘Q 退出。若出现退出确认，选择确认退出。"],
-    checks: [{ type: "exited", withinMs: 15000 }],
+    phases: [{ instructions: ["切到 DBDock，按 ⌘Q 退出。若出现退出确认，选择确认退出。"], checks: [{ type: "exited", withinMs: 15000 }] }],
   },
   input: "操作者按 ⌘Q",
-  expected: "进程 15 秒内退出，无残留窗口",
-  verify: "轮询本轮 PID 已不存在",
+  expected: "进程 15 秒内退出，账户内无 DBDock 实例",
+  verify: "轮询本轮 PID 已不存在，pgrep 明确返回无匹配",
   cleanup: CLEAN_APP,
 };
 
+const TIMED = `按 Enter 后有 ${SAMPLE_AFTER_MS / 1000} 秒：切到 DBDock 完成下列操作，保持 DBDock 在前台，听到提示音前不要切回终端。`;
+const sample = (...live) => ({ afterMs: SAMPLE_AFTER_MS, live });
+
 const COMMON_LIMITS = [
-  "仅在授权声明的环境内运行；每次运行只覆盖一个 N 项，授权令牌一次性使用",
-  "人工步骤依赖操作者按提示执行；观察类证据以挑战值（本轮随机词）核对，仍属人工见证",
+  "仅在授权声明的环境内运行；每次运行只覆盖一个 N 项，授权令牌一次性使用且与提交 SHA 绑定",
+  "人工步骤依赖操作者执行；窗口、前台、剪贴板、文件与监听器由脚本定时采样或回读，朗读与界面文字以本轮随机词和严格枚举核对，仍属人工见证",
 ];
 
 export const ITEMS = [
@@ -177,32 +224,28 @@ export const ITEMS = [
     id: "N1",
     title: "窗口与焦点",
     section8:
-      "从系统菜单及 AI 入口实际打开设置、调试控制台和帮助窗口、重复打开复用、关窗、重开和退出。核对窗口实例、原生菜单路由、焦点切换/回退与监听释放，无重复或失焦",
+      "从系统菜单及 AI 入口实际打开设置、调试控制台和帮助窗口、重复打开复用、关窗、重开和退出。核对窗口实例、原生菜单路由、焦点切换/回退与监听释放，无重复或失焦。1.6.0：设置与调试控制台按需加载后的首开与复用（#27）。分组：需要 Mac 空闲",
     group: "mac-idle",
-    needs: { docker: false, desktop: true, keychainFile: true },
+    needs: { docker: false, desktop: true },
     prerequisites: DESKTOP_PRE,
     touches: {
       windows: ["DBDock 主窗口", "设置（label settings）", "调试控制台（debug-console）", "帮助（help）"],
-      focus: ["DBDock 成为前台 App；菜单、⌘,、⌘W、⌘⇧P、⌘T、⌘Q 由操作者按键"],
-      keychain: ["打开 SQLite 连接时 App 读取测试账户默认钥匙串（声明的测试钥匙串）中的 DBDock 条目；预期不存在、不弹窗"],
+      focus: ["DBDock 成为前台 App；菜单、⌘,、⌘W、⌘⇧P、⌘⇧A、⌘T、⌘Q 由操作者按键"],
+      keychain: [
+        `设置的 AI service 页检查 ${AI_KEYRING_SERVICE} 是否有密钥（只读；探针已确认搜索列表中不存在，不弹窗）`,
+        "SQLite 会话不读取钥匙串",
+      ],
       clipboard: [],
-      files: ["<work>/data/native.sqlite（合成 1200 行）", `测试账户 ~/Library/* 下的 ${BUNDLE_ID} 状态目录（本轮新建后删除）`],
+      files: ["<work>/data/native.sqlite（合成 1200 行）", "操作者在 AI service 页清空 Model（写入测试账户 WebKit 本地存储，随 App 状态删除）", ...DESKTOP_TOUCHES.files],
       network: [],
-      processes: ["DBDock（本轮 PID）", "swift helpers/windows.swift <pid>"],
+      processes: DESKTOP_TOUCHES.processes,
       accessibility: [],
+      permissions: [],
     },
     steps: [
-      {
-        id: "sqlite",
-        phase: "setup",
-        kind: "auto",
-        title: "生成合成 SQLite 数据库",
-        action: { type: "sqlite-seed" },
-        input: "node:sqlite 在 <work>/data/native.sqlite 写 native_items(id,label,qty,note) 1200 行合成数据",
-        expected: "行数 1200",
-        verify: "回读 COUNT(*)",
-        cleanup: CLEAN_WORK,
-      },
+      workDir("tmp", "tmp", "App 与编译器 TMPDIR"),
+      helpers(["windows"]),
+      SQLITE,
       ...desktopSetup(["sqlite"]),
       {
         id: "settings-menu",
@@ -211,12 +254,14 @@ export const ITEMS = [
         title: "从系统菜单打开设置",
         action: {
           type: "manual",
-          instructions: ["点击 DBDock 主窗口使其成为前台。", "菜单栏 DBDock › Settings…（设置…）。"],
-          checks: [{ type: "windows", count: 2 }, { type: "frontmost" }],
+          phases: [{
+            instructions: [TIMED, "点击 DBDock 主窗口，菜单栏 DBDock › Settings…（设置…），停留在设置窗口。"],
+            sample: sample({ type: "new-window", base: ["main"], record: "settings" }, { type: "front-window", ref: "settings" }, { type: "frontmost" }),
+          }],
         },
         input: "菜单 DBDock › Settings…",
-        expected: "窗口数 1→2，DBDock 为前台",
-        verify: "windows.swift：本轮 PID 的窗口数为 2 且 frontmost=true",
+        expected: "恰好新增 1 个窗口并位于最前，DBDock 为前台",
+        verify: "定时采样：窗口 ID 集合 = 主窗口 + 1 个新 ID；最前窗口为新 ID；frontmost=true",
         cleanup: CLEAN_APP,
       },
       {
@@ -226,12 +271,14 @@ export const ITEMS = [
         title: "重复打开设置复用同一窗口",
         action: {
           type: "manual",
-          instructions: ["在任意 DBDock 窗口连续按 ⌘, 两次。"],
-          checks: [{ type: "windows", count: 2 }, { type: "frontmost" }],
+          phases: [{
+            instructions: [TIMED, "点击主窗口，然后连续按 ⌘, 两次。"],
+            sample: sample({ type: "window-set", refs: ["main", "settings"] }, { type: "front-window", ref: "settings" }, { type: "frontmost" }),
+          }],
         },
         input: "⌘, ×2",
-        expected: "窗口数仍为 2，无第二个设置窗口",
-        verify: "windows.swift 窗口数为 2",
+        expected: "窗口 ID 集合不变，设置窗口（同一 ID）回到最前",
+        verify: "定时采样窗口 ID 集合与最前窗口 ID",
         cleanup: CLEAN_APP,
       },
       {
@@ -241,20 +288,19 @@ export const ITEMS = [
         title: "关闭设置后焦点回到主窗口，菜单快捷键只路由一次",
         action: {
           type: "manual",
-          instructions: [
-            "在设置窗口按 ⌘W 关闭。",
-            "不要点击，直接按 ⌘⇧P 打开命令面板。",
-            "读出命令面板列表中合成连接名称末尾的随机词，然后按 Esc 关闭面板。",
-          ],
-          checks: [
-            { type: "windows", count: 1 },
-            { type: "frontmost" },
-            { type: "attest", question: "命令面板中合成连接名称末尾的随机词", accept: "nonce" },
-          ],
+          phases: [{
+            instructions: [
+              TIMED,
+              "在设置窗口按 ⌘W 关闭。",
+              "不要点击，直接按 ⌘⇧P 打开命令面板，记住合成连接名称末尾的词，然后按 Esc 关闭面板。",
+            ],
+            sample: sample({ type: "window-set", refs: ["main"] }, { type: "front-window", ref: "main" }, { type: "frontmost" }),
+            token: { q: "命令面板中合成连接名称末尾的词", accept: "word:sqlite" },
+          }],
         },
-        input: "⌘W，⌘⇧P",
-        expected: "窗口数 1；命令面板只在主窗口获得系统焦点时打开（menu.rs 路由条件），列出本轮合成连接",
-        verify: "windows.swift 窗口数 1 且前台；操作者输入的随机词与本轮 nonce 一致",
+        input: "⌘W，⌘⇧P，Esc",
+        expected: "只剩主窗口且位于最前；命令面板只在主窗口获得系统焦点时打开（menu.rs 路由条件），列出本轮合成连接",
+        verify: "定时采样窗口 ID 与前台；输入的词与本轮随机词完全一致（只记录是否一致）",
         cleanup: CLEAN_APP,
       },
       {
@@ -264,17 +310,20 @@ export const ITEMS = [
         title: "调试控制台打开、复用与关闭",
         action: {
           type: "manual",
-          instructions: [
-            "菜单 Debug › Open Debug Console（打开调试控制台）。",
-            "再次选择同一菜单项一次。",
+          phases: [
+            {
+              instructions: [TIMED, "菜单 Debug › Open Debug Console（打开调试控制台）。", "再选择同一菜单项一次。"],
+              sample: sample({ type: "new-window", base: ["main"], record: "debug" }, { type: "front-window", ref: "debug" }, { type: "frontmost" }),
+            },
+            {
+              instructions: [TIMED, "在调试控制台按 ⌘W 关闭。"],
+              sample: sample({ type: "window-set", refs: ["main"] }, { type: "front-window", ref: "main" }, { type: "frontmost" }),
+            },
           ],
-          checks: [{ type: "windows", count: 2 }, { type: "frontmost" }],
-          after: ["在调试控制台按 ⌘W 关闭。"],
-          afterChecks: [{ type: "windows", count: 1 }],
         },
         input: "菜单 Debug › Open Debug Console ×2，⌘W",
-        expected: "窗口数 2（复用），关闭后回到 1",
-        verify: "windows.swift 两次计数",
+        expected: "两次打开只新增 1 个窗口；关闭后只剩主窗口且焦点回到主窗口",
+        verify: "两次定时采样窗口 ID 集合与最前窗口",
         cleanup: CLEAN_APP,
       },
       {
@@ -284,14 +333,20 @@ export const ITEMS = [
         title: "帮助窗口打开、复用与关闭",
         action: {
           type: "manual",
-          instructions: ["菜单 Help › DBDock Help（⌘?）。", "再按一次 ⌘?。"],
-          checks: [{ type: "windows", count: 2 }, { type: "frontmost" }],
-          after: ["在帮助窗口按 ⌘W 关闭。"],
-          afterChecks: [{ type: "windows", count: 1 }],
+          phases: [
+            {
+              instructions: [TIMED, "菜单 Help › DBDock Help（⌘?）。", "再按一次 ⌘?。"],
+              sample: sample({ type: "new-window", base: ["main"], record: "help" }, { type: "front-window", ref: "help" }, { type: "frontmost" }),
+            },
+            {
+              instructions: [TIMED, "在帮助窗口按 ⌘W 关闭。"],
+              sample: sample({ type: "window-set", refs: ["main"] }, { type: "front-window", ref: "main" }, { type: "frontmost" }),
+            },
+          ],
         },
         input: "⌘? ×2，⌘W",
-        expected: "窗口数 2（复用），关闭后 1；不调用系统浏览器",
-        verify: "windows.swift 两次计数；前台仍为 DBDock",
+        expected: "两次打开只新增 1 个窗口；关闭后焦点回到主窗口；不调用系统浏览器（前台始终为 DBDock）",
+        verify: "两次定时采样窗口 ID 集合、最前窗口与前台",
         cleanup: CLEAN_APP,
       },
       {
@@ -301,22 +356,32 @@ export const ITEMS = [
         title: "从 AI 入口打开设置并定位 AI 页",
         action: {
           type: "manual",
-          instructions: [
-            "在主窗口双击合成 SQLite 连接打开会话。",
-            "按 ⌘⇧A 打开 AI Assist；在未配置模型的提示中点击打开 AI 设置的按钮。",
-            "读出设置窗口当前选中的导航页名称。",
+          phases: [
+            {
+              instructions: [
+                TIMED,
+                "按 ⌘, 打开设置，切到 AI service（AI 服务）页，清空 Model 输入框（不要填写 API Key 或测试连接），保持设置窗口打开。",
+              ],
+              sample: sample({ type: "new-window", base: ["main"], record: "settings2" }, { type: "frontmost" }),
+            },
+            {
+              instructions: [
+                TIMED,
+                "点击主窗口，双击合成 SQLite 连接打开会话。",
+                "按 ⌘⇧A 打开 AI Assist，在“请在设置 → AI 服务中选择模型”提示中点击 Open AI settings（打开 AI 设置）。",
+              ],
+              sample: sample({ type: "window-set", refs: ["main", "settings2"] }, { type: "front-window", ref: "settings2" }, { type: "frontmost" }),
+              questions: [{ q: "设置窗口当前选中的导航页", options: ["General（通用）", "AI service（AI 服务）", "About（关于）", "其它或不确定"], expect: 2 }],
+            },
+            {
+              instructions: [TIMED, "在设置窗口按 ⌘W 关闭。"],
+              sample: sample({ type: "window-set", refs: ["main"] }, { type: "front-window", ref: "main" }),
+            },
           ],
-          checks: [
-            { type: "windows", count: 2 },
-            { type: "frontmost" },
-            { type: "attest", question: "设置窗口当前选中的导航页名称", accept: ["AI"] },
-          ],
-          after: ["在设置窗口按 ⌘W 关闭。"],
-          afterChecks: [{ type: "windows", count: 1 }],
         },
-        input: "⌘⇧A → 打开 AI 设置",
-        expected: "复用 settings 窗口并停在 AI 页；关闭后窗口数 1",
-        verify: "windows.swift 计数；操作者输入页名含 AI",
+        input: "设置中清空 Model → ⌘⇧A → Open AI settings → ⌘W",
+        expected: "AI 入口复用同一设置窗口 ID 并停在 AI service 页；关闭后只剩主窗口",
+        verify: "定时采样窗口 ID；导航页为严格枚举选项",
         cleanup: CLEAN_APP,
       },
       {
@@ -326,19 +391,15 @@ export const ITEMS = [
         title: "多次开关辅助窗口后菜单动作只执行一次",
         action: {
           type: "manual",
-          instructions: [
-            "在 SQLite 会话中按 ⌘, 再 ⌘W，重复三次。",
-            "回到主窗口后按一次 ⌘T。",
-            "读出新出现的查询标签名称。",
-          ],
-          checks: [
-            { type: "windows", count: 1 },
-            { type: "attest", question: "新查询标签名称", accept: ["Query 2", "查询 2", "查詢 2", "クエリ 2"] },
-          ],
+          phases: [{
+            instructions: [TIMED, "在 SQLite 会话中按 ⌘, 再 ⌘W，重复三次。", "点击主窗口后按一次 ⌘T。"],
+            sample: sample({ type: "window-set", refs: ["main"] }, { type: "front-window", ref: "main" }, { type: "frontmost" }),
+            questions: [{ q: "⌘T 后新出现的查询标签名称", options: ["Query 2（查询 2）", "Query 3（查询 3）", "Query 4 或更大", "没有新标签", "其它"], expect: 1 }],
+          }],
         },
         input: "⌘,/⌘W ×3，⌘T ×1",
-        expected: "只新增 1 个标签（Query 2），无重复处理",
-        verify: "操作者输入的标签名与模板一致；窗口数 1",
+        expected: "只新增 1 个标签（Query 2），无重复处理；只剩主窗口",
+        verify: "严格枚举选项；定时采样窗口 ID",
         cleanup: CLEAN_APP,
       },
       QUIT,
@@ -347,60 +408,68 @@ export const ITEMS = [
         phase: "verify",
         kind: "auto",
         title: "重开后只有主窗口",
-        action: { type: "launch-app", expectWindows: 1 },
-        input: "再次启动同一 App",
-        expected: "20 秒内窗口数为 1，未恢复辅助窗口",
-        verify: "windows.swift 计数",
+        action: { type: "launch-app", record: "main" },
+        input: "确认上一个 PID 已退出、账户内无 DBDock 实例后再次启动同一 App",
+        expected: "20 秒内恰好 1 个窗口，未恢复辅助窗口",
+        verify: "windows 辅助程序窗口 ID 数量",
         cleanup: CLEAN_APP,
       },
       { ...QUIT, id: "quit-again" },
     ],
     limitations: [
       ...COMMON_LIMITS,
-      "焦点元素级别（DOM 焦点）不读取辅助功能树，仅以菜单路由条件和挑战值间接证明",
+      "DOM 级焦点不读取辅助功能树，以窗口 ID、最前窗口、前台采样和菜单路由条件间接证明",
+      "AI 入口需先清空默认 Model，属于对测试账户内 App 设置的写入；不覆盖已配置模型时的入口",
     ],
   },
   {
     id: "N2",
     title: "系统文件选择器与剪贴板",
     section8:
-      "用临时文件验证系统选择器取消不写、选定目标与焦点恢复。系统剪贴板交互另行授权，模拟成功不证明系统权限",
+      "用临时文件验证系统选择器取消不写、选定目标与焦点恢复。系统剪贴板交互另行授权，模拟成功不证明系统权限。1.6.0：网格多行与矩形选区复制（#22）、右键导出选区（#30、#31）；1.6.1：SQLite 筛选全量导出越过已加载页（#36、#38）。分组：需要 Mac 空闲",
     group: "mac-idle",
-    needs: { docker: false, desktop: true, keychainFile: true },
-    prerequisites: [...DESKTOP_PRE, "授权 scope.clipboard 为 true（系统剪贴板单独授权）"],
+    needs: { docker: false, desktop: true },
+    prerequisites: [...DESKTOP_PRE, "授权 scope.clipboard 为 true（系统剪贴板单独授权）；运行开始时写入哨兵即覆盖原剪贴板内容，不恢复"],
     touches: {
       windows: ["DBDock 主窗口", "系统保存面板（openAndSavePanelService 进程）"],
       focus: ["DBDock 与系统保存面板之间切换"],
-      keychain: ["打开 SQLite 连接时读取测试钥匙串中的 DBDock 条目；预期不存在、不弹窗"],
-      clipboard: ["pbcopy 写入本轮哨兵和合成 URL", "pbpaste 读取复制结果", "结束时 pbcopy 清空"],
-      files: ["<work>/data/native.sqlite", "<work>/files/（保存面板唯一目标）", "App 状态目录（本轮新建后删除）"],
+      keychain: ["SQLite 会话不读取钥匙串"],
+      clipboard: [
+        "pbcopy 写入本轮哨兵与筛选条件；pbpaste 回读 App 复制结果",
+        "<work>/bin/pasteboard 只读 changeCount；结束时仅当 changeCount 仍为本轮最后核验值才清空，否则保留并记为未核验",
+      ],
+      files: ["<work>/data/native.sqlite", "<work>/files/（保存面板唯一目标；预置 selection.csv 哨兵文件）", ...DESKTOP_TOUCHES.files],
       network: [],
-      processes: ["DBDock（本轮 PID）", "pbcopy/pbpaste", "swift helpers/windows.swift"],
+      processes: [...DESKTOP_TOUCHES.processes, "pbcopy/pbpaste", "<work>/bin/pasteboard"],
       accessibility: [],
+      permissions: [],
     },
     steps: [
+      workDir("tmp", "tmp", "App 与编译器 TMPDIR"),
+      workDir("files", "files", "保存面板的唯一目标目录"),
+      helpers(["windows", "pasteboard"]),
+      SQLITE,
       {
-        id: "sqlite",
+        id: "file-seed",
         phase: "setup",
         kind: "auto",
-        title: "生成合成 SQLite 数据库",
-        action: { type: "sqlite-seed" },
-        input: "native_items 1200 行；id=2 的 label 含制表符与双引号",
-        expected: "行数 1200",
-        verify: "回读 COUNT(*)",
+        title: "预置同名哨兵文件",
+        action: { type: "file-seed", name: "selection.csv" },
+        input: "独占创建 <work>/files/selection.csv，内容为本轮哨兵行",
+        expected: "文件新建",
+        verify: "回读内容",
         cleanup: CLEAN_WORK,
       },
-      workDir("files", "files", "保存面板的唯一目标目录"),
       {
         id: "clipboard-sentinel",
         phase: "setup",
         kind: "auto",
         title: "写入剪贴板哨兵",
         action: { type: "clipboard-set", value: "sentinel" },
-        input: "pbcopy dbdock-native-sentinel-<nonce>",
-        expected: "pbpaste 回读一致",
-        verify: "回读比较",
-        cleanup: "结束时 pbcopy 写入空串",
+        input: "pbcopy dbdock-native-sentinel-<nonce>（覆盖原剪贴板）",
+        expected: "pbpaste 回读一致后登记 changeCount",
+        verify: "回读比较；pasteboard count",
+        cleanup: "仅当 changeCount 未被他人改变时清空",
       },
       ...desktopSetup(["sqlite"]),
       {
@@ -410,17 +479,15 @@ export const ITEMS = [
         title: "网格不连续整行多选复制到系统剪贴板",
         action: {
           type: "manual",
-          instructions: [
-            "双击合成 SQLite 连接，打开表 native_items 的数据页（默认按 id 升序）。",
-            "点击 id=1 的行号，按住 ⌘ 点击 id=3 的行号。",
-            "按 ⌘C。",
-          ],
-          checks: [{ type: "clipboard", expected: "rows-1-3" }],
+          phases: [{
+            instructions: ["双击合成 SQLite 连接，打开表 native_items 的数据页（默认按 id 升序）。", "点击 id=1 的行号，按住 ⌘ 点击 id=3 的行号。", "按 ⌘C。"],
+            checks: [{ type: "clipboard", expected: "rows-1-3" }],
+          }],
         },
         input: "行号点击 + ⌘ 点击 + ⌘C",
         expected: "剪贴板为 id 1 与 3 两行四列的 TSV（行间 \\n，列间 \\t）",
-        verify: "pbpaste 与按合成数据生成的期望文本逐字节一致",
-        cleanup: "结束时清空剪贴板",
+        verify: "pbpaste 与按合成数据生成的期望文本逐字节一致；一致后更新登记的 changeCount",
+        cleanup: "结束时按 changeCount 条件清空",
       },
       {
         id: "grid-range-copy",
@@ -429,13 +496,15 @@ export const ITEMS = [
         title: "矩形选区复制并转义制表符与引号",
         action: {
           type: "manual",
-          instructions: ["单击 id=2 行的 label 单元格，按住 Shift 单击 id=4 行的 qty 单元格。", "按 ⌘C。"],
-          checks: [{ type: "clipboard", expected: "range-2-4" }],
+          phases: [{
+            instructions: ["单击 id=2 行的 label 单元格，按住 Shift 单击 id=4 行的 qty 单元格。", "按 ⌘C。"],
+            checks: [{ type: "clipboard", expected: "range-2-4" }],
+          }],
         },
         input: "Shift 扩展选区 + ⌘C",
         expected: "剪贴板为 3×2 TSV，id=2 的 label 按 RFC 4180 加引号并转义双引号",
         verify: "pbpaste 与期望逐字节一致",
-        cleanup: "结束时清空剪贴板",
+        cleanup: "结束时按 changeCount 条件清空",
       },
       {
         id: "export-selection",
@@ -444,43 +513,51 @@ export const ITEMS = [
         title: "导出选区经系统保存面板写入选定目标",
         action: {
           type: "manual",
-          instructions: [
-            "点击 id=1 的行号，按住 Shift 点击 id=3 的行号。",
-            "在选区上右键 › Export selection… › JSON。",
-            "在保存面板按 ⌘⇧G，输入下面的目录并回车，文件名填 selection.json，保存。",
-          ],
-          show: "files-dir",
-          checks: [
-            { type: "files", names: ["selection.json"] },
-            { type: "file-json", file: "selection.json", expected: "selection-1-3" },
-          ],
+          phases: [{
+            instructions: [
+              "点击 id=1 的行号，按住 Shift 点击 id=3 的行号。",
+              "在选区上右键 › Export selection as JSON…（导出选区为 JSON…）。",
+              "在保存面板按 ⌘⇧G，输入下面的目录并回车，文件名填 selection.json，保存。",
+            ],
+            show: "files-dir",
+            checks: [
+              { type: "files", names: ["selection.csv", "selection.json"] },
+              { type: "file-json", file: "selection.json", expected: "selection-1-3" },
+              { type: "file-unchanged", file: "selection.csv" },
+            ],
+          }],
         },
-        input: "右键菜单 Export selection → 保存面板 → <work>/files/selection.json",
-        expected: "仅生成 selection.json，内容为 {columns, rows:[id 1..3]}，含全部四列",
-        verify: "目录列表与 JSON 深比较",
+        input: "右键菜单 Export selection as JSON… → 保存面板 → <work>/files/selection.json",
+        expected: "新增且仅新增 selection.json，内容为 {columns, rows:[id 1..3]} 全部四列；哨兵文件不变",
+        verify: "目录列表、JSON 深比较与哨兵逐字节比较",
         cleanup: CLEAN_WORK,
       },
       {
         id: "picker-cancel-focus",
         phase: "test",
         kind: "manual",
-        title: "取消保存面板不写文件且焦点回到网格",
+        title: "取消保存面板不写同名文件且焦点回到网格",
         action: {
           type: "manual",
-          instructions: [
-            "保持上一步选区，再次右键 › Export selection… › CSV。",
-            "在保存面板按 Esc 取消。",
-            "不要点击任何位置，直接按 ⌘C。",
-          ],
-          checks: [
-            { type: "files", names: ["selection.json"] },
-            { type: "clipboard", expected: "rows-1-2-3" },
-            { type: "frontmost" },
-          ],
+          phases: [{
+            instructions: [
+              TIMED,
+              "保持上一步选区，右键 › Export selection as CSV…（导出选区为 CSV…）。",
+              "在保存面板按 ⌘⇧G 进入下面的目录，文件名填 selection.csv，然后按 Esc 取消（不要保存或替换）。",
+              "不要点击任何位置，直接按 ⌘C。",
+            ],
+            show: "files-dir",
+            sample: sample({ type: "frontmost" }, { type: "front-window", ref: "main" }, { type: "window-set", refs: ["main"] }),
+            checks: [
+              { type: "files", names: ["selection.csv", "selection.json"] },
+              { type: "file-unchanged", file: "selection.csv" },
+              { type: "clipboard", expected: "rows-1-2-3" },
+            ],
+          }],
         },
         input: "保存面板 Esc，随后 ⌘C",
-        expected: "目录不变；⌘C 复制出 id 1–3 三行，证明焦点与选区回到网格",
-        verify: "目录列表、pbpaste 比较与前台检查",
+        expected: "目录与同名哨兵文件内容不变；⌘C 复制出 id 1–3 三行，证明焦点与选区回到网格；采样时前台为主窗口",
+        verify: "定时采样前台与最前窗口；目录列表、哨兵比较与 pbpaste 比较",
         cleanup: CLEAN_WORK,
       },
       {
@@ -490,80 +567,68 @@ export const ITEMS = [
         title: "SQL 筛选全量导出越过已加载页",
         action: {
           type: "manual",
-          instructions: [
-            "在 native_items 数据页的 WHERE 筛选框输入 qty >= 50 并应用。",
-            "使用工具栏导出当前筛选的全部结果，格式 JSON。",
-            "保存到下面的目录，文件名 filtered.json。",
-          ],
-          show: "files-dir",
-          checks: [
-            { type: "files", names: ["filtered.json", "selection.json"] },
-            { type: "filtered-export", file: "filtered.json" },
-          ],
+          before: [{ type: "clipboard-set", value: "filter" }],
+          phases: [{
+            instructions: [
+              "剪贴板中已放入本轮随机筛选条件。单击 native_items 数据页的 WHERE 筛选框，按 ⌘V 粘贴，按 Enter 应用。",
+              "点击工具栏 Export table data（导出表数据），Export scope 选 All matching rows（全部匹配行），格式 JSON，导出。",
+              "在保存面板按 ⌘⇧G 进入下面的目录，文件名 filtered.json，保存。",
+            ],
+            show: "files-dir",
+            checks: [
+              { type: "files", names: ["filtered.json", "selection.csv", "selection.json"] },
+              { type: "filtered-export", file: "filtered.json" },
+            ],
+          }],
         },
-        input: "WHERE qty >= 50 → 筛选导出 JSON",
-        expected: "filtered.json 行数等于合成数据中 qty >= 50 的行数（多于单页），id 集合一致，列为 id,label,qty,note",
-        verify: "JSON 解析后比较列、行数与 id 集合",
+        input: "WHERE <本轮随机 qty 阈值> → Export table data › All matching rows › JSON",
+        expected: "filtered.json 的列与每一行（四列全部值）等于合成数据中满足本轮阈值的行，行数多于单页",
+        verify: "JSON 解析后逐行逐列比较",
         cleanup: CLEAN_WORK,
-      },
-      {
-        id: "clipboard-paste",
-        phase: "test",
-        kind: "manual",
-        title: "从系统剪贴板粘贴连接 URL",
-        action: {
-          type: "manual",
-          before: [{ type: "clipboard-set", value: "url" }],
-          instructions: [
-            "菜单 File › New Connection from URL…（⌘⇧I）。",
-            "在输入框按 ⌘V，查看解析预览中的数据库名。",
-            "读出数据库名后点击取消，不要保存、测试或连接。",
-          ],
-          checks: [
-            { type: "attest", question: "预览中的数据库名", accept: "url-database" },
-            { type: "connections-unchanged" },
-          ],
-        },
-        input: "剪贴板预置 postgres://native@127.0.0.1:9/native_<nonce>（无口令、不连接）",
-        expected: "预览显示 native_<nonce>；取消后 connections.json 不变",
-        verify: "操作者输入值与本轮 nonce 一致；connections.json 与写入时一致",
-        cleanup: "结束时清空剪贴板",
       },
       QUIT,
     ],
-    limitations: [...COMMON_LIMITS, "筛选导出的中途取消由 N7 在真实服务器上覆盖，本项不在 UI 中手动中断"],
+    limitations: [
+      ...COMMON_LIMITS,
+      "连接 URL 粘贴在连接表单中完成，而连接表单挂载即读取 ~/.ssh/config，未纳入本项",
+      "筛选导出的中途取消由 N7 在真实服务器上覆盖，本项不在 UI 中手动中断",
+      "原剪贴板内容在开始时被覆盖且不恢复",
+    ],
   },
   {
     id: "N3",
     title: "专用测试钥匙串",
-    section8: "独立测试钥匙串中核对授权、拒绝和取消，拒绝不泄漏或继续导出。不得读取用户凭据",
+    section8:
+      "独立测试钥匙串中核对授权、拒绝和取消，拒绝不泄漏或继续导出。不得读取用户凭据。1.6.x 无新增钥匙串场景；#23 导入替换时清理 SSH 凭据不在本项。分组：需要 Mac 空闲",
     group: "mac-idle",
-    needs: { docker: false, desktop: true, keychainFile: true },
-    prerequisites: [...DESKTOP_PRE, "测试钥匙串中不存在服务 xyz.phpz.app.dbdock 的条目", "操作者知道测试钥匙串的合成口令（不交给脚本）"],
+    needs: { docker: false, desktop: true },
+    prerequisites: [...DESKTOP_PRE, "操作者知道测试钥匙串的合成口令（不交给脚本）"],
     touches: {
       windows: ["DBDock 主窗口", "系统钥匙串授权弹窗（SecurityAgent）", "系统保存面板"],
       focus: ["钥匙串弹窗获得焦点，由操作者点击"],
       keychain: [
-        "security add-generic-password 仅向声明的测试钥匙串文件写入本轮合成 vault 条目（-T /usr/bin/security，DBDock 不在信任列表以触发弹窗）",
-        "security find-generic-password 仅对该文件查询本轮条目",
-        "结束时按标签核验后 security delete-generic-password 删除该条目",
+        "<work>/bin/keychain 经 stdin 向声明的测试钥匙串文件写入本轮合成 vault 条目（ACL 只信任该辅助程序，DBDock 访问必弹窗）",
+        "同一辅助程序按服务、账户、标签回读比较与删除；口令从不出现在进程参数或日志中",
         "从不调用 default-keychain -s、list-keychains -s，也不访问登录钥匙串",
       ],
       clipboard: [],
-      files: ["<work>/files/（导出目标，拒绝后应为空）", "App 状态目录（本轮新建后删除）"],
-      network: ["本轮 127.0.0.1 随机端口上的假 PostgreSQL 监听器，只记录连接次数与收到的明文口令"],
-      processes: ["DBDock（本轮 PID）", "security", "swift helpers/windows.swift"],
+      files: ["<work>/files/（导出目标，拒绝后应为空）", ...DESKTOP_TOUCHES.files],
+      network: ["本轮 127.0.0.1 随机端口上的假 PostgreSQL 监听器：按阶段记录连接数与收到的明文口令，错误信息含本轮随机词"],
+      processes: [...DESKTOP_TOUCHES.processes, "<work>/bin/keychain"],
       accessibility: [],
+      permissions: [],
     },
     steps: [
+      workDir("tmp", "tmp", "App 与编译器 TMPDIR"),
       workDir("files", "files", "导出目标"),
+      helpers(["windows", "keychain"]),
       {
         id: "listener",
         phase: "setup",
         kind: "auto",
         title: "启动回环假 PostgreSQL 监听器",
         action: { type: "pg-listener" },
-        input: "net.createServer 绑定 127.0.0.1:0；应答 SSLRequest 'N'，请求明文口令后返回错误并断开",
+        input: "net.createServer 绑定 127.0.0.1:0；应答 SSLRequest 'N'，请求明文口令后返回含本轮随机词的错误并断开",
         expected: "获得随机端口，连接计数为 0",
         verify: "监听地址为 127.0.0.1",
         cleanup: "结束时关闭监听器",
@@ -573,11 +638,11 @@ export const ITEMS = [
         phase: "setup",
         kind: "auto",
         title: "向声明的测试钥匙串写入合成 vault 条目",
-        action: { type: "keychain-seed" },
-        input: `security add-generic-password -s ${KEYRING_SERVICE} -a ${VAULT_ACCOUNT} -l "DBDock native <runId>" -T /usr/bin/security -w <合成 vault> <testKeychain>`,
+        action: { type: "keychain-seed", vault: "n3", trustApp: false },
+        input: `<work>/bin/keychain add <testKeychain> ${KEYRING_SERVICE} ${VAULT_ACCOUNT} "DBDock native <runId>"（vault 经 stdin）`,
         expected: "条目只存在于测试钥匙串文件；vault 中仅有本轮合成连接的合成口令",
-        verify: "security find-generic-password -l <label> <testKeychain> 退出码 0",
-        cleanup: "按标签核验后删除该条目",
+        verify: "辅助程序 verify 回读一致",
+        cleanup: "辅助程序按服务、账户、标签删除并回读",
       },
       ...desktopSetup(["pg-listener"]),
       {
@@ -587,18 +652,17 @@ export const ITEMS = [
         title: "拒绝钥匙串访问后不继续连接",
         action: {
           type: "manual",
-          instructions: [
-            "在 Home 双击合成连接（名称以 Native 开头）发起连接。",
-            "钥匙串弹窗出现后，记下弹窗中提到的钥匙串名称，点击“拒绝”（Deny）。",
-          ],
-          checks: [
-            { type: "attest", question: "弹窗中提到的钥匙串名称", accept: "keychain-name" },
-            { type: "listener", accepts: 0 },
-          ],
+          phases: [{
+            listener: true,
+            instructions: ["在 Home 双击合成连接（名称以 Native N3 开头）。", "钥匙串弹窗出现后，记下弹窗中提到的钥匙串名称，点击“拒绝”（Deny）。", "等界面显示结果后回到终端。"],
+            token: { q: "弹窗中提到的钥匙串名称（不含 .keychain-db）", accept: "keychain-name" },
+            questions: [{ q: "拒绝后界面显示", options: ["凭据或钥匙串读取失败", "连接被服务器拒绝（含一个随机词）", "仍在连接或没有提示", "其它"], expect: 1 }],
+            checks: [{ type: "listener", accepts: 0 }],
+          }],
         },
         input: "双击连接 → 钥匙串弹窗 → 拒绝",
-        expected: "弹窗指向测试钥匙串；监听器连接数保持 0（拒绝后不连接）；界面显示凭据错误",
-        verify: "操作者输入的钥匙串名与声明文件名一致；监听器计数 0",
+        expected: "弹窗指向测试钥匙串；本阶段监听器新增连接 0（含 5 秒稳定窗口）；界面显示凭据错误",
+        verify: "钥匙串名完全一致；阶段连接增量为 0；严格枚举",
         cleanup: "无新增资源",
       },
       {
@@ -608,12 +672,16 @@ export const ITEMS = [
         title: "取消钥匙串弹窗后不继续连接",
         action: {
           type: "manual",
-          instructions: ["再次双击合成连接。", "钥匙串弹窗出现后按 Esc（或取消）。"],
-          checks: [{ type: "listener", accepts: 0 }],
+          phases: [{
+            listener: true,
+            instructions: ["再次双击合成连接。", "钥匙串弹窗出现后按 Esc（或取消）。", "等界面显示结果后回到终端。"],
+            questions: [{ q: "取消后界面显示", options: ["凭据或钥匙串读取失败", "连接被服务器拒绝（含一个随机词）", "仍在连接或没有提示", "其它"], expect: 1 }],
+            checks: [{ type: "listener", accepts: 0 }],
+          }],
         },
         input: "双击连接 → Esc",
-        expected: "监听器连接数仍为 0",
-        verify: "监听器计数",
+        expected: "本阶段监听器新增连接 0",
+        verify: "阶段连接增量与稳定窗口；严格枚举",
         cleanup: "无新增资源",
       },
       {
@@ -623,16 +691,20 @@ export const ITEMS = [
         title: "单次允许后使用测试钥匙串中的合成口令",
         action: {
           type: "manual",
-          instructions: [
-            "再次双击合成连接。",
-            "在钥匙串弹窗中输入测试钥匙串口令，点击“允许”（Allow），不要选“始终允许”。",
-            "等待界面显示连接失败（假服务器会拒绝）。",
-          ],
-          checks: [{ type: "listener", accepts: ">=1", password: true }],
+          phases: [{
+            listener: true,
+            instructions: [
+              "再次双击合成连接。",
+              "在钥匙串弹窗中输入测试钥匙串口令，点击“允许”（Allow），不要选“始终允许”。",
+              "等待界面显示连接失败（假服务器会拒绝），记下错误信息末尾的词。",
+            ],
+            token: { q: "错误信息末尾的词", accept: "challenge" },
+            checks: [{ type: "listener", accepts: ">=1", password: true }],
+          }],
         },
         input: "双击连接 → 允许",
-        expected: "监听器收到连接，收到的明文口令等于本轮合成口令",
-        verify: "监听器计数 ≥1 且口令比对一致（口令不写入日志）",
+        expected: "本阶段监听器收到连接，收到的每个明文口令都等于本轮合成口令；界面显示假服务器的随机词",
+        verify: "阶段增量 ≥1 且口令逐一比对（口令不写入日志）；随机词完全一致",
         cleanup: "无新增资源",
       },
       {
@@ -642,20 +714,21 @@ export const ITEMS = [
         title: "导出含凭据时拒绝钥匙串不产生文件",
         action: {
           type: "manual",
-          instructions: [
-            "菜单 File › Export…（⌘⇧E），勾选包含凭据（加密自动开启），输入两次任意合成口令。",
-            "选择导出，在保存面板定位到下面的目录，文件名 export.json，保存。",
-            "钥匙串弹窗出现后点击“拒绝”。",
-          ],
-          show: "files-dir",
-          checks: [
-            { type: "files", names: [] },
-            { type: "attest", question: "界面是否显示了导出失败或凭据读取失败（是/否）", accept: ["是", "yes", "y"] },
-          ],
+          phases: [{
+            listener: true,
+            instructions: [
+              "菜单 File › Export…（⌘⇧E），勾选包含凭据（加密自动开启），输入两次任意合成口令。",
+              "选择导出，在保存面板按 ⌘⇧G 进入下面的目录，文件名 export.json，保存。",
+              "钥匙串弹窗出现后点击“拒绝”，等界面显示结果。",
+            ],
+            show: "files-dir",
+            questions: [{ q: "拒绝后界面显示", options: ["导出失败或凭据读取失败", "导出成功", "没有提示", "其它"], expect: 1 }],
+            checks: [{ type: "files", names: [] }, { type: "listener", accepts: 0 }],
+          }],
         },
         input: "导出含凭据 → 保存面板 → 钥匙串拒绝",
-        expected: "<work>/files 为空，无临时文件；界面显示失败",
-        verify: "目录列表为空",
+        expected: "<work>/files 为空，无临时文件；界面显示失败；无连接",
+        verify: "目录列表为空；严格枚举；阶段连接增量 0",
         cleanup: CLEAN_WORK,
       },
       QUIT,
@@ -664,21 +737,22 @@ export const ITEMS = [
         phase: "verify",
         kind: "auto",
         title: "测试钥匙串条目未被拒绝路径改写",
-        action: { type: "keychain-check" },
-        input: "security find-generic-password -w -l <label> <testKeychain>（/usr/bin/security 在条目信任列表内，不弹窗）",
-        expected: "内容与写入的合成 vault 一致；默认钥匙串仍为声明文件",
-        verify: "逐字节比较；security default-keychain -d user 回读",
-        cleanup: "按标签核验后删除条目",
+        action: { type: "keychain-check", vault: "n3", items: 1 },
+        input: "<work>/bin/keychain verify（期望值经 stdin）；security default-keychain -d user；security dump-keychain <testKeychain>（只列属性，计数）",
+        expected: "内容与写入的合成 vault 一致；默认钥匙串仍为声明文件；测试钥匙串仍只有 1 个条目",
+        verify: "辅助程序返回 match；默认钥匙串回读；条目计数",
+        cleanup: "辅助程序删除条目并回读",
       },
     ],
     limitations: [...COMMON_LIMITS, "“始终允许”会改写条目 ACL，本项不覆盖"],
   },
   {
     id: "N4",
-    title: "真实协议本地连接",
-    section8: "仅限另行批准的隔离测试实例和只读探针，核实驱动、取消与断连。无头模拟不能证明真实连接或服务端效果",
+    title: "真实协议本地连接（只读）",
+    section8:
+      "仅限另行批准的隔离测试实例和只读探针，核实驱动、取消与断连。无头模拟不能证明真实连接或服务端效果。只读账户探针；1.6.x 的 MongoDB 与 Redis 写入场景（#21、#35、#37、#39、#40、#42）移至 N4W。分组：无人值守",
     group: "unattended",
-    needs: { docker: true, desktop: false, keychainFile: false },
+    needs: { docker: true, desktop: false },
     prerequisites: DOCKER_PRE,
     touches: {
       windows: [],
@@ -687,23 +761,89 @@ export const ITEMS = [
       clipboard: [],
       files: ["<work>/home、<work>/tmp（测试进程的 HOME 与 TMPDIR）", "src-tauri/target（编译产物）"],
       network: ["仅 127.0.0.1 上本轮容器的随机端口与测试内回环代理"],
-      processes: ["docker CLI", "cargo / 测试二进制"],
+      processes: ["docker CLI（固定本机 unix 端点）", "cargo / 测试二进制"],
       accessibility: [],
+      permissions: [],
     },
     steps: [
-      BUILD,
       workDir("home", "home", "测试进程 HOME，保持为空"),
       workDir("tmp", "tmp", "测试进程 TMPDIR"),
+      BUILD,
+      container("pg", "pg", "启动 PostgreSQL 临时容器", "pg_isready 通过"),
+      container("mysql", "mysql", "启动 MySQL 临时容器（库 dbdock_test）", "经 TCP 执行 SELECT 1 成功"),
+      {
+        id: "pg-readonly",
+        phase: "setup",
+        kind: "auto",
+        title: "创建 PostgreSQL 只读账户",
+        action: { type: "pg-readonly" },
+        input: "docker exec -i <pg> psql -v ON_ERROR_STOP=1（SQL 经 stdin）：CREATE ROLE native_ro LOGIN …；ALTER ROLE native_ro SET default_transaction_read_only = on；撤销 PUBLIC 的 public 模式 CREATE 与库 TEMP",
+        expected: "角色无超级用户、建库、建角色、复制、绕过 RLS 权限，无建表与临时表权限",
+        verify: "管理员查询 pg_roles 与 has_*_privilege 全部为否（只做权限自省，不尝试写入）",
+        cleanup: CLEAN_CONTAINERS,
+      },
+      {
+        id: "my-readonly",
+        phase: "setup",
+        kind: "auto",
+        title: "创建 MySQL 只读账户",
+        action: { type: "my-readonly" },
+        input: "docker exec -i <mysql> mysql -uroot（SQL 经 stdin）：CREATE USER 'native_ro'@'%' …；GRANT SELECT ON dbdock_test.*",
+        expected: "授权只有 USAGE 与 dbdock_test.* 的 SELECT",
+        verify: "SHOW GRANTS 逐行核对",
+        cleanup: CLEAN_CONTAINERS,
+      },
+      cargo("sql-probe", "it::native_sql_probe", ["pg-port", "my-port", "db-ro"],
+        "PostgreSQL/MySQL 只读探针、取消与断连", "以只读账户连接；PG 会话 transaction_read_only=on，MySQL 授权仅 SELECT；30 秒 SLEEP 在 15 秒内被取消且会话仍可用；切断回环代理后报错而非挂起；恢复后可重连"),
+      cargo("pg-reconnect", "sessions::connection_cancel_tests::postgres_reconnect_recovers_a_broken_link_under_the_same_session_id", ["pg-ro-url"],
+        "PostgreSQL 断链后同一会话重连（只读账户）", "旧链路不可用，重连失败保留旧会话，成功后替换"),
+      cargo("pg-browser-timeout", "sql::tests::postgres_browser_is_independent_and_recovers_after_timeout", ["pg-ro-url"],
+        "PostgreSQL 浏览连接超时恢复（只读账户）", "浏览连接与编辑连接独立，超时后恢复"),
+      {
+        id: "home-untouched",
+        phase: "verify",
+        kind: "auto",
+        title: "测试 HOME 未被写入",
+        action: { type: "dir-empty", name: "home" },
+        input: "列出 <work>/home",
+        expected: "为空（无 .ssh、无应用数据）",
+        verify: "readdir 结果为空",
+        cleanup: CLEAN_WORK,
+      },
+    ],
+    limitations: [
+      ...COMMON_LIMITS,
+      "MongoDB 与 Redis 驱动只在 N4W 的合成写入场景中覆盖，本项不连接",
+      "MySQL 断连恢复仅验证报错与新会话；同会话自动重连只在 PostgreSQL 上有现成用例",
+    ],
+  },
+  {
+    id: "N4W",
+    title: "真实协议合成写入",
+    section8:
+      "仅在本轮新建的合成容器内验证写入路径，须单独授权并确认 synthetic-write-target，不得借 N4 授权扩大。1.6.0：MongoDB $ 前缀字段读写（#21）；1.6.1：Redis 编辑 CRLF、TTL、冲突与 PERSIST（#35、#37、#39、#40）及偏斜列表（#42）；EXPLAIN 与 ANALYZE 区分。分组：无人值守（单独授权）",
+    group: "unattended",
+    needs: { docker: true, desktop: false },
+    prerequisites: [...DOCKER_PRE, "授权 acknowledgements 含 synthetic-write-target"],
+    touches: {
+      windows: [],
+      focus: [],
+      keychain: [],
+      clipboard: [],
+      files: ["<work>/home、<work>/tmp", "src-tauri/target"],
+      network: ["仅 127.0.0.1 上本轮容器的随机端口"],
+      processes: ["docker CLI（固定本机 unix 端点）", "cargo / 测试二进制"],
+      accessibility: [],
+      permissions: [],
+    },
+    steps: [
+      workDir("home", "home", "测试进程 HOME，保持为空"),
+      workDir("tmp", "tmp", "测试进程 TMPDIR"),
+      BUILD,
       container("pg", "pg", "启动 PostgreSQL 临时容器", "pg_isready 通过"),
       container("mysql", "mysql", "启动 MySQL 临时容器（库 dbdock_test）", "经 TCP 执行 SELECT 1 成功"),
       container("mongo", "mongo", "启动 MongoDB 临时容器（无认证，仅回环）", "mongosh ping 返回 1"),
       container("redis", "redis", "启动 Redis 临时容器（list-max-listpack-size 1）", "redis-cli PING 返回 PONG"),
-      cargo("sql-probe", "it::native_sql_probe", ["pg-port", "my-port", "db-password"],
-        "PostgreSQL/MySQL 只读探针、取消与断连", "两引擎：版本非空；SELECT 可用；30 秒 SLEEP 在 15 秒内被取消且会话仍可用；切断回环代理后报错而非挂起；恢复后可重连"),
-      cargo("pg-reconnect", "sessions::connection_cancel_tests::postgres_reconnect_recovers_a_broken_link_under_the_same_session_id", ["pg-url"],
-        "PostgreSQL 断链后同一会话重连", "旧链路不可用，重连失败保留旧会话，成功后替换"),
-      cargo("pg-browser-timeout", "sql::tests::postgres_browser_is_independent_and_recovers_after_timeout", ["pg-url"],
-        "PostgreSQL 浏览连接超时恢复", "浏览连接与编辑连接独立，超时后恢复"),
       cargo("pg-plan", "sql_plan::tests::postgres_plan_modes_keep_estimation_and_execution_distinct", ["pg-url"],
         "PostgreSQL EXPLAIN 与 ANALYZE 区分", "估算不执行，ANALYZE 才执行"),
       cargo("my-plan", "sql_plan::tests::mysql_plan_modes_keep_estimation_and_execution_distinct", ["my-url"],
@@ -720,51 +860,44 @@ export const ITEMS = [
         title: "测试 HOME 未被写入",
         action: { type: "dir-empty", name: "home" },
         input: "列出 <work>/home",
-        expected: "为空（无 .ssh、无应用数据）",
+        expected: "为空",
         verify: "readdir 结果为空",
         cleanup: CLEAN_WORK,
       },
     ],
-    limitations: [
-      ...COMMON_LIMITS,
-      "MySQL 断连恢复仅验证报错与新会话；同会话自动重连只在 PostgreSQL 上有现成用例",
-      "it::redis_edit_b1/b3/b4 需要 PATH 中的 redis-server，不在容器方案内，未纳入",
-    ],
+    limitations: [...COMMON_LIMITS, "it::redis_edit_b1/b3/b4 需要 PATH 中的 redis-server，不在容器方案内，未纳入"],
   },
   {
     id: "N5",
     title: "VoiceOver",
-    section8: "实机听读标签、选中态、弹窗顺序、错误与动态播报，核对焦点返回。DOM 断言不能证明系统朗读",
+    section8:
+      "实机听读标签、选中态、弹窗顺序、错误与动态播报，核对焦点返回。DOM 断言不能证明系统朗读。1.6.0：网格多选数量播报（#22）；1.6.1：Redis TTL 弹窗朗读与焦点返回（#35）。分组：需要 Mac 空闲（另需 Docker）",
     group: "mac-idle",
-    needs: { docker: true, desktop: true, keychainFile: true },
+    needs: { docker: true, desktop: true },
     prerequisites: [
       ...DESKTOP_PRE,
       ...DOCKER_PRE,
       "操作者自行用 ⌘F5 开关 VoiceOver；脚本不修改 VoiceOver 设置",
-      "可选：在测试账户的 VoiceOver 实用工具中允许 AppleScript 控制，并在授权中设 scope.voiceOverCapture=true，脚本仅读取最后一句朗读",
+      "可选：机主在测试账户的 VoiceOver 实用工具中允许 AppleScript 控制，并在授权中设 scope.voiceOverCapture=true；脚本只在 DBDock 位于前台时读取最后一句朗读做关键字比对，不保存原文",
     ],
     touches: {
       windows: ["DBDock 主窗口", "VoiceOver 字幕面板"],
       focus: ["VoiceOver 光标与键盘焦点由操作者移动"],
-      keychain: ["打开连接时读取测试钥匙串中的 DBDock 条目；预期不存在、不弹窗"],
-      clipboard: ["复制单元格触发播报时写入 App 剪贴板（合成数据），结束时清空"],
-      files: ["<work>/data/native.sqlite", "App 状态目录（本轮新建后删除）"],
-      network: ["127.0.0.1 上本轮 Redis 容器的随机端口"],
-      processes: ["DBDock（本轮 PID）", "docker CLI", "可选 osascript 读取 VoiceOver 最后一句"],
-      accessibility: ["VoiceOver（操作者开启）"],
+      keychain: [
+        "<work>/bin/keychain 向测试钥匙串预置不含任何口令的合成 vault（ACL 信任该 App 与辅助程序），避免 App 回退读取旧版条目或新建 vault",
+        "打开 Redis 连接时 App 读取该条目；结束时辅助程序删除并回读",
+      ],
+      clipboard: [],
+      files: ["<work>/data/native.sqlite", ...DESKTOP_TOUCHES.files],
+      network: ["127.0.0.1 上本轮 Redis 容器的随机端口", "本轮 127.0.0.1 随机端口上的立即断开监听器（合成连接错误）"],
+      processes: [...DESKTOP_TOUCHES.processes, "docker CLI（固定本机 unix 端点）", "<work>/bin/keychain", "可选 osascript 读取 VoiceOver 最后一句"],
+      accessibility: ["VoiceOver（操作者开启与关闭；结束时仍在运行判失败）"],
+      permissions: ["scope.voiceOverCapture=true 时，首次 osascript 控制 VoiceOver 会触发自动化（TCC）授权弹窗，由操作者决定；拒绝则该项仅人工见证"],
     },
     steps: [
-      {
-        id: "sqlite",
-        phase: "setup",
-        kind: "auto",
-        title: "生成合成 SQLite 数据库",
-        action: { type: "sqlite-seed" },
-        input: "native_items 1200 行",
-        expected: "行数 1200",
-        verify: "回读 COUNT(*)",
-        cleanup: CLEAN_WORK,
-      },
+      workDir("tmp", "tmp", "App 与编译器 TMPDIR"),
+      helpers(["windows", "keychain"]),
+      SQLITE,
       container("redis", "redis", "启动 Redis 临时容器", "redis-cli PING 返回 PONG"),
       {
         id: "redis-seed",
@@ -772,22 +905,48 @@ export const ITEMS = [
         kind: "auto",
         title: "写入合成 Redis 键",
         action: { type: "redis-seed" },
-        input: "redis-cli SET native:vo:<nonce> 合成值 PX 3600000",
+        input: "redis-cli SET native:vo:<随机词> 合成值 PX 3600000",
         expected: "键存在且 TTL > 0",
         verify: "redis-cli PTTL",
         cleanup: CLEAN_CONTAINERS,
       },
-      ...desktopSetup(["sqlite", "redis"]),
+      {
+        id: "down-listener",
+        phase: "setup",
+        kind: "auto",
+        title: "启动立即断开的回环监听器",
+        action: { type: "closing-listener" },
+        input: "net.createServer 绑定 127.0.0.1:0，接受后立即断开",
+        expected: "获得随机端口",
+        verify: "监听地址为 127.0.0.1",
+        cleanup: "结束时关闭监听器",
+      },
+      {
+        id: "keychain-seed",
+        phase: "setup",
+        kind: "auto",
+        title: "预置不含口令的合成 vault",
+        action: { type: "keychain-seed", vault: "n5", trustApp: true },
+        input: `<work>/bin/keychain add <testKeychain> ${KEYRING_SERVICE} ${VAULT_ACCOUNT} "DBDock native <runId>" <app>（vault 经 stdin，各连接 password 为 null）`,
+        expected: "条目只在测试钥匙串；App 读取时无弹窗、不迁移、不改写",
+        verify: "辅助程序 verify 回读一致",
+        cleanup: "辅助程序删除并回读",
+      },
+      ...desktopSetup(["sqlite", "redis", "down"]),
       {
         id: "vo-on",
         phase: "test",
         kind: "manual",
         title: "开启 VoiceOver",
-        action: { type: "manual", instructions: ["切到 DBDock 主窗口，按 ⌘F5 开启 VoiceOver。"], checks: [{ type: "voiceover-running" }] },
+        action: {
+          type: "manual",
+          before: [{ type: "register-voiceover" }],
+          phases: [{ instructions: ["切到 DBDock 主窗口，按 ⌘F5 开启 VoiceOver，然后回到终端。"], checks: [{ type: "voiceover-state", running: true }] }],
+        },
         input: "⌘F5（操作者）",
-        expected: "VoiceOver 进程运行",
-        verify: "pgrep -x VoiceOver（仅当前用户）",
-        cleanup: "最后一步由操作者关闭 VoiceOver",
+        expected: "当前用户的 VoiceOver 进程运行",
+        verify: "pgrep -U <uid> -x VoiceOver 退出码 0（出错判失败）",
+        cleanup: "由 vo-off 关闭；结束时仍在运行则记为失败",
       },
       {
         id: "vo-home-label",
@@ -796,15 +955,16 @@ export const ITEMS = [
         title: "连接选择控件的朗读名与选中态",
         action: {
           type: "manual",
-          instructions: [
-            "用 VO 方向键移到合成 SQLite 连接卡片的选择控件。",
-            "按 VO-空格 选中，听朗读。",
-          ],
-          checks: [{ type: "voiceover", tokens: ["nonce"], question: "VoiceOver 朗读的完整内容" }],
+          phases: [{
+            instructions: [TIMED, "用 VO 方向键移到 Native SQLite 连接卡片的选择控件。", "按 VO-空格 选中，听朗读。"],
+            sample: sample({ type: "frontmost" }, { type: "voiceover", tokens: ["word:sqlite"] }),
+            token: { q: "朗读的连接名末尾的词", accept: "word:sqlite" },
+            questions: [{ q: "VO-空格后是否读出了选中状态（selected / 已选择）", options: ["读出了选中状态", "没有读出", "不确定"], expect: 1 }],
+          }],
         },
         input: "VO 导航 + VO-空格",
         expected: "朗读包含连接名（含本轮随机词）和选中状态",
-        verify: "捕获或转写的朗读包含随机词",
+        verify: "随机词完全一致；严格枚举；已授权时采样朗读含随机词",
         cleanup: "无新增资源",
       },
       {
@@ -814,15 +974,15 @@ export const ITEMS = [
         title: "网格多选的选中数量播报",
         action: {
           type: "manual",
-          instructions: [
-            "打开 native_items 数据页，点击 id=1 的行号，按住 Shift 点击 id=3 的行号。",
-            "听 VoiceOver 对选区的播报。",
-          ],
-          checks: [{ type: "voiceover", tokens: ["3"], question: "VoiceOver 对选区的播报" }],
+          phases: [{
+            instructions: [TIMED, "打开 Native SQLite 的 native_items 数据页，点击 id=1 的行号，按住 Shift 点击 id=3 的行号。", "听 VoiceOver 对选区的播报。"],
+            sample: sample({ type: "frontmost" }, { type: "voiceover", tokens: ["3"] }),
+            questions: [{ q: "选区播报中的数量", options: ["1", "2", "3", "没有播报数量", "其它"], expect: 3 }],
+          }],
         },
         input: "Shift 扩展为 3 行",
         expected: "播报包含选中数量 3",
-        verify: "朗读文本包含 3",
+        verify: "严格枚举；已授权时采样朗读含 3",
         cleanup: "无新增资源",
       },
       {
@@ -832,79 +992,101 @@ export const ITEMS = [
         title: "危险确认弹窗的朗读顺序与焦点返回",
         action: {
           type: "manual",
-          instructions: [
-            "回到 Home，选中合成 Redis 连接卡片，触发删除。",
-            "听弹窗朗读（应先读标题并列出连接名，焦点在默认的取消按钮）。",
-            "按 Esc 关闭，听焦点返回后的朗读。",
-          ],
-          checks: [
-            { type: "voiceover", tokens: ["nonce"], question: "弹窗打开时的朗读" },
-            { type: "connections-unchanged" },
+          phases: [
+            {
+              instructions: [TIMED, "回到 Home，选中 Native Redis 连接卡片，触发删除（不要确认）。", "听弹窗朗读。"],
+              sample: sample({ type: "frontmost" }, { type: "voiceover", tokens: ["word:redis"] }),
+              token: { q: "弹窗朗读中连接名末尾的词", accept: "word:redis" },
+              questions: [{ q: "弹窗打开时焦点所在按钮", options: ["Cancel（取消）", "Delete（删除）", "其它或不确定"], expect: 1 }],
+            },
+            {
+              instructions: [TIMED, "按 Esc 关闭弹窗，听焦点返回后的朗读。"],
+              sample: sample({ type: "frontmost" }, { type: "voiceover", tokens: ["word:redis"] }),
+              questions: [{ q: "关闭后朗读的是", options: ["触发删除的 Native Redis 卡片或其删除按钮", "窗口标题或其它位置", "没有朗读", "不确定"], expect: 1 }],
+              checks: [{ type: "connections-unchanged" }],
+            },
           ],
         },
         input: "删除 → Esc",
-        expected: "朗读含连接名；取消后 connections.json 不变",
-        verify: "朗读含随机词；connections.json 与写入时一致",
+        expected: "朗读含连接名；默认焦点在取消；关闭后焦点回到触发控件；connections.json 不变",
+        verify: "随机词完全一致；严格枚举；connections.json 与写入时一致",
         cleanup: "无新增资源",
       },
       {
-        id: "vo-redis-edit",
+        id: "vo-error",
         phase: "test",
         kind: "manual",
-        title: "Redis 编辑与 TTL 弹窗的朗读和焦点返回",
+        title: "连接错误的自动播报",
         action: {
           type: "manual",
-          instructions: [
-            "连接合成 Redis，打开键 native:vo:<随机词>。",
-            "打开 TTL 编辑弹窗，听标题朗读，按 Esc 关闭，听焦点返回的控件朗读。",
-          ],
-          show: "redis-key",
-          checks: [{ type: "voiceover", tokens: ["TTL"], question: "关闭 TTL 弹窗后焦点所在控件的朗读" }],
+          phases: [{
+            listener: "down",
+            instructions: [TIMED, "在 Home 双击 Native Down 连接，不要移动 VO 光标，听自动播报。"],
+            sample: sample({ type: "frontmost" }),
+            questions: [{ q: "未移动光标时 VoiceOver 是否自动播报了连接失败", options: ["是，自动播报了错误", "否", "不确定"], expect: 1 }],
+            checks: [{ type: "listener", accepts: ">=1" }],
+          }],
         },
-        input: "TTL 弹窗打开与 Esc",
-        expected: "焦点回到触发 TTL 弹窗的控件，朗读含 TTL",
-        verify: "朗读含 TTL",
-        cleanup: "未保存，Redis 键不变",
+        input: "双击指向立即断开监听器的合成连接",
+        expected: "App 确实发起连接（监听器增量 ≥1）且错误被自动播报",
+        verify: "阶段连接增量；严格枚举",
+        cleanup: "无新增资源",
       },
       {
-        id: "vo-live-toast",
+        id: "vo-redis-ttl",
         phase: "test",
         kind: "manual",
-        title: "动态播报（复制提示）",
+        title: "Redis TTL 弹窗的朗读与焦点返回",
         action: {
           type: "manual",
-          instructions: ["在 Redis 值区域或网格单元格按 ⌘C 复制，听随后的提示播报。"],
-          checks: [{ type: "voiceover", tokens: [["Copied", "已复制", "已複製", "コピー"]], question: "复制后的提示播报" }],
+          phases: [
+            {
+              instructions: [TIMED, "连接 Native Redis，打开下面的键，打开 TTL 编辑弹窗，听标题朗读。"],
+              show: "redis-key",
+              sample: sample({ type: "frontmost" }, { type: "voiceover", tokens: ["TTL"] }),
+              questions: [{ q: "弹窗打开时首先读出", options: ["弹窗标题（TTL 或过期时间）", "主窗口其它内容", "没有朗读", "不确定"], expect: 1 }],
+            },
+            {
+              instructions: [TIMED, "按 Esc 关闭 TTL 弹窗，听焦点返回后的朗读。"],
+              sample: sample({ type: "frontmost" }, { type: "voiceover", tokens: ["TTL"] }),
+              questions: [{ q: "关闭后焦点回到", options: ["打开 TTL 弹窗的按钮", "键列表", "其它位置", "不确定"], expect: 1 }],
+            },
+          ],
         },
-        input: "⌘C",
-        expected: "播报复制成功提示",
-        verify: "朗读包含四语之一的复制提示",
-        cleanup: "结束时清空剪贴板",
+        input: "TTL 弹窗打开与 Esc",
+        expected: "打开先读标题；关闭后焦点回到触发按钮；未保存，Redis 键不变",
+        verify: "严格枚举；已授权时采样朗读含 TTL",
+        cleanup: "未保存，Redis 键不变",
       },
       {
         id: "vo-off",
         phase: "test",
         kind: "manual",
         title: "关闭 VoiceOver",
-        action: { type: "manual", instructions: ["按 ⌘F5 关闭 VoiceOver。"], checks: [{ type: "voiceover-stopped" }] },
+        action: { type: "manual", phases: [{ instructions: ["按 ⌘F5 关闭 VoiceOver，然后回到终端。"], checks: [{ type: "voiceover-state", running: false }] }] },
         input: "⌘F5（操作者）",
         expected: "VoiceOver 进程退出",
-        verify: "pgrep -x VoiceOver 无结果",
+        verify: "pgrep -U <uid> -x VoiceOver 明确返回无匹配",
         cleanup: "无",
       },
       QUIT,
     ],
-    limitations: [...COMMON_LIMITS, "朗读措辞随系统语言变化，只核对随机词、数量和关键字"],
+    limitations: [
+      ...COMMON_LIMITS,
+      "朗读措辞随系统语言变化，只核对随机词、数量和关键字；未授权采集时全部为人工见证",
+      "复制成功的动态播报需要写系统剪贴板，本项不覆盖（剪贴板只在 N2 授权）",
+    ],
   },
   {
     id: "N6",
     title: "隔离 SSH",
-    section8: "需授权在隔离测试主机核实主机身份提示、隧道建立、取消、超时与回收。未读取本机 SSH 配置或私钥",
+    section8:
+      "需授权在隔离测试主机核实主机身份提示、隧道建立、取消、超时与回收。未读取本机 SSH 配置或私钥。1.6.x 无新增 SSH 场景。分组：无人值守（sshd 镜像须单独批准后预构建）",
     group: "unattended",
-    needs: { docker: true, desktop: false, keychainFile: false },
+    needs: { docker: true, desktop: false },
     prerequisites: [
       ...DOCKER_PRE,
-      `本机已有 ${IMAGES.sshd}，由 scripts/native/fixtures/sshd/Dockerfile 预先构建（构建需单独批准，脚本不构建）`,
+      `本机已有 ${IMAGES.sshd}，由机主单独批准后用 scripts/native/fixtures/sshd/Dockerfile 预先构建（脚本不构建）`,
     ],
     touches: {
       windows: [],
@@ -913,13 +1095,14 @@ export const ITEMS = [
       clipboard: [],
       files: ["<work>/ssh/（本轮生成的测试密钥与 known_hosts，结束删除）", "<work>/home（空 HOME）", "src-tauri/target"],
       network: ["127.0.0.1 上 sshd 容器随机端口", "--internal 网络内的 Redis（不发布端口）", "测试内静默回环监听器"],
-      processes: ["docker CLI", "ssh-keygen -f <work>/ssh/...（不读 ~/.ssh）", "cargo / 测试二进制（无 SSH_AUTH_SOCK）"],
+      processes: ["docker CLI（固定本机 unix 端点）", "ssh-keygen -f <work>/ssh/...（不读 ~/.ssh）", "cargo / 测试二进制（无 SSH_AUTH_SOCK）"],
       accessibility: [],
+      permissions: [],
     },
     steps: [
-      BUILD,
       workDir("home", "home", "测试进程 HOME，无 .ssh"),
       workDir("tmp", "tmp", "测试进程 TMPDIR"),
+      BUILD,
       {
         id: "ssh-material",
         phase: "setup",
@@ -940,7 +1123,7 @@ export const ITEMS = [
         input: "docker network create --internal --label dbdock.native.owner=<nonce> dbdock-native-<runId>",
         expected: "网络新建，容器无法访问外网",
         verify: "docker network inspect 标签与 Internal=true",
-        cleanup: CLEAN_CONTAINERS,
+        cleanup: "按 owner 标签核验后删除并回读",
       },
       container("redis", "redis-private", "在内部网络启动 Redis（别名 native-redis，不发布端口）", "redis-cli PING 返回 PONG"),
       container("sshd", "sshd", "启动 sshd 容器（端口仅 127.0.0.1，随机口令，仅允许转发到 native-redis:6379）", "读到 SSH-2.0 标识"),
@@ -958,9 +1141,9 @@ export const ITEMS = [
       cargo("tunnel", "it::native_ssh_tunnel", ["ssh", "known-hosts:pinned"],
         "密钥与口令隧道建立、错误口令与隧道回收", "两种认证均经隧道连上 Redis；错误口令报认证失败；丢弃隧道后本地端口 5 秒内关闭"),
       cargo("unpinned-mismatch", "it::native_ssh_rejects_unpinned_host", ["ssh", "known-hosts:mismatch"],
-        "主机密钥与固定值不符时拒绝", "连接被拒，错误提示核对主机密钥"),
+        "主机密钥与固定值不符时拒绝", "同一凭据在拒绝前后用固定 known_hosts 均可握手；错配时错误链含 Unknown server key 且不含认证错误"),
       cargo("unpinned-empty", "it::native_ssh_rejects_unpinned_host", ["ssh", "known-hosts:empty"],
-        "未登记主机时拒绝", "连接被拒，错误提示核对主机密钥"),
+        "未登记主机时拒绝", "同上，known_hosts 为空"),
       cargo("timeout-cancel", "it::native_ssh_timeout_and_cancel", ["ssh", "known-hosts:pinned"],
         "握手超时与取消回收", "静默对端 14–30 秒内报超时；取消后套接字 5 秒内关闭"),
       {
@@ -984,9 +1167,10 @@ export const ITEMS = [
   {
     id: "N7",
     title: "真实导入、导出与传输",
-    section8: "需授权使用隔离临时文件和合成端点，验证实际写入、加密往返、传输中止和残留清理。不得对用户数据执行操作",
+    section8:
+      "需授权使用隔离临时文件和合成端点，验证实际写入、加密往返、传输中止和残留清理。不得对用户数据执行操作。1.6.1：PostgreSQL 与 MySQL 筛选全量导出的 0 行与 5001 行完整性、中止不发布半成品、无效筛选拒绝（#36、#38）；SQLite 筛选导出见 N2。分组：无人值守",
     group: "unattended",
-    needs: { docker: true, desktop: false, keychainFile: false },
+    needs: { docker: true, desktop: false },
     prerequisites: DOCKER_PRE,
     touches: {
       windows: [],
@@ -995,20 +1179,21 @@ export const ITEMS = [
       clipboard: [],
       files: ["<work>/transfer（加密连接文件往返）", "<work>/tmp（导出临时目录）", "<work>/home", "src-tauri/target"],
       network: ["仅 127.0.0.1 上本轮 PostgreSQL 与 MySQL 容器"],
-      processes: ["docker CLI", "cargo / 测试二进制"],
+      processes: ["docker CLI（固定本机 unix 端点）", "cargo / 测试二进制"],
       accessibility: [],
+      permissions: [],
     },
     steps: [
-      BUILD,
       workDir("home", "home", "测试进程 HOME"),
       workDir("tmp", "tmp", "测试进程 TMPDIR，导出文件只落在此处"),
       workDir("transfer", "transfer", "加密连接文件往返目录"),
+      BUILD,
       container("pg", "pg", "启动 PostgreSQL 临时容器", "pg_isready 通过"),
       container("mysql", "mysql", "启动 MySQL 临时容器（库 dbdock_test）", "经 TCP 执行 SELECT 1 成功"),
       cargo("encrypted-file", "transfer::tests::encrypted_export_file_roundtrip_on_disk", ["transfer-dir"],
         "加密连接文件落盘往返", "文件权限 600、无临时残留、不含合成口令明文；正确口令解密一致，错误或缺失口令拒绝"),
       cargo("pg-filtered", "sql_transfer::tests::postgres_filtered_export_real_server", ["pg-url", "tmpdir"],
-        "PostgreSQL 筛选全量导出、中止与拒绝", "0 行与 5001 行的 CSV/JSON 完整；首个进度后中止不改目标、不留残片；无效筛选被拒"),
+        "PostgreSQL 筛选全量导出、中止与拒绝", "0 行与 5001 行的 CSV/JSON 完整；首个进度后中止不改目标、不留残片；无效筛选以 FilterRejected 拒绝；失败时仍删除测试表"),
       cargo("my-filtered", "sql_transfer::tests::mysql_filtered_export_real_server", ["my-url", "tmpdir"],
         "MySQL 筛选全量导出、中止与拒绝", "同上"),
       cargo("pg-transfer", "sql_transfer::tests::postgres_schema_import_and_export", ["pg-url", "tmpdir"],

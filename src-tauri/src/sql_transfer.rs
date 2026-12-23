@@ -1676,10 +1676,24 @@ mod tests {
     }
 
     /// Native item N7: filtered export, abort and residue checks on a real server.
+    /// The table and directory are removed even when a check fails.
     async fn filtered_export_real_server(db: SqlPool, schema: &str) {
-        crate::it::native_gate("N7");
+        use futures::FutureExt;
         let table = format!("dbdock_native_{}", uuid::Uuid::new_v4().simple());
         let target = db.table_ref(schema, &table);
+        let dir = temp_dir();
+        let outcome = std::panic::AssertUnwindSafe(filtered_export_checks(&db, schema, &table, &target, &dir))
+            .catch_unwind()
+            .await;
+        let dropped = db.execute(format!("DROP TABLE IF EXISTS {target}")).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+        dropped.unwrap();
+    }
+
+    async fn filtered_export_checks(db: &SqlPool, schema: &str, table: &str, target: &str, dir: &std::path::Path) {
         db.execute(format!("CREATE TABLE {target} (id INTEGER PRIMARY KEY, label VARCHAR(40))"))
             .await
             .unwrap();
@@ -1696,7 +1710,6 @@ mod tests {
         ]});
         let matching: Vec<Value> = (3..=5003i64).rev().map(|n| json!([n, "a%_!"])).collect();
         let none: Vec<Value> = Vec::new();
-        let dir = temp_dir();
         let path = dir.join("result");
 
         for format in [ExportFormat::Csv, ExportFormat::Json] {
@@ -1707,12 +1720,12 @@ mod tests {
                 std::fs::write(&path, "previous").unwrap();
                 let mut progress = Vec::new();
                 let pending = db
-                    .stage_table_export(schema, &table, &path, format, filtered(scope), |n| progress.push(n))
+                    .stage_table_export(schema, table, &path, format, filtered(scope), |n| progress.push(n))
                     .await
                     .unwrap();
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
                 assert_eq!(pending.publish().await.unwrap(), expected.len() as u64);
-                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+                assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
                 assert_eq!(progress.last().copied(), Some(expected.len() as u64));
                 let data = std::fs::read_to_string(&path).unwrap();
                 match format {
@@ -1740,7 +1753,7 @@ mod tests {
             biased;
             progress = rx.recv() => assert_eq!(progress, Some(1000)),
             result = async {
-                db.stage_table_export(schema, &table, &path, ExportFormat::Json,
+                db.stage_table_export(schema, table, &path, ExportFormat::Json,
                     filtered(json!({"visualFilter":visual,"orderBy":"id","orderDesc":true})),
                     |n| { tx.send(n).unwrap(); })
                     .await?
@@ -1749,25 +1762,25 @@ mod tests {
             } => panic!("export finished before the abort: {result:?}"),
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
 
         // An invalid filter is rejected instead of exporting the whole table.
         let rejected = db
-            .stage_table_export(schema, &table, &path, ExportFormat::Json,
-                filtered(json!({"filter":"no_such_column > 0"})), |_| {})
-            .await;
-        assert!(rejected.is_err(), "an invalid filter must be rejected");
+            .stage_table_export(schema, table, &path, ExportFormat::Json,
+                filtered(json!({"filter":"no_such_column > 0","orderDesc":false})), |_| {})
+            .await
+            .err()
+            .expect("an invalid filter must be rejected");
+        assert_eq!(rejected.downcast_ref::<ExportFailure>(), Some(&ExportFailure::FilterRejected), "{rejected:#}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-
-        db.execute(format!("DROP TABLE {target}")).await.unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
     }
 
     #[tokio::test]
     #[ignore = "native item N7; run through scripts/native/cli.mjs"]
     async fn postgres_filtered_export_real_server() {
-        let url = std::env::var("DBDOCK_TEST_POSTGRES_URL").unwrap();
+        let run = crate::it::native_gate("N7");
+        let url = run.url("DBDOCK_TEST_POSTGRES_URL");
         let db = PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
         filtered_export_real_server(SqlPool::BrowserPg(db), "public").await;
     }
@@ -1775,7 +1788,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "native item N7; run through scripts/native/cli.mjs"]
     async fn mysql_filtered_export_real_server() {
-        let url = std::env::var("DBDOCK_TEST_MYSQL_URL").unwrap();
+        let run = crate::it::native_gate("N7");
+        let url = run.url("DBDOCK_TEST_MYSQL_URL");
         let db = MySqlPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
         filtered_export_real_server(SqlPool::BrowserMy(db), "dbdock_test").await;
     }

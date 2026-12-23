@@ -8,12 +8,16 @@ export function createReport({ item, runId, redact }) {
   return {
     item,
     runId,
+    redact,
     log(line) {
       log.push(`${new Date().toISOString()} ${redact(line)}`);
     },
+    /** A pass without evidence is recorded as a failure: empty proof proves nothing. */
     record(stepId, status, evidence = []) {
       if (!STATUS.includes(status)) throw new Error(`unknown status ${status}`);
-      results.set(stepId, { status, evidence: evidence.map((e) => redact(e)) });
+      const lines = evidence.map((e) => redact(e)).filter((e) => e.trim());
+      if (status === "passed" && !lines.length) results.set(stepId, { status: "failed", evidence: ["no evidence recorded"] });
+      else results.set(stepId, { status, evidence: lines });
     },
     get(stepId) {
       return results.get(stepId);
@@ -23,31 +27,39 @@ export function createReport({ item, runId, redact }) {
   };
 }
 
-/** `passed` only when every declared step and the cleanup passed. */
+/** `passed` only when preflight, every declared step and the cleanup passed. */
 export function verdict(item, results) {
-  const ids = [...item.steps.map((s) => s.id), "cleanup"];
+  const ids = ["preflight", ...item.steps.map((s) => s.id), "cleanup"];
   const statuses = ids.map((id) => results.get(id)?.status ?? "not-run");
   if (statuses.includes("failed")) return "failed";
   if (statuses.every((s) => s === "passed")) return "passed";
   return "incomplete";
 }
 
-export function renderSummary({ item, runId, results, verdict: v, startedAt, finishedAt, cleanup = [] }) {
+export function renderSummary({ item, runId, results, verdict: v, startedAt, finishedAt, cleanup = [], interrupted, build = {}, authorization }) {
   const label = { passed: "通过", failed: "失败", incomplete: "未完成（不算通过）" }[v];
-  const rows = [...item.steps, { id: "cleanup", title: "回收本轮资源", kind: "auto" }].map((step) => {
+  const all = [{ id: "preflight", title: "授权后隔离核验", kind: "auto" }, ...item.steps, { id: "cleanup", title: "回收本轮资源", kind: "auto" }];
+  const rows = all.map((step) => {
     const r = results.get(step.id) ?? { status: "not-run", evidence: [] };
     const evidence = r.evidence.join("<br>").replace(/\|/g, "\\|") || "—";
-    return `| ${step.id} | ${step.title} | ${step.kind === "manual" ? "人工" : "自动"} | ${r.status} | ${evidence} |`;
+    const mode = step.kind === "manual" ? (r.evidence.includes("manual-witness") ? "人工（含见证）" : "人工") : "自动";
+    return `| ${step.id} | ${step.title} | ${mode} | ${r.status} | ${evidence} |`;
   });
   const left = cleanup.filter((c) => c.status !== "removed" && c.status !== "absent");
+  const images = Object.entries(build.images ?? {}).map(([image, id]) => `${image}@${id}`);
   return [
     `# ${item.id} ${item.title}：${label}`,
     "",
     `- 运行 ID：${runId}`,
     `- 分组：${item.group}`,
+    `- 提交：${build.commit ?? "未知"}`,
+    ...(build.app ? [`- App：${build.app}`] : []),
+    ...(images.length ? [`- 镜像：${images.join("，")}`] : []),
+    ...(authorization ? [`- 授权范围：${JSON.stringify(authorization.scope)}；确认项：${authorization.acknowledgements.join(", ")}`] : []),
     `- 开始：${startedAt}`,
     `- 结束：${finishedAt}`,
-    `- 判定规则：声明的每一步及回收均为 passed 才算通过；未执行、跳过或缺证据均不算通过。`,
+    ...(interrupted ? [`- 中断：${interrupted}（其后步骤记为 not-run）`] : []),
+    `- 判定规则：核验、声明的每一步及回收均为 passed 才算通过；未执行、跳过、缺证据或首个失败之后的步骤均不算通过。`,
     "",
     "| 步骤 | 内容 | 方式 | 结果 | 证据（已脱敏） |",
     "| --- | --- | --- | --- | --- |",

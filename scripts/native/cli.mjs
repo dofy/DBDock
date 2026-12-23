@@ -1,17 +1,17 @@
 #!/usr/bin/env node
-// Native verification harness for DBDock (N1–N7). Without `run`, it only prints.
+// Native verification harness for DBDock (N1–N7, N4W). Without `run`, it only prints.
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { authorizationTemplate, planJson, renderPlan, selectItems } from "./lib/plan.mjs";
-import { getItem } from "./lib/items.mjs";
+import { ITEM_IDS, getItem } from "./lib/items.mjs";
 
 const USAGE = `Usage:
-  node scripts/native/cli.mjs plan [N1 … N7] [--json]   Print the dry-run plan (default: all items)
+  node scripts/native/cli.mjs plan [ID …] [--json]      Print the dry-run plan (default: all items)
   node scripts/native/cli.mjs template <ID>             Print an authorization template
   node scripts/native/cli.mjs run --item <ID> --authorization <file>
                                                         Run one owner-authorized item
 
-plan and template never start processes, read user state or write files.`;
+Items: ${ITEM_IDS.join(", ")}. plan and template never start processes, read user state or write files.`;
 
 export async function main(argv, { out = (line) => process.stdout.write(`${line}\n`), loadRuntime } = {}) {
   const [command, ...rest] = argv;
@@ -34,7 +34,7 @@ export async function main(argv, { out = (line) => process.stdout.write(`${line}
   if (command === "template") {
     const item = getItem(rest[0] ?? "");
     if (!item) {
-      out("template needs one item ID (N1–N7)");
+      out(`template needs one item ID (${ITEM_IDS.join(", ")})`);
       return 2;
     }
     out(JSON.stringify(authorizationTemplate(item), null, 2));
@@ -44,17 +44,13 @@ export async function main(argv, { out = (line) => process.stdout.write(`${line}
     const args = parseFlags(rest);
     const item = getItem(args.item ?? "");
     if (!item || args.extra.length) {
-      out("run needs exactly one --item <N1–N7> and --authorization <file>");
+      out(`run needs exactly one --item <${ITEM_IDS.join("|")}> and --authorization <file>`);
       return 2;
     }
     const { runItem, sys } = await (loadRuntime ?? defaultRuntime)();
-    try {
-      const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-      const result = await runItem({ item, authorizationPath: args.authorization, sys, repoRoot });
-      return result.status === "passed" ? 0 : result.status === "refused" ? 3 : 1;
-    } finally {
-      sys.close?.();
-    }
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+    const result = await runItem({ item, authorizationPath: args.authorization, sys, repoRoot });
+    return result.status === "passed" ? 0 : result.status === "refused" ? 3 : 1;
   }
   out(USAGE);
   return 2;

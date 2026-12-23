@@ -107,17 +107,27 @@ uses `$HOME/.ssh/config` and requires an editable host. It is also opt-in.
 
 For isolated SSH fixtures, set `DBDOCK_IT_KNOWN_HOSTS` to the pinned test host key file and `DBDOCK_IT_KEY` to the test identity. Set `DBDOCK_IT_SQLITE` to the disposable SQLite file.
 
-### Native verification (N1–N7)
+### Native verification (N1–N7, N4W)
 
 The native items in [§8 of the regression checklist](ui-upgrade/regression-1.5.0.md#八原生验证均未执行须经-owner-单独授权) run only through `scripts/native/cli.mjs`, one item per run, after a separate owner grant.
 
 ```bash
-pnpm native:plan            # dry run: steps, touch lists and cleanup for N1–N7
+pnpm native:plan            # dry run: steps, touch lists, operator phases and cleanup
 pnpm native:plan N2 --json  # one item as JSON
 node scripts/native/cli.mjs template N4   # authorization template
 ```
 
-`plan` and `template` only print. A real run needs `node scripts/native/cli.mjs run --item <ID> --authorization <file>`, `DBDOCK_NATIVE_AUTHORIZATION=<ID>:<token>`, an interactive terminal and a typed confirmation phrase. It refuses under CI or any package script, and each token works once. N4, N6 and N7 run `#[ignore]` Rust tests against loopback-only temporary containers and need no desktop. N1, N2, N3 and N5 need an idle Mac and a dedicated `dbdock-native*` macOS account whose only keychain is the declared test keychain. Results stay in the ignored `native/<ID>/<runId>/` directory. The native Rust tests panic unless the harness started them for that item.
+`plan` and `template` only print. A real run needs `node scripts/native/cli.mjs run --item <ID> --authorization <file>`, `DBDOCK_NATIVE_AUTHORIZATION=<ID>:<token>`, an interactive terminal, a clean checkout at the authorized `commit` and the typed confirmation phrase within 120 s. Unknown authorization fields or scope keys are refused. It refuses under CI or any package script. N4 is read-only; synthetic writes run only as N4W, which needs its own grant with the `synthetic-write-target` acknowledgement. The two §8 groups are scheduling advice, not authorization.
+
+Token semantics: after the phrase and a second expiry check, the harness creates `native/.claims/<sha256 of token>` and `<authorization file>.used` exclusively. Either one existing means the token is spent, even if the run is later refused by isolation checks. Results stay in the ignored `native/<ID>/<runId>/` directory. The native Rust tests panic unless `DBDOCK_NATIVE_SESSION` matches the run's session file, which lists the run's loopback ports and is deleted when the run ends.
+
+Ctrl+C, SIGTERM or SIGHUP stops the step loop and the child process groups. Cleanup starts only after the loop settles (at most 60 s), runs once and refuses resources registered after it starts. Remove `~/.dbdock-native-lock` in a test account only after confirming no run is active.
+
+Owner pre-provisioning, done once and never by the harness:
+
+- **Docker images.** Runs use `--pull=never`. Pull these over an approved network before any grant: `postgres:16-alpine` (N4, N4W, N7), `mysql:8.4` (N4, N4W, N7), `mongo:7.0` (N4W), and `redis:7.4-alpine` (N4W, N5, N6). Leave `DOCKER_HOST` and `DOCKER_CONTEXT` unset. The current context must be a local unix socket, which the run pins for every Docker call, including cleanup.
+- **`dbdock-native-sshd:1` (N6).** Building this image needs a separate owner approval because it fetches Alpine packages. After approval, run `docker build -t dbdock-native-sshd:1 scripts/native/fixtures/sshd` once.
+- **Desktop items (N1, N2, N3 and N5).** Create a standard `dbdock-native*` macOS account with `~/.dbdock-native-test-account` containing the account name. Give it a fresh `~/Library/Keychains/dbdock-native-*.keychain-db` that is both the default keychain and the only keychain in the search list. Install the locally built `DBDock.app` from `pnpm install:local` inside that home. Install Xcode command line tools, which provide `swiftc`; each run compiles its small helpers into `<work>/bin`. For N5, optional speech capture needs the owner to enable AppleScript control in VoiceOver Utility. The first capture then shows a macOS automation prompt.
 
 ### AI query scenarios
 

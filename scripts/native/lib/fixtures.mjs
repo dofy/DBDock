@@ -2,7 +2,7 @@
 
 export const COLUMNS = ["id", "label", "qty", "note"];
 export const ROW_COUNT = 1200;
-export const FILTER_SQL = "qty >= 50";
+export const FILTER_RANGE = [40, 55];
 
 export function syntheticRows(count = ROW_COUNT) {
   const rows = [];
@@ -15,7 +15,21 @@ export function syntheticRows(count = ROW_COUNT) {
   return rows;
 }
 
-export const filterMatches = (row) => row[2] >= 50;
+/** Pronounceable so VoiceOver reads it as one word; drawn fresh per run. */
+export function challengeWord(hex) {
+  const consonants = "bdfgklmnprstvz";
+  const vowels = "aeiou";
+  let word = "";
+  for (let i = 0; i < 3; i++) {
+    const a = parseInt(hex.slice(i * 4, i * 4 + 2), 16);
+    const b = parseInt(hex.slice(i * 4 + 2, i * 4 + 4), 16);
+    word += consonants[a % consonants.length] + vowels[b % vowels.length];
+  }
+  return word;
+}
+
+export const filterThreshold = (hex) => FILTER_RANGE[0] + (parseInt(hex.slice(0, 4), 16) % (FILTER_RANGE[1] - FILTER_RANGE[0] + 1));
+export const filterSql = (k) => `qty >= ${k}`;
 
 // Mirrors src/gridSelection.ts serializeSelectionToTsv.
 function tsvCell(value) {
@@ -27,13 +41,13 @@ export function tsv(rows, from = 0, to = COLUMNS.length - 1) {
   return rows.map((row) => row.slice(from, to + 1).map(tsvCell).join("\t")).join("\n");
 }
 
-export function expectedOutputs(nonce) {
+export function expectedOutputs({ nonce, filterK }) {
   const rows = syntheticRows();
   const byId = (...ids) => ids.map((id) => rows[id - 1]);
   return {
     clipboard: {
       sentinel: `dbdock-native-sentinel-${nonce}`,
-      url: `postgres://native@127.0.0.1:9/native_${nonce}`,
+      filter: filterSql(filterK),
       "rows-1-3": tsv(byId(1, 3)),
       "rows-1-2-3": tsv(byId(1, 2, 3)),
       "range-2-4": tsv(byId(2, 3, 4), 1, 2),
@@ -41,12 +55,10 @@ export function expectedOutputs(nonce) {
     json: {
       "selection-1-3": { columns: COLUMNS, rows: byId(1, 2, 3) },
     },
-    filtered: {
-      columns: COLUMNS,
-      ids: rows.filter(filterMatches).map((row) => row[0]),
-    },
-    attest: {
-      "url-database": [`native_${nonce}`],
+    // Full rows, not just ids, so a wrong column or value mapping fails.
+    filtered: { columns: COLUMNS, rows: rows.filter((row) => row[2] >= filterK) },
+    seed: {
+      "selection.csv": `dbdock-native-seed-${nonce}\n`,
     },
   };
 }
@@ -59,26 +71,32 @@ export function sqliteSeedStatements(rows = syntheticRows()) {
   };
 }
 
-export function syntheticConnections({ runId, nonce, sqliteFile, listenerPort, redisPort }) {
+export function syntheticConnections({ runId, words, sqliteFile, listenerPort, redisPort, downPort }) {
   const base = { color: "", env: "", group: "", options: "", user: "", database: "", file: "", host: "", port: 0 };
-  const all = {
-    sqlite: { ...base, id: `native-sqlite-${runId}`, name: `Native SQLite ${nonce}`, kind: "sqlite", file: sqliteFile },
+  return {
+    sqlite: { ...base, id: `native-sqlite-${runId}`, name: `Native SQLite ${words.sqlite}`, kind: "sqlite", file: sqliteFile },
     "pg-listener": {
       ...base,
       id: `native-pg-${runId}`,
-      name: `Native N3 ${nonce}`,
+      name: `Native N3 ${words.pg}`,
       kind: "postgres",
       host: "127.0.0.1",
       port: listenerPort,
       user: "native",
       database: "native",
     },
-    redis: { ...base, id: `native-redis-${runId}`, name: `Native Redis ${nonce}`, kind: "redis", host: "127.0.0.1", port: redisPort },
+    redis: { ...base, id: `native-redis-${runId}`, name: `Native Redis ${words.redis}`, kind: "redis", host: "127.0.0.1", port: redisPort },
+    down: { ...base, id: `native-down-${runId}`, name: `Native Down ${words.down}`, kind: "redis", host: "127.0.0.1", port: downPort },
   };
-  return all;
 }
 
-// Matches src-tauri/src/store.rs Vault { version: 1, secrets }.
-export function syntheticVault(connectionId, password) {
-  return JSON.stringify({ version: 1, secrets: { [connectionId]: { password, ssh_password: null, ssh_passphrase: null } } });
+/**
+ * Matches src-tauri/src/store.rs Vault { version: 1, secrets }. Every listed
+ * connection gets an entry so the app never falls back to legacy per-field
+ * lookups or rewrites the vault.
+ */
+export function syntheticVault(entries) {
+  const secrets = {};
+  for (const [id, password] of Object.entries(entries)) secrets[id] = { password, ssh_password: null, ssh_passphrase: null };
+  return JSON.stringify({ version: 1, secrets });
 }

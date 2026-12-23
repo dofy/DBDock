@@ -1,5 +1,5 @@
-// Prints the on-screen window count of one process and whether it is frontmost.
-// Other processes' windows are filtered out before any field is read.
+// Prints one process's on-screen window IDs (front to back) and whether it is
+// frontmost. Other processes' windows are filtered out before any field is read.
 import AppKit
 import CoreGraphics
 
