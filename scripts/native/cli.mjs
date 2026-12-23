@@ -49,7 +49,7 @@ export async function main(argv, { out = (line) => process.stdout.write(`${line}
     }
     const { runItem, sys } = await (loadRuntime ?? defaultRuntime)();
     const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-    const result = await runItem({ item, authorizationPath: args.authorization, sys, repoRoot });
+    const result = await runItem({ item, authorizationPath: resolve(args.authorization), sys, repoRoot });
     return result.status === "passed" ? 0 : result.status === "refused" ? 3 : 1;
   }
   out(USAGE);

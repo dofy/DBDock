@@ -316,6 +316,7 @@ mod tests {
         exported.secrets = Some(ExportSecrets { password: Some(secret.clone()), ..Default::default() });
 
         let env = encrypt(&[exported], "native passphrase").unwrap();
+        run.ensure_active();
         write_private(&path, &serde_json::to_string_pretty(&env).unwrap()).unwrap();
         assert!(!std::fs::read_to_string(&path).unwrap().contains(&secret));
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
@@ -325,7 +326,9 @@ mod tests {
         assert_eq!(info.count, None);
 
         let back = decrypt(read_envelope(&path).unwrap(), Some("native passphrase")).unwrap();
-        assert_eq!(back[0].secrets.as_ref().unwrap().password.as_deref(), Some(secret.as_str()));
+        // Compared without formatting either side: a failure must not print the synthetic password.
+        let same = back[0].secrets.as_ref().and_then(|s| s.password.as_deref()) == Some(secret.as_str());
+        assert!(same, "the decrypted password differs from the exported one");
         let wrong = decrypt(read_envelope(&path).unwrap(), Some("wrong")).unwrap_err();
         assert!(wrong.to_string().contains("wrong passphrase"));
         assert!(decrypt(read_envelope(&path).unwrap(), None).is_err());

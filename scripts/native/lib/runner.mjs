@@ -1,12 +1,12 @@
 // Executes one authorized item. Every system call goes through the injected `sys`.
 //
 // Order matters and is tested: ambient checks → authorization file → commit →
-// typed phrase (with deadline) → re-check commit and tree → atomic claims → identity →
-// remote Docker refusal → account lock → staged desktop probes → steps (grant expiry
-// checked before each) → cleanup → report.
+// typed phrase (with deadline) → re-check commit, tree and grant → passwd home and
+// directory chains → identity → atomic claims → remote Docker refusal → account lock →
+// staged desktop probes → steps (bounded by the grant deadline) → cleanup → report.
 import { isDeepStrictEqual } from "node:util";
 import {
-  AI_KEYRING_SERVICE, APP_STATE_PATHS, CLAIMS_DIR, IMAGES, KEYRING_SERVICE, LEGACY_STATE_PATHS, LOCK_FILE, OWNER_CLAIMS_DIR,
+  AI_KEYRING_SERVICE, APP_STATE_PATHS, BUNDLE_ID, CLAIMS_DIR, IMAGES, KEYRING_SERVICE, LEGACY_STATE_PATHS, LOCK_FILE, OWNER_CLAIMS_DIR,
   RUN_MARKER, SESSION_FILE, TEST_ACCOUNT_MARKER, VAULT_ACCOUNT,
 } from "./items.mjs";
 import {
@@ -69,16 +69,27 @@ export async function runItem({ item, authorizationPath, sys, repoRoot }) {
   const again = await gitHead(sys, repoRoot);
   if (!again.ok) return refuse([again.problem]);
   if (again.sha !== head.sha) return refuse(["the checkout moved while waiting for the confirmation phrase"]);
+  const current = checkAuthorization(record, { item, now: sys.now(), envGrant, head: again.sha });
+  if (!current.ok) return refuse(current.problems);
+
+  // The OS account (uid and passwd home), not the environment, decides where claims and
+  // locks live; every directory on the way is checked before the first write.
+  const account = await accountRefusalsBeforeWrite(sys, { repoRoot, authorizationPath });
+  if (account.problems.length) return refuse(account.problems);
+  if (item.needs.desktop) {
+    const wrong = identityRefusals(await identity(sys), record.scope);
+    if (wrong.length) return refuse(wrong);
+  }
 
   // From here the token is spent, whatever happens next.
-  const claim = await claimToken(sys, repoRoot, authorizationPath, item, auth.tokenDigest);
+  const claim = await claimToken(sys, { repoRoot, authorizationPath, item, tokenDigest: current.tokenDigest, home: account.home, uid: account.uid });
   if (claim) return refuse([claim]);
 
   const runId = `${new Date(sys.now()).toISOString().replace(/[-:]/g, "").replace(/\..+/, "")}-${sys.random(3)}`;
   const runDir = `${repoRoot}/native/${item.id}/${runId}`;
   const work = `${runDir}/work`;
   try {
-    await sys.fs.mkdir(`${repoRoot}/native/${item.id}`, { recursive: true, mode: 0o700 });
+    if (!(await ensureOwnedDir(sys, `${repoRoot}/native/${item.id}`, account.uid))) return refuse(["the item directory under native/ is not a plain directory owned by this account"]);
     await sys.fs.mkdirExclusive(runDir);
   } catch (error) {
     return refuse([`cannot create a fresh run directory: ${error.code ?? error.message}`]);
@@ -89,7 +100,7 @@ export async function runItem({ item, authorizationPath, sys, repoRoot }) {
   const secrets = { db: sys.random(12), ro: sys.random(12), ssh: sys.random(12), n3: `n3-${sys.random(8)}`, session: sys.random(32) };
   const scopeIn = record.scope ?? {};
   const redact = createRedactor({
-    secrets: [record.token, ...Object.values(secrets)], home: sys.env.HOME, user: sys.userInfo().username,
+    secrets: [record.token, ...Object.values(secrets)], home: account.home, user: sys.userInfo().username,
     aliases: [[scopeIn.app, "<test-app>"], [scopeIn.testKeychain, "<test-keychain>"], [scopeIn.testAccount, "<test-account>"]],
   });
   const report = createReport({ item, runId, redact });
@@ -103,11 +114,12 @@ export async function runItem({ item, authorizationPath, sys, repoRoot }) {
   const controller = new AbortController();
   const cleanupController = new AbortController();
   const ctx = {
-    item, sys, scope: record.scope, home: sys.env.HOME, runId, nonce, words, runDir, work, secrets, log, report, repoRoot,
+    item, sys, scope: record.scope, home: account.home, uid: account.uid, runId, nonce, words, runDir, work, secrets, log, report, repoRoot,
     head: head.sha, grantExpires: Date.parse(record.expiresAt), probe: {}, ports: {}, containers: {}, listeners: {}, listenerMarks: {},
     windowRefs: {}, bin: {}, signal: controller.signal, cleanupSignal: cleanupController.signal, filterK: filterThreshold(sys.random(2)),
   };
   ctx.expired = () => sys.now() >= ctx.grantExpires;
+  ctx.remaining = () => Math.max(0, ctx.grantExpires - sys.now());
   ctx.expected = expectedOutputs({ nonce, filterK: ctx.filterK });
   const cleanupCall = { signal: ctx.cleanupSignal, timeoutMs: CLEANUP_CALL_MS };
   const ledger = createLedger({
@@ -115,6 +127,7 @@ export async function runItem({ item, authorizationPath, sys, repoRoot }) {
     ops: {
       docker: (args) => docker(ctx, args, cleanupCall),
       keychain: (args) => helper(ctx, "keychain", args, undefined, cleanupCall),
+      keychainReady: async () => !(await keychainGuard(ctx, cleanupCall)).length,
       pasteboard: (args) => helper(ctx, "pasteboard", args, undefined, cleanupCall),
       defaults: (args) => sys.exec("defaults", args, { env: toolEnv(ctx), ...cleanupCall }),
       appCheck: () => pgrepState(ctx, ctx.appName, cleanupCall),
@@ -155,16 +168,26 @@ export async function runItem({ item, authorizationPath, sys, repoRoot }) {
     const cleanup = await ledger.cleanup({ hold });
     budget.abort();
     report.record("cleanup", cleanup.every((c) => isClean(c.status)) ? "passed" : "failed", cleanup.map((c) => `${c.kind} ${c.name}: ${c.status}`));
-    const v = verdict(item, report.results, { interrupted });
-    // Redacted once more at the end, so nothing assembled here bypasses the redactor.
-    const summary = redact(renderSummary({
-      item, runId, results: report.results, verdict: v, startedAt, finishedAt: new Date(sys.now()).toISOString(), cleanup,
-      interrupted, build: buildRecord(ctx), authorization: authorizationRecord(record, item),
-    }));
-    const steps = [...report.results].map(([step, r]) => redact(JSON.stringify({ step, ...r }))).join("\n");
-    await sys.fs.writeFile(`${runDir}/steps.jsonl`, `${steps}\n`);
-    await sys.fs.writeFile(`${runDir}/log.txt`, `${report.lines.join("\n")}\n`);
-    await sys.fs.writeFile(`${runDir}/summary.md`, summary);
+    const writeReports = async () => {
+      const v = verdict(item, report.results, { interrupted });
+      // Redacted once more at the end, so nothing assembled here bypasses the redactor.
+      const summary = redact(renderSummary({
+        item, runId, results: report.results, verdict: v, startedAt, finishedAt: new Date(sys.now()).toISOString(), cleanup,
+        interrupted, build: buildRecord(ctx), authorization: authorizationRecord(record, item),
+      }));
+      const steps = [...report.results].map(([step, r]) => redact(JSON.stringify({ step, ...r }))).join("\n");
+      await sys.fs.writeFile(`${runDir}/steps.jsonl`, `${steps}\n`);
+      await sys.fs.writeFile(`${runDir}/log.txt`, `${report.lines.join("\n")}\n`);
+      await sys.fs.writeFile(`${runDir}/summary.md`, summary);
+      return v;
+    };
+    // A signal during the writes changes the verdict: every file is rewritten before anything is printed.
+    let written;
+    let v;
+    do {
+      written = interrupted;
+      v = await writeReports();
+    } while (written !== interrupted);
     reportWritten = true;
     say(`${item.id}: ${v}. Report: native/${item.id}/${runId}/summary.md`);
     return v;
@@ -200,10 +223,10 @@ export async function runItem({ item, authorizationPath, sys, repoRoot }) {
   try {
     await sys.fs.mkdirExclusive(work);
     ledger.add({ kind: "dir", path: work });
-    await sys.fs.writeFileExclusive(`${runDir}/${RUN_MARKER}`, `item=${item.id}\ngrant=${auth.tokenDigest}\nrun=${runId}\n`);
-    await sys.fs.writeFileExclusive(`${runDir}/authorization.json`, JSON.stringify({
-      ...authorizationRecord(record, item), tokenDigest: auth.tokenDigest, runId,
-    }, null, 2));
+    await sys.fs.writeFileExclusive(`${runDir}/${RUN_MARKER}`, `item=${item.id}\ngrant=${current.tokenDigest}\nrun=${runId}\n`);
+    await sys.fs.writeFileExclusive(`${runDir}/authorization.json`, redact(JSON.stringify({
+      ...authorizationRecord(record, item), tokenDigest: current.tokenDigest, runId,
+    }, null, 2)));
 
     const isolation = await preflight(ctx);
     if (isolation.length) {
@@ -216,6 +239,14 @@ export async function runItem({ item, authorizationPath, sys, repoRoot }) {
       report.record("preflight", "passed", ctx.preflightNotes);
       ledger.add({ kind: "session", path: `${runDir}/${SESSION_FILE}` });
       await writeSession(ctx);
+      // At the deadline the running step is aborted like an interrupt: prompts return,
+      // child processes are stopped and nothing after it starts. Cleanup is unaffected.
+      const expiryWatch = new AbortController();
+      sys.sleep(ctx.remaining(), expiryWatch.signal).then(() => {
+        if (expiryWatch.signal.aborted) return;
+        log("the authorization expired; the current step is stopped");
+        controller.abort();
+      });
       let stopAt = null;
       let expiredAt = null;
       for (const step of item.steps) {
@@ -242,11 +273,17 @@ export async function runItem({ item, authorizationPath, sys, repoRoot }) {
         } catch (error) {
           result = fail(`error: ${error.message}`);
         }
+        // A result that completes after the deadline is never recorded as passed.
+        if (ctx.expired() && !interrupted) {
+          expiredAt = step.id;
+          result = notRun(...(result.evidence ?? []), "the authorization expired before this step finished; result discarded");
+        }
         report.record(step.id, result.status, result.evidence ?? []);
         const recorded = report.get(step.id);
         log(`   -> ${recorded.status}${recorded.evidence.length ? `: ${recorded.evidence.join("; ")}` : ""}`);
-        if (recorded.status !== "passed") stopAt = step.id;
+        if (recorded.status !== "passed" && !expiredAt) stopAt = step.id;
       }
+      expiryWatch.abort();
     }
   } catch (error) {
     interrupted ??= `error: ${error.message}`;
@@ -269,25 +306,79 @@ async function gitHead(sys, repoRoot) {
 }
 
 /**
- * Three exclusive creates, the owner-side one first: it lives in the account's HOME, so a
- * token copied into another grant file or used from another checkout hits the same file.
- * Any of them existing means "used".
+ * Every component of `path` is a real directory (no link, canonical path); from `ownedFrom`
+ * down each one also belongs to `uid`. Returns the offending component or null.
  */
-async function claimToken(sys, repoRoot, authorizationPath, item, tokenDigest) {
+async function chainProblem(sys, path, uid, ownedFrom = path) {
+  const parts = path.split("/").filter(Boolean);
+  for (let i = 0; i <= parts.length; i++) {
+    const dir = `/${parts.slice(0, i).join("/")}`;
+    let stat;
+    let real;
+    try {
+      stat = await sys.fs.lstat(dir);
+      real = await sys.fs.realpath(dir);
+    } catch {
+      return dir;
+    }
+    if (!stat?.dir || stat.symlink || real !== dir) return dir;
+    if ((dir === ownedFrom || dir.startsWith(`${ownedFrom}/`)) && stat.uid !== uid) return dir;
+  }
+  return null;
+}
+
+/** Created without `recursive` (the parent must already be checked), then re-read: plain, canonical, owned. */
+async function ensureOwnedDir(sys, path, uid) {
+  if (!(await sys.fs.lstat(path))) {
+    try {
+      await sys.fs.mkdirExclusive(path);
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+    }
+  }
+  const stat = await sys.fs.lstat(path);
+  return Boolean(stat?.dir && !stat.symlink && stat.uid === uid && (await sys.fs.realpath(path)) === path);
+}
+
+/**
+ * Before the first write of any item: HOME is the passwd home of the running uid, and the
+ * home, checkout and grant-file directories are chains of plain directories this uid owns.
+ */
+async function accountRefusalsBeforeWrite(sys, { repoRoot, authorizationPath }) {
+  const info = sys.userInfo();
+  const home = info.homedir;
+  const problems = [];
+  if (typeof home !== "string" || !home.startsWith("/") || home === "/") return { problems: ["the account has no home directory of its own"] };
+  if (sys.env.HOME !== home) problems.push("HOME is not the account's home directory; run from a login shell of that account");
+  if (await chainProblem(sys, home, info.uid)) problems.push("the account home is not a plain directory owned by the account (or a parent is a link)");
+  if (typeof repoRoot !== "string" || !repoRoot.startsWith("/") || (await chainProblem(sys, repoRoot, info.uid))) {
+    problems.push("the checkout is not a plain directory owned by the account (or a parent is a link)");
+  }
+  const grantDir = typeof authorizationPath === "string" && authorizationPath.startsWith("/") ? authorizationPath.slice(0, authorizationPath.lastIndexOf("/")) || "/" : null;
+  if (!grantDir || (await chainProblem(sys, grantDir, info.uid))) problems.push("the authorization file's directory is not a plain directory owned by the account (or a parent is a link)");
+  return { home, uid: info.uid, problems };
+}
+
+/**
+ * Three exclusive creates, the owner-side one first: it lives in the passwd home of the
+ * running uid, so a token copied into another grant file, another checkout or another
+ * HOME hits the same file. Any of them existing means "used".
+ */
+async function claimToken(sys, { repoRoot, authorizationPath, item, tokenDigest, home, uid }) {
   const body = `item=${item.id}\nclaimedAt=${new Date(sys.now()).toISOString()}\n`;
-  const home = sys.env.HOME;
-  if (!home || !home.startsWith("/")) return "HOME is not set; the owner-side claim cannot be recorded";
   const ownerDir = `${home}/${OWNER_CLAIMS_DIR}`;
   try {
-    await sys.fs.mkdir(ownerDir, { recursive: true, mode: 0o700 });
-    const stat = await sys.fs.lstat(ownerDir);
-    if (!stat?.dir || stat.symlink || (await sys.fs.realpath(ownerDir)) !== ownerDir) return "the owner-side claims directory is not a plain directory";
+    for (const dir of [ownerDir.slice(0, ownerDir.lastIndexOf("/")), ownerDir]) {
+      if (!(await ensureOwnedDir(sys, dir, uid))) return "the owner-side claims directory is not a plain directory owned by the account";
+    }
     await sys.fs.writeFileExclusive(`${ownerDir}/${tokenDigest}`, body);
   } catch (error) {
     return error.code === "EEXIST" ? "this authorization token was already used" : `cannot record the owner-side claim: ${error.code ?? error.message}`;
   }
   try {
-    await sys.fs.mkdir(`${repoRoot}/${CLAIMS_DIR}`, { recursive: true, mode: 0o700 });
+    for (const dir of [`${repoRoot}/native`, `${repoRoot}/${CLAIMS_DIR}`]) {
+      if (!(await ensureOwnedDir(sys, dir, uid))) return "the checkout's claims directory is not a plain directory owned by the account";
+    }
     await sys.fs.writeFileExclusive(`${repoRoot}/${CLAIMS_DIR}/${tokenDigest}`, body);
   } catch (error) {
     return error.code === "EEXIST" ? "this authorization token was already used" : `cannot record the token claim: ${error.code ?? error.message}`;
@@ -305,7 +396,7 @@ async function preflight(ctx) {
   ctx.preflightNotes = [`commit ${ctx.head}`];
   if (ctx.expired()) return ["the authorization expired before preflight"];
   if (item.needs.desktop) {
-    const id = await identity(ctx);
+    const id = await identity(ctx.sys, { signal: ctx.signal });
     const wrong = identityRefusals(id, scope);
     if (wrong.length) return wrong;
     ctx.home = id.passwdHome;
@@ -325,10 +416,9 @@ async function preflight(ctx) {
   return [];
 }
 
-async function identity(ctx) {
-  const { sys } = ctx;
+async function identity(sys, { signal } = {}) {
   const info = sys.userInfo();
-  const owner = await sys.exec("stat", ["-f", "%Su", "/dev/console"], { signal: ctx.signal });
+  const owner = await sys.exec("stat", ["-f", "%Su", "/dev/console"], { timeoutMs: 15000, signal });
   return {
     username: info.username,
     uid: info.uid,
@@ -351,7 +441,7 @@ async function preflightDesktop(ctx) {
   ctx.ledger.add({ kind: "lock", path: lockPath, content });
   const probe = Object.assign(ctx.probe, { lockAcquired: true });
   const stages = [
-    [probeAccount, (p) => accountRefusals(p, scope)],
+    [probeAccount, (p) => [...accountRefusals(p, scope), ...(ctx.keychainFile ? [] : ["scope.testKeychain is not a regular file"])]],
     [probeKeychainList, (p) => keychainListRefusals(p, scope)],
     [probeKeychainContent, (p) => keychainContentRefusals(p)],
     [probeApp, (p) => appRefusals(p, scope)],
@@ -367,8 +457,9 @@ async function preflightDesktop(ctx) {
 
 const unquote = (line) => line.trim().replace(/^"|"$/g, "");
 
-function run(ctx, cmd, args) {
-  return ctx.sys.exec(cmd, args, { env: toolEnv(ctx), signal: ctx.signal });
+function run(ctx, cmd, args, { signal = ctx.signal, timeoutMs } = {}) {
+  if (signal === ctx.signal && ctx.expired?.()) return Promise.resolve({ code: 1, stdout: "", stderr: "the authorization expired" });
+  return ctx.sys.exec(cmd, args, { env: toolEnv(ctx), signal, timeoutMs });
 }
 
 /** Exit 44 is the only "not found"; anything else is an error, never "absent". Only the named keychain is searched. */
@@ -382,6 +473,41 @@ async function keychainItemCount(ctx, keychain) {
   return r.code === 0 ? r.stdout.split("\n").filter((l) => l.startsWith("keychain: ")).length : null;
 }
 
+/** The declared keychain is still the regular file recorded at preflight (same dev/ino, canonical path). */
+async function keychainFileProblem(ctx) {
+  const path = ctx.scope.testKeychain;
+  const stat = await ctx.sys.fs.lstat(path).catch(() => null);
+  const pinned = ctx.keychainFile;
+  if (!pinned || !stat?.file || stat.symlink || stat.dev !== pinned.dev || stat.ino !== pinned.ino) return "the test keychain file was replaced, moved or is unreadable";
+  if ((await realpathOrNull(ctx, path)) !== path) return "the test keychain now resolves elsewhere";
+  return null;
+}
+
+/**
+ * Before every keychain query or change after preflight, cleanup included: account marker,
+ * home, keychain file identity, then the default keychain and search list. The first
+ * failing stage ends the check, so no keychain command runs after a bad account.
+ */
+async function keychainGuard(ctx, call) {
+  if ((await readAccountMarker(ctx)) !== ctx.scope.testAccount) return ["the test account marker changed"];
+  if ((await realpathOrNull(ctx, ctx.home)) !== ctx.home) return ["the account home now resolves elsewhere"];
+  const file = await keychainFileProblem(ctx);
+  if (file) return [file];
+  return keychainListRefusals(await probeKeychainList(ctx, call), ctx.scope);
+}
+
+/** A `security` query that only runs after keychainGuard; null when the guard fails. */
+async function guardedQuery(ctx, query) {
+  return (await keychainGuard(ctx)).length ? null : query();
+}
+
+/** A helper call that only runs after keychainGuard; the helper re-checks the file identity itself right before opening it. */
+async function keychainCall(ctx, args, input) {
+  const problems = await keychainGuard(ctx);
+  if (problems.length) return { code: 1, stdout: "unverified", stderr: problems.join("; ") };
+  return helper(ctx, "keychain", args, input);
+}
+
 async function readAccountMarker(ctx) {
   const path = `${ctx.home}/${TEST_ACCOUNT_MARKER}`;
   const stat = await ctx.sys.fs.lstat(path).catch(() => null);
@@ -391,8 +517,10 @@ async function readAccountMarker(ctx) {
 
 const realpathOrNull = (ctx, p) => (typeof p === "string" ? ctx.sys.fs.realpath(p).catch(() => null) : null);
 
-/** Stage 1: marker file and canonical paths; no tool runs. */
+/** Stage 1: marker file and canonical paths; no tool runs. The keychain file's identity is pinned here. */
 async function probeAccount(ctx) {
+  const kc = await ctx.sys.fs.lstat(ctx.scope.testKeychain).catch(() => null);
+  ctx.keychainFile = kc?.file && !kc.symlink ? { dev: kc.dev, ino: kc.ino } : null;
   return {
     accountMarker: await readAccountMarker(ctx),
     realHome: await realpathOrNull(ctx, ctx.home),
@@ -402,9 +530,9 @@ async function probeAccount(ctx) {
 }
 
 /** Stage 2: keychain configuration, with exit codes. */
-async function probeKeychainList(ctx) {
-  const def = await run(ctx, "security", ["default-keychain", "-d", "user"]);
-  const list = await run(ctx, "security", ["list-keychains", "-d", "user"]);
+async function probeKeychainList(ctx, call) {
+  const def = await run(ctx, "security", ["default-keychain", "-d", "user"], call);
+  const list = await run(ctx, "security", ["list-keychains", "-d", "user"], call);
   return {
     defaultKeychainCode: def.code,
     defaultKeychain: def.code === 0 ? unquote(def.stdout) : "",
@@ -416,6 +544,7 @@ async function probeKeychainList(ctx) {
 /** Stage 3: attribute queries addressed to the declared test keychain file only. */
 async function probeKeychainContent(ctx) {
   const kc = ctx.scope.testKeychain;
+  if (await keychainFileProblem(ctx)) return { keychainItemCount: null, services: {} };
   return {
     keychainItemCount: await keychainItemCount(ctx, kc),
     services: {
@@ -461,23 +590,79 @@ async function probeApp(ctx) {
 }
 
 /**
- * Re-checked before every launch: the approved build at its canonical path, the seeded
- * connections, the run's data marker, no legacy data to migrate, and the keychain boundary.
+ * Re-checked before every launch, in stages that each end the check on failure: account,
+ * then the bundle re-read from its canonical Info.plist, then the app data and every
+ * registered app-state path, then the keychain (identity and list before any content query).
  */
 async function launchRefusals(ctx) {
-  const { sys, scope, home } = ctx;
+  const { scope, home } = ctx;
   if (ctx.expired()) return ["the authorization expired"];
-  const problems = [];
-  if ((await readAccountMarker(ctx)) !== scope.testAccount) problems.push("the test account marker changed");
-  if ((await realpathOrNull(ctx, home)) !== home) problems.push("the account home now resolves elsewhere");
-  if ((await realpathOrNull(ctx, scope.app)) !== scope.app) problems.push("scope.app now resolves elsewhere");
-  const exeStat = ctx.appExecutable ? await sys.fs.lstat(ctx.appExecutable).catch(() => null) : null;
-  if (!exeStat?.file || exeStat.symlink) problems.push("the app executable changed");
-  else if ((await sys.fs.hashFile(ctx.appExecutable)) !== scope.appSha256) problems.push("the app executable no longer matches scope.appSha256");
-  for (const rel of LEGACY_STATE_PATHS) {
-    if (await sys.fs.lstat(`${home}/${rel}`).catch(() => true)) problems.push(`legacy app data appeared or could not be checked: ~/${rel}`);
+  if ((await readAccountMarker(ctx)) !== scope.testAccount) return ["the test account marker changed"];
+  if ((await realpathOrNull(ctx, home)) !== home) return ["the account home now resolves elsewhere"];
+  for (const stage of [bundleRefusals, appStateRefusals, keychainLaunchRefusals]) {
+    const problems = await stage(ctx);
+    if (problems.length) return problems;
   }
-  const dir = `${home}/${APP_STATE_PATHS[0]}`;
+  return [];
+}
+
+async function readPlistKey(ctx, plist, key) {
+  const r = await run(ctx, "plutil", ["-extract", key, "raw", "-o", "-", plist]);
+  return r.code === 0 ? r.stdout.trim() : "";
+}
+
+/** The canonical Info.plist, bundle ID, executable name and path, local marker and digest, as approved at preflight. */
+async function bundleRefusals(ctx) {
+  const { sys, scope } = ctx;
+  if ((await realpathOrNull(ctx, scope.app)) !== scope.app) return ["scope.app now resolves elsewhere"];
+  const plist = `${scope.app}/Contents/Info.plist`;
+  const plistStat = await sys.fs.lstat(plist).catch(() => null);
+  if (!plistStat?.file || plistStat.symlink || (await realpathOrNull(ctx, plist)) !== plist) return ["Info.plist is not a regular file at its canonical path"];
+  const problems = [];
+  if ((await readPlistKey(ctx, plist, "CFBundleIdentifier")) !== BUNDLE_ID) problems.push(`the bundle identifier is no longer ${BUNDLE_ID}`);
+  const name = await readPlistKey(ctx, plist, "CFBundleExecutable");
+  if (!ctx.appName || name !== ctx.appName) problems.push("CFBundleExecutable changed since preflight");
+  if (!(await readPlistKey(ctx, plist, "DBDockLocalSigningIdentity"))) problems.push("the bundle lost DBDockLocalSigningIdentity");
+  if (problems.length) return problems;
+  const exe = `${scope.app}/Contents/MacOS/${name}`;
+  if (exe !== ctx.appExecutable) return ["the executable path differs from the one approved at preflight"];
+  const exeStat = await sys.fs.lstat(exe).catch(() => null);
+  if (!exeStat?.file || exeStat.symlink || (await realpathOrNull(ctx, exe)) !== exe || !(await sys.fs.isExecutable(exe))) return ["the app executable changed"];
+  if ((await sys.fs.hashFile(exe)) !== scope.appSha256) return ["the app executable no longer matches scope.appSha256"];
+  return [];
+}
+
+const tilde = (ctx, path) => `~${path.slice(ctx.home.length)}`;
+const parentOf = (path) => path.slice(0, path.lastIndexOf("/"));
+
+/**
+ * The data directory and its two files, every registered app-state path and their parent
+ * chains. A path pinned at a quit must still be the same object; an unpinned one must not
+ * exist while the app is stopped. Anything else marks the entry drifted, which cleanup keeps.
+ */
+async function appStateRefusals(ctx) {
+  const { sys, home } = ctx;
+  const problems = [];
+  for (const legacy of LEGACY_STATE_PATHS) {
+    if (await sys.fs.lstat(`${home}/${legacy}`).catch(() => true)) problems.push(`legacy app data appeared or could not be checked: ~/${legacy}`);
+  }
+  const entries = ctx.ledger.entries.filter((e) => e.kind === "app-state");
+  const dirEntry = entries.find((e) => e.marker);
+  if (!dirEntry) problems.push("the app data directory is not registered");
+  for (const e of entries) {
+    const drift = await appStateDrift(ctx, e);
+    if (drift) {
+      e.drifted = true;
+      problems.push(`${tilde(ctx, e.path)}: ${drift}`);
+    }
+  }
+  if (problems.length) return problems;
+  const dir = dirEntry.path;
+  for (const name of [RUN_MARKER, "connections.json"]) {
+    const stat = await sys.fs.lstat(`${dir}/${name}`).catch(() => null);
+    if (!stat?.file || stat.symlink || stat.uid !== ctx.uid) problems.push(`${name} in the app data directory is not this account's regular file`);
+  }
+  if (problems.length) return problems;
   const marker = await sys.fs.readFile(`${dir}/${RUN_MARKER}`).catch(() => "");
   if (!String(marker).split("\n").includes(`run=${ctx.runId}`)) problems.push("the app data directory no longer carries this run's marker");
   let seeded = null;
@@ -487,12 +672,61 @@ async function launchRefusals(ctx) {
     seeded = null;
   }
   if (!isDeepStrictEqual(seeded, ctx.connections)) problems.push("connections.json differs from the synthetic seed");
-  problems.push(...keychainListRefusals(await probeKeychainList(ctx), scope));
-  if (ctx.vault && ctx.keychainLabel) {
-    const verify = await helper(ctx, "keychain", ["verify", scope.testKeychain, KEYRING_SERVICE, VAULT_ACCOUNT, ctx.keychainLabel], ctx.vault);
-    if (verify.stdout.trim() !== "match") problems.push(`the synthetic vault item did not verify (${verify.stdout.trim() || verify.code})`);
-  }
   return problems;
+}
+
+async function appStateDrift(ctx, e) {
+  if (e.drifted) return "drifted earlier";
+  if (await chainProblem(ctx.sys, parentOf(e.path), ctx.uid, ctx.home)) return "a parent is no longer a plain directory owned by the account";
+  let stat;
+  try {
+    stat = await ctx.sys.fs.lstat(e.path);
+  } catch {
+    return "could not be checked";
+  }
+  const pinned = e.marker ? { dev: e.dev, ino: e.ino } : e.identity;
+  if (pinned) return stat && !stat.symlink && stat.uid === ctx.uid && stat.dev === pinned.dev && stat.ino === pinned.ino ? null : "replaced since it was recorded";
+  return stat ? "appeared while the app was stopped" : null;
+}
+
+/**
+ * After a confirmed quit: each app-created path that now exists is pinned by dev/ino when
+ * it is provably this run's (owner, created after the launch, canonical parents);
+ * otherwise it is marked drifted and will be kept.
+ */
+async function pinAppState(ctx) {
+  for (const e of ctx.ledger.entries) {
+    if (e.kind !== "app-state" || e.marker || e.identity || e.drifted) continue;
+    let stat;
+    try {
+      stat = await ctx.sys.fs.lstat(e.path);
+    } catch {
+      e.drifted = true;
+      continue;
+    }
+    if (!stat) continue;
+    const provable = !stat.symlink && stat.uid === e.uid && stat.birthtimeMs >= e.after && !(await chainProblem(ctx.sys, parentOf(e.path), ctx.uid, ctx.home));
+    if (provable) e.identity = { dev: stat.dev, ino: stat.ino };
+    else e.drifted = true;
+  }
+}
+
+/** Identity and list first; then exactly the expected items, no AI key, and the vault item (or none). */
+async function keychainLaunchRefusals(ctx) {
+  const guard = await keychainGuard(ctx);
+  if (guard.length) return guard;
+  const kc = ctx.scope.testKeychain;
+  const expected = ctx.keychainLabel ? 1 : 0;
+  const count = await guardedQuery(ctx, () => keychainItemCount(ctx, kc));
+  if (count !== expected) return [`the test keychain holds ${count ?? "an unverified or unreadable number of"} item(s), expected ${expected}`];
+  const ai = (await guardedQuery(ctx, () => lookupService(ctx, AI_KEYRING_SERVICE, kc))) ?? "unverified";
+  if (ai !== "absent") return [`the AI key lookup in the test keychain was ${ai}, not a clear "not found"`];
+  if (!ctx.keychainLabel) {
+    const vault = (await guardedQuery(ctx, () => lookupService(ctx, KEYRING_SERVICE, kc))) ?? "unverified";
+    return vault === "absent" ? [] : [`the vault lookup in the test keychain was ${vault}, not a clear "not found"`];
+  }
+  const verify = await keychainCall(ctx, ["verify", kc, KEYRING_SERVICE, VAULT_ACCOUNT, ctx.keychainLabel], ctx.vault);
+  return verify.stdout.trim() === "match" ? [] : [`the synthetic vault item did not verify (${verify.stdout.trim() || verify.code})`];
 }
 
 async function findOnPath(sys, name) {
@@ -539,10 +773,13 @@ async function preflightDocker(ctx) {
  * timeout, and the named loopback ports the run started.
  */
 async function writeSession(ctx, test = "") {
-  const expires = test ? Math.min(ctx.grantExpires, ctx.sys.now() + CARGO_TIMEOUT_MS) : ctx.grantExpires;
+  const now = ctx.sys.now();
+  const expires = test ? Math.min(ctx.grantExpires, now + CARGO_TIMEOUT_MS) : ctx.grantExpires;
   const ports = Object.entries(ctx.ports).filter(([, port]) => port).map(([name, port]) => `port.${name}=${port}\n`).join("");
   await ctx.sys.fs.writeFile(`${ctx.runDir}/${SESSION_FILE}`,
     `item=${ctx.item.id}\nkey=${ctx.secrets.session}\ndir=${ctx.runDir}\ntest=${test}\nexpires=${expires}\n${ports}`);
+  // The process limit matches the session deadline, so cargo never outlives the grant.
+  return Math.max(0, expires - now);
 }
 
 function buildRecord(ctx) {
@@ -588,18 +825,24 @@ function toolEnv(ctx, extra = {}) {
 /** Same CLI, endpoint and environment for steps and cleanup; only the cancellation differs. */
 function docker(ctx, args, { env, input, timeoutMs, signal = ctx.signal } = {}) {
   if (!ctx.dockerCli) return Promise.resolve({ code: 127, stdout: "", stderr: "docker endpoint was not verified" });
+  // Step calls stop at the deadline; cleanup passes its own signal and is exempt.
+  if (signal === ctx.signal && ctx.expired?.()) return Promise.resolve({ code: 1, stdout: "", stderr: "the authorization expired" });
   return ctx.sys.exec(ctx.dockerCli, args, { env: { ...ctx.dockerEnv, ...env }, input, timeoutMs, signal });
 }
 
 /** Steps use the step signal; the ledger passes the cleanup signal explicitly. */
 function helper(ctx, name, args, input, { signal = ctx.signal, timeoutMs = 30000 } = {}) {
   if (!ctx.bin[name]) return Promise.resolve({ code: 127, stdout: "", stderr: `${name} helper was not built` });
-  return ctx.sys.exec(ctx.bin[name], args, { env: toolEnv(ctx), input, timeoutMs, signal });
+  if (signal === ctx.signal && ctx.expired?.()) return Promise.resolve({ code: 1, stdout: "", stderr: "the authorization expired" });
+  // The keychain helper refuses to open a file other than the one pinned at preflight.
+  const pin = name === "keychain" && ctx.keychainFile ? { DBDOCK_KEYCHAIN_DEV: String(ctx.keychainFile.dev), DBDOCK_KEYCHAIN_INO: String(ctx.keychainFile.ino) } : {};
+  return ctx.sys.exec(ctx.bin[name], args, { env: toolEnv(ctx, pin), input, timeoutMs, signal });
 }
 
 /** "none" | "running" | "error"; pgrep exits 1 only when nothing matched. */
 async function pgrepState(ctx, name, { signal = ctx.signal, timeoutMs } = {}) {
   if (!name) return "error";
+  if (signal === ctx.signal && ctx.expired?.()) return "error";
   const r = await ctx.sys.exec("pgrep", ["-U", String(ctx.uid ?? ctx.sys.userInfo().uid), "-x", name], { env: toolEnv(ctx), signal, timeoutMs });
   return r.code === 0 ? "running" : r.code === 1 ? "none" : "error";
 }
@@ -671,23 +914,17 @@ async function windows(ctx) {
   }
 }
 
-async function pasteboardCount(ctx) {
-  const r = await helper(ctx, "pasteboard", ["count"]);
-  const n = Number(r.stdout.trim());
-  return r.code === 0 && Number.isInteger(n) ? n : null;
-}
-
 /**
  * One helper call writes and reads back with the changeCount taken around the read. A
- * later write happens only while the pasteboard still holds this run's last verified
- * count; otherwise the content is left alone and the step stops.
+ * later write passes this run's last verified count to the same call, which compares it
+ * after reading stdin and right before clearing; on a change nothing is written and the
+ * ownership mark stays where it was.
  */
 async function setClipboard(ctx, text) {
-  if (ctx.clipboardEntry) {
-    const count = await pasteboardCount(ctx);
-    if (count !== ctx.clipboardEntry.count) return fail("the clipboard changed outside this run; left untouched");
-  }
-  const r = await helper(ctx, "pasteboard", ["write"], text);
+  if (ctx.expired?.()) return notRun("the authorization expired before the clipboard write");
+  const args = ctx.clipboardEntry ? ["write", String(ctx.clipboardEntry.count)] : ["write"];
+  const r = await helper(ctx, "pasteboard", args, text);
+  if (r.code === 0 && r.stdout.trim() === "changed") return fail("the clipboard changed outside this run; left untouched");
   const written = /^written (\d+)$/.exec(r.stdout.trim());
   if (r.code !== 0 || !written) return fail(`clipboard write did not verify (${r.stdout.trim() || r.code}); stopped`);
   const count = Number(written[1]);
@@ -706,16 +943,18 @@ async function relabelVault(ctx) {
   const kc = ctx.scope.testKeychain;
   const entry = ctx.ledger.entries.find((e) => e.kind === "keychain-item" && e.label === ctx.keychainLabel);
   if (!entry) return fail("the synthetic vault item is not registered");
-  const del = await helper(ctx, "keychain", ["delete", kc, KEYRING_SERVICE, VAULT_ACCOUNT, ctx.keychainLabel]);
-  const gone = await helper(ctx, "keychain", ["exists", kc, KEYRING_SERVICE, VAULT_ACCOUNT, ctx.keychainLabel]);
-  if (del.stdout.trim() !== "deleted" || gone.stdout.trim() !== "absent") return fail("could not replace the vault item");
+  const del = await keychainCall(ctx, ["delete", kc, KEYRING_SERVICE, VAULT_ACCOUNT, ctx.keychainLabel]);
+  if (del.stdout.trim() !== "deleted") return fail(`could not replace the vault item (${del.stdout.trim() || del.code})`);
+  const gone = await keychainCall(ctx, ["exists", kc, KEYRING_SERVICE, VAULT_ACCOUNT, ctx.keychainLabel]);
+  if (gone.stdout.trim() !== "absent") return fail(`could not replace the vault item (${gone.stdout.trim() || gone.code})`);
   ctx.words.dialog = challengeWord(ctx.sys.random(6));
   ctx.keychainLabel = `DBDock native ${ctx.words.dialog}`;
   entry.label = ctx.keychainLabel;
   const target = [kc, KEYRING_SERVICE, VAULT_ACCOUNT, ctx.keychainLabel];
-  const add = await helper(ctx, "keychain", ["add", ...target], ctx.vault);
-  const verify = await helper(ctx, "keychain", ["verify", ...target], ctx.vault);
-  return add.stdout.trim() === "added" && verify.stdout.trim() === "match" ? ok("vault item re-added under a fresh label") : fail("the re-added vault item did not verify");
+  const add = await keychainCall(ctx, ["add", ...target], ctx.vault);
+  if (add.stdout.trim() !== "added") return fail(`the vault item was not re-added (${add.stdout.trim() || add.code})`);
+  const verify = await keychainCall(ctx, ["verify", ...target], ctx.vault);
+  return verify.stdout.trim() === "match" ? ok("vault item re-added under a fresh label") : fail("the re-added vault item did not verify");
 }
 
 const HANDLERS = {
@@ -841,7 +1080,7 @@ const HANDLERS = {
     await ctx.sys.fs.mkdirExclusive(dir);
     for (const name of ["id_ed25519", "other_ed25519"]) {
       const r = await ctx.sys.exec("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "dbdock-native", "-f", `${dir}/${name}`], {
-        env: toolEnv(ctx, { HOME: `${ctx.work}/home` }),
+        env: toolEnv(ctx, { HOME: `${ctx.work}/home` }), timeoutMs: 60000, signal: ctx.signal,
       });
       if (r.code !== 0) return fail(`ssh-keygen exited ${r.code}`);
       await ctx.sys.fs.chmod(`${dir}/${name}`, 0o600);
@@ -873,11 +1112,15 @@ const HANDLERS = {
     if (ctx.expired()) return notRun("the authorization expired before the test started");
     const extra = {};
     for (const key of env) Object.assign(extra, cargoVars(ctx, key));
-    await writeSession(ctx, test);
+    const timeoutMs = await writeSession(ctx, test);
+    if (timeoutMs <= 0 || ctx.expired()) {
+      await writeSession(ctx);
+      return notRun("the authorization expired before the test started");
+    }
     const r = await ctx.sys.exec("cargo", [
       "test", "--locked", "--offline", "--manifest-path", `${ctx.repoRoot}/src-tauri/Cargo.toml`, "--lib", test,
       "--", "--ignored", "--exact", "--test-threads=1",
-    ], { env: cargoEnv(ctx, extra), timeoutMs: CARGO_TIMEOUT_MS, signal: ctx.signal });
+    ], { env: cargoEnv(ctx, extra), timeoutMs, signal: ctx.signal });
     await writeSession(ctx);
     const output = `${r.stdout}\n${r.stderr}`;
     const summary = output.split("\n").find((l) => l.startsWith("test result:")) ?? "no test result line";
@@ -891,10 +1134,12 @@ const HANDLERS = {
     return entries.length ? fail(`<work>/${name} contains ${entries.length} entries`) : ok(`<work>/${name} is empty`);
   },
 
+  /** Names written by the app under test are never reported, only counted. */
   async residue(ctx, { dirs }) {
-    const found = [];
-    for (const name of dirs) for (const entry of await ctx.sys.fs.readdir(`${ctx.work}/${name}`)) found.push(`${name}/${entry}`);
-    return found.length ? fail(`residue: ${found.join(", ")}`) : ok(`${dirs.join(", ")} empty`);
+    const counts = [];
+    for (const name of dirs) counts.push([name, (await ctx.sys.fs.readdir(`${ctx.work}/${name}`)).length]);
+    const total = counts.reduce((n, [, c]) => n + c, 0);
+    return total ? fail(`residue: ${counts.map(([name, c]) => `<work>/${name} ${c} entries`).join(", ")}`) : ok(`${dirs.join(", ")} empty`);
   },
 
   async "sqlite-seed"(ctx) {
@@ -937,21 +1182,26 @@ const HANDLERS = {
     ctx.vault = syntheticVault(entries);
     ctx.keychainLabel = `DBDock native ${ctx.runId}`;
     const target = [ctx.scope.testKeychain, KEYRING_SERVICE, VAULT_ACCOUNT, ctx.keychainLabel];
+    const guard = await keychainGuard(ctx);
+    if (guard.length) return fail("keychain not touched:", ...guard);
     ctx.ledger.add({ kind: "keychain-item", keychain: target[0], service: target[1], account: target[2], label: target[3] });
-    const add = await helper(ctx, "keychain", ["add", ...target, ...(trustApp ? [ctx.scope.app] : [])], ctx.vault);
+    const add = await keychainCall(ctx, ["add", ...target, ...(trustApp ? [ctx.scope.app] : [])], ctx.vault);
     if (add.code !== 0 || add.stdout.trim() !== "added") return fail(`keychain helper: ${add.stdout.trim() || add.code}`);
-    const verify = await helper(ctx, "keychain", ["verify", ...target], ctx.vault);
+    const verify = await keychainCall(ctx, ["verify", ...target], ctx.vault);
     return verify.stdout.trim() === "match" ? ok("synthetic vault item in the test keychain") : fail(`verify: ${verify.stdout.trim() || verify.code}`);
   },
 
+  /** Identity and list first; the content queries run only while both still hold. */
   async "keychain-check"(ctx, { items }) {
     const kc = ctx.scope.testKeychain;
-    const verify = await helper(ctx, "keychain", ["verify", kc, KEYRING_SERVICE, VAULT_ACCOUNT, ctx.keychainLabel], ctx.vault);
-    const list = keychainListRefusals(await probeKeychainList(ctx), ctx.scope);
-    const count = await keychainItemCount(ctx, kc);
-    const ai = await lookupService(ctx, AI_KEYRING_SERVICE, kc);
-    const evidence = [`vault ${verify.stdout.trim() || "error"}`, `default keychain and search list ${list.length ? "changed or unreadable" : "unchanged"}`, `items ${count}`, `ai item ${ai}`];
-    return verify.stdout.trim() === "match" && !list.length && count === items && ai === "absent" ? ok(...evidence) : fail(...evidence);
+    const guard = await keychainGuard(ctx);
+    if (guard.length) return fail("keychain not queried:", ...guard);
+    const verify = await keychainCall(ctx, ["verify", kc, KEYRING_SERVICE, VAULT_ACCOUNT, ctx.keychainLabel], ctx.vault);
+    if (verify.stdout.trim() !== "match") return fail(`vault ${verify.stdout.trim() || "error"}`);
+    const count = await guardedQuery(ctx, () => keychainItemCount(ctx, kc));
+    const ai = count === items ? (await guardedQuery(ctx, () => lookupService(ctx, AI_KEYRING_SERVICE, kc))) ?? "unverified" : "not queried";
+    const evidence = ["vault match", "keychain identity and search list unchanged", `items ${count ?? "unverified"}`, `ai item ${ai}`];
+    return count === items && ai === "absent" ? ok(...evidence) : fail(...evidence);
   },
 
   /** Records GET and PEXPIRETIME so later phases can prove the key was not changed. */
@@ -979,38 +1229,55 @@ const HANDLERS = {
     if (list.some((c) => c.kind !== "sqlite" && !c.port)) return fail("a synthetic endpoint is missing");
     ctx.connections = list;
     const dir = `${ctx.home}/${APP_STATE_PATHS[0]}`;
+    // The parent chain (~/Library/Application Support) is checked before anything is created in it.
+    if (await chainProblem(sys, parentOf(dir), ctx.uid, ctx.home)) return fail("a parent of the app data directory is not a plain directory owned by the account; nothing created");
     try {
       await sys.fs.mkdirExclusive(dir);
     } catch (error) {
       return fail(`could not create the app data directory exclusively (${error.code ?? error.message}); nothing registered`);
     }
     const stat = await sys.fs.lstat(dir);
-    if (!stat?.dir || stat.symlink) return fail("the app data directory changed right after creation; nothing registered");
-    ctx.ledger.add({ kind: "app-state", path: dir, marker: true, dev: stat.dev, ino: stat.ino });
-    await sys.fs.writeFileExclusive(`${dir}/${RUN_MARKER}`, `run=${ctx.runId}\n`);
-    await sys.fs.writeFileExclusive(`${dir}/connections.json`, JSON.stringify(list, null, 2));
+    if (!stat?.dir || stat.symlink || stat.uid !== ctx.uid) return fail("the app data directory changed right after creation; nothing registered");
+    const entry = ctx.ledger.add({ kind: "app-state", path: dir, marker: true, dev: stat.dev, ino: stat.ino });
+    // Each write first re-checks the parents and that the directory is still the one created above.
+    for (const [name, text] of [[RUN_MARKER, `run=${ctx.runId}\n`], ["connections.json", JSON.stringify(list, null, 2)]]) {
+      const drift = await appStateDrift(ctx, entry);
+      if (drift) {
+        entry.drifted = true;
+        return fail(`the app data directory ${drift}; ${name} not written and the directory is kept`);
+      }
+      await sys.fs.writeFileExclusive(`${dir}/${name}`, text);
+    }
     const back = JSON.parse(await sys.fs.readFile(`${dir}/connections.json`));
     return isDeepStrictEqual(back, list) ? ok(`${list.length} synthetic connection(s)`) : fail("connections.json did not read back");
   },
 
   async "launch-app"(ctx, { record = "main" } = {}) {
     const { sys } = ctx;
+    if (ctx.expired()) return fail("refused to launch:", "the authorization expired");
     if (ctx.appPid && (await sys.isAlive(ctx.appPid))) return fail("the previous instance is still running");
     const instances = await appCheck(ctx);
     if (instances !== "none") return fail(`instance check before launch: ${instances}`);
     if (ctx.ledger.closing) return notRun("cleanup already started");
     const refused = await launchRefusals(ctx);
     if (refused.length) return fail("refused to launch:", ...refused);
+    const after = sys.now() - 1000;
     if (!ctx.appStateRegistered) {
       // Paths the app creates itself: absent now, so whatever appears after this launch is this run's.
       const created = APP_STATE_PATHS.slice(1);
       for (const rel of created) if (await sys.fs.lstat(`${ctx.home}/${rel}`)) return fail(`app state appeared before launch: ~/${rel}`);
-      const after = sys.now() - 1000;
       for (const rel of created) ctx.ledger.add({ kind: "app-state", path: `${ctx.home}/${rel}`, uid: ctx.uid, after });
       ctx.appStateRegistered = true;
+    } else {
+      // Still absent (checked above): only this launch can create them from here on.
+      for (const e of ctx.ledger.entries) if (e.kind === "app-state" && !e.marker && !e.identity) e.after = after;
     }
+    // Nothing is spawned after an interrupt or the deadline that arrived during the checks above.
+    if (ctx.signal.aborted) return notRun("interrupted before the launch");
+    if (ctx.expired()) return notRun("the authorization expired before the launch");
     const exe = ctx.appExecutable;
-    const pid = await sys.spawnApp(exe, { env: toolEnv(ctx, { TMPDIR: `${ctx.work}/tmp/` }), logPath: `${ctx.work}/app.log` });
+    const pid = await sys.spawnApp(exe, { env: toolEnv(ctx, { TMPDIR: `${ctx.work}/tmp/` }), logPath: `${ctx.work}/app.log`, signal: ctx.signal });
+    if (!pid) return notRun("interrupted before the launch");
     try {
       ctx.ledger.add({ kind: "process", pid, exe });
     } catch (error) {
@@ -1044,7 +1311,12 @@ const HANDLERS = {
       const r = await HANDLERS[before.type](ctx, before);
       if (r.status !== "passed") return r;
     }
-    const ask = (q) => sys.prompt(q, { signal: ctx.signal, timeoutMs: PROMPT_TIMEOUT_MS });
+    // Every wait for the operator ends at the grant deadline at the latest.
+    const ask = async (q) => {
+      const left = Math.min(PROMPT_TIMEOUT_MS, ctx.remaining?.() ?? PROMPT_TIMEOUT_MS);
+      if (ctx.expired() || left <= 0) return null;
+      return sys.prompt(q, { signal: ctx.signal, timeoutMs: left });
+    };
     const evidence = [];
     let witnessed = false;
     for (const [index, phase] of action.phases.entries()) {
@@ -1080,6 +1352,7 @@ const HANDLERS = {
       if (phase.sample) {
         await sys.sleep(phase.sample.afterMs, ctx.signal);
         if (ctx.signal.aborted) return notRun(...evidence, "interrupted");
+        if (ctx.expired()) return notRun(...evidence, "the authorization expired before the sample");
         const w = await windows(ctx);
         for (const check of phase.sample.live) results.push(await LIVE[check.type](ctx, check, w));
         sys.out("\x07  采样完成，可以回到终端。");
@@ -1102,6 +1375,7 @@ const HANDLERS = {
         const n = /^\s*(\d+)\s*$/.exec(answer)?.[1];
         results.push({ pass: Number(n) === question.expect, note: `question ${i + 1}: ${Number(n) === question.expect ? "expected option" : "unexpected answer"}` });
       }
+      if (ctx.expired()) return notRun(...evidence, "the authorization expired before the checks");
       for (const check of phase.checks ?? []) results.push(await CHECKS[check.type](ctx, check, listener));
       if (listener) markListener(ctx, listener);
       evidence.push(...results.filter((r) => !r.skip || r.note).map((r) => `${r.skip ? "--" : r.pass ? "ok" : "NOT OK"} ${r.note}`));
@@ -1148,6 +1422,7 @@ const LIVE = {
   async voiceover(ctx, { tokens }, w) {
     if (ctx.scope.voiceOverCapture !== true) return { skip: true, note: "VoiceOver capture not authorized; manual witness only" };
     if (w?.frontmost !== true) return { pass: false, note: "DBDock was not frontmost; capture refused" };
+    if (ctx.expired() || ctx.signal.aborted) return { pass: false, note: "the authorization expired or the run was interrupted; capture refused" };
     const r = await ctx.sys.exec("osascript", ["-e", 'tell application "VoiceOver" to content of last phrase'], { env: toolEnv(ctx), timeoutMs: 10000, signal: ctx.signal });
     if (r.code !== 0) return { pass: false, note: "VoiceOver capture failed" };
     const text = r.stdout.toLowerCase();
@@ -1175,6 +1450,7 @@ const CHECKS = {
   async clipboard(ctx, { expected }) {
     const want = ctx.expected.clipboard[expected];
     if (!ctx.clipboardEntry) return { pass: false, note: "this run has not written the clipboard" };
+    if (ctx.expired()) return { pass: false, note: "the authorization expired; clipboard not read" };
     const r = await helper(ctx, "pasteboard", ["expect"], want);
     const out = r.stdout.trim();
     const match = /^match (\d+)$/.exec(out);
@@ -1189,10 +1465,14 @@ const CHECKS = {
     const pass = Boolean(now) && isDeepStrictEqual(now, ctx.redisBaseline);
     return { pass, note: pass ? "key value and absolute expiry unchanged" : "key value or expiry changed (or could not be read)" };
   },
+  /** Only the expected names may appear in evidence; anything else is counted. */
   async files(ctx, { names }) {
-    const got = (await ctx.sys.fs.readdir(`${ctx.work}/files`)).sort();
-    const want = [...names].sort();
-    return { pass: isDeepStrictEqual(got, want), note: `files=[${got.join(", ")}]` };
+    const got = await ctx.sys.fs.readdir(`${ctx.work}/files`);
+    const want = new Set(names);
+    const present = got.filter((n) => want.has(n)).length;
+    const other = got.length - present;
+    const pass = present === want.size && other === 0;
+    return { pass, note: `files: ${present}/${want.size} expected present, ${other} other` };
   },
   async "file-json"(ctx, { file, expected }) {
     const pass = isDeepStrictEqual(await readJson(ctx, file), ctx.expected.json[expected]);
@@ -1241,7 +1521,10 @@ const CHECKS = {
   async exited(ctx, { withinMs }) {
     const gone = await poll(async () => !(await ctx.sys.isAlive(ctx.appPid)), { timeoutMs: withinMs, intervalMs: 250, sys: ctx.sys, signal: ctx.signal });
     const others = gone ? await appCheck(ctx) : "unchecked";
-    return { pass: Boolean(gone) && others === "none", note: `pid ${gone ? "exited" : "still running"}, other instances: ${others}` };
+    const pass = Boolean(gone) && others === "none";
+    // With every instance stopped, what the app created is pinned for the next launch and cleanup.
+    if (pass) await pinAppState(ctx);
+    return { pass, note: `pid ${gone ? "exited" : "still running"}, other instances: ${others}` };
   },
   async "voiceover-state"(ctx, { running }) {
     const state = await pgrepState(ctx, "VoiceOver");

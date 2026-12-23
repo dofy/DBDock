@@ -1683,8 +1683,8 @@ mod tests {
         let target = db.table_ref(schema, &table);
         // Not temp_dir(): the output stays in the run's own work/tmp, whatever TMPDIR says.
         let dir = run.exact("work/tmp").join(format!("dbdock-transfer-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
         run.ensure_active();
+        std::fs::create_dir(&dir).unwrap();
         let outcome = std::panic::AssertUnwindSafe(filtered_export_checks(run, &db, schema, &table, &target, &dir))
             .catch_unwind()
             .await;
@@ -1697,11 +1697,13 @@ mod tests {
     }
 
     async fn filtered_export_checks(run: &crate::it::NativeRun, db: &SqlPool, schema: &str, table: &str, target: &str, dir: &std::path::Path) {
+        run.ensure_active();
         db.execute(format!("CREATE TABLE {target} (id INTEGER PRIMARY KEY, label VARCHAR(40))"))
             .await
             .unwrap();
         let label = |n: i64| if n > 2 { "a%_!" } else { "axb" };
         for chunk in (1..=5003i64).collect::<Vec<_>>().chunks(500) {
+            run.ensure_active();
             let values: Vec<String> = chunk.iter().map(|n| format!("({n}, '{}')", label(*n))).collect();
             db.execute(format!("INSERT INTO {target} (id, label) VALUES {}", values.join(",")))
                 .await
@@ -1770,6 +1772,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
 
         // An invalid filter is rejected instead of exporting the whole table.
+        run.ensure_active();
         let rejected = db
             .stage_table_export(schema, table, &path, ExportFormat::Json,
                 filtered(json!({"filter":"no_such_column > 0","orderDesc":false})), |_| {})

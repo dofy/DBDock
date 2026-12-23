@@ -4,6 +4,7 @@
 //   verify <keychain> <service> <account> <label>              (stdin: expected value)
 //   delete <keychain> <service> <account> <label>
 //   exists <keychain> <service> <account> <label>              (attributes only, no secret read)
+// DBDOCK_KEYCHAIN_DEV / DBDOCK_KEYCHAIN_INO pin the file; any other file prints "unverified".
 import Foundation
 import Security
 
@@ -13,6 +14,15 @@ func fail(_ message: String) -> Never {
 }
 
 func openKeychain(_ path: String) -> SecKeychain {
+    let env = ProcessInfo.processInfo.environment
+    guard let dev = env["DBDOCK_KEYCHAIN_DEV"].flatMap(Int64.init), let ino = env["DBDOCK_KEYCHAIN_INO"].flatMap(UInt64.init) else {
+        fail("the keychain file identity is not pinned")
+    }
+    var st = stat()
+    guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, Int64(st.st_dev) == dev, UInt64(st.st_ino) == ino else {
+        print("unverified")
+        exit(0)
+    }
     var keychain: SecKeychain?
     let status = SecKeychainOpen(path, &keychain)
     guard status == errSecSuccess, let keychain else { fail("cannot open keychain (\(status))") }

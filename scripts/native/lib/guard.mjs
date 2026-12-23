@@ -12,6 +12,9 @@ export const ITEM_ACKS = { N4W: ["synthetic-write-target"] };
 export const MAX_GRANT_MS = 24 * 60 * 60 * 1000;
 export const GRANT_ENV = "DBDOCK_NATIVE_AUTHORIZATION";
 export const AUTH_FIELDS = ["item", "grantedBy", "approvedVia", "notBefore", "expiresAt", "token", "repo", "commit", "scope", "acknowledgements"];
+// approvedVia is a channel name or the digest of a reference, never free text such as an account or a ticket body.
+export const APPROVAL_CHANNELS = ["PM", "chat", "issue", "email", "meeting", "in-person"];
+const APPROVAL_DIGEST = /^sha256:[0-9a-f]{64}$/;
 
 export const digest = (text) => createHash("sha256").update(String(text)).digest("hex");
 export const confirmPhrase = (itemId, token) => `RUN ${itemId} ${String(token).slice(-6)}`;
@@ -43,7 +46,9 @@ export function checkAuthorization(record, { item, now, envGrant, head }) {
   for (const key of Object.keys(r)) if (!AUTH_FIELDS.includes(key)) problems.push(`unknown authorization field ${key}`);
   if (r.item !== item.id) problems.push(`authorization is for ${r.item ?? "no item"}, not ${item.id}`);
   if (r.grantedBy !== "owner") problems.push('grantedBy must be "owner"');
-  if (typeof r.approvedVia !== "string" || !/^[\w .-]{1,64}$/.test(r.approvedVia)) problems.push("approvedVia must name the approval channel");
+  if (!APPROVAL_CHANNELS.includes(r.approvedVia) && !(typeof r.approvedVia === "string" && APPROVAL_DIGEST.test(r.approvedVia))) {
+    problems.push(`approvedVia must be one of ${APPROVAL_CHANNELS.join(", ")} or sha256:<64 hex> of a reference`);
+  }
   if (typeof r.token !== "string" || !/^[0-9a-f]{32,128}$/.test(r.token)) problems.push("token must be 32+ lowercase hex characters");
   if (r.repo !== REPO) problems.push(`repo must be ${REPO}`);
   if (typeof r.commit !== "string" || !/^[0-9a-f]{40}$/.test(r.commit)) problems.push("commit must be the full 40-character SHA under test");
@@ -81,17 +86,33 @@ export function checkAuthorization(record, { item, now, envGrant, head }) {
 
 const SCOPE_ALIASES = { testAccount: "<test-account>", app: "<test-app>", testKeychain: "<test-keychain>" };
 
-/** Only whitelisted fields, never the token, go into reports; account and paths become alias + digest. */
+const isoOrNull = (value) => (Number.isFinite(Date.parse(value)) ? new Date(Date.parse(value)).toISOString() : null);
+
+/**
+ * Only whitelisted fields, never the token, go into reports, and each one is reduced to
+ * an enum, a fixed format or a short digest: no field can carry free text into a report.
+ */
 export function authorizationRecord(record, item) {
   const scope = {};
   for (const key of scopeFields(item)) {
     if (!record.scope || !(key in record.scope)) continue;
     const value = record.scope[key];
-    scope[key] = key in SCOPE_ALIASES ? `${SCOPE_ALIASES[key]} sha256:${digest(value).slice(0, 12)}` : value;
+    if (key in SCOPE_ALIASES) scope[key] = `${SCOPE_ALIASES[key]} sha256:${digest(value).slice(0, 12)}`;
+    else if (key === "appSha256") scope[key] = /^[0-9a-f]{64}$/.test(value) ? value : "invalid";
+    else if (key === "group") scope[key] = value === item.group ? value : "invalid";
+    else scope[key] = value === true;
   }
+  const via = record.approvedVia;
   return {
-    item: record.item, grantedBy: record.grantedBy, approvedVia: record.approvedVia, notBefore: record.notBefore,
-    expiresAt: record.expiresAt, repo: record.repo, commit: record.commit, scope, acknowledgements: [...record.acknowledgements],
+    item: item.id,
+    grantedBy: record.grantedBy === "owner" ? "owner" : "invalid",
+    approvedVia: APPROVAL_CHANNELS.includes(via) ? via : typeof via === "string" && APPROVAL_DIGEST.test(via) ? `sha256:${via.slice(7, 19)}` : "invalid",
+    notBefore: isoOrNull(record.notBefore),
+    expiresAt: isoOrNull(record.expiresAt),
+    repo: record.repo === REPO ? REPO : "invalid",
+    commit: /^[0-9a-f]{40}$/.test(record.commit) ? record.commit : "invalid",
+    scope,
+    acknowledgements: (Array.isArray(record.acknowledgements) ? record.acknowledgements : []).filter((a) => requiredAcks(item).includes(a)),
   };
 }
 

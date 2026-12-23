@@ -2638,6 +2638,7 @@ async fn native_sql_probe() {
         assert!(matches!(cut, Ok(Err(_))), "{kind:?} must report a dropped link instead of hanging or succeeding");
         drop(sess);
         proxy.online.send_replace(true);
+        run.ensure_active();
         let (again, _, _) = open_session(&config, pw(&password)).await.expect("reconnect after restore");
         let Conn::Sql(conn) = &again.conn else { panic!("expected SQL session") };
         assert_eq!(conn.pool.execute("SELECT 4 AS four".into()).await.unwrap().len(), 1);
@@ -2654,7 +2655,9 @@ async fn native_redis_edit() {
     let run = native_gate("N4W", "it::native_redis_edit");
     let port = run.port("redis");
     let client = redis::Client::open(format!("redis://127.0.0.1:{port}/")).unwrap();
+    run.ensure_active();
     let mut admin = client.get_multiplexed_async_connection().await.unwrap();
+    run.ensure_active();
     let (sess, _, _) = open_session(&cfg(Kind::Redis, "127.0.0.1", port, "", ""), Secrets::default()).await.unwrap();
     let Conn::Redis(r) = &sess.conn else { panic!("expected Redis session") };
     let nonces = NonceStore::default();
@@ -2751,6 +2754,7 @@ async fn native_ssh_tunnel() {
     ] {
         let mut c = cfg(Kind::Redis, &target, 6379, "", "");
         c.ssh = native_ssh(&run, auth);
+        run.ensure_active();
         let (sess, version, _) = open_session(&c, secrets).await.expect("Redis through the SSH tunnel");
         assert!(!version.is_empty());
         let Conn::Redis(r) = &sess.conn else { panic!("expected Redis session") };
@@ -2760,9 +2764,11 @@ async fn native_ssh_tunnel() {
     let mut c = cfg(Kind::Redis, &target, 6379, "", "");
     c.ssh = native_ssh(&run, SshAuth::Password);
     let bad = Secrets { ssh_password: Some(format!("{ssh_password}-wrong")), ..Default::default() };
+    run.ensure_active();
     let e = open_session(&c, bad).await.err().expect("wrong SSH password must fail");
     assert!(format!("{e:#}").contains("SSH authentication failed"), "{e:#}");
 
+    run.ensure_active();
     let tunnel = crate::ssh::open(&native_ssh(&run, SshAuth::Key), None, None, target.clone(), 6379).await.unwrap();
     let local = tunnel.local_port;
     let mut link = tokio::net::TcpStream::connect(("127.0.0.1", local)).await.unwrap();
@@ -2807,11 +2813,13 @@ async fn native_ssh_rejects_unpinned_host() {
     }
     // A directory in place of the file is a read error, a third cause distinct from both.
     let unreadable = run.exact("work/tmp").join(format!("known_hosts_dir_{}", uuid::Uuid::new_v4().simple()));
+    run.ensure_active();
     std::fs::create_dir(&unreadable).unwrap();
     let read_error = classify(&unreadable);
     assert!(matches!(read_error, Err(ref e) if !matches!(e, KeyError::KeyChanged { .. })), "expected a read error, got {read_error:?}");
 
     let open = |known_hosts: &std::path::Path| {
+        run.ensure_active();
         // SAFETY: the harness runs one test per process with --test-threads=1 on a
         // current-thread runtime, so nothing reads the environment concurrently.
         unsafe { std::env::set_var("DBDOCK_IT_KNOWN_HOSTS", known_hosts) };
@@ -2844,6 +2852,7 @@ async fn native_ssh_timeout_and_cancel() {
     let mut ssh = native_ssh(&run, SshAuth::Key);
     ssh.port = silent.local_addr().unwrap().port();
 
+    run.ensure_active();
     let started = Instant::now();
     let open = crate::ssh::open(&ssh, None, None, "127.0.0.1".into(), 9);
     let (result, accepted) = tokio::join!(open, silent.accept());
@@ -2852,6 +2861,7 @@ async fn native_ssh_timeout_and_cancel() {
     assert!((14..=30).contains(&started.elapsed().as_secs()), "timeout took {:?}", started.elapsed());
     drop(accepted);
 
+    run.ensure_active();
     let pending = tokio::spawn({
         let ssh = ssh.clone();
         async move { crate::ssh::open(&ssh, None, None, "127.0.0.1".into(), 9).await.map(|_| ()) }

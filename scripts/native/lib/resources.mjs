@@ -75,6 +75,8 @@ export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, 
      */
     async "app-state"(e) {
       if (!e.path.startsWith(`${home}/Library/`) || !e.path.includes(BUNDLE_ID)) return "kept-unverified";
+      // Drift seen while the run was live is final: the object is no longer provably this run's.
+      if (e.drifted) return "kept-unverified";
       const running = await ops.appCheck();
       if (running !== "none") return running === "running" ? "kept-unverified" : "error: instance check failed";
       const stat = await sys.fs.lstat(e.path);
@@ -86,6 +88,9 @@ export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, 
         if (stat.dev !== e.dev || stat.ino !== e.ino) return "kept-unverified";
         const text = await sys.fs.readFile(`${e.path}/${RUN_MARKER}`).catch(() => "");
         if (!String(text).split("\n").includes(`run=${runId}`)) return "kept-unverified";
+      } else if (e.identity) {
+        // Pinned at a confirmed quit: only that same object is removed.
+        if (stat.dev !== e.identity.dev || stat.ino !== e.identity.ino) return "kept-unverified";
       } else if (stat.uid !== e.uid || !(stat.birthtimeMs >= e.after)) {
         return "kept-unverified";
       }
@@ -113,6 +118,8 @@ export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, 
       return (await sys.isAlive(e.pid)) ? "error: process did not exit" : "removed";
     },
     async "keychain-item"(e) {
+      // Account, keychain file identity and search list first; an unconfirmed keychain is left alone.
+      if (!ops.keychainReady || !(await ops.keychainReady())) return "kept-unverified";
       const target = [e.keychain, e.service, e.account, e.label];
       const r = await ops.keychain(["delete", ...target]);
       const out = r.stdout.trim();
@@ -188,12 +195,20 @@ export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, 
         const out = [];
         const done = new Set();
         let appNotStopped = null;
+        let instancesChecked = false;
         for (;;) {
           const pending = [...entries].reverse().filter((e) => !done.has(e)).sort((a, b) => order(a) - order(b));
           if (!pending.length) break;
           for (const e of pending) {
             done.add(e);
             let status;
+            // Once this run launched the app, dependents also need "no instance at all": another
+            // instance or a failed query keeps them, including the lock.
+            if (!hold && !appNotStopped && !instancesChecked && NEEDS_STOPPED_APP.has(e.kind) && entries.some((x) => x.kind === "process")) {
+              instancesChecked = true;
+              const state = await (ops.appCheck?.() ?? Promise.resolve("error")).catch(() => "error");
+              if (state !== "none") appNotStopped = state === "running" ? "another DBDock instance is running" : "the DBDock instance check failed";
+            }
             try {
               if (hold && e.kind !== "session" && e.kind !== "listener") status = `held: ${hold}; manual recovery`;
               else if (appNotStopped && NEEDS_STOPPED_APP.has(e.kind)) status = `held: ${appNotStopped}; manual recovery`;

@@ -99,7 +99,8 @@ export function createSystem({ stdin = process.stdin, stdout = process.stdout } 
       return [...children.keys()];
     },
 
-    async spawnApp(exe, { env, logPath }) {
+    async spawnApp(exe, { env, logPath, signal }) {
+      if (signal?.aborted) return null;
       const fd = openSync(logPath, "a", 0o600);
       const child = spawn(exe, [], { env, shell: false, detached: true, stdio: ["ignore", fd, fd] });
       child.unref();

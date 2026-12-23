@@ -65,10 +65,13 @@ function grant(item, overrides = {}) {
 
 const eexist = () => Object.assign(new Error("EEXIST"), { code: "EEXIST" });
 
-/** `links` maps a path to what it resolves to; `meta` holds uid, inode and birth time per path. */
+/**
+ * `links` maps a path to what it resolves to; `meta` holds uid, inode and birth time per path.
+ * The account home and checkout exist up front, owned by the running uid (502).
+ */
 const newState = () => ({
-  store: new Map(), dirs: new Set(["/"]), sockets: new Set([SOCKET]), executables: new Set([DOCKER]), symlinks: new Set(), broken: new Set(),
-  links: new Map(), meta: new Map(), hashes: new Map(), inode: 100, uid: 502,
+  store: new Map(), dirs: new Set(["/", "/Users", "/Users/tester", "/repo"]), sockets: new Set([SOCKET]), executables: new Set([DOCKER]),
+  symlinks: new Set(), broken: new Set(), links: new Map(), meta: new Map(), hashes: new Map(), inode: 100, uid: 502,
 });
 
 /** In-memory system. `exec` answers come from `respond`; unknown commands exit 1. */
@@ -114,7 +117,7 @@ function fakeSys({
     setClock: (t) => (clock = t),
     now: () => (clock += 1000),
     random: (bytes) => "ab".repeat(bytes),
-    userInfo: () => user ?? { username: "tester", uid: 501, homedir: "/Users/tester" },
+    userInfo: () => user ?? { username: "tester", uid: 502, homedir: "/Users/tester" },
     // The loop grace period never elapses here, so cleanup must wait for the loop.
     sleep: (ms) => (ms >= LOOP_GRACE_MS ? new Promise(() => {}) : Promise.resolve()),
     out: () => {},
@@ -141,8 +144,13 @@ function fakeSys({
       events.push("killAll");
       return [];
     },
-    spawnApp: async (exe) => {
-      calls.push({ cmd: "spawnApp", args: [exe] });
+    // Like sys.spawnApp: nothing starts once the run's signal is aborted.
+    spawnApp: async (exe, opts = {}) => {
+      if (opts.signal?.aborted) {
+        calls.push({ cmd: "spawnApp", args: [exe], aborted: true });
+        return null;
+      }
+      calls.push({ cmd: "spawnApp", args: [exe], signal: opts.signal });
       sys.alive.add(4242);
       return 4242;
     },
@@ -623,6 +631,7 @@ test("the token is claimed once: concurrent runs, other checkouts and refused ru
   assert.ok(shared.store.has("/grants/grant.json.used"));
 
   // Another checkout hits the owner-side claim first.
+  shared.dirs.add("/other-checkout");
   const other = await run(item, make(), "/other-checkout");
   assert.equal(other.status, "refused");
   assert.ok(other.problems.some((p) => p.includes("token was already used")));
@@ -639,6 +648,7 @@ test("the token is claimed once: concurrent runs, other checkouts and refused ru
 test("P0-2: one token copied into two grant files and run from two checkouts at once starts only one run", async () => {
   const item = getItem("N4");
   const shared = newState();
+  for (const dir of ["/checkout-a", "/checkout-b"]) shared.dirs.add(dir);
   const world = dockerWorld();
   const record = JSON.stringify(grant(item));
   const make = (file) => fakeSys({ shared, env: runEnv(item), files: { [file]: record }, prompts: [phrase(item)], respond: world.respond });
@@ -696,7 +706,9 @@ test("P0-2: a grant that expires during a long step stops every later side effec
   const result = await run(item, sys);
   assert.equal(result.status, "incomplete");
   const steps = stepsOf(sys, result);
-  assert.equal(steps["sql-probe"].status, "passed");
+  // The test passed, but it finished after the deadline: that result is not recorded as passed.
+  assert.equal(steps["sql-probe"].status, "not-run");
+  assert.match(steps["sql-probe"].evidence.at(-1), /expired before this step finished; result discarded/);
   for (const id of ["pg-reconnect", "pg-browser-timeout", "home-untouched"]) {
     assert.equal(steps[id].status, "not-run", id);
     assert.match(steps[id].evidence[0], /authorization expired/);
@@ -728,25 +740,28 @@ test("P0-2: a grant that expires during a long step stops every later side effec
 
 const SENSITIVE = new Set(["security", "pgrep", "plutil", "defaults", "osascript", "pbcopy", "pbpaste", "spawnApp", "swiftc"]);
 
-test("desktop: a wrong identity is refused before the lock or any keychain, process or app probe", async () => {
+test("desktop: a wrong identity is refused before any write, the claim, the lock or any keychain, process or app probe", async () => {
   const item = getItem("N1");
   const variants = [
-    { user: { username: "seven", uid: 501, homedir: "/Users/seven" }, env: { HOME: "/Users/seven" }, console: "seven" },
-    { user: { username: QA, uid: 502, homedir: QA_HOME }, env: { HOME: "/Users/seven" }, console: QA },
-    { user: { username: QA, uid: 502, homedir: QA_HOME }, env: { HOME: QA_HOME }, console: "seven" },
-    { user: { username: QA, uid: 502, homedir: "/var/qa" }, env: { HOME: "/var/qa" }, console: QA },
-    { user: { username: `${QA}2`, uid: 503, homedir: `/Users/${QA}2` }, env: { HOME: `/Users/${QA}2` }, console: `${QA}2` },
+    { user: { username: "seven", uid: 502, homedir: "/Users/seven" }, env: { HOME: "/Users/seven" }, console: "seven", why: /testAccount|test account|account/ },
+    { user: { username: QA, uid: 502, homedir: QA_HOME }, env: { HOME: "/Users/seven" }, console: QA, why: /HOME is not the account's home/ },
+    { user: { username: QA, uid: 502, homedir: QA_HOME }, env: { HOME: QA_HOME }, console: "seven", why: /console/i },
+    { user: { username: QA, uid: 502, homedir: "/var/qa" }, env: { HOME: "/var/qa" }, console: QA, why: /home/i },
+    { user: { username: `${QA}2`, uid: 502, homedir: `/Users/${QA}2` }, env: { HOME: `/Users/${QA}2` }, console: `${QA}2`, why: /account|user/i },
   ];
   for (const v of variants) {
     const sys = fakeSys({
       user: v.user, env: { ...runEnv(item), ...v.env }, files: authFile(item), prompts: [phrase(item)],
       respond: (cmd, args) => gitResponder(cmd, args) ?? (cmd === "stat" ? ok(`${v.console}\n`) : null),
     });
+    // Every home exists as a plain owned directory, so the refusal comes from identity itself.
+    for (const dir of ["/Users/seven", QA_HOME, "/var", "/var/qa", `/Users/${QA}2`]) sys.dirs.add(dir);
     const result = await run(item, sys);
     assert.equal(result.status, "refused", JSON.stringify(v));
+    assert.ok(result.problems.some((p) => v.why.test(p)), `${JSON.stringify(v.user)}: ${result.problems.join("; ")}`);
     assert.ok(!sys.calls.some((c) => SENSITIVE.has(c.cmd)), `no sensitive probe for ${JSON.stringify(v)}`);
-    assert.ok(!sys.writes.some((w) => w.endsWith(LOCK_FILE)));
-    assert.ok(sys.store.has(`/repo/${CLAIMS_DIR}/${digest(TOKEN)}`), "the token is spent");
+    assert.deepEqual(sys.writes, [], "nothing is written, not even a claim");
+    assert.ok(!sys.store.has(`/repo/${CLAIMS_DIR}/${digest(TOKEN)}`), "the token is not spent");
   }
 });
 
@@ -1192,7 +1207,8 @@ test("P1-2: a step that does not stop after SIGINT holds every resource but the 
       },
     },
   });
-  sys.sleep = (ms) => (ms === LOOP_GRACE_MS ? Promise.resolve() : ms === CLEANUP_BUDGET_MS ? new Promise(() => {}) : Promise.resolve());
+  // The loop grace elapses at once; the cleanup budget and the grant deadline (hours away) never do.
+  sys.sleep = (ms) => (ms === LOOP_GRACE_MS ? Promise.resolve() : ms >= CLEANUP_BUDGET_MS ? new Promise(() => {}) : Promise.resolve());
   run(item, sys);
   for (let i = 0; i < 200 && !sys.proc.exitCodes.length; i++) await new Promise((r) => setTimeout(r, 5));
   assert.deepEqual(sys.proc.exitCodes, [130]);
@@ -1350,6 +1366,7 @@ test("ledger: clipboard, keychain, VoiceOver, app state, processes, session and 
   const ops = {
     pasteboard: async (args) => ok(args[1] === "7" ? "cleared" : "changed"),
     keychain: async (args) => (args[0] === "exists" ? ok("absent") : ok({ a: "deleted", b: "absent" }[args[3]] ?? "error:-25308")),
+    keychainReady: async () => true,
     appCheck: async () => appState,
     voiceOverCheck: async () => "running",
     defaults: async (args) => {
@@ -1460,8 +1477,9 @@ test("P0-3: the app data directory is registered only after this run created it 
   const ctx = (files = {}) => {
     const added = [];
     const sys = fakeSys({ files });
+    for (const dir of [QA_HOME, `${QA_HOME}/Library`, `${QA_HOME}/Library/Application Support`]) sys.dirs.add(dir);
     return {
-      added, sys, home: QA_HOME, runId: "R1", words: { sqlite: "a", pg: "b", redis: "c", down: "d" }, listeners: {}, ports: {},
+      added, sys, home: QA_HOME, uid: 502, runId: "R1", words: { sqlite: "a", pg: "b", redis: "c", down: "d" }, listeners: {}, ports: {},
       ledger: { add: (e) => (added.push(e), e) },
     };
   };
@@ -1515,7 +1533,7 @@ test("P1-1: every removal is read back; errors are never reported as removed or 
   stuck.ledger.add({ kind: "app-state", path: plist, uid: 502, after: 0 });
   assert.match((await stuck.ledger.cleanup())[0].status, /^error: still present/);
 
-  const kc = (exists) => base({ keychain: async (a) => ok(a[0] === "exists" ? exists : "deleted") }, {});
+  const kc = (exists) => base({ keychain: async (a) => ok(a[0] === "exists" ? exists : "deleted"), keychainReady: async () => true }, {});
   for (const [exists, want] of [["absent", "removed"], ["present", /^error: read-back present/], ["error:-25293", /^error: read-back error:-25293/]]) {
     const { ledger } = kc(exists);
     ledger.add({ kind: "keychain-item", keychain: "k", service: "s", account: "a", label: "l" });
@@ -1543,6 +1561,9 @@ function pasteboardHelper(board) {
   return (args, input) => {
     if (args[0] === "count") return ok(`${board.count}\n`);
     if (args[0] === "write") {
+      // Like the Swift helper: the expected count is compared after stdin, right before clearing.
+      board.beforeClear?.(board);
+      if (args[1] !== undefined && Number(args[1]) !== board.count) return ok("changed\n");
       board.text = input;
       board.count++;
       const before = board.count;
@@ -1732,13 +1753,15 @@ test("P1-7: every N3 dialog phase re-labels the vault item, checks a silent base
   let exists = "absent";
   let message = "";
   const keychain = (cmd, args) => {
+    if (cmd === "security") return desktopResponder()(cmd, args);
     if (cmd !== "/work/bin/keychain") return null;
     helperCalls.push(args);
     return ok({ delete: "deleted", exists, add: "added", verify: "match" }[args[0]]);
   };
   const ctx = manualCtx({ respond: keychain });
   const testKeychain = `${QA_HOME}/Library/Keychains/dbdock-native-test.keychain-db`;
-  ctx.scope = { testKeychain };
+  const accountFiles = { [`${QA_HOME}/.dbdock-native-test-account`]: `${QA}\n`, [testKeychain]: "kc" };
+  ctx.scope = { testKeychain, testAccount: QA };
   ctx.vault = "{}";
   ctx.keychainLabel = "DBDock native R1";
   const entry = ctx.ledger.add({ kind: "keychain-item", keychain: testKeychain, service: "xyz.phpz.app.dbdock", account: "__dbdock_vault_v2", label: ctx.keychainLabel });
@@ -1749,8 +1772,10 @@ test("P1-7: every N3 dialog phase re-labels the vault item, checks a silent base
   const dialog = () => ctx.words.dialog;
   const challenge = () => ctx.words.challenge;
   // Answers may be functions, read when asked: the words are drawn during the phase.
-  const phase = (id, answers, { connect, files = {} } = {}) => {
-    ctx.sys = manualCtx({ respond: keychain, files }).sys;
+  const phase = async (id, answers, { connect, files = {} } = {}) => {
+    ctx.sys = manualCtx({ respond: keychain, files: { ...accountFiles, ...files } }).sys;
+    const kc = await ctx.sys.fs.lstat(testKeychain);
+    ctx.keychainFile = { dev: kc.dev, ino: kc.ino };
     ctx.sys.random = (bytes) => String(++counter).padStart(bytes * 2, "0");
     ctx.sys.dirs.add("/work/files");
     let first = true;
@@ -1834,7 +1859,9 @@ test("P0-5: clipboard writes register only after the helper's own read-back; rac
   assert.equal(r2.status, "failed");
   assert.match(r2.evidence[0], /changed outside this run/);
   assert.equal(good.board.text, "user copied something");
-  assert.ok(!good.sys.calls.some((c) => c.cmd === "/work/bin/pasteboard" && c.args[0] === "write" && c.input === good.expected.clipboard.filter));
+  const writes = good.sys.calls.filter((c) => c.cmd === "/work/bin/pasteboard" && c.args[0] === "write");
+  assert.deepEqual(writes.at(-1).args, ["write", "41"], "the last verified count travels with the write itself");
+  assert.ok(!good.sys.calls.some((c) => c.cmd === "/work/bin/pasteboard" && c.args[0] === "count"), "no separate count-then-write");
   assert.equal(good.clipboardEntry.count, 41, "ownership mark unchanged");
 
   // The check races with another writer: "changed" fails and does not move the mark.
@@ -1942,7 +1969,7 @@ test("P0-4: every launch re-checks the approved build, canonical paths, seeded d
     const sys = fakeSys({
       user: { username: QA, uid: 502, homedir: QA_HOME },
       files: {
-        [`${QA_HOME}/.dbdock-native-test-account`]: `${QA}\n`, [exe]: "bin", [scope.testKeychain]: "kc",
+        [`${QA_HOME}/.dbdock-native-test-account`]: `${QA}\n`, [exe]: "bin", [`${scope.app}/Contents/Info.plist`]: "plist", [scope.testKeychain]: "kc",
         [`${dataDir}/.dbdock-native-owner`]: "run=R1\n", [`${dataDir}/connections.json`]: JSON.stringify(seed),
       },
       respond: (cmd, args) => {
@@ -1950,11 +1977,17 @@ test("P0-4: every launch re-checks the approved build, canonical paths, seeded d
         return desktopResponder(overrides)(cmd, args);
       },
     });
+    sys.state.executables.add(exe);
     const ctx = {
       sys, scope, home: QA_HOME, runId: "R1", uid: 502, user: QA, appName: "DBDock", appExecutable: exe, connections: seed, work: "/work",
       bin: { windows: "/work/bin/windows" }, signal: new AbortController().signal, expired: () => false, windowRefs: {},
     };
     ctx.ledger = createLedger({ sys, runId: "R1", nonce: NONCE, runDir: "/run", home: QA_HOME, ops: {} });
+    // As after app-data and preflight: the data directory and the keychain file are pinned.
+    const dir = await sys.fs.lstat(dataDir);
+    ctx.ledger.add({ kind: "app-state", path: dataDir, marker: true, dev: dir.dev, ino: dir.ino });
+    const kc = await sys.fs.lstat(scope.testKeychain);
+    ctx.keychainFile = { dev: kc.dev, ino: kc.ino };
     await patch?.(ctx);
     return ctx;
   };
@@ -1962,7 +1995,7 @@ test("P0-4: every launch re-checks the approved build, canonical paths, seeded d
   const good = await launchCtx();
   const ok1 = await launch(good);
   assert.equal(ok1.status, "passed", ok1.evidence.join("; "));
-  const created = good.ledger.entries.filter((e) => e.kind === "app-state");
+  const created = good.ledger.entries.filter((e) => e.kind === "app-state" && !e.marker);
   assert.ok(created.length > 0 && created.every((e) => e.uid === 502 && typeof e.after === "number"), "paths the app creates carry owner and launch time");
 
   const refusals = [
@@ -1985,7 +2018,8 @@ test("P0-4: every launch re-checks the approved build, canonical paths, seeded d
   const listDrift = await launchCtx(null, { security: (a) => (a[0] === "list-keychains" ? ok(`"${scope.testKeychain}"\n"/Users/${QA}/Library/Keychains/login.keychain-db"\n`) : null) });
   assert.equal((await launch(listDrift)).status, "failed");
   assert.ok(!listDrift.sys.calls.some((c) => c.cmd === "spawnApp"));
-  const vault = await launchCtx((ctx) => Object.assign(ctx, { vault: "{}", keychainLabel: "L", bin: { ...ctx.bin, keychain: "/work/bin/keychain" } }));
+  const vault = await launchCtx((ctx) => Object.assign(ctx, { vault: "{}", keychainLabel: "L", bin: { ...ctx.bin, keychain: "/work/bin/keychain" } }),
+    { security: (a) => (a[0] === "dump-keychain" ? ok('keychain: "x"\n') : null) });
   vault.sys.exec = ((exec) => (cmd, args, opts) => (cmd === "/work/bin/keychain" ? Promise.resolve(ok("mismatch")) : exec(cmd, args, opts)))(vault.sys.exec);
   assert.match((await launch(vault)).evidence.join(" "), /vault item did not verify/);
 
@@ -2250,6 +2284,607 @@ test("the PostgreSQL stand-in declines TLS, asks for a cleartext password and re
   assert.equal(third.password, "n3-synthetic");
   assert.equal(third.end, true);
   assert.ok(third.replies.at(-1).toString("latin1").includes("native fixture refuses zefagu"));
+});
+
+// ---------------------------------------------------------------- QA round 3 counterexamples
+
+/** A desktop context as after preflight and app-data: data directory and keychain file pinned, helpers built. */
+async function launchFixture(patch, overrides, { keychainOut = "absent" } = {}) {
+  const scope = grant(getItem("N1")).scope;
+  const exe = `${scope.app}/Contents/MacOS/DBDock`;
+  const dataDir = `${QA_HOME}/${APP_STATE_PATHS[0]}`;
+  const seed = [{ id: "c1", kind: "sqlite" }];
+  const helperCalls = [];
+  const sys = fakeSys({
+    user: { username: QA, uid: 502, homedir: QA_HOME },
+    files: {
+      [`${QA_HOME}/.dbdock-native-test-account`]: `${QA}\n`, [exe]: "bin", [`${scope.app}/Contents/Info.plist`]: "plist", [scope.testKeychain]: "kc",
+      [`${dataDir}/.dbdock-native-owner`]: "run=R1\n", [`${dataDir}/connections.json`]: JSON.stringify(seed),
+    },
+    respond: (cmd, args, opts) => {
+      if (cmd === "/work/bin/windows") return ok(JSON.stringify({ windows: 1, ids: [10], frontmost: true }));
+      if (cmd === "/work/bin/keychain") {
+        helperCalls.push({ args, env: opts.env });
+        return ok({ delete: "deleted", exists: keychainOut, add: "added", verify: "match" }[args[0]]);
+      }
+      return desktopResponder(overrides ?? {})(cmd, args);
+    },
+  });
+  sys.state.executables.add(exe);
+  for (const dir of [`${QA_HOME}/Library/Caches`, `${QA_HOME}/Library/WebKit`, `${QA_HOME}/Library/HTTPStorages`, `${QA_HOME}/Library/Preferences`, `${QA_HOME}/Library/Saved Application State`]) sys.dirs.add(dir);
+  const ctx = {
+    sys, scope, home: QA_HOME, runId: "R1", uid: 502, user: QA, appName: "DBDock", appExecutable: exe, connections: seed, work: "/work",
+    bin: { windows: "/work/bin/windows", keychain: "/work/bin/keychain" }, signal: new AbortController().signal, expired: () => false, windowRefs: {},
+    words: { sqlite: "tamiro", pg: "bakelo", redis: "sunori", down: "kivela" }, secrets: { n3: "n3-synthetic" }, helperCalls,
+  };
+  ctx.ledger = createLedger({
+    sys, runId: "R1", nonce: NONCE, runDir: "/run", home: QA_HOME,
+    ops: { appCheck: async () => "none", defaults: async () => ok(), keychainReady: async () => true, keychain: async () => ok("absent") },
+  });
+  const dir = await sys.fs.lstat(dataDir);
+  ctx.ledger.add({ kind: "app-state", path: dataDir, marker: true, dev: dir.dev, ino: dir.ino });
+  const kc = await sys.fs.lstat(scope.testKeychain);
+  ctx.keychainFile = { dev: kc.dev, ino: kc.ino };
+  await patch?.(ctx);
+  return ctx;
+}
+
+const launchApp = (ctx) => _internal.HANDLERS["launch-app"](ctx, {});
+const spawned = (ctx) => ctx.sys.calls.filter((c) => c.cmd === "spawnApp" && !c.aborted).length;
+
+test("P0-2 claims: HOME, the home chain and every claim directory are checked against the OS account before any write, for every item", async () => {
+  const item = getItem("N4");
+  const base = (patch, sysOpts = {}) => {
+    const { sys } = unattended("N4", { sys: sysOpts });
+    patch?.(sys);
+    return sys;
+  };
+  const cases = [
+    ["HOME names another writable directory", base((s) => s.dirs.add("/tmp/other-home"), { env: { ...runEnv(item), HOME: "/tmp/other-home" } }), /HOME is not the account's home/],
+    ["the home is a symbolic link", base((s) => { s.state.links.set("/Users/tester", "/Volumes/t"); s.dirs.add("/Volumes/t"); s.state.symlinks.add("/Users/tester"); }), /account home/],
+    ["the home belongs to another uid", base((s) => s.state.meta.set("/Users/tester", { ino: 9, birthtimeMs: 0, uid: 999 })), /account home/],
+    ["the checkout is reached through a link", base((s) => { s.state.links.set("/repo", "/Volumes/repo"); s.dirs.add("/Volumes/repo"); }), /checkout/],
+    ["the grant file's directory is a link", base((s) => { s.state.links.set("/grants", "/private/grants"); s.dirs.add("/private/grants"); }), /authorization file's directory/],
+  ];
+  for (const [label, sys, want] of cases) {
+    const result = await run(item, sys);
+    assert.equal(result.status, "refused", label);
+    assert.ok(result.problems.some((p) => want.test(p)), `${label}: ${result.problems.join("; ")}`);
+    assert.deepEqual(sys.writes, [], `${label}: nothing is written, not even a claim`);
+  }
+
+  // An existing but linked ~/.dbdock-native is refused; nothing lands in its target.
+  const linked = base((s) => {
+    s.dirs.add("/Users/tester/.dbdock-native");
+    s.state.symlinks.add("/Users/tester/.dbdock-native");
+    s.state.links.set("/Users/tester/.dbdock-native", "/tmp/elsewhere");
+    s.dirs.add("/tmp/elsewhere");
+  });
+  const r1 = await run(item, linked);
+  assert.equal(r1.status, "refused");
+  assert.ok(!linked.writes.some((w) => w.startsWith("/tmp/elsewhere") || w.startsWith("/Users/tester/.dbdock-native/")), linked.writes.join(", "));
+
+  // The repo's native/ is a link: the owner-side claim stands, nothing is written through the link.
+  const repoLink = base((s) => {
+    s.dirs.add("/repo/native");
+    s.state.symlinks.add("/repo/native");
+    s.state.links.set("/repo/native", "/tmp/native-elsewhere");
+    s.dirs.add("/tmp/native-elsewhere");
+  });
+  const r2 = await run(item, repoLink);
+  assert.equal(r2.status, "refused");
+  assert.match(r2.problems[0], /claims directory is not a plain directory/);
+  assert.ok(!repoLink.writes.some((w) => w.startsWith("/repo/native/") || w.startsWith("/tmp/native-elsewhere")));
+
+  // A passing run never uses a recursive mkdir outside its own run directory.
+  const { sys } = unattended("N4");
+  const mkdirs = [];
+  const mkdir = sys.fs.mkdir;
+  sys.fs.mkdir = async (p, opts) => {
+    mkdirs.push(p);
+    return mkdir(p, opts);
+  };
+  const ok1 = await run(item, sys);
+  assert.equal(ok1.status, "passed");
+  assert.ok(mkdirs.every((p) => p.startsWith(`${ok1.runDir}/`)), mkdirs.join(", "));
+  assert.ok(sys.store.has(`/Users/tester/${OWNER_CLAIMS_DIR}/${digest(TOKEN)}`));
+});
+
+test("P0-2 claims: the grant is re-checked after the second git read; expiry there writes nothing", async () => {
+  const item = getItem("N4");
+  let reads = 0;
+  const sys = fakeSys({
+    env: runEnv(item), files: authFile(item, grant(item, { expiresAt: "2026-12-24T02:30:00Z" })), prompts: [phrase(item)],
+    respond: (cmd, args, opts, s) => {
+      if (cmd === "git" && args.includes("rev-parse") && ++reads === 2) s.setClock(Date.parse("2026-12-24T02:30:00Z"));
+      return gitResponder(cmd, args);
+    },
+  });
+  const result = await run(item, sys);
+  assert.equal(result.status, "refused");
+  assert.ok(result.problems.some((p) => p.includes("expired")));
+  assert.equal(reads, 2);
+  assert.deepEqual(sys.writes, []);
+});
+
+test("P0-2 time: the deadline aborts the running step and its child; nothing later starts; cleanup runs", async () => {
+  const item = getItem("N4");
+  let fire = null;
+  let childSignal = null;
+  const { sys, world } = unattended("N4", {
+    record: grant(item, { expiresAt: "2026-12-24T03:00:00Z" }),
+    world: {
+      cargo: async (name, args, opts, fake) => {
+        if (name !== "it::native_sql_probe") return ok(passLine(name));
+        childSignal = opts.signal;
+        fake.setClock(Date.parse("2026-12-24T03:00:01Z"));
+        fire();
+        if (!opts.signal.aborted) await new Promise((r) => opts.signal.addEventListener("abort", r, { once: true }));
+        return { code: 130, stdout: "", stderr: "", aborted: true };
+      },
+    },
+  });
+  const sleep = sys.sleep;
+  // Only the deadline timer is longer than the cleanup budget; it fires when the test says so.
+  sys.sleep = (ms, signal) => (ms > CLEANUP_BUDGET_MS ? new Promise((r) => (fire = r)) : sleep(ms, signal));
+  const result = await run(item, sys);
+  assert.ok(childSignal?.aborted, "the running child was stopped at the deadline");
+  assert.equal(result.status, "incomplete");
+  assert.deepEqual(sys.proc.exitCodes, [], "an expiry is not an interrupt");
+  const steps = stepsOf(sys, result);
+  assert.equal(steps["sql-probe"].status, "not-run");
+  for (const id of ["pg-reconnect", "pg-browser-timeout", "home-untouched"]) assert.match(steps[id].evidence[0], /authorization expired/, id);
+  assert.equal(sys.calls.filter((c) => c.cmd === "cargo" && !c.args.includes("--no-run")).length, 1);
+  assert.ok([...world.containers.values()].every((c) => c.removed));
+  assert.equal(steps.cleanup.status, "passed");
+});
+
+test("P0-2 time: cargo, prompts and the session never outlive the grant", async () => {
+  const item = getItem("N4");
+  const seen = [];
+  const { sys } = unattended("N4", {
+    record: grant(item, { expiresAt: "2026-12-24T02:12:00Z" }),
+    world: { cargo: (name, args, opts, s) => (seen.push({ timeoutMs: opts.timeoutMs, at: s.now() }), ok(passLine(name))) },
+  });
+  const result = await run(item, sys);
+  assert.equal(result.status, "passed");
+  const deadline = Date.parse("2026-12-24T02:12:00Z");
+  for (const s of seen) assert.ok(s.timeoutMs > 0 && s.timeoutMs <= deadline - s.at + 2000, `cargo limit ${s.timeoutMs} within the grant`);
+
+  const step = getItem("N2").steps.find((s) => s.id === "grid-rows-copy");
+  const ctx = manualCtx({ prompts: [""] });
+  ctx.remaining = () => 30000;
+  await _internal.HANDLERS.manual(ctx, step.action, step);
+  assert.equal(ctx.sys.calls.find((c) => c.cmd === "prompt").opts.timeoutMs, 30000, "the input wait ends at the deadline");
+  const expired = manualCtx({ prompts: [""] });
+  expired.expired = () => true;
+  assert.equal((await _internal.HANDLERS.manual(expired, step.action, step)).status, "not-run");
+  assert.ok(!expired.sys.calls.some((c) => c.cmd === "prompt"), "no prompt after the deadline");
+});
+
+test("P0-2 time: an input wait that crosses the deadline captures, reads and judges nothing", async () => {
+  const crossing = (step, extra = {}) => {
+    const ctx = manualCtx({ prompts: ["", "3"], windows: [{ windows: 1, ids: [10], frontmost: true }], respond: (cmd) => (cmd === "osascript" ? ok("3 rows") : cmd === "pgrep" ? { code: 1, stdout: "", stderr: "" } : null), ...extra });
+    let late = false;
+    ctx.expired = () => late;
+    const prompt = ctx.sys.prompt;
+    ctx.sys.prompt = async (q, opts) => {
+      const a = await prompt(q, opts);
+      late = true;
+      return a;
+    };
+    return ctx;
+  };
+  const vo = getItem("N5").steps.find((s) => s.id === "vo-grid-selection");
+  const c1 = crossing(vo, { scope: { voiceOverCapture: true } });
+  const r1 = await _internal.HANDLERS.manual(c1, vo.action, vo);
+  assert.equal(r1.status, "not-run");
+  assert.ok(!c1.sys.calls.some((c) => c.cmd === "osascript" || c.cmd === "/work/bin/windows"), "no VoiceOver capture or window sample");
+
+  const copy = getItem("N2").steps.find((s) => s.id === "grid-rows-copy");
+  const c2 = crossing(copy);
+  assert.equal((await _internal.HANDLERS.manual(c2, copy.action, copy)).status, "not-run");
+  assert.ok(!c2.sys.calls.some((c) => c.cmd === "/work/bin/pasteboard"), "the clipboard is not read");
+
+  const quit = getItem("N1").steps.find((s) => s.id === "quit-again");
+  const c3 = crossing(quit);
+  c3.ledger.add({ kind: "app-state", path: `${QA_HOME}/Library/Caches/xyz.phpz.app.dbdock`, uid: 502, after: 0 });
+  assert.equal((await _internal.HANDLERS.manual(c3, quit.action, quit)).status, "not-run");
+  assert.ok(!c3.sys.calls.some((c) => c.cmd === "pgrep"), "the final quit is not judged after the deadline");
+
+  // The same checks refuse on their own once expired.
+  const ctx = manualCtx({ scope: { voiceOverCapture: true }, respond: (cmd) => (cmd === "osascript" ? ok("x") : null) });
+  ctx.expired = () => true;
+  assert.equal((await _internal.LIVE.voiceover(ctx, { tokens: ["x"] }, { frontmost: true })).pass, false);
+  assert.equal((await _internal.CHECKS.clipboard(ctx, { expected: "rows-1-3" })).pass, false);
+  assert.equal((await _internal.HANDLERS["clipboard-set"](ctx, { value: "filter" })).status, "not-run");
+  assert.ok(!ctx.sys.calls.some((c) => c.cmd === "osascript" || c.cmd === "/work/bin/pasteboard"));
+});
+
+test("P0-2 time / P1-2: a deadline or interrupt that lands during the launch checks means no launch", async () => {
+  const hashLate = await launchFixture((ctx) => {
+    const hash = ctx.sys.fs.hashFile;
+    let late = false;
+    ctx.expired = () => late;
+    ctx.sys.fs.hashFile = async (p) => {
+      late = true;
+      return hash(p);
+    };
+  });
+  const r1 = await launchApp(hashLate);
+  assert.notEqual(r1.status, "passed");
+  assert.equal(spawned(hashLate), 0, "expired while the executable was hashed");
+
+  // SIGINT arrives while the last app-state path is checked.
+  const controller = new AbortController();
+  const interrupted = await launchFixture((ctx) => {
+    ctx.signal = controller.signal;
+    const lstat = ctx.sys.fs.lstat;
+    ctx.sys.fs.lstat = async (p) => {
+      if (p.endsWith(APP_STATE_PATHS.at(-1))) controller.abort();
+      return lstat(p);
+    };
+  });
+  const r2 = await launchApp(interrupted);
+  assert.equal(r2.status, "not-run");
+  assert.equal(spawned(interrupted), 0);
+  assert.ok(!interrupted.ledger.entries.some((e) => e.kind === "process"));
+
+  // The deadline passes while the app-state paths are registered, after every other check.
+  const atRegistration = await launchFixture((ctx) => {
+    let late = false;
+    ctx.expired = () => late;
+    const add = ctx.ledger.add;
+    ctx.ledger.add = (e) => {
+      if (e.kind === "app-state" && !e.marker) late = true;
+      return add(e);
+    };
+  });
+  const r3 = await launchApp(atRegistration);
+  assert.equal(r3.status, "not-run");
+  assert.match(r3.evidence.join(" "), /expired before the launch/);
+  assert.equal(atRegistration.sys.calls.filter((c) => c.cmd === "spawnApp").length, 0, "spawnApp is not even called");
+});
+
+test("P0-3: state writes and every relaunch check the parent chain, type and identity; drift is kept", async () => {
+  const dataDir = `${QA_HOME}/${APP_STATE_PATHS[0]}`;
+  const appDataCtx = () => {
+    const added = [];
+    const sys = fakeSys();
+    for (const dir of [QA_HOME, `${QA_HOME}/Library`, `${QA_HOME}/Library/Application Support`]) sys.dirs.add(dir);
+    return {
+      added, sys, home: QA_HOME, uid: 502, runId: "R1", words: { sqlite: "a" }, listeners: {}, ports: {},
+      ledger: { add: (e) => (added.push(e), e) },
+    };
+  };
+  // Application Support points elsewhere: nothing is created there.
+  const linked = appDataCtx();
+  linked.sys.state.links.set(`${QA_HOME}/Library/Application Support`, "/Volumes/x/AS");
+  linked.sys.dirs.add("/Volumes/x/AS");
+  const r1 = await _internal.HANDLERS["app-data"](linked, { connections: ["sqlite"] });
+  assert.equal(r1.status, "failed");
+  assert.deepEqual(linked.sys.writes, [], "no directory or seed outside the account");
+  assert.deepEqual(linked.added, []);
+
+  // The directory is swapped after registration and before the first file: nothing is written, the entry is kept.
+  const swapped = appDataCtx();
+  swapped.ledger.add = (e) => {
+    swapped.added.push(e);
+    swapped.sys.fs.rm(dataDir);
+    swapped.sys.dirs.add(dataDir);
+    return e;
+  };
+  const r2 = await _internal.HANDLERS["app-data"](swapped, { connections: ["sqlite"] });
+  assert.equal(r2.status, "failed");
+  assert.equal(swapped.added[0].drifted, true);
+  assert.ok(!swapped.sys.store.has(`${dataDir}/.dbdock-native-owner`) && !swapped.sys.store.has(`${dataDir}/connections.json`));
+
+  // First launch, app creates its cache, quit is confirmed: the cache is pinned by identity.
+  const cache = `${QA_HOME}/Library/Caches/xyz.phpz.app.dbdock`;
+  const quitAndPin = async (ctx) => {
+    await ctx.sys.fs.mkdir(cache);
+    ctx.sys.alive.delete(ctx.appPid);
+    return _internal.CHECKS.exited(ctx, { withinMs: 1000 });
+  };
+  const good = await launchFixture();
+  assert.equal((await launchApp(good)).status, "passed");
+  assert.equal((await quitAndPin(good)).pass, true);
+  const entry = good.ledger.entries.find((e) => e.path === cache);
+  assert.ok(entry.identity && !entry.drifted, "pinned at the first confirmed quit");
+  assert.equal((await launchApp(good)).status, "passed", "unchanged state relaunches");
+
+  // Replaced between the quit and the relaunch: refused, drifted, kept by cleanup.
+  const replaced = await launchFixture();
+  await launchApp(replaced);
+  await quitAndPin(replaced);
+  await replaced.sys.fs.rm(cache);
+  await replaced.sys.fs.mkdir(cache);
+  const r3 = await launchApp(replaced);
+  assert.equal(r3.status, "failed");
+  assert.match(r3.evidence.join(" "), /replaced since it was recorded/);
+  assert.equal(spawned(replaced), 1, "no second launch");
+  const out = await replaced.ledger.cleanup();
+  assert.equal(out.find((c) => c.name === cache).status, "kept-unverified");
+  assert.ok(replaced.sys.dirs.has(cache));
+
+  // An unpinned path appears while the app is stopped; a pinned parent becomes a link.
+  const appeared = await launchFixture();
+  await launchApp(appeared);
+  await quitAndPin(appeared);
+  await appeared.sys.fs.mkdir(`${QA_HOME}/Library/HTTPStorages/xyz.phpz.app.dbdock`);
+  assert.match((await launchApp(appeared)).evidence.join(" "), /appeared while the app was stopped/);
+  const parent = await launchFixture();
+  await launchApp(parent);
+  await quitAndPin(parent);
+  parent.sys.state.symlinks.add(`${QA_HOME}/Library/Caches`);
+  assert.match((await launchApp(parent)).evidence.join(" "), /parent is no longer a plain directory/);
+  assert.equal(spawned(parent), 1);
+
+  // The data directory itself is swapped between launches.
+  const dirSwap = await launchFixture();
+  await launchApp(dirSwap);
+  dirSwap.sys.alive.delete(dirSwap.appPid);
+  const files = [...dirSwap.sys.store].filter(([p]) => p.startsWith(`${dataDir}/`));
+  await dirSwap.sys.fs.rm(dataDir);
+  for (const [p, text] of files) await dirSwap.sys.fs.writeFile(p, text);
+  assert.match((await launchApp(dirSwap)).evidence.join(" "), /replaced since it was recorded/);
+
+  // Drift seen during the run is final: cleanup keeps the entry even if it now looks like ours again.
+  const back = await launchFixture();
+  back.ledger.entries.find((e) => e.marker).drifted = true;
+  const kept = await back.ledger.cleanup();
+  assert.equal(kept.find((c) => c.name === dataDir).status, "kept-unverified");
+  assert.ok(back.sys.store.has(`${dataDir}/connections.json`));
+});
+
+test("P0-4: every launch re-reads the canonical Info.plist, executable name and path and local marker", async () => {
+  const plist = `${grant(getItem("N1")).scope.app}/Contents/Info.plist`;
+  const cases = [
+    ["executable renamed", { plutil: (a) => (a[1] === "CFBundleExecutable" ? ok("Other\n") : null) }, /CFBundleExecutable changed/],
+    ["bundle id changed", { plutil: (a) => (a[1] === "CFBundleIdentifier" ? ok("com.example.other\n") : null) }, /bundle identifier/],
+    ["local marker removed", { plutil: (a) => (a[1] === "DBDockLocalSigningIdentity" ? { code: 1, stdout: "", stderr: "" } : null) }, /DBDockLocalSigningIdentity/],
+  ];
+  for (const [label, overrides, want] of cases) {
+    const ctx = await launchFixture(null, overrides);
+    const r = await launchApp(ctx);
+    assert.equal(r.status, "failed", label);
+    assert.match(r.evidence.join(" "), want, label);
+    assert.equal(spawned(ctx), 0, label);
+    assert.ok(!ctx.sys.calls.some((c) => c.cmd === "security"), `${label}: the keychain is not queried after a bundle failure`);
+  }
+  const linkedPlist = await launchFixture((ctx) => ctx.sys.state.symlinks.add(plist));
+  assert.match((await launchApp(linkedPlist)).evidence.join(" "), /Info\.plist is not a regular file/);
+  assert.ok(!linkedPlist.sys.calls.some((c) => c.cmd === "plutil"), "a linked plist is not even read");
+  const good = await launchFixture();
+  assert.equal((await launchApp(good)).status, "passed");
+  const plutil = good.sys.calls.filter((c) => c.cmd === "plutil").map((c) => [c.args[1], c.args.at(-1)]);
+  assert.deepEqual(plutil, [["CFBundleIdentifier", plist], ["CFBundleExecutable", plist], ["DBDockLocalSigningIdentity", plist]]);
+});
+
+test("P0-4: keychain identity, list and contents are re-verified before every access; a failure stops before any query", async () => {
+  const scope = grant(getItem("N1")).scope;
+  const content = (ctx) => ctx.sys.calls.filter((c) => c.cmd === "security" && ["dump-keychain", "find-generic-password"].includes(c.args[0])).length;
+  const cases = [
+    ["account marker changed", (ctx) => ctx.sys.store.set(`${QA_HOME}/.dbdock-native-test-account`, "seven\n"), null, /test account marker/, true],
+    ["keychain file replaced", async (ctx) => { await ctx.sys.fs.rm(scope.testKeychain); await ctx.sys.fs.writeFile(scope.testKeychain, "other"); }, null, /keychain file was replaced/, true],
+    ["search list unreadable", null, { security: (a) => (a[0] === "list-keychains" ? { code: 1, stdout: "", stderr: "" } : null) }, /search list/, false],
+    ["AI item appeared before launch", null, { security: (a) => (a[0] === "find-generic-password" && a[2] === "xyz.phpz.app.dbdock.ai" ? ok() : null) }, /AI key lookup/, false],
+    ["unexpected item count", null, { security: (a) => (a[0] === "dump-keychain" ? ok('keychain: "x"\nkeychain: "y"\n') : null) }, /holds 2 item/, false],
+  ];
+  for (const [label, patch, overrides, want, noSecurity] of cases) {
+    const ctx = await launchFixture(patch, overrides);
+    const r = await launchApp(ctx);
+    assert.equal(r.status, "failed", label);
+    assert.match(r.evidence.join(" "), want, label);
+    assert.equal(spawned(ctx), 0, label);
+    assert.deepEqual(ctx.helperCalls, [], `${label}: no helper call`);
+    if (noSecurity) assert.ok(!ctx.sys.calls.some((c) => c.cmd === "security"), `${label}: no keychain command at all`);
+    else if (label === "search list unreadable") assert.equal(content(ctx), 0, `${label}: no content query`);
+  }
+
+  // Relabel, seed and final check stop before the helper when the file was replaced.
+  const relabel = await launchFixture(async (ctx) => {
+    Object.assign(ctx, { vault: "{}", keychainLabel: "L" });
+    ctx.ledger.add({ kind: "keychain-item", keychain: scope.testKeychain, service: "xyz.phpz.app.dbdock", account: "__dbdock_vault_v2", label: "L" });
+    await ctx.sys.fs.rm(scope.testKeychain);
+    await ctx.sys.fs.writeFile(scope.testKeychain, "other");
+  });
+  assert.equal((await _internal.HANDLERS["keychain-relabel"](relabel)).status, "failed");
+  assert.equal((await _internal.HANDLERS["keychain-seed"](relabel, { vault: "n3", trustApp: false })).status, "failed");
+  assert.equal((await _internal.HANDLERS["keychain-check"](relabel, { items: 1 })).status, "failed");
+  assert.deepEqual(relabel.helperCalls, []);
+  assert.equal(content(relabel), 0);
+
+  // The helper itself receives the pinned identity.
+  const pinned = await launchFixture((ctx) => Object.assign(ctx, { vault: "{}", keychainLabel: "L" }), { security: (a) => (a[0] === "dump-keychain" ? ok('keychain: "x"\n') : null) });
+  assert.equal((await launchApp(pinned)).status, "passed");
+  assert.deepEqual(pinned.helperCalls.map((c) => [c.args[0], c.env.DBDOCK_KEYCHAIN_DEV, c.env.DBDOCK_KEYCHAIN_INO]), [["verify", String(pinned.keychainFile.dev), String(pinned.keychainFile.ino)]]);
+
+  // Cleanup keeps an item in a keychain it cannot confirm.
+  const calls = [];
+  const ledger = createLedger({ sys: fakeSys(), runId: "R1", nonce: NONCE, runDir: "/run", home: QA_HOME, ops: { keychainReady: async () => false, keychain: async (a) => (calls.push(a), ok("deleted")) } });
+  ledger.add({ kind: "keychain-item", keychain: "k", service: "s", account: "a", label: "l" });
+  assert.equal((await ledger.cleanup())[0].status, "kept-unverified");
+  assert.deepEqual(calls, []);
+
+  const swift = await readFile(join(NATIVE, "helpers/keychain.swift"), "utf8");
+  assert.ok(swift.indexOf("lstat(path, &st)") > 0 && swift.indexOf("lstat(path, &st)") < swift.indexOf("SecKeychainOpen(path"), "the helper checks the pinned file right before opening it");
+  assert.match(swift, /guard lstat\(path, &st\) == 0, \(st\.st_mode & S_IFMT\) == S_IFREG, Int64\(st\.st_dev\) == dev, UInt64\(st\.st_ino\) == ino else \{\s*print\("unverified"\)\s*exit\(0\)/);
+});
+
+test("P0-5: the expected count travels with the write and is compared after stdin, right before clearing", async () => {
+  const ctx = manualCtx({ board: { text: "ours", count: 40 } });
+  // Another app writes after the harness decided to write and before the helper clears.
+  ctx.board.beforeClear = (b) => {
+    b.text = "user copied this";
+    b.count++;
+    b.beforeClear = null;
+  };
+  const r = await _internal.HANDLERS["clipboard-set"](ctx, { value: "filter" });
+  assert.equal(r.status, "failed");
+  assert.match(r.evidence[0], /changed outside this run/);
+  assert.equal(ctx.board.text, "user copied this", "the other app's content survives");
+  assert.equal(ctx.clipboardEntry.count, 40, "ownership does not move");
+  const calls = ctx.sys.calls.filter((c) => c.cmd === "/work/bin/pasteboard");
+  assert.deepEqual(calls.map((c) => c.args), [["write", "40"]], "one call, carrying the count");
+
+  const swift = await readFile(join(NATIVE, "helpers/pasteboard.swift"), "utf8");
+  const write = swift.slice(swift.indexOf('case "write"'), swift.indexOf('case "expect"'));
+  const [read, compare, clear] = ["stdinText()", "board.changeCount != expected", "board.clearContents()"].map((s) => write.indexOf(s));
+  assert.ok(read > 0 && read < compare && compare < clear, "stdin, then the comparison, then the clear");
+  assert.match(write.slice(compare - 20, clear), /if let expected, board\.changeCount != expected \{\s*print\("changed"\)\s*exit\(0\)\s*\}/);
+});
+
+test("P1-2: ssh-keygen follows the run's signal; another instance or a failed query keeps dependents and the lock", async () => {
+  const ctrl = new AbortController();
+  const sys = fakeSys({
+    respond: (cmd, args, opts, s) => {
+      if (cmd !== "ssh-keygen") return null;
+      s.store.set(`${args.at(-1)}.pub`, "ssh-ed25519 AAAA x");
+      return ok();
+    },
+  });
+  sys.dirs.add("/work");
+  const ctx = { sys, work: "/work", home: QA_HOME, user: QA, signal: ctrl.signal, expired: () => false };
+  assert.equal((await _internal.HANDLERS["ssh-keygen"](ctx)).status, "passed");
+  const keygens = sys.calls.filter((c) => c.cmd === "ssh-keygen");
+  assert.equal(keygens.length, 2);
+  assert.ok(keygens.every((c) => c.signal === ctrl.signal && c.timeoutMs > 0), "both calls are cancellable and bounded");
+  ctrl.abort();
+  const sys2 = fakeSys();
+  sys2.dirs.add("/work");
+  assert.equal((await _internal.HANDLERS["ssh-keygen"]({ ...ctx, sys: sys2 })).status, "failed");
+  assert.ok(sys2.calls.every((c) => c.aborted), "nothing starts after the interrupt");
+
+  for (const state of ["running", "error"]) {
+    const removed = [];
+    const ls = fakeSys({ files: { [`${QA_HOME}/${LOCK_FILE}`]: "run=R1\n", "/run/work/x": "w", "/run/.dbdock-native-owner": "run=R1\n" } });
+    const ledger = createLedger({
+      sys: ls, runId: "R1", nonce: NONCE, runDir: "/run", home: QA_HOME,
+      ops: { appCheck: async () => state, keychainReady: async () => true, keychain: async (a) => (removed.push(a), ok("deleted")) },
+    });
+    ledger.add({ kind: "lock", path: `${QA_HOME}/${LOCK_FILE}`, content: "run=R1\n" });
+    ledger.add({ kind: "dir", path: "/run/work" });
+    ledger.add({ kind: "keychain-item", keychain: "k", service: "s", account: "a", label: "l" });
+    ledger.add({ kind: "process", pid: 4242, exe: "/x/DBDock" });
+    const out = Object.fromEntries((await ledger.cleanup()).map((c) => [c.kind, c.status]));
+    assert.equal(out.process, "absent", "our own pid is gone");
+    for (const kind of ["lock", "dir", "keychain-item"]) assert.match(out[kind], /^held: /, `${state}: ${kind}`);
+    assert.deepEqual(removed, [], state);
+    assert.ok(ls.store.has(`${QA_HOME}/${LOCK_FILE}`) && ls.store.has("/run/work/x"));
+  }
+});
+
+test("P1-2: an interrupt while the reports are written leaves no 'passed' in any file or on the terminal", async () => {
+  const { item, sys } = unattended("N4");
+  const printed = [];
+  sys.out = (line) => printed.push(line);
+  const writeFile = sys.fs.writeFile;
+  let fired = false;
+  sys.fs.writeFile = async (p, data) => {
+    await writeFile(p, data);
+    if (!fired && p.endsWith("/log.txt")) {
+      fired = true;
+      sys.proc.emit("SIGINT");
+    }
+  };
+  const result = await run(item, sys);
+  await new Promise((r) => setImmediate(r));
+  assert.ok(fired);
+  assert.notEqual(result.status, "passed");
+  assert.deepEqual(sys.proc.exitCodes, [130]);
+  const summary = sys.store.get(`${result.runDir}/summary.md`);
+  assert.doesNotMatch(summary.split("\n")[0], /通过$/);
+  assert.match(summary, /中断：SIGINT/);
+  assert.match(sys.store.get(`${result.runDir}/log.txt`), /interrupted by SIGINT/);
+  const verdicts = printed.filter((l) => l.startsWith("N4: "));
+  assert.deepEqual(verdicts.map((l) => l.split(".")[0]), ["N4: incomplete"], "printed once, after the rewrite");
+
+  // An expiry during the writes changes nothing already judged and starts nothing new.
+  const late = unattended("N4", { record: grant(item, { expiresAt: "2026-12-24T03:00:00Z" }) });
+  const lateWrite = late.sys.fs.writeFile;
+  let atReports = -1;
+  late.sys.fs.writeFile = async (p, data) => {
+    if (p.endsWith("/steps.jsonl") && atReports < 0) {
+      atReports = late.sys.calls.length;
+      late.sys.setClock(Date.parse("2026-12-24T03:00:01Z"));
+    }
+    return lateWrite(p, data);
+  };
+  const r2 = await run(late.item, late.sys);
+  assert.equal(r2.status, "passed", "every step finished inside the grant; cleanup and reports are exempt");
+  assert.equal(late.sys.calls.length, atReports, "no command runs after the reports start");
+});
+
+test("P1-10: unknown file names are only counted; approvedVia is an enum or a digest; reports carry no raw field", async () => {
+  const ctx = manualCtx();
+  ctx.sys.dirs.add("/work/files");
+  for (const name of ["selection.csv", "leak-Users-seven-secret.txt", "客户名单.xlsx"]) ctx.sys.store.set(`/work/files/${name}`, "x");
+  const files = await _internal.CHECKS.files(ctx, { names: ["selection.csv"] });
+  assert.equal(files.pass, false);
+  assert.equal(files.note, "files: 1/1 expected present, 2 other");
+  ctx.sys.dirs.add("/work/tmp");
+  ctx.sys.store.set("/work/tmp/dbdock-export-Users-seven", "x");
+  const residue = await _internal.HANDLERS.residue(ctx, { dirs: ["files", "tmp"] });
+  assert.equal(residue.status, "failed");
+  assert.ok(!residue.evidence.join(" ").match(/leak|客户|Users-seven|selection/), residue.evidence.join(" "));
+  assert.match(residue.evidence[0], /<work>\/files 3 entries, <work>\/tmp 1 entries/);
+
+  const item = getItem("N4");
+  const check = (approvedVia) => checkAuthorization(grant(item, { approvedVia }), { item, now: NOW, envGrant: `N4:${TOKEN}`, head: HEAD });
+  for (const bad of [QA, "seven", TOKEN, "ticket 42 approved by seven", "PM ", "sha256:abc", `sha256:${"A".repeat(64)}`]) assert.equal(check(bad).ok, false, bad);
+  for (const good of ["PM", "chat", "issue", `sha256:${"a".repeat(64)}`]) assert.equal(check(good).ok, true, good);
+  const rec = authorizationRecord(grant(item, { approvedVia: `sha256:${"ab".repeat(32)}` }), item);
+  assert.equal(rec.approvedVia, `sha256:${"ab".repeat(6)}`);
+  const raw = authorizationRecord({ ...grant(item), approvedVia: "seven", grantedBy: "seven", repo: "x/y", commit: "zz", notBefore: "Users seven", acknowledgements: ["free text"] }, item);
+  assert.deepEqual([raw.approvedVia, raw.grantedBy, raw.repo, raw.commit, raw.notBefore, raw.acknowledgements], ["invalid", "invalid", "invalid", "invalid", null, []]);
+
+  const { sys } = unattended("N4", { record: grant(item, { approvedVia: `sha256:${"cd".repeat(32)}` }) });
+  const result = await run(item, sys);
+  const written = sys.store.get(`${result.runDir}/authorization.json`);
+  assert.ok(written.includes(`sha256:${"cd".repeat(6)}`) && !written.includes("cd".repeat(32)));
+  assert.ok(!written.includes("/Users/tester") && !written.includes(TOKEN));
+});
+
+test("P0-2 / P1-10 static: Rust checks the session before each write and connection and never prints passwords", async () => {
+  const read = (file) => readFile(join(ROOT, "src-tauri/src", file), "utf8");
+  const [it, sqlTransfer, transfer] = await Promise.all([read("it.rs"), read("sql_transfer.rs"), read("transfer.rs")]);
+  // Each sensitive line has its own session check at most 6 lines above, with no other sensitive line in between.
+  const sensitive = /open_session\(|crate::ssh::open\(|get_multiplexed_async_connection\(|std::fs::create_dir\(|write_private\(|CREATE TABLE|INSERT INTO/;
+  const checkedLines = (body, label) => {
+    const lines = body.split("\n");
+    let seen = 0;
+    lines.forEach((line, i) => {
+      if (!sensitive.test(line)) return;
+      seen++;
+      const window = lines.slice(Math.max(0, i - 6), i);
+      const at = window.findLastIndex((l) => l.includes("run.ensure_active();"));
+      assert.ok(at >= 0 && !window.slice(at + 1).some((l) => sensitive.test(l)), `${label}: no session check right before: ${line.trim()}`);
+    });
+    return seen;
+  };
+  const filtered = sqlTransfer.slice(sqlTransfer.indexOf("async fn filtered_export_real_server("), sqlTransfer.indexOf("async fn filtered_export_checks("));
+  assert.ok(checkedLines(filtered.slice(0, filtered.indexOf("std::fs::create_dir(&dir)") + 30), "sql_transfer") >= 1, "checked before the directory is created");
+  const checks = sqlTransfer.slice(sqlTransfer.indexOf("async fn filtered_export_checks("), sqlTransfer.indexOf("fn postgres_filtered_export_real_server"));
+  const loop = checks.slice(checks.indexOf("for chunk in"), checks.indexOf("INSERT INTO"));
+  assert.match(loop, /run\.ensure_active\(\);/, "every INSERT batch re-checks");
+  const firstCheck = checks.indexOf("run.ensure_active()");
+  assert.ok(firstCheck >= 0 && firstCheck < checks.indexOf("CREATE TABLE"));
+
+  const native = it.slice(it.indexOf("async fn native_sql_probe()"));
+  assert.ok(checkedLines(native, "it") >= 10);
+  const onDisk = transfer.slice(transfer.indexOf("fn encrypted_export_file_roundtrip_on_disk"));
+  assert.ok(checkedLines(onDisk.slice(0, onDisk.indexOf("write_private(") + 20), "transfer") === 1);
+
+  // A failing password comparison must not format either side.
+  for (const [name, body] of [["transfer", onDisk], ["it", native]]) {
+    for (const m of body.matchAll(/assert(_eq|_ne)?!\(([^;]*)\);/gs)) {
+      const text = m[0];
+      if (!/password|secret/.test(text)) continue;
+      assert.ok(!m[1], `${name}: assert_eq!/assert_ne! on a password prints both sides: ${text.slice(0, 80)}`);
+      assert.ok(!/"[^"]*\{[^}]*(password|secret)[^}]*\}[^"]*"/.test(text), `${name}: message formats a password: ${text.slice(0, 80)}`);
+    }
+  }
 });
 
 // ---------------------------------------------------------------- static guards
