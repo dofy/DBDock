@@ -9,10 +9,15 @@ const NO_SUCH = /No such (object|container|network|volume)/i;
 const CLEAN = new Set(["removed", "absent"]);
 export const isClean = (status) => CLEAN.has(status);
 
+// Removed only once every registered app process is confirmed gone.
+const NEEDS_STOPPED_APP = new Set(["app-state", "keychain-item", "dir", "lock"]);
+const NOT_FOUND_PREF = /does not exist/i;
+
 /**
  * `ops` carries the run's pinned tools: docker(args) uses the verified endpoint,
- * keychain(args) and pasteboard(args) are the compiled helpers, appCheck() and
- * voiceOverCheck() return "none" | "running" | "error".
+ * keychain(args) and pasteboard(args) are the compiled helpers, defaults(args) runs
+ * /usr/bin/defaults in the test account, appCheck() and voiceOverCheck() return
+ * "none" | "running" | "error".
  */
 export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, ops = {} }) {
   const entries = [];
@@ -63,18 +68,40 @@ export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, 
       await sys.fs.rm(e.path, { recursive: true, force: true });
       return (await sys.fs.lstat(e.path)) ? "error: still present" : "removed";
     },
+    /**
+     * Two kinds, both registered only for objects this run obtained: the data directory
+     * it created exclusively (`marker`, with its dev/ino), and paths the app creates
+     * after a launch that saw them absent (`uid` and `after`, the launch time).
+     */
     async "app-state"(e) {
-      // Registered only after the probe saw the path absent while this run held the account lock.
       if (!e.path.startsWith(`${home}/Library/`) || !e.path.includes(BUNDLE_ID)) return "kept-unverified";
       const running = await ops.appCheck();
       if (running !== "none") return running === "running" ? "kept-unverified" : "error: instance check failed";
       const stat = await sys.fs.lstat(e.path);
       if (!stat) return "absent";
       if (stat.symlink) return "kept-unverified";
-      // cfprefsd caches the domain, so flush it before the file goes; the read-back decides.
-      if (e.path.endsWith(".plist")) await sys.exec("defaults", ["delete", BUNDLE_ID]);
+      const parent = e.path.slice(0, e.path.lastIndexOf("/"));
+      if ((await sys.fs.realpath(parent)) !== parent) return "kept-unverified";
+      if (e.marker) {
+        if (stat.dev !== e.dev || stat.ino !== e.ino) return "kept-unverified";
+        const text = await sys.fs.readFile(`${e.path}/${RUN_MARKER}`).catch(() => "");
+        if (!String(text).split("\n").includes(`run=${runId}`)) return "kept-unverified";
+      } else if (stat.uid !== e.uid || !(stat.birthtimeMs >= e.after)) {
+        return "kept-unverified";
+      }
+      const plist = e.path.endsWith(".plist");
+      // cfprefsd caches the domain, so flush it before the file goes, then read both back.
+      if (plist) {
+        const del = await ops.defaults(["delete", BUNDLE_ID]);
+        if (del.code !== 0 && !NOT_FOUND_PREF.test(del.stderr)) return `error: defaults delete exited ${del.code}`;
+      }
       await sys.fs.rm(e.path, { recursive: true, force: true });
-      return (await sys.fs.lstat(e.path)) ? "error: still present" : "removed";
+      if (await sys.fs.lstat(e.path)) return "error: still present";
+      if (plist) {
+        const read = await ops.defaults(["read", BUNDLE_ID]);
+        if (read.code === 0 || !NOT_FOUND_PREF.test(read.stderr)) return "error: preference domain still readable";
+      }
+      return "removed";
     },
     async process(e) {
       if (!(await sys.isAlive(e.pid))) return "absent";
@@ -86,11 +113,14 @@ export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, 
       return (await sys.isAlive(e.pid)) ? "error: process did not exit" : "removed";
     },
     async "keychain-item"(e) {
-      const r = await ops.keychain(["delete", e.keychain, e.service, e.account, e.label]);
+      const target = [e.keychain, e.service, e.account, e.label];
+      const r = await ops.keychain(["delete", ...target]);
       const out = r.stdout.trim();
-      if (r.code === 0 && out === "deleted") return "removed";
-      if (r.code === 0 && out === "absent") return "absent";
-      return `error: keychain helper ${out || r.code}`;
+      if (r.code !== 0 || (out !== "deleted" && out !== "absent")) return `error: keychain helper ${out || r.code}`;
+      // The delete status alone is not proof; an attribute-only query must find nothing.
+      const back = await ops.keychain(["exists", ...target]);
+      if (back.code !== 0 || back.stdout.trim() !== "absent") return `error: read-back ${back.stdout.trim() || back.code}`;
+      return out === "deleted" ? "removed" : "absent";
     },
     async clipboard(e) {
       // Cleared only while the pasteboard still holds what this run last verified.
@@ -115,15 +145,20 @@ export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, 
       return (await sys.fs.lstat(e.path)) ? "error: still present" : "removed";
     },
     async lock(e) {
-      const text = await sys.fs.readFile(e.path).catch(() => null);
-      if (text === null) return "absent";
+      let text;
+      try {
+        text = await sys.fs.readFile(e.path);
+      } catch (error) {
+        return error.code === "ENOENT" ? "absent" : `error: lock unreadable (${error.code ?? error.message})`;
+      }
       if (text !== e.content) return "kept-unverified";
       await sys.fs.rm(e.path, { force: true });
-      return "removed";
+      return (await sys.fs.lstat(e.path)) ? "error: still present" : "removed";
     },
   };
 
-  const order = (e) => (e.kind === "session" ? 0 : e.kind === "lock" ? 2 : 1);
+  // Session first (no test can start), then processes, then the rest, the lock last.
+  const order = (e) => ({ session: 0, process: 1, lock: 3 })[e.kind] ?? 2;
   const label = (e) => e.name ?? e.path ?? e.id ?? (e.pid ? String(e.pid) : e.label ?? e.kind);
 
   return {
@@ -141,12 +176,18 @@ export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, 
       log(`ledger + ${entry.kind} ${label(entry)}`);
       return entry;
     },
-    /** Idempotent. Runs until nothing new is pending, then reports refused late entries. */
-    cleanup() {
+    /**
+     * Idempotent. Runs until nothing new is pending, then reports refused late entries.
+     * `hold` (a reason) keeps everything except the session file and in-process listeners:
+     * used when the steps may still be running. An app process that is not confirmed
+     * stopped likewise holds its dependents, including the account lock.
+     */
+    cleanup({ hold = null } = {}) {
       cleaned ??= (async () => {
         closing = true;
         const out = [];
         const done = new Set();
+        let appNotStopped = null;
         for (;;) {
           const pending = [...entries].reverse().filter((e) => !done.has(e)).sort((a, b) => order(a) - order(b));
           if (!pending.length) break;
@@ -154,10 +195,13 @@ export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, 
             done.add(e);
             let status;
             try {
-              status = await removers[e.kind](e);
+              if (hold && e.kind !== "session" && e.kind !== "listener") status = `held: ${hold}; manual recovery`;
+              else if (appNotStopped && NEEDS_STOPPED_APP.has(e.kind)) status = `held: ${appNotStopped}; manual recovery`;
+              else status = await removers[e.kind](e);
             } catch (error) {
               status = `error: ${error.message}`;
             }
+            if (e.kind === "process" && !CLEAN.has(status)) appNotStopped = `app pid ${e.pid} not confirmed stopped`;
             out.push({ kind: e.kind, name: label(e), status });
             log(`cleanup ${e.kind} ${label(e)}: ${status}`);
           }

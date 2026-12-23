@@ -3,6 +3,7 @@
 //   add <keychain> <service> <account> <label> [trusted-app]   (stdin: value)
 //   verify <keychain> <service> <account> <label>              (stdin: expected value)
 //   delete <keychain> <service> <account> <label>
+//   exists <keychain> <service> <account> <label>              (attributes only, no secret read)
 import Foundation
 import Security
 
@@ -71,6 +72,13 @@ case "verify" where a.count == 6:
 case "delete" where a.count == 6:
     let status = SecItemDelete(match as CFDictionary)
     print(status == errSecSuccess ? "deleted" : status == errSecItemNotFound ? "absent" : "error:\(status)")
+case "exists" where a.count == 6:
+    var query = match
+    query[kSecReturnAttributes as String] = true
+    query[kSecMatchLimit as String] = kSecMatchLimitOne
+    var result: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary, &result)
+    print(status == errSecSuccess ? "present" : status == errSecItemNotFound ? "absent" : "error:\(status)")
 default:
-    fail("usage: add|verify|delete <keychain> <service> <account> <label> [trusted-app]")
+    fail("usage: add|verify|delete|exists <keychain> <service> <account> <label> [trusted-app]")
 }

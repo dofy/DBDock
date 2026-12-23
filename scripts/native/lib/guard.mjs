@@ -1,6 +1,6 @@
 // Refusal rules. Pure functions over explicit inputs so tests can drive them offline.
 import { createHash } from "node:crypto";
-import { AI_KEYRING_SERVICE, APP_STATE_PATHS, BUNDLE_ID, KEYRING_SERVICE, REPO, TEST_ACCOUNT_PREFIX } from "./items.mjs";
+import { AI_KEYRING_SERVICE, APP_STATE_PATHS, BUNDLE_ID, KEYRING_SERVICE, LEGACY_STATE_PATHS, REPO, TEST_ACCOUNT_PREFIX } from "./items.mjs";
 
 export const CI_VARS = [
   "CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "CIRCLECI", "TRAVIS", "TF_BUILD",
@@ -18,7 +18,7 @@ export const confirmPhrase = (itemId, token) => `RUN ${itemId} ${String(token).s
 
 export function scopeFields(item) {
   const fields = ["group"];
-  if (item.group === "mac-idle") fields.push("testAccount", "app", "testKeychain");
+  if (item.group === "mac-idle") fields.push("testAccount", "app", "appSha256", "testKeychain");
   if (item.id === "N2") fields.push("clipboard");
   if (item.id === "N5") fields.push("voiceOverCapture");
   return fields;
@@ -67,8 +67,9 @@ export function checkAuthorization(record, { item, now, envGrant, head }) {
   if (item.group === "mac-idle") {
     if (typeof scope.testAccount !== "string" || !/^dbdock-native[a-z0-9-]*$/.test(scope.testAccount))
       problems.push(`scope.testAccount must name an account starting with ${TEST_ACCOUNT_PREFIX}`);
-    if (typeof scope.app !== "string" || !scope.app.startsWith(`/Users/${scope.testAccount}/`) || !scope.app.endsWith(".app"))
-      problems.push("scope.app must be a DBDock.app inside the test account home");
+    if (!isTestAppPath(scope.app, scope.testAccount)) problems.push("scope.app must be /Users/<testAccount>/Applications/<name>.app");
+    if (typeof scope.appSha256 !== "string" || !/^[0-9a-f]{64}$/.test(scope.appSha256))
+      problems.push("scope.appSha256 must be the approved build's executable SHA-256 (64 lowercase hex)");
     if (!isTestKeychainPath(scope.testKeychain, scope.testAccount)) problems.push("scope.testKeychain must be ~<testAccount>/Library/Keychains/dbdock-native-*.keychain-db");
   }
   if (item.id === "N2" && scope.clipboard !== true) problems.push("N2 needs scope.clipboard=true (system clipboard is authorized separately)");
@@ -78,10 +79,16 @@ export function checkAuthorization(record, { item, now, envGrant, head }) {
   return { ok: problems.length === 0, problems, tokenDigest: digest(token) };
 }
 
-/** Only whitelisted fields, never the token, go into reports. */
+const SCOPE_ALIASES = { testAccount: "<test-account>", app: "<test-app>", testKeychain: "<test-keychain>" };
+
+/** Only whitelisted fields, never the token, go into reports; account and paths become alias + digest. */
 export function authorizationRecord(record, item) {
   const scope = {};
-  for (const key of scopeFields(item)) if (record.scope && key in record.scope) scope[key] = record.scope[key];
+  for (const key of scopeFields(item)) {
+    if (!record.scope || !(key in record.scope)) continue;
+    const value = record.scope[key];
+    scope[key] = key in SCOPE_ALIASES ? `${SCOPE_ALIASES[key]} sha256:${digest(value).slice(0, 12)}` : value;
+  }
   return {
     item: record.item, grantedBy: record.grantedBy, approvedVia: record.approvedVia, notBefore: record.notBefore,
     expiresAt: record.expiresAt, repo: record.repo, commit: record.commit, scope, acknowledgements: [...record.acknowledgements],
@@ -92,6 +99,13 @@ export function isTestKeychainPath(path, account) {
   if (typeof path !== "string" || typeof account !== "string") return false;
   const prefix = `/Users/${account}/Library/Keychains/`;
   return path.startsWith(prefix) && /^dbdock-native-[a-z0-9-]+\.keychain-db$/.test(path.slice(prefix.length));
+}
+
+/** Exactly one level below ~/Applications; symbolic links on the way are refused later by realpath. */
+export function isTestAppPath(path, account) {
+  if (typeof path !== "string" || typeof account !== "string") return false;
+  const prefix = `/Users/${account}/Applications/`;
+  return path.startsWith(prefix) && /^[A-Za-z0-9][A-Za-z0-9 _.-]*\.app$/.test(path.slice(prefix.length)) && !path.includes("/../");
 }
 
 /**
@@ -109,28 +123,65 @@ export function identityRefusals(id, scope) {
   return problems;
 }
 
-/** Desktop isolation, checked after identity and after the account lock is held. */
-export function desktopRefusals(probe, scope) {
+/*
+ * Desktop isolation runs in stages after identity and the account lock. Each stage
+ * must be clean before the next one issues any call: no keychain command runs until
+ * the account marker and canonical paths hold, and nothing reads keychain contents
+ * until the default keychain and search list are exactly the declared test keychain.
+ */
+
+/** Stage 1: files only. */
+export function accountRefusals(probe, scope) {
   const problems = [];
   const account = scope.testAccount;
-  if (!probe.lockAcquired) problems.push("another native run holds this account (~/.dbdock-native-lock)");
   if (probe.accountMarker !== account) problems.push("the test account marker file is missing or names another account");
-  if (probe.defaultKeychain !== scope.testKeychain) problems.push("the default keychain is not the declared test keychain");
-  if (!Array.isArray(probe.searchList) || probe.searchList.length !== 1 || probe.searchList[0] !== scope.testKeychain)
-    problems.push("the keychain search list must contain only the declared test keychain");
+  if (probe.realHome !== `/Users/${account}`) problems.push("the account home resolves through a symbolic link");
+  if (probe.realKeychain !== scope.testKeychain) problems.push("scope.testKeychain is missing or resolves through a symbolic link");
+  if (probe.realApp !== scope.app) problems.push("scope.app is missing or resolves through a symbolic link");
+  return problems;
+}
+
+/** Stage 2: configuration only, each call's exit status checked. */
+export function keychainListRefusals(probe, scope) {
+  const problems = [];
+  if (probe.defaultKeychainCode !== 0 || probe.defaultKeychain !== scope.testKeychain) problems.push("the default keychain is not the declared test keychain (or could not be read)");
+  if (probe.searchListCode !== 0 || !Array.isArray(probe.searchList) || probe.searchList.length !== 1 || probe.searchList[0] !== scope.testKeychain)
+    problems.push("the keychain search list must contain only the declared test keychain (or could not be read)");
+  return problems;
+}
+
+/** Stage 3: queries addressed explicitly to the declared test keychain file. */
+export function keychainContentRefusals(probe) {
+  const problems = [];
   if (probe.keychainItemCount !== 0) problems.push("the test keychain is not fresh (it holds items or could not be listed)");
   for (const service of [KEYRING_SERVICE, AI_KEYRING_SERVICE]) {
     const state = probe.services?.[service];
-    if (state !== "absent") problems.push(`${service} lookup in the search domain was ${state ?? "not run"}, not a clear "not found"`);
+    if (state !== "absent") problems.push(`${service} lookup in the test keychain was ${state ?? "not run"}, not a clear "not found"`);
   }
+  return problems;
+}
+
+/** Stage 4: the approved build, running processes and app state. */
+export function appRefusals(probe, scope) {
+  const problems = [];
   if (probe.appBundleId !== BUNDLE_ID) problems.push(`the app under test is not ${BUNDLE_ID}`);
   if (!probe.appLocalMarker) problems.push("the app under test lacks DBDockLocalSigningIdentity; in-app updates could contact the network");
   if (!probe.appExecutable) problems.push("the app executable could not be resolved");
+  else if (probe.appHash !== scope.appSha256) problems.push("the app executable does not match scope.appSha256 (not the approved build)");
   if (probe.appRunning !== "none") problems.push(`DBDock instance check was ${probe.appRunning}; ownership cannot be verified`);
   if (probe.voiceOver !== "none") problems.push(`VoiceOver check was ${probe.voiceOver}; it must be off before the run`);
   for (const rel of APP_STATE_PATHS) if (probe.existingState?.includes(rel)) problems.push(`app state already exists: ~/${rel}`);
+  for (const rel of LEGACY_STATE_PATHS) if (probe.existingState?.includes(rel)) problems.push(`legacy app data exists and would be migrated: ~/${rel}`);
   for (const error of probe.stateErrors ?? []) problems.push(`app state could not be checked: ${error}`);
   return problems;
+}
+
+/** All stages at once, for reports and tests. */
+export function desktopRefusals(probe, scope) {
+  return [
+    ...(probe.lockAcquired ? [] : ["another native run holds this account (~/.dbdock-native-lock)"]),
+    ...accountRefusals(probe, scope), ...keychainListRefusals(probe, scope), ...keychainContentRefusals(probe), ...appRefusals(probe, scope),
+  ];
 }
 
 /** Checked before any docker command: no remote override may be in effect. */

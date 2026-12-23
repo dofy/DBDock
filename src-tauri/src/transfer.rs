@@ -306,9 +306,9 @@ mod tests {
     #[ignore = "native item N7; run through scripts/native/cli.mjs"]
     fn encrypted_export_file_roundtrip_on_disk() {
         use std::os::unix::fs::PermissionsExt;
-        let run = crate::it::native_gate("N7");
-        let dir = std::fs::canonicalize(std::env::var("DBDOCK_NATIVE_TRANSFER_DIR").unwrap()).unwrap();
-        assert!(dir.starts_with(&run.dir), "the transfer directory must be inside the run directory");
+        let run = crate::it::native_gate("N7", "transfer::tests::encrypted_export_file_roundtrip_on_disk");
+        let dir = run.exact("work/transfer");
+        run.ensure_active();
         assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "the transfer directory must start empty");
         let path = dir.join("connections.json");
         let secret = format!("native-{}", uuid::Uuid::new_v4().simple());

@@ -2379,32 +2379,84 @@ async fn redis_edit_skewed_list_real_server() {
 // started only by `scripts/native/cli.mjs run` after an owner grant for that item.
 
 const NATIVE_SESSION_FILE: &str = ".dbdock-native-session";
+const NATIVE_SSH_TARGET: &str = "native-redis";
 
-/// An active harness run: its canonical directory and the loopback ports it started.
+/// An active harness run, bound to one item, one test and the named loopback ports it started.
 pub(crate) struct NativeRun {
     pub(crate) dir: std::path::PathBuf,
-    ports: Vec<u16>,
+    item: String,
+    key: String,
+    test: String,
+    ports: BTreeMap<String, u16>,
 }
 
 impl NativeRun {
+    /// The port the harness recorded for this run under `name` (pg, mysql, redis, sshd).
     pub(crate) fn port(&self, name: &str) -> u16 {
-        let port: u16 = native_env(name).parse().unwrap_or_else(|_| panic!("{name} must be a port"));
-        assert!(port != 0 && self.ports.contains(&port), "{name} is not an endpoint of this run");
-        port
+        *self.ports.get(name).unwrap_or_else(|| panic!("{name} is not an endpoint of this run"))
     }
 
-    pub(crate) fn url(&self, name: &str) -> String {
-        let raw = native_env(name);
-        let url = url::Url::parse(&raw).unwrap_or_else(|_| panic!("{name} must be a URL"));
-        assert_eq!(url.host_str(), Some("127.0.0.1"), "{name} must point at 127.0.0.1");
-        assert!(url.port().is_some_and(|p| self.ports.contains(&p)), "{name} is not an endpoint of this run");
-        raw
+    /// Built from fixed fields only: scheme, loopback host, the run's named port and database.
+    pub(crate) fn sql_url(&self, scheme: &str, user: &str, password_var: &str) -> String {
+        let (name, db) = match scheme {
+            "postgres" => ("pg", "postgres"),
+            "mysql" => ("mysql", "dbdock_test"),
+            _ => panic!("unsupported scheme {scheme}"),
+        };
+        let mut url = url::Url::parse(&format!("{scheme}://127.0.0.1:{}/{db}", self.port(name))).unwrap();
+        url.set_username(user).unwrap();
+        url.set_password(Some(&native_env(password_var))).unwrap();
+        url.into()
+    }
+
+    /// `<run>/<rel>`, which must exist and resolve to itself: no symbolic link or `..` on the way.
+    pub(crate) fn exact(&self, rel: &str) -> std::path::PathBuf {
+        let expected = self.dir.join(rel);
+        let meta = std::fs::symlink_metadata(&expected).unwrap_or_else(|_| panic!("<run>/{rel} is missing"));
+        assert!(!meta.file_type().is_symlink(), "<run>/{rel} is a symbolic link");
+        assert_eq!(expected.canonicalize().ok().as_deref(), Some(expected.as_path()), "<run>/{rel} leaves the run directory");
+        expected
+    }
+
+    /// The path in `var` must name exactly `<run>/<rel>`.
+    pub(crate) fn path(&self, var: &str, rel: &str) -> std::path::PathBuf {
+        let expected = self.exact(rel);
+        let given = std::path::PathBuf::from(native_env(var));
+        let meta = std::fs::symlink_metadata(&given).unwrap_or_else(|_| panic!("{var} does not exist"));
+        assert!(!meta.file_type().is_symlink(), "{var} is a symbolic link");
+        assert_eq!(given.canonicalize().ok().as_deref(), Some(expected.as_path()), "{var} must be <run>/{rel}");
+        expected
+    }
+
+    /// Re-reads the session before a side effect: the step or the grant may have ended meanwhile.
+    pub(crate) fn ensure_active(&self) {
+        native_session(&self.dir, &self.item, &self.key, &self.test);
     }
 }
 
-/// Panics unless the harness is running `item` right now. The session file is
-/// deleted when the run ends, so a stale environment cannot reopen it.
-pub(crate) fn native_gate(item: &str) -> NativeRun {
+fn native_session(dir: &std::path::Path, item: &str, key: &str, test: &str) -> BTreeMap<String, u16> {
+    let file = dir.join(NATIVE_SESSION_FILE);
+    let meta = std::fs::symlink_metadata(&file).unwrap_or_else(|_| panic!("{item} has no active session in this run directory"));
+    assert!(meta.file_type().is_file(), "{item} session file is not a regular file");
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    let field = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix('=')).unwrap_or("").to_string();
+    assert!(field("item") == item && field("key") == key, "{item} has no active session in this run directory");
+    assert_eq!(field("test"), test, "{item} session is not running {test}");
+    let bound = std::path::PathBuf::from(field("dir")).canonicalize().ok();
+    assert_eq!(bound.as_deref(), Some(dir), "{item} session belongs to another run directory");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+    assert!(field("expires").parse::<u128>().is_ok_and(|expires| now < expires), "{item} session expired");
+    text.lines()
+        .filter_map(|l| {
+            let (name, port) = l.strip_prefix("port.")?.split_once('=')?;
+            Some((name.to_string(), port.parse::<u16>().ok().filter(|p| *p != 0)?))
+        })
+        .collect()
+}
+
+/// Panics unless the harness is running exactly `test` of `item` right now. The harness
+/// writes the session per step with a short deadline and deletes it when the run ends.
+pub(crate) fn native_gate(item: &str, test: &str) -> NativeRun {
     for ci in ["CI", "GITHUB_ACTIONS", "BUILDKITE", "GITLAB_CI", "TF_BUILD", "JENKINS_URL", "CIRCLECI", "TRAVIS"] {
         assert!(std::env::var_os(ci).is_none(), "{item} refuses to run when {ci} is set");
     }
@@ -2418,17 +2470,81 @@ pub(crate) fn native_gate(item: &str) -> NativeRun {
         .canonicalize()
         .unwrap_or_else(|_| panic!("{item} needs the run directory created by scripts/native/cli.mjs"));
     assert_eq!(dir.parent(), Some(repo.join("native").join(item).as_path()), "{item} run directory is outside native/{item}");
-    let text = std::fs::read_to_string(dir.join(NATIVE_SESSION_FILE)).unwrap_or_default();
-    let field = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix('=')).unwrap_or("").to_string();
-    assert!(field("item") == item && field("key") == key, "{item} has no active session in this run directory");
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
-    assert!(field("expires").parse::<u128>().is_ok_and(|expires| now < expires), "{item} session expired");
-    let ports = field("ports").split(',').filter_map(|p| p.parse().ok()).collect();
-    NativeRun { dir, ports }
+    let ports = native_session(&dir, item, &key, test);
+    let run = NativeRun { dir, item: item.into(), key, test: test.into(), ports };
+    run.path("HOME", "work/home");
+    let tmp = run.exact("work/tmp");
+    assert_eq!(std::env::temp_dir().canonicalize().ok(), Some(tmp), "{item} needs TMPDIR=<run>/work/tmp");
+    run
 }
 
 fn native_env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("set {name}"))
+}
+
+fn native_scratch() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("dbdock-native-gate-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(dir.join("work/tmp")).unwrap();
+    dir.canonicalize().unwrap()
+}
+
+#[test]
+fn native_session_is_bound_to_item_test_dir_and_deadline() {
+    let dir = native_scratch();
+    let other = native_scratch();
+    let key = "a".repeat(64);
+    let file = dir.join(NATIVE_SESSION_FILE);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+    let write = |test: &str, bound: &std::path::Path, expires: u128| {
+        let _ = std::fs::remove_file(&file);
+        let body = format!("item=N4\nkey={key}\ndir={}\ntest={test}\nexpires={expires}\nport.pg=5432\nport.mysql=0\n", bound.display());
+        std::fs::write(&file, body).unwrap();
+    };
+    let refused = |item: &str, test: &str| std::panic::catch_unwind(|| native_session(&dir, item, &key, test)).is_err();
+
+    write("it::native_sql_probe", &dir, now + 60_000);
+    let ports = native_session(&dir, "N4", &key, "it::native_sql_probe");
+    assert_eq!(ports.get("pg"), Some(&5432));
+    assert!(!ports.contains_key("mysql"), "a zero port is not an endpoint");
+    assert!(refused("N4", "it::other_test"), "another test");
+    assert!(refused("N4W", "it::native_sql_probe"), "another item");
+
+    write("", &dir, now + 60_000);
+    assert!(refused("N4", "it::native_sql_probe"), "between steps");
+    write("it::native_sql_probe", &dir, now - 1);
+    assert!(refused("N4", "it::native_sql_probe"), "expired");
+    write("it::native_sql_probe", &other, now + 60_000);
+    assert!(refused("N4", "it::native_sql_probe"), "bound to another run directory");
+
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(other.join("copied"), format!("item=N4\nkey={key}\ndir={}\ntest=t\nexpires={}\n", dir.display(), now + 60_000)).unwrap();
+    std::os::unix::fs::symlink(other.join("copied"), &file).unwrap();
+    assert!(refused("N4", "t"), "a symbolic link is not the session file");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(&other).unwrap();
+}
+
+#[test]
+fn native_paths_must_resolve_inside_the_run() {
+    let dir = native_scratch();
+    let outside = native_scratch();
+    std::fs::create_dir_all(dir.join("work/ssh")).unwrap();
+    std::fs::write(dir.join("work/ssh/known_hosts_pinned"), "").unwrap();
+    std::os::unix::fs::symlink(outside.join("work/tmp"), dir.join("work/transfer")).unwrap();
+    std::os::unix::fs::symlink(outside.join("work"), dir.join("linked")).unwrap();
+    let run = NativeRun { dir: dir.clone(), item: "N6".into(), key: String::new(), test: String::new(), ports: BTreeMap::new() };
+
+    assert_eq!(run.exact("work/ssh/known_hosts_pinned"), dir.join("work/ssh/known_hosts_pinned"));
+    let escapes = |rel: &str| std::panic::catch_unwind(|| run.exact(rel)).is_err();
+    assert!(escapes("work/transfer"), "a symbolic link to another directory");
+    assert!(escapes("linked/tmp"), "a symbolic link on the way");
+    assert!(escapes("work/ssh/../tmp"), "a parent component");
+    assert!(escapes("work/missing"), "a missing path");
+    assert!(std::panic::catch_unwind(|| run.port("redis")).is_err(), "an endpoint the run did not record");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(&outside).unwrap();
 }
 
 /// Loopback forwarder whose links can be cut to simulate a dropped connection.
@@ -2473,16 +2589,16 @@ impl Drop for LoopbackProxy {
 #[ignore = "native item N4; run through scripts/native/cli.mjs"]
 async fn native_sql_probe() {
     use std::time::{Duration, Instant};
-    let run = native_gate("N4");
-    let user = native_env("DBDOCK_NATIVE_DB_USER");
+    let run = native_gate("N4", "it::native_sql_probe");
+    let user = "native_ro";
     let password = native_env("DBDOCK_NATIVE_DB_PASSWORD");
-    assert!(!["postgres", "root"].contains(&user.as_str()), "N4 must use the read-only account");
-    for (kind, var, db, sleep) in [
-        (Kind::Postgres, "DBDOCK_NATIVE_PG_PORT", "postgres", "SELECT pg_sleep(30)"),
-        (Kind::Mysql, "DBDOCK_NATIVE_MY_PORT", "dbdock_test", "SELECT SLEEP(30)"),
+    for (kind, name, db, sleep) in [
+        (Kind::Postgres, "pg", "postgres", "SELECT pg_sleep(30)"),
+        (Kind::Mysql, "mysql", "dbdock_test", "SELECT SLEEP(30)"),
     ] {
-        let proxy = LoopbackProxy::start(run.port(var)).await;
-        let config = cfg(kind, "127.0.0.1", proxy.port, &user, db);
+        run.ensure_active();
+        let proxy = LoopbackProxy::start(run.port(name)).await;
+        let config = cfg(kind, "127.0.0.1", proxy.port, user, db);
         let (sess, version, _) = open_session(&config, pw(&password)).await.expect("connect");
         assert!(!version.is_empty(), "{kind:?} reported no server version");
         let Conn::Sql(conn) = &sess.conn else { panic!("expected SQL session") };
@@ -2535,8 +2651,8 @@ async fn native_redis_edit() {
     use base64::Engine;
     use crate::redis_edit::{self, EditValue, NonceStore, RedisEditError, RedisUpdateRequest, RedisWriteOp};
 
-    let run = native_gate("N4W");
-    let port = run.port("DBDOCK_NATIVE_REDIS_PORT");
+    let run = native_gate("N4W", "it::native_redis_edit");
+    let port = run.port("redis");
     let client = redis::Client::open(format!("redis://127.0.0.1:{port}/")).unwrap();
     let mut admin = client.get_multiplexed_async_connection().await.unwrap();
     let (sess, _, _) = open_session(&cfg(Kind::Redis, "127.0.0.1", port, "", ""), Secrets::default()).await.unwrap();
@@ -2544,12 +2660,14 @@ async fn native_redis_edit() {
     let nonces = NonceStore::default();
     let key = format!("native:edit:{}", uuid::Uuid::new_v4().simple());
     let key_id = STANDARD.encode(&key);
+    run.ensure_active();
     let _: () = redis::cmd("SET").arg(&key).arg("line1\r\nline2").arg("PX").arg(600_000).query_async(&mut admin).await.unwrap();
 
     let snap = redis_edit::snapshot(r, 0, &key_id).await.unwrap();
     assert!(snap.editable, "reason={:?}", snap.reason);
     assert_eq!(snap.value, Some(EditValue::String { text: "line1\r\nline2".into() }));
     let request = |token: String, op| RedisUpdateRequest { db: 0, key_id: key_id.clone(), token, op, confirm_nonce: None };
+    run.ensure_active();
     let updated = redis_edit::update(r, &nonces, "native-dev", request(snap.token, RedisWriteOp::StringSet { text: "edited\r\n".into() }))
         .await
         .unwrap();
@@ -2558,6 +2676,7 @@ async fn native_redis_edit() {
     let ttl: i64 = redis::cmd("PTTL").arg(&key).query_async(&mut admin).await.unwrap();
     assert!(ttl > 0 && ttl <= 600_000, "a value edit must keep the TTL, got {ttl}");
 
+    run.ensure_active();
     let _: () = redis::cmd("SET").arg(&key).arg("remote").arg("KEEPTTL").query_async(&mut admin).await.unwrap();
     let err = redis_edit::update(r, &nonces, "native-dev", request(updated.token, RedisWriteOp::StringSet { text: "stale".into() }))
         .await
@@ -2567,32 +2686,53 @@ async fn native_redis_edit() {
     assert_eq!(value, "remote", "a conflict must keep the concurrent value");
 
     let snap = redis_edit::snapshot(r, 0, &key_id).await.unwrap();
+    run.ensure_active();
     redis_edit::update(r, &nonces, "native-dev", request(snap.token, RedisWriteOp::TtlPersist)).await.unwrap();
     let ttl: i64 = redis::cmd("PTTL").arg(&key).query_async(&mut admin).await.unwrap();
     assert_eq!(ttl, -1);
     let _: i64 = redis::cmd("DEL").arg(&key).query_async(&mut admin).await.unwrap();
 }
 
-/// The SSH items must never reach ~/.ssh, an agent or a user config.
-fn native_ssh_isolation(run: &NativeRun) {
+/// The SSH items must never reach ~/.ssh, an agent or a user config. Returns the
+/// known_hosts file the production code will read, which must be one of the run's own.
+fn native_ssh_isolation(run: &NativeRun) -> (std::path::PathBuf, &'static str) {
     assert!(std::env::var_os("SSH_AUTH_SOCK").is_none(), "N6 refuses to run with SSH_AUTH_SOCK set");
-    let home = std::path::PathBuf::from(native_env("HOME"));
-    assert!(home.starts_with(&run.dir), "N6 needs HOME inside the run directory");
-    assert!(!home.join(".ssh").exists(), "N6 needs a HOME without .ssh");
-    for name in ["DBDOCK_IT_KNOWN_HOSTS", "DBDOCK_IT_KEY"] {
-        assert!(std::path::Path::new(&native_env(name)).starts_with(&run.dir), "{name} must be inside the run directory");
-    }
+    assert!(std::fs::symlink_metadata(run.exact("work/home").join(".ssh")).is_err(), "N6 needs a HOME without .ssh");
+    run.path("DBDOCK_IT_KEY", "work/ssh/id_ed25519");
+    let given = native_env("DBDOCK_IT_KNOWN_HOSTS");
+    let mode = ["pinned", "mismatch", "empty"]
+        .into_iter()
+        .find(|mode| given.ends_with(&format!("/known_hosts_{mode}")))
+        .expect("DBDOCK_IT_KNOWN_HOSTS must name one of the run's known_hosts files");
+    (run.path("DBDOCK_IT_KNOWN_HOSTS", &format!("work/ssh/known_hosts_{mode}")), mode)
 }
 
 fn native_ssh(run: &NativeRun, auth: SshAuth) -> SshConfig {
     SshConfig {
         enabled: true,
         host: "127.0.0.1".into(),
-        port: run.port("DBDOCK_NATIVE_SSH_PORT"),
+        port: run.port("sshd"),
         user: "tunnel".into(),
         auth,
-        key_path: native_env("DBDOCK_IT_KEY"),
+        key_path: run.exact("work/ssh/id_ed25519").to_string_lossy().into_owned(),
     }
+}
+
+/// Reads a harness-written known_hosts file: 0600, and either empty or exactly one
+/// `[127.0.0.1]:<port> ssh-ed25519 <key>` line.
+fn native_known_host(path: &std::path::Path, port: u16) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::symlink_metadata(path).unwrap();
+    assert!(meta.file_type().is_file() && meta.permissions().mode() & 0o777 == 0o600, "{path:?} must be a 0600 file");
+    let text = std::fs::read_to_string(path).unwrap();
+    if text.is_empty() {
+        return None;
+    }
+    let line = text.strip_suffix('\n').filter(|l| !l.contains('\n')).expect("one known_hosts line");
+    let fields: Vec<&str> = line.split(' ').collect();
+    assert_eq!(fields[..2], [format!("[127.0.0.1]:{port}").as_str(), "ssh-ed25519"], "unexpected known_hosts entry");
+    assert_eq!(fields.len(), 3);
+    Some(fields[2].to_string())
 }
 
 #[tokio::test]
@@ -2601,9 +2741,9 @@ async fn native_ssh_tunnel() {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let run = native_gate("N6");
-    native_ssh_isolation(&run);
-    let target = native_env("DBDOCK_NATIVE_SSH_TARGET");
+    let run = native_gate("N6", "it::native_ssh_tunnel");
+    assert_eq!(native_ssh_isolation(&run).1, "pinned");
+    let target = NATIVE_SSH_TARGET.to_string();
     let ssh_password = native_env("DBDOCK_NATIVE_SSH_PASSWORD");
     for (auth, secrets) in [
         (SshAuth::Key, Secrets::default()),
@@ -2642,27 +2782,53 @@ async fn native_ssh_tunnel() {
 #[tokio::test]
 #[ignore = "native item N6; run through scripts/native/cli.mjs"]
 async fn native_ssh_rejects_unpinned_host() {
-    let run = native_gate("N6");
-    native_ssh_isolation(&run);
-    let target = native_env("DBDOCK_NATIVE_SSH_TARGET");
-    let unpinned = native_env("DBDOCK_IT_KNOWN_HOSTS");
-    let pinned = native_env("DBDOCK_NATIVE_PINNED_KNOWN_HOSTS");
-    assert!(std::path::Path::new(&pinned).starts_with(&run.dir) && pinned != unpinned);
-    let open = |known_hosts: &str| {
+    use russh::keys::{Error as KeyError, check_known_hosts_path, parse_public_key_base64};
+
+    let run = native_gate("N6", "it::native_ssh_rejects_unpinned_host");
+    let (unpinned, mode) = native_ssh_isolation(&run);
+    let port = run.port("sshd");
+    let pinned = run.exact("work/ssh/known_hosts_pinned");
+    let server = parse_public_key_base64(&native_known_host(&pinned, port).expect("pinned entry")).unwrap();
+    let classify = |path: &std::path::Path| check_known_hosts_path("127.0.0.1", port, &server, path);
+    assert!(matches!(classify(&pinned), Ok(true)), "the pinned file must trust the server key");
+
+    // Each refusal cause is established on its own before the production path is exercised.
+    match mode {
+        "mismatch" => {
+            let other = parse_public_key_base64(&native_known_host(&unpinned, port).expect("mismatch entry")).unwrap();
+            assert!(other != server, "the mismatch file must record a different key");
+            assert!(matches!(classify(&unpinned), Err(KeyError::KeyChanged { line: 1 })), "expected KeyChanged");
+        }
+        "empty" => {
+            assert_eq!(native_known_host(&unpinned, port), None);
+            assert!(matches!(classify(&unpinned), Ok(false)), "an empty file must have no record");
+        }
+        _ => panic!("N6 rejects only the mismatch and empty files, not {mode}"),
+    }
+    // A directory in place of the file is a read error, a third cause distinct from both.
+    let unreadable = run.exact("work/tmp").join(format!("known_hosts_dir_{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir(&unreadable).unwrap();
+    let read_error = classify(&unreadable);
+    assert!(matches!(read_error, Err(ref e) if !matches!(e, KeyError::KeyChanged { .. })), "expected a read error, got {read_error:?}");
+
+    let open = |known_hosts: &std::path::Path| {
         // SAFETY: the harness runs one test per process with --test-threads=1 on a
         // current-thread runtime, so nothing reads the environment concurrently.
         unsafe { std::env::set_var("DBDOCK_IT_KNOWN_HOSTS", known_hosts) };
-        let (ssh, target) = (native_ssh(&run, SshAuth::Key), target.clone());
-        async move { crate::ssh::open(&ssh, None, None, target, 6379).await }
+        let ssh = native_ssh(&run, SshAuth::Key);
+        async move { crate::ssh::open(&ssh, None, None, NATIVE_SSH_TARGET.into(), 6379).await }
     };
     // The same endpoint accepts the pinned key before and after, so the refusal
     // comes from the host key check rather than an unreachable server.
     drop(open(&pinned).await.expect("the pinned host key must connect"));
-    let e = open(&unpinned).await.err().expect("a host key that is not pinned must be refused");
-    let chain = format!("{e:#}");
-    assert!(chain.contains("Unknown server key") && !chain.contains("authentication"), "{chain}");
+    for refused in [&unpinned, &unreadable] {
+        let e = open(refused).await.err().expect("a host key that is not pinned must be refused");
+        let chain = format!("{e:#}");
+        assert!(chain.contains("Unknown server key") && !chain.contains("authentication"), "{chain}");
+    }
     drop(open(&pinned).await.expect("the pinned host key must still connect"));
     unsafe { std::env::set_var("DBDOCK_IT_KNOWN_HOSTS", &unpinned) };
+    std::fs::remove_dir(&unreadable).unwrap();
 }
 
 #[tokio::test]
@@ -2671,7 +2837,7 @@ async fn native_ssh_timeout_and_cancel() {
     use std::time::{Duration, Instant};
     use tokio::io::AsyncReadExt;
 
-    let run = native_gate("N6");
+    let run = native_gate("N6", "it::native_ssh_timeout_and_cancel");
     native_ssh_isolation(&run);
     // A loopback peer that accepts but never sends an SSH banner.
     let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

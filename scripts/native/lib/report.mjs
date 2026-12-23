@@ -27,12 +27,12 @@ export function createReport({ item, runId, redact }) {
   };
 }
 
-/** `passed` only when preflight, every declared step and the cleanup passed. */
-export function verdict(item, results) {
+/** `passed` only when preflight, every declared step and the cleanup passed, and nothing interrupted the run. */
+export function verdict(item, results, { interrupted = null } = {}) {
   const ids = ["preflight", ...item.steps.map((s) => s.id), "cleanup"];
   const statuses = ids.map((id) => results.get(id)?.status ?? "not-run");
   if (statuses.includes("failed")) return "failed";
-  if (statuses.every((s) => s === "passed")) return "passed";
+  if (!interrupted && statuses.every((s) => s === "passed")) return "passed";
   return "incomplete";
 }
 
@@ -59,13 +59,13 @@ export function renderSummary({ item, runId, results, verdict: v, startedAt, fin
     `- 开始：${startedAt}`,
     `- 结束：${finishedAt}`,
     ...(interrupted ? [`- 中断：${interrupted}（其后步骤记为 not-run）`] : []),
-    `- 判定规则：核验、声明的每一步及回收均为 passed 才算通过；未执行、跳过、缺证据或首个失败之后的步骤均不算通过。`,
+    `- 判定规则：核验、声明的每一步及回收均为 passed 且未被中断才算通过；未执行、跳过、缺证据、授权过期或首个失败之后的步骤均不算通过。`,
     "",
     "| 步骤 | 内容 | 方式 | 结果 | 证据（已脱敏） |",
     "| --- | --- | --- | --- | --- |",
     ...rows,
     "",
-    left.length ? `## 未回收资源\n\n${left.map((c) => `- ${c.kind} ${c.name}：${c.status}`).join("\n")}` : "## 回收\n\n本轮登记的资源均已回收或确认不存在。",
+    left.length ? `## 未回收资源（需人工核对后恢复；保留的锁会阻止该账户的下一轮运行）\n\n${left.map((c) => `- ${c.kind} ${c.name}：${c.status}`).join("\n")}` : "## 回收\n\n本轮登记的资源均已回收或确认不存在。",
     "",
     "## 限制",
     "",

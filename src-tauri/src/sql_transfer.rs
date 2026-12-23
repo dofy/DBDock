@@ -1677,12 +1677,15 @@ mod tests {
 
     /// Native item N7: filtered export, abort and residue checks on a real server.
     /// The table and directory are removed even when a check fails.
-    async fn filtered_export_real_server(db: SqlPool, schema: &str) {
+    async fn filtered_export_real_server(run: &crate::it::NativeRun, db: SqlPool, schema: &str) {
         use futures::FutureExt;
         let table = format!("dbdock_native_{}", uuid::Uuid::new_v4().simple());
         let target = db.table_ref(schema, &table);
-        let dir = temp_dir();
-        let outcome = std::panic::AssertUnwindSafe(filtered_export_checks(&db, schema, &table, &target, &dir))
+        // Not temp_dir(): the output stays in the run's own work/tmp, whatever TMPDIR says.
+        let dir = run.exact("work/tmp").join(format!("dbdock-transfer-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        run.ensure_active();
+        let outcome = std::panic::AssertUnwindSafe(filtered_export_checks(run, &db, schema, &table, &target, &dir))
             .catch_unwind()
             .await;
         let dropped = db.execute(format!("DROP TABLE IF EXISTS {target}")).await;
@@ -1693,7 +1696,7 @@ mod tests {
         dropped.unwrap();
     }
 
-    async fn filtered_export_checks(db: &SqlPool, schema: &str, table: &str, target: &str, dir: &std::path::Path) {
+    async fn filtered_export_checks(run: &crate::it::NativeRun, db: &SqlPool, schema: &str, table: &str, target: &str, dir: &std::path::Path) {
         db.execute(format!("CREATE TABLE {target} (id INTEGER PRIMARY KEY, label VARCHAR(40))"))
             .await
             .unwrap();
@@ -1717,6 +1720,7 @@ mod tests {
                 (json!({"filter":"id < 0","orderDesc":false}), &none),
                 (json!({"visualFilter":visual,"orderBy":"id","orderDesc":true}), &matching),
             ] {
+                run.ensure_active();
                 std::fs::write(&path, "previous").unwrap();
                 let mut progress = Vec::new();
                 let pending = db
@@ -1747,6 +1751,7 @@ mod tests {
         }
 
         // Abort after the first progress report: the destination and directory stay unchanged.
+        run.ensure_active();
         std::fs::write(&path, "previous").unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::select! {
@@ -1779,18 +1784,18 @@ mod tests {
     #[tokio::test]
     #[ignore = "native item N7; run through scripts/native/cli.mjs"]
     async fn postgres_filtered_export_real_server() {
-        let run = crate::it::native_gate("N7");
-        let url = run.url("DBDOCK_TEST_POSTGRES_URL");
+        let run = crate::it::native_gate("N7", "sql_transfer::tests::postgres_filtered_export_real_server");
+        let url = run.sql_url("postgres", "postgres", "DBDOCK_NATIVE_ADMIN_PASSWORD");
         let db = PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
-        filtered_export_real_server(SqlPool::BrowserPg(db), "public").await;
+        filtered_export_real_server(&run, SqlPool::BrowserPg(db), "public").await;
     }
 
     #[tokio::test]
     #[ignore = "native item N7; run through scripts/native/cli.mjs"]
     async fn mysql_filtered_export_real_server() {
-        let run = crate::it::native_gate("N7");
-        let url = run.url("DBDOCK_TEST_MYSQL_URL");
+        let run = crate::it::native_gate("N7", "sql_transfer::tests::mysql_filtered_export_real_server");
+        let url = run.sql_url("mysql", "root", "DBDOCK_NATIVE_ADMIN_PASSWORD");
         let db = MySqlPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
-        filtered_export_real_server(SqlPool::BrowserMy(db), "dbdock_test").await;
+        filtered_export_real_server(&run, SqlPool::BrowserMy(db), "dbdock_test").await;
     }
 }

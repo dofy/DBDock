@@ -1,5 +1,5 @@
 // Dry-run rendering. Works only on the static item data: no environment, files or tools.
-import { CLAIMS_DIR, GROUPS, IMAGES, ITEMS, ITEM_IDS, LOCK_FILE, REPO } from "./items.mjs";
+import { AUTH_BOUNDARIES, CLAIMS_DIR, GROUPS, IMAGES, ITEMS, ITEM_IDS, LOCK_FILE, OWNER_CLAIMS_DIR, REPO } from "./items.mjs";
 import { CI_VARS, GRANT_ENV, MAX_GRANT_MS, requiredAcks } from "./guard.mjs";
 
 const TOUCH_LABELS = {
@@ -27,6 +27,7 @@ export function planJson(items) {
     dryRun: true,
     note: "Plan only. Nothing was started, created, read or changed.",
     groups: Object.values(GROUPS),
+    authorizationBoundaries: AUTH_BOUNDARIES,
     items: items.map(({ id, title, section8, group, prerequisites, touches, steps, limitations }) => ({
       id, title, section8, group, prerequisites, touches, limitations,
       images: imagesOf({ steps }),
@@ -53,15 +54,25 @@ export function renderPlan(items) {
     out.push("");
     for (const item of members) renderItem(item, out);
   }
+  out.push("== Authorization boundaries (per run)");
+  for (const line of AUTH_BOUNDARIES) out.push(`   - ${line}`);
+  out.push("");
   out.push("== Real runs (each needs its own owner authorization; groups are scheduling advice, not authorization)");
   out.push(`   node scripts/native/cli.mjs run --item <ID> --authorization <file>`);
   out.push(`   Requires ${GRANT_ENV}=<ID>:<token>, an interactive terminal, a clean checkout at the authorized commit,`);
   out.push(`   and the typed confirmation phrase within 120 s. Refuses under ${CI_VARS.slice(0, 4).join(", ")}… or any package script.`);
   out.push(`   Grant window ≤ ${MAX_GRANT_MS / 3600000} h; repo ${REPO}; unknown authorization fields or scope keys are refused.`);
-  out.push(`   After the phrase the token is claimed atomically in ${CLAIMS_DIR}/<sha256> and <authorization>.used;`);
+  out.push("   After the phrase the commit and tree are re-read, then the token is claimed atomically in");
+  out.push(`   ~/${OWNER_CLAIMS_DIR}/<sha256> (shared by every checkout of the account), ${CLAIMS_DIR}/<sha256> and <authorization>.used;`);
   out.push("   a run that is later refused by isolation checks still consumes it.");
+  out.push("   The grant expiry is re-checked before preflight, every step, launch, container and test; once expired only cleanup runs.");
+  out.push("   Rust tests accept only a session bound to this run directory, the one test being run, named ports and a deadline");
+  out.push("   no later than the grant or the 20-minute step limit; paths must resolve exactly to <run>/work/... .");
   out.push(`   Desktop items hold ~/${LOCK_FILE} in the test account for the whole run.`);
-  out.push("   Ctrl+C / SIGTERM / SIGHUP: stop the step loop, stop child process groups, then clean up and write the report once.");
+  out.push("   Ctrl+C / SIGTERM / SIGHUP: stop the step loop and child process groups; if the loop has not stopped within 60 s,");
+  out.push("   keep every resource except the session file and report manual recovery. An interrupted run is never \"passed\".");
+  out.push("   The app under test is a separately approved, prebuilt and verified package copied only into the test account;");
+  out.push("   never run pnpm install:local or any build on the test machine to provision it.");
   out.push(`   Print a template: node scripts/native/cli.mjs template <ID>`);
   return out.join("\n");
 }
@@ -72,9 +83,12 @@ function manualLines(action) {
     const tag = action.phases.length > 1 ? `阶段 ${i + 1}：` : "";
     for (const line of phase.instructions) lines.push(`${tag}${line}`);
     if (phase.sample) lines.push(`${tag}采样：Enter 后 ${phase.sample.afterMs / 1000} 秒检查 ${phase.sample.live.map((c) => c.type).join("、")}`);
-    for (const q of phase.questions ?? []) lines.push(`${tag}枚举：${q.q}（${q.options.length} 个选项，须选第 ${q.expect} 项）`);
-    if (phase.token) lines.push(`${tag}挑战值：${phase.token.q}（只记录是否一致）`);
-    if (phase.checks?.length) lines.push(`${tag}事后核验：${phase.checks.map((c) => c.type).join("、")}${phase.listener ? "（监听器按阶段增量，5 秒稳定窗口）" : ""}`);
+    // The expected option is never printed: the plan is read by the same operator who answers.
+    for (const q of phase.questions ?? []) lines.push(`${tag}枚举：${q.q}（${q.options.length} 个选项）`);
+    for (const token of [phase.token, ...(phase.tokens ?? [])].filter(Boolean)) lines.push(`${tag}挑战值：${token.q}（只记录是否一致）`);
+    if (phase.before?.length) lines.push(`${tag}阶段前：${phase.before.map((b) => b.type).join("、")}`);
+    if (phase.listener) lines.push(`${tag}监听器：阶段开始前 5 秒静默基线，结束后 5 秒稳定窗口，按阶段增量计数`);
+    if (phase.checks?.length) lines.push(`${tag}事后核验：${phase.checks.map((c) => c.type).join("、")}`);
   }
   return lines;
 }
@@ -119,6 +133,7 @@ export function authorizationTemplate(item) {
   if (item.group === "mac-idle") {
     scope.testAccount = "dbdock-native-qa";
     scope.app = "/Users/dbdock-native-qa/Applications/DBDock.app";
+    scope.appSha256 = "<SHA-256 of the approved build's Contents/MacOS executable>";
     scope.testKeychain = "/Users/dbdock-native-qa/Library/Keychains/dbdock-native-test.keychain-db";
     if (item.id === "N2") scope.clipboard = true;
     if (item.id === "N5") scope.voiceOverCapture = false;

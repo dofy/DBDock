@@ -129,7 +129,19 @@ export function createSystem({ stdin = process.stdin, stdout = process.stdout } 
       async lstat(p) {
         try {
           const s = await fsp.lstat(p);
-          return { symlink: s.isSymbolicLink(), dir: s.isDirectory(), file: s.isFile(), socket: s.isSocket(), mode: s.mode & 0o777 };
+          return {
+            symlink: s.isSymbolicLink(), dir: s.isDirectory(), file: s.isFile(), socket: s.isSocket(), mode: s.mode & 0o777,
+            uid: s.uid, dev: s.dev, ino: s.ino, birthtimeMs: s.birthtimeMs,
+          };
+        } catch (error) {
+          if (error.code === "ENOENT") return null;
+          throw error;
+        }
+      },
+      /** Canonical path, or null when it does not exist; other errors propagate. */
+      async realpath(p) {
+        try {
+          return await fsp.realpath(p);
         } catch (error) {
           if (error.code === "ENOENT") return null;
           throw error;
@@ -216,17 +228,22 @@ function listen(server, stats, sockets) {
   });
 }
 
-/** Loopback PostgreSQL stand-in: counts connections, keeps received passwords in memory, then refuses. */
-export function fakePostgres(message) {
+/**
+ * Loopback PostgreSQL stand-in: counts connections, keeps received passwords in memory, then refuses.
+ * Each connection keeps the message current when it was accepted, so a late connection from an
+ * earlier phase cannot show a later phase's challenge.
+ */
+export async function fakePostgres(message) {
   const stats = { accepts: 0, passwords: [] };
   const sockets = new Set();
+  let current = message;
   const server = createServer((socket) => {
     stats.accepts++;
     sockets.add(socket);
     socket.setTimeout(10000, () => socket.destroy());
     socket.on("close", () => sockets.delete(socket));
     socket.on("error", () => {});
-    const state = { buffer: Buffer.alloc(0), stage: "startup", message };
+    const state = { buffer: Buffer.alloc(0), stage: "startup", message: current };
     socket.on("data", (chunk) => {
       const { replies, password, end } = pgFixtureFeed(state, chunk);
       if (password !== undefined) stats.passwords.push(password);
@@ -234,7 +251,8 @@ export function fakePostgres(message) {
       if (end) socket.end();
     });
   });
-  return listen(server, stats, sockets);
+  const listener = await listen(server, stats, sockets);
+  return { ...listener, setMessage: (next) => (current = next) };
 }
 
 /** Loopback endpoint that accepts and immediately closes, for a synthetic connection error. */
