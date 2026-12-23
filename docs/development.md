@@ -107,6 +107,18 @@ uses `$HOME/.ssh/config` and requires an editable host. It is also opt-in.
 
 For isolated SSH fixtures, set `DBDOCK_IT_KNOWN_HOSTS` to the pinned test host key file and `DBDOCK_IT_KEY` to the test identity. Set `DBDOCK_IT_SQLITE` to the disposable SQLite file.
 
+### Native verification (N1–N7)
+
+The native items in [§8 of the regression checklist](ui-upgrade/regression-1.5.0.md#八原生验证均未执行须经-owner-单独授权) run only through `scripts/native/cli.mjs`, one item per run, after a separate owner grant.
+
+```bash
+pnpm native:plan            # dry run: steps, touch lists and cleanup for N1–N7
+pnpm native:plan N2 --json  # one item as JSON
+node scripts/native/cli.mjs template N4   # authorization template
+```
+
+`plan` and `template` only print. A real run needs `node scripts/native/cli.mjs run --item <ID> --authorization <file>`, `DBDOCK_NATIVE_AUTHORIZATION=<ID>:<token>`, an interactive terminal and a typed confirmation phrase. It refuses under CI or any package script, and each token works once. N4, N6 and N7 run `#[ignore]` Rust tests against loopback-only temporary containers and need no desktop. N1, N2, N3 and N5 need an idle Mac and a dedicated `dbdock-native*` macOS account whose only keychain is the declared test keychain. Results stay in the ignored `native/<ID>/<runId>/` directory. The native Rust tests panic unless the harness started them for that item.
+
 ### AI query scenarios
 
 The AI query scenario suite runs the configured local Ollama model through the normal assistant pipeline and compares executed results against a seeded dataset. SQLite runs in memory. The same cases run on read-only sessions against disposable PostgreSQL or MySQL databases named `dbdock_scenarios`: load [the SQL fixture](../src-tauri/src/ai/grounded/scenarios.sql) first and set `DBDOCK_SCENARIO_PG_PORT` or `DBDOCK_SCENARIO_MY_PORT`. For this larger dataset, the lightweight D1 REST fixture uses in-memory SQLite. Run `python3 tests/fixtures/ai_d1_scenarios.py` and set `DBDOCK_IT_D1_PORT` to its printed loopback port. Set one fixture port at a time.

@@ -1,0 +1,20 @@
+Port 22
+HostKey /etc/ssh/ssh_host_ed25519_key
+PermitRootLogin no
+AllowUsers tunnel
+PubkeyAuthentication yes
+PasswordAuthentication yes
+KbdInteractiveAuthentication no
+AuthorizedKeysFile .ssh/authorized_keys
+# Only the run's private Redis may be reached through the tunnel.
+AllowTcpForwarding local
+PermitOpen native-redis:6379
+AllowAgentForwarding no
+AllowStreamLocalForwarding no
+GatewayPorts no
+PermitTunnel no
+X11Forwarding no
+PermitTTY no
+ForceCommand /bin/false
+PidFile /run/sshd.pid
+LogLevel VERBOSE

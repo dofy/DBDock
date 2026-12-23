@@ -2374,3 +2374,284 @@ async fn redis_edit_skewed_list_real_server() {
 
     let _: i64 = redis::cmd("DEL").arg(&key).query_async(&mut admin).await.unwrap();
 }
+
+// Native verification items (docs/ui-upgrade/regression-1.5.0.md §8). Each test is
+// started only by `scripts/native/cli.mjs run` after an owner grant for that item.
+
+const NATIVE_RUN_MARKER: &str = ".dbdock-native-owner";
+
+/// Panics unless the harness started this process for `item` inside its run directory.
+pub(crate) fn native_gate(item: &str) -> std::path::PathBuf {
+    for ci in ["CI", "GITHUB_ACTIONS", "BUILDKITE", "GITLAB_CI", "TF_BUILD", "JENKINS_URL"] {
+        assert!(std::env::var_os(ci).is_none(), "{item} refuses to run when {ci} is set");
+    }
+    let grant = std::env::var("DBDOCK_NATIVE_GRANT").unwrap_or_default();
+    let digest = grant.split_once(':').and_then(|(id, digest)| {
+        (id == item && digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())).then_some(digest)
+    });
+    let Some(digest) = digest else {
+        panic!("{item} is a native verification item; start it with scripts/native/cli.mjs run");
+    };
+    let run = std::path::PathBuf::from(std::env::var_os("DBDOCK_NATIVE_RUN_DIR").unwrap_or_default());
+    let marker = std::fs::read_to_string(run.join(NATIVE_RUN_MARKER)).unwrap_or_default();
+    let mut lines = marker.lines();
+    assert!(
+        run.is_absolute()
+            && lines.next() == Some(format!("item={item}").as_str())
+            && lines.next() == Some(format!("grant={digest}").as_str()),
+        "{item} needs the run directory created by scripts/native/cli.mjs"
+    );
+    run
+}
+
+fn native_env(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| panic!("set {name}"))
+}
+
+fn native_port(name: &str) -> u16 {
+    let port: u16 = native_env(name).parse().unwrap_or_else(|_| panic!("{name} must be a port"));
+    assert_ne!(port, 0, "{name} must be a port");
+    port
+}
+
+/// Loopback forwarder whose links can be cut to simulate a dropped connection.
+struct LoopbackProxy {
+    port: u16,
+    online: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LoopbackProxy {
+    async fn start(upstream: u16) -> Self {
+        use tokio::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (online, availability) = tokio::sync::watch::channel(true);
+        let task = tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let mut availability = availability.clone();
+                tokio::spawn(async move {
+                    if !*availability.borrow_and_update() {
+                        return;
+                    }
+                    let Ok(mut server) = TcpStream::connect(("127.0.0.1", upstream)).await else { return };
+                    tokio::select! {
+                        _ = availability.changed() => {}
+                        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                    }
+                });
+            }
+        });
+        Self { port, online, task }
+    }
+}
+
+impl Drop for LoopbackProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[tokio::test]
+#[ignore = "native item N4; run through scripts/native/cli.mjs"]
+async fn native_sql_probe() {
+    use std::time::{Duration, Instant};
+    native_gate("N4");
+    let password = native_env("DBDOCK_NATIVE_DB_PASSWORD");
+    for (kind, var, user, db, sleep) in [
+        (Kind::Postgres, "DBDOCK_NATIVE_PG_PORT", "postgres", "postgres", "SELECT pg_sleep(30)"),
+        (Kind::Mysql, "DBDOCK_NATIVE_MY_PORT", "root", "dbdock_test", "SELECT SLEEP(30)"),
+    ] {
+        let proxy = LoopbackProxy::start(native_port(var)).await;
+        let config = cfg(kind, "127.0.0.1", proxy.port, user, db);
+        let (sess, version, _) = open_session(&config, pw(&password)).await.expect("connect");
+        assert!(!version.is_empty(), "{kind:?} reported no server version");
+        let Conn::Sql(conn) = &sess.conn else { panic!("expected SQL session") };
+        let p = &conn.pool;
+        assert_eq!(p.execute("SELECT 1 AS one".into()).await.unwrap()[0].rows.len(), 1);
+        assert!(conn.can_cancel_query(), "{kind:?} must support query cancellation");
+
+        let started = Instant::now();
+        let (result, cancelled) = tokio::join!(p.execute(sleep.into()), async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            conn.cancel().await
+        });
+        cancelled.expect("cancel request");
+        assert!(started.elapsed() < Duration::from_secs(15), "{kind:?} cancel did not stop the query");
+        // A bare MySQL SLEEP reports cancellation as a result value.
+        if kind == Kind::Postgres {
+            assert!(result.is_err(), "cancelled PostgreSQL query must fail");
+        }
+        assert_eq!(p.execute("SELECT 2 AS two".into()).await.unwrap().len(), 1);
+
+        proxy.online.send_replace(false);
+        let cut = tokio::time::timeout(Duration::from_secs(90), p.execute("SELECT 3 AS three".into())).await;
+        assert!(matches!(cut, Ok(Err(_))), "{kind:?} must report a dropped link instead of hanging or succeeding");
+        drop(sess);
+        proxy.online.send_replace(true);
+        let (again, _, _) = open_session(&config, pw(&password)).await.expect("reconnect after restore");
+        let Conn::Sql(conn) = &again.conn else { panic!("expected SQL session") };
+        assert_eq!(conn.pool.execute("SELECT 4 AS four".into()).await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+#[ignore = "native item N4; run through scripts/native/cli.mjs"]
+async fn native_redis_edit() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use crate::redis_edit::{self, EditValue, NonceStore, RedisEditError, RedisUpdateRequest, RedisWriteOp};
+
+    native_gate("N4");
+    let port = native_port("DBDOCK_NATIVE_REDIS_PORT");
+    let client = redis::Client::open(format!("redis://127.0.0.1:{port}/")).unwrap();
+    let mut admin = client.get_multiplexed_async_connection().await.unwrap();
+    let (sess, _, _) = open_session(&cfg(Kind::Redis, "127.0.0.1", port, "", ""), Secrets::default()).await.unwrap();
+    let Conn::Redis(r) = &sess.conn else { panic!("expected Redis session") };
+    let nonces = NonceStore::default();
+    let key = format!("native:edit:{}", uuid::Uuid::new_v4().simple());
+    let key_id = STANDARD.encode(&key);
+    let _: () = redis::cmd("SET").arg(&key).arg("line1\r\nline2").arg("PX").arg(600_000).query_async(&mut admin).await.unwrap();
+
+    let snap = redis_edit::snapshot(r, 0, &key_id).await.unwrap();
+    assert!(snap.editable, "reason={:?}", snap.reason);
+    assert_eq!(snap.value, Some(EditValue::String { text: "line1\r\nline2".into() }));
+    let request = |token: String, op| RedisUpdateRequest { db: 0, key_id: key_id.clone(), token, op, confirm_nonce: None };
+    let updated = redis_edit::update(r, &nonces, "native-dev", request(snap.token, RedisWriteOp::StringSet { text: "edited\r\n".into() }))
+        .await
+        .unwrap();
+    let value: String = redis::cmd("GET").arg(&key).query_async(&mut admin).await.unwrap();
+    assert_eq!(value, "edited\r\n");
+    let ttl: i64 = redis::cmd("PTTL").arg(&key).query_async(&mut admin).await.unwrap();
+    assert!(ttl > 0 && ttl <= 600_000, "a value edit must keep the TTL, got {ttl}");
+
+    let _: () = redis::cmd("SET").arg(&key).arg("remote").arg("KEEPTTL").query_async(&mut admin).await.unwrap();
+    let err = redis_edit::update(r, &nonces, "native-dev", request(updated.token, RedisWriteOp::StringSet { text: "stale".into() }))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RedisEditError::Conflict { .. }), "expected a conflict, got {err:?}");
+    let value: String = redis::cmd("GET").arg(&key).query_async(&mut admin).await.unwrap();
+    assert_eq!(value, "remote", "a conflict must keep the concurrent value");
+
+    let snap = redis_edit::snapshot(r, 0, &key_id).await.unwrap();
+    redis_edit::update(r, &nonces, "native-dev", request(snap.token, RedisWriteOp::TtlPersist)).await.unwrap();
+    let ttl: i64 = redis::cmd("PTTL").arg(&key).query_async(&mut admin).await.unwrap();
+    assert_eq!(ttl, -1);
+    let _: i64 = redis::cmd("DEL").arg(&key).query_async(&mut admin).await.unwrap();
+}
+
+/// The SSH items must never reach ~/.ssh, an agent or a user config.
+fn native_ssh_isolation(run: &std::path::Path) {
+    assert!(std::env::var_os("SSH_AUTH_SOCK").is_none(), "N6 refuses to run with SSH_AUTH_SOCK set");
+    let home = std::path::PathBuf::from(native_env("HOME"));
+    assert!(home.starts_with(run), "N6 needs HOME inside the run directory");
+    assert!(!home.join(".ssh").exists(), "N6 needs a HOME without .ssh");
+    for name in ["DBDOCK_IT_KNOWN_HOSTS", "DBDOCK_IT_KEY"] {
+        assert!(std::path::Path::new(&native_env(name)).starts_with(run), "{name} must be inside the run directory");
+    }
+}
+
+fn native_ssh(auth: SshAuth) -> SshConfig {
+    SshConfig {
+        enabled: true,
+        host: "127.0.0.1".into(),
+        port: native_port("DBDOCK_NATIVE_SSH_PORT"),
+        user: "tunnel".into(),
+        auth,
+        key_path: native_env("DBDOCK_IT_KEY"),
+    }
+}
+
+#[tokio::test]
+#[ignore = "native item N6; run through scripts/native/cli.mjs"]
+async fn native_ssh_tunnel() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let run = native_gate("N6");
+    native_ssh_isolation(&run);
+    let target = native_env("DBDOCK_NATIVE_SSH_TARGET");
+    let ssh_password = native_env("DBDOCK_NATIVE_SSH_PASSWORD");
+    for (auth, secrets) in [
+        (SshAuth::Key, Secrets::default()),
+        (SshAuth::Password, Secrets { ssh_password: Some(ssh_password.clone()), ..Default::default() }),
+    ] {
+        let mut c = cfg(Kind::Redis, &target, 6379, "", "");
+        c.ssh = native_ssh(auth);
+        let (sess, version, _) = open_session(&c, secrets).await.expect("Redis through the SSH tunnel");
+        assert!(!version.is_empty());
+        let Conn::Redis(r) = &sess.conn else { panic!("expected Redis session") };
+        r.dbsize().await.unwrap();
+    }
+
+    let mut c = cfg(Kind::Redis, &target, 6379, "", "");
+    c.ssh = native_ssh(SshAuth::Password);
+    let bad = Secrets { ssh_password: Some(format!("{ssh_password}-wrong")), ..Default::default() };
+    let e = open_session(&c, bad).await.err().expect("wrong SSH password must fail");
+    assert!(format!("{e:#}").contains("SSH authentication failed"), "{e:#}");
+
+    let tunnel = crate::ssh::open(&native_ssh(SshAuth::Key), None, None, target.clone(), 6379).await.unwrap();
+    let local = tunnel.local_port;
+    let mut link = tokio::net::TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+    link.write_all(b"PING\r\n").await.unwrap();
+    let mut reply = [0u8; 7];
+    tokio::time::timeout(Duration::from_secs(5), link.read_exact(&mut reply)).await.unwrap().unwrap();
+    assert_eq!(&reply, b"+PONG\r\n");
+    drop(link);
+    drop(tunnel);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while tokio::net::TcpStream::connect(("127.0.0.1", local)).await.is_ok() {
+        assert!(std::time::Instant::now() < deadline, "a dropped tunnel must release its local port");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "native item N6; run through scripts/native/cli.mjs"]
+async fn native_ssh_rejects_unpinned_host() {
+    let run = native_gate("N6");
+    native_ssh_isolation(&run);
+    let target = native_env("DBDOCK_NATIVE_SSH_TARGET");
+    let e = crate::ssh::open(&native_ssh(SshAuth::Key), None, None, target, 6379).await.err()
+        .expect("a host key that is not pinned must be refused");
+    assert!(format!("{e:#}").contains("Verify the host key"), "{e:#}");
+}
+
+#[tokio::test]
+#[ignore = "native item N6; run through scripts/native/cli.mjs"]
+async fn native_ssh_timeout_and_cancel() {
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncReadExt;
+
+    let run = native_gate("N6");
+    native_ssh_isolation(&run);
+    // A loopback peer that accepts but never sends an SSH banner.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut ssh = native_ssh(SshAuth::Key);
+    ssh.port = silent.local_addr().unwrap().port();
+
+    let started = Instant::now();
+    let open = crate::ssh::open(&ssh, None, None, "127.0.0.1".into(), 9);
+    let (result, accepted) = tokio::join!(open, silent.accept());
+    let e = result.err().expect("a silent peer must time out");
+    assert!(format!("{e:#}").contains("timed out"), "{e:#}");
+    assert!((14..=30).contains(&started.elapsed().as_secs()), "timeout took {:?}", started.elapsed());
+    drop(accepted);
+
+    let pending = tokio::spawn({
+        let ssh = ssh.clone();
+        async move { crate::ssh::open(&ssh, None, None, "127.0.0.1".into(), 9).await.map(|_| ()) }
+    });
+    let (mut peer, _) = silent.accept().await.unwrap();
+    pending.abort();
+    let mut buf = [0u8; 256];
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match peer.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }).await;
+    assert!(closed.is_ok(), "a cancelled SSH connect must close its socket");
+}

@@ -301,4 +301,36 @@ mod tests {
             .unwrap();
         assert!(without_secrets[0].secrets.is_none());
     }
+
+    #[test]
+    #[ignore = "native item N7; run through scripts/native/cli.mjs"]
+    fn encrypted_export_file_roundtrip_on_disk() {
+        use std::os::unix::fs::PermissionsExt;
+        let run = crate::it::native_gate("N7");
+        let dir = std::path::PathBuf::from(std::env::var("DBDOCK_NATIVE_TRANSFER_DIR").unwrap());
+        assert!(dir.starts_with(&run), "the transfer directory must be inside the run directory");
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "the transfer directory must start empty");
+        let path = dir.join("connections.json");
+        let secret = format!("native-{}", uuid::Uuid::new_v4().simple());
+        let mut exported = item("native");
+        exported.secrets = Some(ExportSecrets { password: Some(secret.clone()), ..Default::default() });
+
+        let env = encrypt(&[exported], "native passphrase").unwrap();
+        write_private(&path, &serde_json::to_string_pretty(&env).unwrap()).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(&secret));
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file may remain");
+        let info = inspect(&path).unwrap();
+        assert!(info.encrypted);
+        assert_eq!(info.count, None);
+
+        let back = decrypt(read_envelope(&path).unwrap(), Some("native passphrase")).unwrap();
+        assert_eq!(back[0].secrets.as_ref().unwrap().password.as_deref(), Some(secret.as_str()));
+        let wrong = decrypt(read_envelope(&path).unwrap(), Some("wrong")).unwrap_err();
+        assert!(wrong.to_string().contains("wrong passphrase"));
+        assert!(decrypt(read_envelope(&path).unwrap(), None).is_err());
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+    }
 }

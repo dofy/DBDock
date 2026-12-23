@@ -1674,4 +1674,109 @@ mod tests {
             .unwrap();
         exercise(SqlPool::BrowserMy(db), "dbdock_test").await;
     }
+
+    /// Native item N7: filtered export, abort and residue checks on a real server.
+    async fn filtered_export_real_server(db: SqlPool, schema: &str) {
+        crate::it::native_gate("N7");
+        let table = format!("dbdock_native_{}", uuid::Uuid::new_v4().simple());
+        let target = db.table_ref(schema, &table);
+        db.execute(format!("CREATE TABLE {target} (id INTEGER PRIMARY KEY, label VARCHAR(40))"))
+            .await
+            .unwrap();
+        let label = |n: i64| if n > 2 { "a%_!" } else { "axb" };
+        for chunk in (1..=5003i64).collect::<Vec<_>>().chunks(500) {
+            let values: Vec<String> = chunk.iter().map(|n| format!("({n}, '{}')", label(*n))).collect();
+            db.execute(format!("INSERT INTO {target} (id, label) VALUES {}", values.join(",")))
+                .await
+                .unwrap();
+        }
+        let visual = json!({"matchAny":false,"conditions":[
+            {"column":"label","operator":"contains","value":"%_!"},
+            {"column":"id","operator":"isNotNull","value":""}
+        ]});
+        let matching: Vec<Value> = (3..=5003i64).rev().map(|n| json!([n, "a%_!"])).collect();
+        let none: Vec<Value> = Vec::new();
+        let dir = temp_dir();
+        let path = dir.join("result");
+
+        for format in [ExportFormat::Csv, ExportFormat::Json] {
+            for (scope, expected) in [
+                (json!({"filter":"id < 0","orderDesc":false}), &none),
+                (json!({"visualFilter":visual,"orderBy":"id","orderDesc":true}), &matching),
+            ] {
+                std::fs::write(&path, "previous").unwrap();
+                let mut progress = Vec::new();
+                let pending = db
+                    .stage_table_export(schema, &table, &path, format, filtered(scope), |n| progress.push(n))
+                    .await
+                    .unwrap();
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
+                assert_eq!(pending.publish().await.unwrap(), expected.len() as u64);
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+                assert_eq!(progress.last().copied(), Some(expected.len() as u64));
+                let data = std::fs::read_to_string(&path).unwrap();
+                match format {
+                    ExportFormat::Csv => {
+                        let mut lines = data.lines();
+                        assert_eq!(lines.next(), Some("\"id\",\"label\""));
+                        for row in expected {
+                            assert_eq!(lines.next().unwrap(), format!("\"{}\",{}", row[0], row[1]));
+                        }
+                        assert_eq!(lines.next(), None);
+                    }
+                    ExportFormat::Json => {
+                        let value: Value = serde_json::from_str(&data).unwrap();
+                        assert_eq!(value["columns"], json!(["id", "label"]));
+                        assert_eq!(&value["rows"], &json!(expected));
+                    }
+                }
+            }
+        }
+
+        // Abort after the first progress report: the destination and directory stay unchanged.
+        std::fs::write(&path, "previous").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::select! {
+            biased;
+            progress = rx.recv() => assert_eq!(progress, Some(1000)),
+            result = async {
+                db.stage_table_export(schema, &table, &path, ExportFormat::Json,
+                    filtered(json!({"visualFilter":visual,"orderBy":"id","orderDesc":true})),
+                    |n| { tx.send(n).unwrap(); })
+                    .await?
+                    .publish()
+                    .await
+            } => panic!("export finished before the abort: {result:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        // An invalid filter is rejected instead of exporting the whole table.
+        let rejected = db
+            .stage_table_export(schema, &table, &path, ExportFormat::Json,
+                filtered(json!({"filter":"no_such_column > 0"})), |_| {})
+            .await;
+        assert!(rejected.is_err(), "an invalid filter must be rejected");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        db.execute(format!("DROP TABLE {target}")).await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "native item N7; run through scripts/native/cli.mjs"]
+    async fn postgres_filtered_export_real_server() {
+        let url = std::env::var("DBDOCK_TEST_POSTGRES_URL").unwrap();
+        let db = PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+        filtered_export_real_server(SqlPool::BrowserPg(db), "public").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "native item N7; run through scripts/native/cli.mjs"]
+    async fn mysql_filtered_export_real_server() {
+        let url = std::env::var("DBDOCK_TEST_MYSQL_URL").unwrap();
+        let db = MySqlPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+        filtered_export_real_server(SqlPool::BrowserMy(db), "dbdock_test").await;
+    }
 }
