@@ -63,8 +63,8 @@ export const AUTH_BOUNDARIES = [
   "被测安装包：机主另行批准、预构建并校验摘要（scope.appSha256），只复制到专用测试账户 HOME；不得在测试机上运行 pnpm install:local 或构建来准备",
   "N7：只在本轮新建的合成 PostgreSQL/MySQL 容器中建表写入并删除，文件只落在 <run>/work；不触达用户数据",
   "N4：只读项；准备阶段仅在本轮合成容器内创建只读账户（管理员写入限于该容器），探针不执行写入",
-  "N4W：合成写入须单独授权并确认 synthetic-write-target，不能借 N4 授权扩大",
-  "N2：系统剪贴板须在授权中单独设 scope.clipboard=true；开始时覆盖原剪贴板且不恢复",
+  "N4W：合成写入须单独授权并确认 synthetic-write-target，不能借 N4 授权扩大；Redis 写入只落在本轮容器内本轮随机前缀的键，结束时删除",
+  "N2：系统剪贴板须在授权中单独设 scope.clipboard=true；开始时覆盖原剪贴板且不恢复；网格暂存从不提交，脚本只读打开本轮合成 SQLite 核对底层数据",
   "N5：Docker 写入仅限本轮合成 Redis 容器中的一个键；VoiceOver 朗读采集须另设 scope.voiceOverCapture=true，否则仅人工见证",
 ];
 
@@ -467,7 +467,7 @@ export const ITEMS = [
     id: "N2",
     title: "系统文件选择器与剪贴板",
     section8:
-      "用临时文件验证系统选择器取消不写、选定目标与焦点恢复。系统剪贴板交互另行授权，模拟成功不证明系统权限。1.6.0：网格多行与矩形选区复制（#22）、右键导出选区（#30、#31）；1.6.1：SQLite 筛选全量导出越过已加载页（#36、#38）。分组：需要 Mac 空闲",
+      "用临时文件验证系统选择器取消不写、选定目标与焦点恢复。系统剪贴板交互另行授权，模拟成功不证明系统权限。1.6.0：网格多行与矩形选区复制（#22）、右键导出选区（#30、#31），含选区 CSV 写出成功，以及暂存新增、修改、删除在复制与导出中的表现与还原、放弃后的恢复（底层数据只读核对）；1.6.1：SQLite 筛选全量导出越过已加载页（#36、#38）。分组：需要 Mac 空闲",
     group: "mac-idle",
     needs: { docker: false, desktop: true },
     prerequisites: [...DESKTOP_PRE, "授权 scope.clipboard 为 true（系统剪贴板单独授权）；运行开始时写入哨兵即覆盖原剪贴板内容，不恢复"],
@@ -479,8 +479,13 @@ export const ITEMS = [
         "<work>/bin/pasteboard write 写入本轮哨兵与筛选条件，并在同一进程内回读；写入失败即停止",
         "<work>/bin/pasteboard expect 以“changeCount、内容、changeCount”一次比对 App 复制结果，不输出内容；前后计数不同判失败",
         "第二次写入前复核 changeCount 仍为本轮最后核验值，否则保留他人内容并停止；结束时同样只在计数未变时清空",
+        "暂存步骤中 App 写入的复制结果同样只经 pasteboard expect 比对；脚本不另写剪贴板",
       ],
-      files: ["<work>/data/native.sqlite", "<work>/files/（保存面板唯一目标；预置 selection.csv 哨兵文件）", ...DESKTOP_TOUCHES.files],
+      files: [
+        "<work>/data/native.sqlite（暂存步骤中由脚本只读打开，核对底层数据未被写入；App 只暂存、不提交）",
+        "<work>/files/（保存面板唯一目标；预置 selection.csv 哨兵文件；App 依次写入 selection.json、range.csv、staged.csv、filtered.json）",
+        ...DESKTOP_TOUCHES.files,
+      ],
       network: [],
       processes: [...DESKTOP_TOUCHES.processes, "<work>/bin/pasteboard"],
       accessibility: [],
@@ -612,6 +617,96 @@ export const ITEMS = [
         cleanup: CLEAN_WORK,
       },
       {
+        id: "export-selection-csv",
+        phase: "test",
+        kind: "manual",
+        title: "矩形选区导出为 CSV 并经保存面板写出成功",
+        action: {
+          type: "manual",
+          phases: [
+            {
+              instructions: [
+                "单击 id=2 行的 label 单元格，按住 Shift 单击 id=10 行的 note 单元格。",
+                "在选区内右键 › Export selection as CSV…（导出选区为 CSV…）。",
+                "在保存面板按 ⌘⇧G 进入下面的目录，文件名填 range.csv，先不要保存，保持面板打开并回到终端。",
+              ],
+              show: "files-dir",
+              questions: [{ q: "保存面板当前目录中列出的文件", options: ["selection.csv 与 selection.json", "只有 selection.csv", "已有 range.csv", "面板没有打开或其它"], expect: 1 }],
+              checks: [{ type: "files", names: ["selection.csv", "selection.json"] }],
+            },
+            {
+              instructions: ["切回保存面板，确认文件名为 range.csv 后点击“存储”（Save）。", "等待成功提示后回到终端。"],
+              checks: [
+                { type: "files", names: ["range.csv", "selection.csv", "selection.json"] },
+                { type: "file-csv", file: "range.csv", expected: "range-2-10" },
+                { type: "file-unchanged", file: "selection.csv" },
+              ],
+            },
+          ],
+        },
+        input: "id=2 label → Shift id=10 note → 右键 Export selection as CSV… → 保存面板（先见证目录与目标不存在）→ 存储为 <work>/files/range.csv",
+        expected: "面板打开时 range.csv 尚不存在；保存后新增且仅新增 range.csv，内容为 label、qty、note 三列表头加 id 2–10 共 9 行（不含 id 列与区外行），全部字段加引号、内部引号加倍、id=2 的制表符原样保留、id=10 的 NULL 为空字段、CRLF 行尾；哨兵 selection.csv 不变",
+        verify: "第一阶段目录列表证明目标不存在（排除陈旧文件）；第二阶段目录列表、CSV 与按合成数据经产品同一序列化规则生成的期望逐字节比较（只记录行数与长度），哨兵逐字节比较；缺文件、范围错误、只复制到剪贴板或内容不符均判失败",
+        cleanup: CLEAN_WORK,
+      },
+      {
+        id: "grid-staged",
+        phase: "test",
+        kind: "manual",
+        title: "网格暂存新增、修改、删除：显示、复制、导出与放弃后恢复",
+        action: {
+          type: "manual",
+          phases: [
+            {
+              instructions: [
+                "在 native_items 数据页双击 id=1 行的 label 单元格，按 ⌘A 后输入下面的“修改值”，按 Enter。",
+                "双击 id=3 行的 qty 单元格，按 ⌘A 后输入 999，按 Enter；再在该单元格右键 › Revert cell（还原单元格）。",
+                "单击 id=2 的行号选中该行，在该行右键 › Delete row（删除行），该行显示为待删除。",
+                "点击工具栏 Add a row（添加行，“+ 行”），双击本页末尾新行的 label 单元格，输入下面的“新增值”，按 Enter。",
+                "不要提交：不要按 ⌘S，也不要点 Commit（提交）。完成后回到终端。",
+              ],
+              show: "staged-values",
+              questions: [{ q: "待提交栏的计数（新增 / 修改 / 删除）", options: ["+1 / 1 / -1", "+1 / 2 / -1", "没有待提交栏或计数全为 0", "其它"], expect: 1 }],
+              checks: [{ type: "files", names: ["range.csv", "selection.csv", "selection.json"] }, { type: "sqlite-unchanged" }],
+            },
+            {
+              instructions: ["单击 id=1 的行号，按住 ⌘ 单击 id=3 的行号。", "按 ⌘C。"],
+              checks: [{ type: "clipboard", expected: "staged-rows-1-3" }],
+            },
+            {
+              instructions: [
+                "单击 id=1 的行号，按住 Shift 单击 id=3 的行号（含待删除的 id=2）。",
+                "滚动到本页末尾，按住 ⌘ 单击新增行的行号。",
+                "在新增行上右键 › Export selection as CSV…（导出选区为 CSV…）。",
+                "在保存面板按 ⌘⇧G 进入下面的目录，文件名填 staged.csv，保存。",
+              ],
+              show: "files-dir",
+              checks: [
+                { type: "files", names: ["range.csv", "selection.csv", "selection.json", "staged.csv"] },
+                { type: "file-csv", file: "staged.csv", expected: "staged-rows" },
+                { type: "file-unchanged", file: "selection.csv" },
+                { type: "sqlite-unchanged" },
+              ],
+            },
+            {
+              instructions: [
+                "点击待提交栏的 Discard（放弃），在确认框中选择 Discard（放弃）。",
+                "单击 id=1 的行号，按住 Shift 单击 id=3 的行号，按 ⌘C。",
+              ],
+              questions: [
+                { q: "放弃后的待提交栏", options: ["已消失", "仍显示计数", "其它"], expect: 1 },
+                { q: "本页末尾的新增行", options: ["已消失", "仍在", "不确定"], expect: 1 },
+              ],
+              checks: [{ type: "clipboard", expected: "rows-1-2-3" }, { type: "sqlite-unchanged" }],
+            },
+          ],
+        },
+        input: "暂存：改 id=1 label（含逗号、引号与本轮随机词）、改 id=3 qty 后还原、删除 id=2、新增一行 label 为 =new → ⌘C id 1、3 → 导出 id 1–3 与新增行为 staged.csv → 放弃 → ⌘C id 1–3",
+        expected: "暂存期间待提交计数为 +1 / 1 / -1（还原的 id=3 不计入），底层 1200 行始终等于种子；复制 id 1、3 得到 id=1 的暂存值与 id=3 的原值；按 CHANGELOG #31 契约，导出包含暂存修改与新增行（未填单元格为 DEFAULT，导出为空字段，=new 加单引号防公式）而不含待删除的 id=2；放弃后待提交栏与新增行消失，复制 id 1–3 回到原值",
+        verify: "严格枚举；每个阶段读取 SQLite（只读）与种子逐行逐列比较；pasteboard expect 逐字节比较且计数稳定；第一阶段目录列表证明 staged.csv 不存在，第三阶段 CSV 逐字节比较与哨兵比较。已删除行的复制语义无产品契约，不作断言",
+        cleanup: "放弃暂存后底层数据未变；文件随 <work> 删除；剪贴板按 changeCount 条件清空",
+      },
+      {
         id: "filtered-export",
         phase: "test",
         kind: "manual",
@@ -627,7 +722,7 @@ export const ITEMS = [
             ],
             show: "files-dir",
             checks: [
-              { type: "files", names: ["filtered.json", "selection.csv", "selection.json"] },
+              { type: "files", names: ["filtered.json", "range.csv", "selection.csv", "selection.json", "staged.csv"] },
               { type: "filtered-export", file: "filtered.json" },
             ],
           }],
@@ -644,6 +739,7 @@ export const ITEMS = [
       "连接 URL 粘贴在连接表单中完成，而连接表单挂载即读取 ~/.ssh/config，未纳入本项",
       "筛选导出的中途取消由 N7 在真实服务器上覆盖，本项不在 UI 中手动中断",
       "原剪贴板内容在开始时被覆盖且不恢复",
+      "暂存只在 SQLite 合成表上见证且从不提交；提交、冲突与回滚不在本项。已标记删除行的复制结果无产品契约，未断言；选区 JSON 导出的暂存表现未单独覆盖",
     ],
   },
   {
@@ -890,7 +986,7 @@ export const ITEMS = [
     id: "N4W",
     title: "真实协议合成写入",
     section8:
-      "仅在本轮新建的合成容器内验证写入路径，须单独授权并确认 synthetic-write-target，不得借 N4 授权扩大。1.6.0：MongoDB $ 前缀字段读写（#21）；1.6.1：Redis 编辑 CRLF、TTL、冲突与 PERSIST（#35、#37、#39、#40）及偏斜列表（#42）；EXPLAIN 与 ANALYZE 区分。分组：无人值守（单独授权）",
+      "仅在本轮新建的合成容器内验证写入路径，须单独授权并确认 synthetic-write-target，不得借 N4 授权扩大。1.6.0：MongoDB $ 前缀字段读写（#21）；1.6.1：Redis 编辑 CRLF、TTL、冲突与 PERSIST（#35、#37、#39、#40）及偏斜列表（#42），String/Hash/Set/ZSet/List 五型经产品后端编辑路径的值与 TTL 编辑、新建与删除后重建（不含编辑弹窗 UI）；EXPLAIN 与 ANALYZE 区分。分组：无人值守（单独授权）",
     group: "unattended",
     needs: { docker: true, desktop: false },
     prerequisites: [...DOCKER_PRE, "授权 acknowledgements 含 synthetic-write-target"],
@@ -920,6 +1016,9 @@ export const ITEMS = [
       cargo("mongo-driver", "it::mongo", ["mongo-port"], "MongoDB 驱动读写与 $ 前缀字段", "随机库中插入、替换、Shell 读取均无损，结束时删除该库"),
       cargo("redis-edit", "it::native_redis_edit", [],
         "Redis 编辑：CRLF 保真、TTL 保留、并发冲突与 PERSIST", "编辑后 TTL 仍在；过期 token 返回 Conflict 且保留远端值；PERSIST 后 PTTL=-1；删除测试键"),
+      cargo("redis-types", "it::native_redis_types", [],
+        "Redis 五型编辑、新建与删除后重建（产品后端编辑路径）",
+        "按 api.ts 的 IPC 载荷形状构造请求，经 redis_create_key / redis_update / redis_delete 背后的同一函数在本轮 Redis 中写本轮随机前缀键：String 含 CRLF 的值编辑保留绝对过期时间，TTL 设置与移除不改值；Hash 字段、Set 成员、ZSet 成员与分数、List 元素的整体替换后完整值与期望逐项相等（含未改动元素与 CRLF），类型与 PEXPIRETIME 不变；并发改动返回 Conflict 且保留远端值；删除后保存返回 NotFound 且不重建，Recreate 写回草稿且不恢复 TTL，再次新建返回 AlreadyExists；无关键值与过期时间不变；结束时删除全部测试键"),
       cargo("redis-skewed", "it::redis_edit_skewed_list_real_server", ["redis-addr"],
         "Redis 偏斜列表编辑", "900 项列表可编辑，PEXPIRETIME 不变，结束时删除测试键"),
       {
@@ -934,7 +1033,12 @@ export const ITEMS = [
         cleanup: CLEAN_WORK,
       },
     ],
-    limitations: [...COMMON_LIMITS, "it::redis_edit_b1/b3/b4 需要 PATH 中的 redis-server，不在容器方案内，未纳入"],
+    limitations: [
+      ...COMMON_LIMITS,
+      "it::redis_edit_b1/b3/b4 需要 PATH 中的 redis-server，不在容器方案内，未纳入；其中五型编辑、新建与删除后重建的主路径由 it::native_redis_types 在本轮容器中覆盖",
+      "Redis 五型只验证后端编辑函数与 IPC 载荷形状（底层实库检查），未经 Tauri 命令外壳与 WebView；编辑弹窗、草稿、确认框与 Recreate 按钮属于桌面写入，未见证，需另立项并单独授权",
+      "生产确认 nonce、ACL 拒绝、二进制与超限键只在需要 redis-server 的 b1/b3/b4 用例中覆盖",
+    ],
   },
   {
     id: "N5",

@@ -321,6 +321,32 @@ test("DataGrid runExportSelection snapshots before save() and defers serializeRe
   assert.equal(fnBody.indexOf("serializeSelectionExport("), -1, "runExportSelection must not eagerly call serializeSelectionExport() before save()");
 });
 
+test("native N2 expectations equal what the product serializers produce for the same gestures", async () => {
+  const { COLUMNS, expectedOutputs, syntheticRows } = await import("../scripts/native/lib/fixtures.mjs");
+  const exp = expectedOutputs({ nonce: "kabc", filterK: 50 });
+  const page = syntheticRows(100);
+  const cols = COLUMNS.length;
+
+  // Click id=2 label, Shift-click id=10 note.
+  const range = sel.extendRangeSelection(sel.selectSingleCell(1, 1, 100, cols), 9, 3, 100, cols, false);
+  assert.equal(sel.serializeSelectionExport(range, COLUMNS, (r, c) => page[r][c], "csv", { rowCount: 100 }), exp.csv["range-2-10"]);
+
+  // id=1 label staged, id=3 qty reverted, id=2 marked for deletion, a new row at the end of the page.
+  const rows = [...page, [undefined, exp.staged.insert, undefined, undefined]];
+  const n = rows.length;
+  const valueAt = (r, c) => (r === 0 && c === 1 ? exp.staged.edit : rows[r][c]);
+  const includeRow = (r) => r !== 1;
+  const copy = sel.toggleRowSelection(sel.selectWholeRow(0, n, cols), 2, 0, n, cols);
+  assert.equal(sel.serializeSelectionToTsv(copy, cols, valueAt), exp.clipboard["staged-rows-1-3"]);
+  const rowRange = sel.extendRangeSelection(sel.selectWholeRow(0, n, cols), 2, 0, n, cols, true);
+  const exported = sel.toggleRowSelection(rowRange, n - 1, 0, n, cols);
+  assert.equal(sel.serializeSelectionExport(exported, COLUMNS, valueAt, "csv", { includeRow, rowCount: n }), exp.csv["staged-rows"]);
+
+  // After discard the same rows copy their stored values.
+  const restored = sel.extendRangeSelection(sel.selectWholeRow(0, 100, cols), 2, 0, 100, cols, true);
+  assert.equal(sel.serializeSelectionToTsv(restored, cols, (r, c) => page[r][c]), exp.clipboard["rows-1-2-3"]);
+});
+
 test("clampMenuPosition supports upward placement above footer trigger and clamps inside 1280x800 and 760x480", () => {
   // Footer button at top=770 -> y=766, menuHeight=68 -> flips upward to top=698
   assert.deepEqual(clampMenuPosition(320, 766, 220, 68, 1280, 800, 8, "above"), { left: 320, top: 698 });

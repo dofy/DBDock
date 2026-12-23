@@ -132,8 +132,8 @@ Authorization boundaries (one grant per item and run; a grant never widens to an
 - **App package.** The build under test is a prebuilt package that the owner approves separately and verifies. It is copied only into the test account's `~/Applications/<name>.app`, and its executable SHA-256 is recorded in `scope.appSha256`. `pnpm install:local`, or any build on the test machine, is not a provisioning step for native items.
 - **N7.** Synthetic tables are written and dropped only in this run's PostgreSQL and MySQL containers, and files stay in `<run>/work`.
 - **N4.** Read-only. Setup creates the read-only accounts as admin inside this run's containers; the probes never write.
-- **N4W.** Synthetic writes need their own grant with the `synthetic-write-target` acknowledgement.
-- **N2.** The system clipboard needs `scope.clipboard=true`. It is overwritten and not restored, and cleanup clears it only while it still holds this run's verified content.
+- **N4W.** Synthetic writes need their own grant with the `synthetic-write-target` acknowledgement. The Redis steps write only keys under a random prefix in this run's container, through the backend functions the edit commands call; the edit dialogs are not exercised.
+- **N2.** The system clipboard needs `scope.clipboard=true`. It is overwritten and not restored, and cleanup clears it only while it still holds this run's verified content. Staged grid edits are never committed; the harness opens the synthetic SQLite file read-only to confirm the stored rows did not change.
 - **N5.** Docker writes are limited to one key in this run's Redis container. Speech capture needs `scope.voiceOverCapture=true` and stores only a digest; otherwise the operator witnesses.
 
 Owner pre-provisioning, done once and never by the harness:

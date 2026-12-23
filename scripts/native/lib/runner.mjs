@@ -17,7 +17,7 @@ import { imageFor } from "./plan.mjs";
 import { cargoPassed, createReport, renderSummary, verdict } from "./report.mjs";
 import { createRedactor } from "./redact.mjs";
 import { OWNER_LABEL, RUN_LABEL, createLedger, isClean } from "./resources.mjs";
-import { challengeWord, expectedOutputs, filterThreshold, sqliteSeedStatements, syntheticConnections, syntheticVault } from "./fixtures.mjs";
+import { challengeWord, expectedOutputs, filterThreshold, sqliteSeedStatements, syntheticConnections, syntheticRows, syntheticVault } from "./fixtures.mjs";
 
 const SSH_TARGET = "native-redis";
 export const PHRASE_TIMEOUT_MS = 120000;
@@ -1413,6 +1413,10 @@ const HANDLERS = {
       phase.instructions.forEach((line, i) => sys.out(`    ${i + 1}. ${line}`));
       if (phase.show === "files-dir") sys.out(`    目录: ${ctx.work}/files`);
       if (phase.show === "redis-key") sys.out(`    键: native:vo:${ctx.words.key}`);
+      if (phase.show === "staged-values") {
+        sys.out(`    修改值: ${ctx.expected.staged.edit}`);
+        sys.out(`    新增值: ${ctx.expected.staged.insert}`);
+      }
       const start = await ask(phase.sample ? "  准备好后按 Enter 开始计时（输入 s 标记未执行）: " : "  完成后按 Enter（输入 s 标记未执行，f 标记失败）: ");
       if (start === null) return notRun(...evidence, "no answer (deadline, end of input or interrupt)");
       const choice = start.trim().toLowerCase();
@@ -1552,6 +1556,23 @@ const CHECKS = {
     const text = await ctx.sys.fs.readFile(`${ctx.work}/files/${file}`).catch(() => null);
     const pass = text === ctx.expected.seed[file];
     return { pass, note: `${file} ${pass ? "unchanged" : "changed or missing"}` };
+  },
+  /** Byte-for-byte against the CSV the product serializer writes; only sizes reach the evidence. */
+  async "file-csv"(ctx, { file, expected }) {
+    const want = ctx.expected.csv?.[expected];
+    const text = await ctx.sys.fs.readFile(`${ctx.work}/files/${file}`).catch(() => null);
+    if (typeof want !== "string" || !want) return { pass: false, note: `no expected CSV ${expected}` };
+    if (text === null) return { pass: false, note: `${file} missing or unreadable` };
+    const pass = text === want;
+    const lines = (s) => s.split("\r\n").length - 1;
+    return { pass, note: `${file} ${pass ? "matches" : "differs from"} ${expected} (${lines(text)}/${lines(want)} CRLF lines, ${text.length}/${want.length} chars)` };
+  },
+  /** Staged grid edits must not reach the database: every stored row still equals the seed. */
+  async "sqlite-unchanged"(ctx) {
+    if (!ctx.sqliteFile) return { pass: false, note: "no synthetic SQLite file in this run" };
+    const rows = await ctx.sys.sqliteRows(ctx.sqliteFile).catch(() => null);
+    const pass = Array.isArray(rows) && isDeepStrictEqual(rows, syntheticRows());
+    return { pass, note: `stored native_items ${pass ? "equal the seed" : Array.isArray(rows) ? `differ from the seed (${rows.length} rows)` : "could not be read"}` };
   },
   async "filtered-export"(ctx, { file }) {
     const value = await readJson(ctx, file);

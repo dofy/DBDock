@@ -23,7 +23,7 @@ import { createRedactor } from "../scripts/native/lib/redact.mjs";
 import { cargoPassed, createReport, renderSummary, verdict } from "../scripts/native/lib/report.mjs";
 import { createLedger } from "../scripts/native/lib/resources.mjs";
 import { CLEANUP_BUDGET_MS, CLEANUP_CALL_MS, LOOP_GRACE_MS, runItem, _internal } from "../scripts/native/lib/runner.mjs";
-import { challengeWord, expectedOutputs, filterThreshold, syntheticRows, syntheticVault, tsv } from "../scripts/native/lib/fixtures.mjs";
+import { COLUMNS, challengeWord, csv, expectedOutputs, filterThreshold, sqliteSeedStatements, stagedValues, syntheticRows, syntheticVault, tsv } from "../scripts/native/lib/fixtures.mjs";
 import { pgFixtureFeed } from "../scripts/native/lib/pgfixture.mjs";
 import { ask } from "../scripts/native/lib/prompt.mjs";
 import { createSystem } from "../scripts/native/lib/sys.mjs";
@@ -219,6 +219,7 @@ function fakeSys({
       chmod: async () => {},
     },
     sqliteSeed: async () => 1200,
+    sqliteRows: async () => syntheticRows(),
     readBanner: async () => "SSH-2.0-OpenSSH",
     fakePostgres: async () => ({ port: 1, stats: () => ({ accepts: 0, passwords: [] }), close: async () => {}, setMessage: () => {} }),
     closingListener: async () => ({ port: 2, stats: () => ({ accepts: 0, passwords: [] }), close: async () => {} }),
@@ -436,7 +437,7 @@ test("items declare every step field, known handlers and group by actual reach",
 
 test("N4 stays read-only; writes live only in separately authorized N4W", () => {
   const tests = (id) => getItem(id).steps.filter((s) => s.action.type === "cargo").map((s) => s.action.test);
-  const writers = ["sql_plan::", "it::mongo", "it::native_redis_edit", "it::redis_edit_skewed_list_real_server"];
+  const writers = ["sql_plan::", "it::mongo", "it::native_redis_edit", "it::native_redis_types", "it::redis_edit_skewed_list_real_server"];
   for (const t of tests("N4")) assert.ok(!writers.some((w) => t.startsWith(w)), `N4 must not run ${t}`);
   for (const step of getItem("N4").steps.filter((s) => s.action.type === "cargo")) {
     assert.ok(!step.action.env.includes("pg-url") && !step.action.env.includes("my-url"), `${step.id} uses the read-only account`);
@@ -1595,11 +1596,12 @@ function pasteboardHelper(board) {
   };
 }
 
-function manualCtx({ prompts = [], respond = () => null, scope = {}, windows, board = { text: "", count: 40 }, files = {} } = {}) {
+function manualCtx({ prompts = [], respond = () => null, scope = {}, windows, board = { text: "", count: 40 }, files = {}, onPrompt } = {}) {
   const helper = pasteboardHelper(board);
   const sys = fakeSys({
     prompts,
     files,
+    onPrompt,
     respond: (cmd, args, opts) => {
       if (cmd === "/work/bin/windows") return windows ? ok(JSON.stringify(windows.shift())) : { code: 1, stdout: "", stderr: "" };
       if (cmd === "/work/bin/pasteboard") return helper(args, opts.input);
@@ -1610,7 +1612,7 @@ function manualCtx({ prompts = [], respond = () => null, scope = {}, windows, bo
     sys, scope, work: "/work", home: QA_HOME, appPid: 4242, signal: new AbortController().signal, listeners: {}, listenerMarks: {},
     windowRefs: { main: 10 }, bin: { windows: "/work/bin/windows", pasteboard: "/work/bin/pasteboard", keychain: "/work/bin/keychain" },
     words: { sqlite: "tamiro", pg: "bakelo", redis: "sunori", down: "kivela", key: "dorapu", value: "lomiva", challenge: "zefagu" },
-    secrets: { n3: "n3-synthetic" }, expected: expectedOutputs({ nonce: "kabc", filterK: 50 }), uid: 502, user: QA, board,
+    secrets: { n3: "n3-synthetic" }, expected: expectedOutputs({ nonce: "kabc", filterK: 50 }), uid: 502, user: QA, board, sqliteFile: "/work/data/native.sqlite",
     expired: () => false, grantExpires: NOW + 3600000, ledger: { entries: [], add: (e) => (ctx.ledger.entries.push(e), e) },
   };
   ctx.clipboardEntry = { kind: "clipboard", count: 40 };
@@ -3187,4 +3189,227 @@ test("installs, CI and the default test gate never reach native items", async ()
   assert.ok(!ci.includes("scripts/native") && !ci.includes("DBDOCK_NATIVE") && !ci.includes("--ignored"));
   const ignore = await readFile(join(ROOT, ".gitignore"), "utf8");
   assert.match(ignore, /^\/native\/$/m);
+});
+
+// ---------------------------------------------------------------- L2: selection CSV, grid staging, Redis five types
+
+const FILES_DIR = "/work/files";
+const seedFiles = (exp, extra = {}) => ({ [`${FILES_DIR}/selection.csv`]: exp.seed["selection.csv"], [`${FILES_DIR}/selection.json`]: "{}", ...extra });
+
+/** Runs an N2 manual step; `acts[n]` is what the operator does in the app before answering the n-th prompt. */
+async function operate(stepId, { prompts, acts = {}, files, board, sqliteRows }) {
+  const step = getItem("N2").steps.find((s) => s.id === stepId);
+  let n = 0;
+  const ctx = manualCtx({ prompts: [...prompts], files, board, onPrompt: (sys) => acts[++n]?.(sys) });
+  if (sqliteRows) ctx.sys.sqliteRows = sqliteRows;
+  return { ...(await _internal.HANDLERS.manual(ctx, step.action, step)), ctx };
+}
+
+test("L2 N2: selection CSV passes only for a fresh file holding exactly the selected cells", async () => {
+  const exp = expectedOutputs({ nonce: "kabc", filterK: 50 });
+  const rows = syntheticRows();
+  const want = exp.csv["range-2-10"];
+  const save = (text) => ({ 3: (sys) => sys.store.set(`${FILES_DIR}/range.csv`, text) });
+  const attempt = (o = {}) => operate("export-selection-csv", { prompts: o.prompts ?? ["", "1", ""], acts: o.acts ?? save(want), files: o.files ?? seedFiles(exp), board: o.board });
+
+  const good = await attempt();
+  assert.equal(good.status, "passed", good.evidence.join("; "));
+  const notes = good.evidence.join("\n");
+  assert.match(notes, /range\.csv matches range-2-10 \(10\/10 CRLF lines/);
+  assert.ok(!notes.includes("item-0003") && !notes.includes("note-4"), "evidence keeps counts, not cell values");
+
+  const cells = (ids, from, to) => ids.map((id) => rows[id - 1].slice(from, to + 1));
+  const span = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
+  const wrong = {
+    "one row short": csv(COLUMNS.slice(1), cells(span(2, 9), 1, 3)),
+    "one row outside the selection": csv(COLUMNS.slice(1), cells(span(2, 11), 1, 3)),
+    "id column outside the selection": csv(COLUMNS, cells(span(2, 10), 0, 3)),
+    "note column missing": csv(COLUMNS.slice(1, 3), cells(span(2, 10), 1, 2)),
+    "rows out of order": csv(COLUMNS.slice(1), cells([3, 2, ...span(4, 10)], 1, 3)),
+    "header missing": want.split("\r\n").slice(1).join("\r\n"),
+    "LF line endings": want.replaceAll("\r\n", "\n"),
+    "trailing line ending missing": want.slice(0, -2),
+    "quotes not doubled": want.replace('""q""', '"q"'),
+    "NULL written as text": want.replace(/,\r\n$/, ',"NULL"\r\n'),
+    "clipboard TSV saved instead": tsv(rows.slice(1, 10), 1, 3),
+    "JSON instead of CSV": JSON.stringify({ columns: COLUMNS.slice(1), rows: cells(span(2, 10), 1, 3) }),
+    "empty file": "",
+  };
+  for (const [label, text] of Object.entries(wrong)) {
+    assert.notEqual(text, want, label);
+    assert.equal((await attempt({ acts: save(text) })).status, "failed", label);
+  }
+
+  const stale = await attempt({ files: seedFiles(exp, { [`${FILES_DIR}/range.csv`]: want }), acts: {} });
+  assert.equal(stale.status, "failed", "a range.csv from before the panel opened is refused");
+  const staleDuring = await attempt({ files: seedFiles(exp, { [`${FILES_DIR}/range.csv`]: want }) });
+  assert.equal(staleDuring.status, "failed", "even when the save rewrites the same bytes");
+  const board = { text: "", count: 40 };
+  const clipboardOnly = await attempt({ board, acts: { 3: () => { board.text = tsv(rows.slice(1, 10), 1, 3); board.count++; } } });
+  assert.equal(clipboardOnly.status, "failed", "copying instead of saving writes no file");
+  const elsewhere = await attempt({ acts: { 3: (sys) => sys.store.set(`${FILES_DIR}/range 2.csv`, want) } });
+  assert.equal(elsewhere.status, "failed", "a file under another name does not count");
+  const clobbered = await attempt({ acts: { 3: (sys) => { sys.store.set(`${FILES_DIR}/range.csv`, want); sys.store.set(`${FILES_DIR}/selection.csv`, want); } } });
+  assert.equal(clobbered.status, "failed", "the sentinel must stay");
+  assert.equal((await attempt({ prompts: ["", "3", ""] })).status, "failed", "the panel already listed range.csv");
+  assert.equal((await attempt({ prompts: ["", "1", "s"] })).status, "not-run");
+  assert.equal((await attempt({ prompts: ["", "1", "f"] })).status, "failed");
+});
+
+test("L2 N2: staged rows show in copy and export, never reach the database, and are gone after discard", async () => {
+  const exp = expectedOutputs({ nonce: "kabc", filterK: 50 });
+  const rows = syntheticRows();
+  const edited = [1, exp.staged.edit, rows[0][2], rows[0][3]];
+  const inserted = [null, exp.staged.insert, null, null];
+  const before = seedFiles(exp, { [`${FILES_DIR}/range.csv`]: exp.csv["range-2-10"] });
+  const staged = (o = {}) => {
+    const board = { text: "", count: 40 };
+    const copy = (text) => () => { board.text = text; board.count++; };
+    const acts = {
+      3: copy(o.stagedCopy ?? exp.clipboard["staged-rows-1-3"]),
+      4: (sys) => o.exported !== null && sys.store.set(`${FILES_DIR}/staged.csv`, o.exported ?? exp.csv["staged-rows"]),
+      5: o.afterDiscard === null ? () => {} : copy(o.afterDiscard ?? exp.clipboard["rows-1-2-3"]),
+    };
+    return operate("grid-staged", { prompts: o.prompts ?? ["", "1", "", "", "", "1", "1"], acts, files: o.files ?? before, board, sqliteRows: o.sqliteRows });
+  };
+
+  const good = await staged();
+  assert.equal(good.status, "passed", good.evidence.join("; "));
+  const notes = good.evidence.join("\n");
+  assert.equal(notes.match(/stored native_items equal the seed/g)?.length, 3, "stored rows are read after staging, after export and after discard");
+  assert.match(notes, /staged\.csv matches staged-rows \(4\/4 CRLF lines/);
+  assert.ok(!notes.includes(exp.staged.edit) && !notes.includes("item-0003"), "evidence never carries cell values");
+  assert.equal(good.ctx.clipboardEntry.count, 42, "cleanup clears only the content this run verified last");
+
+  let reads = 0;
+  const commitAtDiscard = async () => (++reads < 3 ? syntheticRows() : syntheticRows().map((r) => (r[0] === 1 ? edited : r)));
+  const cases = {
+    "deleted id=2 exported": { exported: csv(COLUMNS, [edited, rows[1], rows[2], inserted]) },
+    "inserted row missing": { exported: csv(COLUMNS, [edited, rows[2]]) },
+    "staged edit not exported": { exported: csv(COLUMNS, [rows[0], rows[2], inserted]) },
+    "reverted qty exported": { exported: csv(COLUMNS, [edited, [3, rows[2][1], 999, rows[2][3]], inserted]) },
+    "formula not neutralized": { exported: exp.csv["staged-rows"].replace(`"'=new"`, '"=new"') },
+    "DEFAULT written as text": { exported: csv(COLUMNS, [edited, rows[2], ["DEFAULT", exp.staged.insert, "DEFAULT", "DEFAULT"]]) },
+    "LF line endings": { exported: exp.csv["staged-rows"].replaceAll("\r\n", "\n") },
+    "nothing exported": { exported: null },
+    "copy shows stored values": { stagedCopy: tsv([rows[0], rows[2]]) },
+    "copy of the wrong rows": { stagedCopy: tsv([edited, rows[1], rows[2]]) },
+    "clipboard still staged after discard": { afterDiscard: null },
+    "discard kept the edit": { afterDiscard: tsv([edited, rows[1], rows[2]]) },
+    "revert did not take": { prompts: ["", "2", "", "", "", "1", "1"] },
+    "nothing staged": { prompts: ["", "3", "", "", "", "1", "1"] },
+    "pending bar still shown": { prompts: ["", "1", "", "", "", "2", "1"] },
+    "inserted row still shown": { prompts: ["", "1", "", "", "", "1", "2"] },
+    "staged.csv left from earlier": { files: { ...before, [`${FILES_DIR}/staged.csv`]: exp.csv["staged-rows"] } },
+    "range.csv from the previous step missing": { files: seedFiles(exp) },
+    "edit committed": { sqliteRows: async () => syntheticRows().map((r) => (r[0] === 1 ? edited : r)) },
+    "deletion committed": { sqliteRows: async () => syntheticRows().filter((r) => r[0] !== 2) },
+    "insert committed": { sqliteRows: async () => [...syntheticRows(), [1201, exp.staged.insert, 0, null]] },
+    "committed at discard": { sqliteRows: commitAtDiscard },
+    "database unreadable": { sqliteRows: async () => { throw new Error("SQLITE_BUSY"); } },
+    "types changed": { sqliteRows: async () => syntheticRows().map((r) => [r[0], r[1], String(r[2]), r[3]]) },
+  };
+  for (const [label, o] of Object.entries(cases)) assert.equal((await staged(o)).status, "failed", label);
+  assert.equal(reads, 3, "the late commit was only visible to the discard phase");
+  assert.equal((await staged({ prompts: ["s"] })).status, "not-run");
+  assert.equal((await staged({ prompts: ["", "1", "s"] })).status, "not-run");
+});
+
+test("L2 checks: file-csv and sqlite-unchanged refuse missing, empty and unknown evidence", async () => {
+  const exp = expectedOutputs({ nonce: "kabc", filterK: 50 });
+  const C = _internal.CHECKS;
+  const ctx = manualCtx({ files: { [`${FILES_DIR}/a.csv`]: exp.csv["range-2-10"], [`${FILES_DIR}/empty.csv`]: "" } });
+  assert.equal((await C["file-csv"](ctx, { file: "a.csv", expected: "range-2-10" })).pass, true);
+  assert.equal((await C["file-csv"](ctx, { file: "a.csv", expected: "staged-rows" })).pass, false);
+  assert.equal((await C["file-csv"](ctx, { file: "a.csv", expected: "unknown" })).pass, false, "an unknown expectation never passes");
+  assert.equal((await C["file-csv"](ctx, { file: "missing.csv", expected: "range-2-10" })).pass, false);
+  assert.equal((await C["file-csv"](ctx, { file: "empty.csv", expected: "range-2-10" })).pass, false);
+  const blank = { ...ctx, expected: { ...ctx.expected, csv: { "range-2-10": "" } } };
+  assert.equal((await C["file-csv"](blank, { file: "empty.csv", expected: "range-2-10" })).pass, false, "an empty expectation never matches an empty file");
+
+  assert.equal((await C["sqlite-unchanged"](ctx)).pass, true);
+  assert.equal((await C["sqlite-unchanged"]({ ...ctx, sqliteFile: undefined })).pass, false);
+  for (const rows of [[], null, syntheticRows().slice(1), syntheticRows().reverse()]) {
+    ctx.sys.sqliteRows = async () => rows;
+    assert.equal((await C["sqlite-unchanged"](ctx)).pass, false);
+  }
+  const sys = await readFile(join(ROOT, "scripts/native/lib/sys.mjs"), "utf8");
+  const reader = sys.slice(sys.indexOf("async sqliteRows("), sys.indexOf("readBanner("));
+  assert.match(reader, /new DatabaseSync\(path, \{ readOnly: true \}\)/, "the comparison opens the database read-only");
+  assert.deepEqual([...reader.matchAll(/prepare\("([A-Z]+)/g)].map((m) => m[1]), ["SELECT"]);
+  assert.doesNotMatch(reader, /\.exec\(/);
+});
+
+test("L2 structure: N2 order, fresh files, no commit; N4W five types; group A, N4 and N5 untouched; plan only prints", async () => {
+  const N2 = getItem("N2");
+  const ids = N2.steps.map((s) => s.id);
+  const at = (id) => ids.indexOf(id);
+  assert.ok(at("picker-cancel-focus") >= 0 && at("picker-cancel-focus") < at("export-selection-csv"));
+  assert.ok(at("export-selection-csv") < at("grid-staged") && at("grid-staged") < at("filtered-export"));
+  const phases = (id) => N2.steps.find((s) => s.id === id).action.phases;
+  const filesOf = (phase) => phase.checks?.find((c) => c.type === "files")?.names;
+  assert.ok(!filesOf(phases("export-selection-csv")[0]).includes("range.csv") && filesOf(phases("export-selection-csv")[1]).includes("range.csv"));
+  assert.ok(!filesOf(phases("grid-staged")[0]).includes("staged.csv") && filesOf(phases("grid-staged")[2]).includes("staged.csv"));
+  const listed = N2.steps.flatMap((s) => (s.action.phases ?? []).map(filesOf).filter(Boolean));
+  for (let i = 1; i < listed.length; i++) assert.ok(listed[i - 1].every((n) => listed[i].includes(n)), `files list ${i} keeps every earlier file`);
+
+  const exp = expectedOutputs({ nonce: "kabc", filterK: 50 });
+  const table = { clipboard: exp.clipboard, "file-csv": exp.csv, "file-json": exp.json };
+  for (const step of N2.steps) {
+    for (const check of (step.action.phases ?? []).flatMap((p) => p.checks ?? [])) {
+      if (table[check.type]) assert.equal(typeof table[check.type][check.expected], check.type === "file-json" ? "object" : "string", `${step.id}: ${check.expected}`);
+    }
+  }
+  const staged = phases("grid-staged");
+  for (const i of [0, 2, 3]) assert.ok(staged[i].checks.some((c) => c.type === "sqlite-unchanged"), `grid-staged phase ${i + 1} reads the stored rows`);
+  for (const line of staged.flatMap((p) => p.instructions)) {
+    if (/⌘S|Commit|提交/.test(line) && !line.includes("待提交栏")) assert.ok(line.includes("不要"), line);
+  }
+  assert.equal(staged[0].show, "staged-values");
+
+  const tests = (id) => getItem(id).steps.filter((s) => s.action.type === "cargo").map((s) => s.action.test);
+  assert.ok(tests("N4W").indexOf("it::native_redis_types") >= 0);
+  assert.ok(tests("N4W").indexOf("it::native_redis_types") < tests("N4W").indexOf("it::redis_edit_skewed_list_real_server"));
+  for (const id of ["N4", "N5", "N6", "N7"]) {
+    const text = JSON.stringify(getItem(id).steps);
+    for (const needle of ["native_redis_types", "sqlite-unchanged", "file-csv", "staged"]) assert.ok(!text.includes(needle), `${id} does not gain ${needle}`);
+  }
+  for (const id of ["N4", "N6", "N7"]) assert.ok(!getItem(id).steps.some((s) => s.kind === "manual"), `${id} stays unattended`);
+  assert.ok(getItem("N4W").limitations.some((l) => l.includes("Redis 五型") && l.includes("WebView") && l.includes("未见证")), "N4W says it has no UI witness");
+
+  const lines = [];
+  const loadRuntime = () => {
+    throw new Error("runtime must not load for plan");
+  };
+  assert.equal(await main(["plan", "N2"], { out: (l) => lines.push(l), loadRuntime }), 0);
+  assert.equal(await main(["plan", "N4W"], { out: (l) => lines.push(l), loadRuntime }), 0);
+  const text = lines.join("\n");
+  for (const needle of ["export-selection-csv", "grid-staged", "it::native_redis_types", "native.sqlite"]) assert.ok(text.includes(needle), needle);
+  assert.ok(!text.includes("修改值:") && !text.includes("新增值:") && !text.includes("edited,"), "the plan never prints the staged values");
+  assert.ok(text.includes("枚举：待提交栏的计数（新增 / 修改 / 删除）（4 个选项）") && !text.includes("没有待提交栏或计数全为 0"), "questions print as counts, not options");
+});
+
+test("L2 static: native_redis_types edits five types through redis_edit; raw writes are only setup, the race and cleanup", async () => {
+  const it = await readFile(join(ROOT, "src-tauri/src/it.rs"), "utf8");
+  const start = it.indexOf("async fn native_redis_types()");
+  assert.ok(start > 0);
+  const body = it.slice(start, it.indexOf("\n}\n", start));
+  for (const call of ["redis_edit::snapshot(", "redis_edit::update(", "redis_edit::create_key(", "r.delete(&id(key))"]) assert.ok(body.includes(call), call);
+  for (const op of ["string_set", "ttl_set", "ttl_persist", "hash_set", "set_add", "zset_add", "list_set"]) assert.ok(body.includes(`"kind": "${op}"`), op);
+  for (const kind of ["string", "hash", "set", "zset", "list"]) assert.ok(body.includes(`"kind": "${kind}"`), kind);
+  for (const needle of ["RedisEditError::Conflict", "RedisEditError::NotFound", "RedisEditError::AlreadyExists", "supports_pexpiretime", "\\r\\n", "bystander_expiry"]) {
+    assert.ok(body.includes(needle), needle);
+  }
+  assert.equal(body.match(/native_create\([^;]*?Some\(id\(key\)\.as_str\(\)\), draft, None\)/g)?.length, 1, "Recreate passes the key id and no TTL");
+  const raw = [...body.matchAll(/redis::cmd\("([A-Z]+)"\)/g)].map((m) => m[1]);
+  assert.deepEqual([...new Set(raw)].sort(), ["DEL", "HSET", "PTTL", "SET"]);
+  assert.equal(raw.filter((c) => c === "SET").length, 1, "only the bystander is written directly");
+  assert.equal(raw.filter((c) => c === "HSET").length, 1, "only the concurrent writer of the conflict case");
+  assert.ok(body.lastIndexOf("redis::cmd(\"DEL\")") > body.lastIndexOf("redis_edit::"), "DEL is cleanup after every product call");
+  for (const name of ["native_value", "native_expire_at"]) {
+    const from = it.indexOf(`async fn ${name}(`);
+    const helper = it.slice(from, it.indexOf("\n}\n", from));
+    for (const m of helper.matchAll(/redis::cmd\("([A-Z]+)"\)/g)) assert.ok(["TYPE", "GET", "HGETALL", "SMEMBERS", "ZRANGE", "LRANGE", "PEXPIRETIME"].includes(m[1]), `${name} only reads: ${m[1]}`);
+  }
+  assert.match(it.slice(it.indexOf("fn native_update("), it.indexOf("fn native_create(")), /"keyId": key_id, "token": token, "op": op/);
 });
