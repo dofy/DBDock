@@ -11,6 +11,9 @@ export const isClean = (status) => CLEAN.has(status);
 
 // Removed only once every registered app process is confirmed gone.
 const NEEDS_STOPPED_APP = new Set(["app-state", "keychain-item", "dir", "lock"]);
+// Anything the app may read or hold, whether or not it was ever launched: with one of these
+// registered, dependents also need "no DBDock instance at all".
+const APP_DEPENDENCIES = new Set(["process", "app-state", "keychain-item"]);
 const NOT_FOUND_PREF = /does not exist/i;
 
 /**
@@ -24,6 +27,15 @@ export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, 
   const late = [];
   let closing = false;
   let cleaned = null;
+  // Sticky for the whole cleanup: once an instance was seen or the check failed, a later
+  // "none" never releases the app's dependents.
+  let appNotStopped = null;
+
+  async function instanceState() {
+    const state = await (ops.appCheck?.() ?? Promise.resolve("error")).catch(() => "error");
+    if (state !== "none") appNotStopped ??= state === "running" ? "another DBDock instance is running" : "the DBDock instance check failed";
+    return state;
+  }
 
   async function dockerOwner(args) {
     const r = await ops.docker(args);
@@ -77,7 +89,7 @@ export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, 
       if (!e.path.startsWith(`${home}/Library/`) || !e.path.includes(BUNDLE_ID)) return "kept-unverified";
       // Drift seen while the run was live is final: the object is no longer provably this run's.
       if (e.drifted) return "kept-unverified";
-      const running = await ops.appCheck();
+      const running = await instanceState();
       if (running !== "none") return running === "running" ? "kept-unverified" : "error: instance check failed";
       const stat = await sys.fs.lstat(e.path);
       if (!stat) return "absent";
@@ -194,21 +206,16 @@ export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, 
         closing = true;
         const out = [];
         const done = new Set();
-        let appNotStopped = null;
-        let instancesChecked = false;
         for (;;) {
           const pending = [...entries].reverse().filter((e) => !done.has(e)).sort((a, b) => order(a) - order(b));
           if (!pending.length) break;
           for (const e of pending) {
             done.add(e);
             let status;
-            // Once this run launched the app, dependents also need "no instance at all": another
-            // instance or a failed query keeps them, including the lock.
-            if (!hold && !appNotStopped && !instancesChecked && NEEDS_STOPPED_APP.has(e.kind) && entries.some((x) => x.kind === "process")) {
-              instancesChecked = true;
-              const state = await (ops.appCheck?.() ?? Promise.resolve("error")).catch(() => "error");
-              if (state !== "none") appNotStopped = state === "running" ? "another DBDock instance is running" : "the DBDock instance check failed";
-            }
+            // With any app dependency registered (a launch, seeded app data or a keychain item),
+            // each dependent is removed only after a fresh "no instance at all"; another instance
+            // or a failed query keeps it and everything after it, the lock included.
+            if (!hold && !appNotStopped && NEEDS_STOPPED_APP.has(e.kind) && entries.some((x) => APP_DEPENDENCIES.has(x.kind))) await instanceState();
             try {
               if (hold && e.kind !== "session" && e.kind !== "listener") status = `held: ${hold}; manual recovery`;
               else if (appNotStopped && NEEDS_STOPPED_APP.has(e.kind)) status = `held: ${appNotStopped}; manual recovery`;
@@ -216,7 +223,7 @@ export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, 
             } catch (error) {
               status = `error: ${error.message}`;
             }
-            if (e.kind === "process" && !CLEAN.has(status)) appNotStopped = `app pid ${e.pid} not confirmed stopped`;
+            if (e.kind === "process" && !CLEAN.has(status)) appNotStopped ??= `app pid ${e.pid} not confirmed stopped`;
             out.push({ kind: e.kind, name: label(e), status });
             log(`cleanup ${e.kind} ${label(e)}: ${status}`);
           }

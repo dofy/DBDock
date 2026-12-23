@@ -53,6 +53,8 @@ export function createSystem({ stdin = process.stdin, stdout = process.stdout } 
     exec(cmd, args, { env, input, timeoutMs = 120000, signal } = {}) {
       return new Promise((resolve) => {
         if (signal?.aborted) return resolve({ code: 130, stdout: "", stderr: "aborted before start", aborted: true });
+        // No time left (the caller capped the limit at the grant's deadline): nothing starts.
+        if (!(timeoutMs > 0)) return resolve({ code: 124, stdout: "", stderr: "no time left", timedOut: true });
         const child = spawn(cmd, args, {
           env: env ?? minimalEnv(), shell: false, detached: true,
           stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],

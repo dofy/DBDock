@@ -28,6 +28,9 @@ export const CLEANUP_BUDGET_MS = 5 * 60 * 1000;
 export const SETTLE_MS = 5000;
 export const CARGO_TIMEOUT_MS = 20 * 60 * 1000;
 export const VOICEOVER_OFF_MS = 120000;
+const EXEC_TIMEOUT_MS = 120000;
+const IDENTITY_TIMEOUT_MS = 15000;
+const DOCKER_CONTEXT_TIMEOUT_MS = 15000;
 // Only these names under <work>/files are copied as evidence; anything else is counted.
 const EVIDENCE_FILES = new Set(["selection.csv", "selection.json", "filtered.json"]);
 const EXIT_CODES = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
@@ -76,10 +79,12 @@ export async function runItem({ item, authorizationPath, sys, repoRoot }) {
   // locks live; every directory on the way is checked before the first write.
   const account = await accountRefusalsBeforeWrite(sys, { repoRoot, authorizationPath });
   if (account.problems.length) return refuse(account.problems);
+  const grantExpires = Date.parse(record.expiresAt);
   if (item.needs.desktop) {
-    const wrong = identityRefusals(await identity(sys), record.scope);
+    const wrong = identityRefusals(await identity(sys, { timeoutMs: Math.min(IDENTITY_TIMEOUT_MS, grantExpires - sys.now()) }), record.scope);
     if (wrong.length) return refuse(wrong);
   }
+  if (sys.now() >= grantExpires) return refuse(["the authorization expired before the token was claimed"]);
 
   // From here the token is spent, whatever happens next.
   const claim = await claimToken(sys, { repoRoot, authorizationPath, item, tokenDigest: current.tokenDigest, home: account.home, uid: account.uid });
@@ -113,6 +118,7 @@ export async function runItem({ item, authorizationPath, sys, repoRoot }) {
   // cleanup keeps its own per-call limits and overall budget.
   const controller = new AbortController();
   const cleanupController = new AbortController();
+  const expiryWatch = new AbortController();
   const ctx = {
     item, sys, scope: record.scope, home: account.home, uid: account.uid, runId, nonce, words, runDir, work, secrets, log, report, repoRoot,
     head: head.sha, grantExpires: Date.parse(record.expiresAt), probe: {}, ports: {}, containers: {}, listeners: {}, listenerMarks: {},
@@ -144,6 +150,7 @@ export async function runItem({ item, authorizationPath, sys, repoRoot }) {
   const loopDone = new Promise((resolve) => (settle = resolve));
 
   const finish = () => (finishing ??= (async () => {
+    expiryWatch.abort();
     let hold = null;
     if (interrupted) {
       controller.abort();
@@ -219,6 +226,14 @@ export async function runItem({ item, authorizationPath, sys, repoRoot }) {
   ];
   for (const [event, fn] of handlers) proc.on(event, fn);
 
+  // The deadline covers the whole working phase, preflight included: at expiry the running
+  // probe or step and its child are aborted like an interrupt. Cleanup is unaffected.
+  sys.sleep(ctx.remaining(), expiryWatch.signal).then(() => {
+    if (expiryWatch.signal.aborted) return;
+    log("the authorization expired; the current step is stopped");
+    controller.abort();
+  });
+
   let status;
   try {
     await sys.fs.mkdirExclusive(work);
@@ -229,6 +244,7 @@ export async function runItem({ item, authorizationPath, sys, repoRoot }) {
     }, null, 2)));
 
     const isolation = await preflight(ctx);
+    if (ctx.expired() && !isolation.some((p) => p.includes("expired"))) isolation.unshift("the authorization expired during preflight");
     if (isolation.length) {
       report.record("preflight", "failed", isolation);
       status = "refused";
@@ -239,14 +255,6 @@ export async function runItem({ item, authorizationPath, sys, repoRoot }) {
       report.record("preflight", "passed", ctx.preflightNotes);
       ledger.add({ kind: "session", path: `${runDir}/${SESSION_FILE}` });
       await writeSession(ctx);
-      // At the deadline the running step is aborted like an interrupt: prompts return,
-      // child processes are stopped and nothing after it starts. Cleanup is unaffected.
-      const expiryWatch = new AbortController();
-      sys.sleep(ctx.remaining(), expiryWatch.signal).then(() => {
-        if (expiryWatch.signal.aborted) return;
-        log("the authorization expired; the current step is stopped");
-        controller.abort();
-      });
       let stopAt = null;
       let expiredAt = null;
       for (const step of item.steps) {
@@ -283,12 +291,12 @@ export async function runItem({ item, authorizationPath, sys, repoRoot }) {
         log(`   -> ${recorded.status}${recorded.evidence.length ? `: ${recorded.evidence.join("; ")}` : ""}`);
         if (recorded.status !== "passed" && !expiredAt) stopAt = step.id;
       }
-      expiryWatch.abort();
     }
   } catch (error) {
     interrupted ??= `error: ${error.message}`;
     log(`run aborted: ${error.message}`);
   } finally {
+    expiryWatch.abort();
     settle();
   }
   const v = await finish();
@@ -323,6 +331,32 @@ async function chainProblem(sys, path, uid, ownedFrom = path) {
     }
     if (!stat?.dir || stat.symlink || real !== dir) return dir;
     if ((dir === ownedFrom || dir.startsWith(`${ownedFrom}/`)) && stat.uid !== uid) return dir;
+  }
+  return null;
+}
+
+/**
+ * For paths the app creates itself: the home chain as in chainProblem, then below it every
+ * component that exists must be a plain, canonical directory owned by `uid`; the first
+ * missing one ends the walk. Returns the offending component or null.
+ */
+async function presentChainProblem(sys, path, uid, home) {
+  const above = await chainProblem(sys, home, uid);
+  if (above) return above;
+  if (!path.startsWith(`${home}/`)) return path;
+  let dir = home;
+  for (const part of path.slice(home.length + 1).split("/")) {
+    dir = `${dir}/${part}`;
+    let stat;
+    let real;
+    try {
+      stat = await sys.fs.lstat(dir);
+      if (!stat) return null;
+      real = await sys.fs.realpath(dir);
+    } catch {
+      return dir;
+    }
+    if (!stat.dir || stat.symlink || real !== dir || stat.uid !== uid) return dir;
   }
   return null;
 }
@@ -396,7 +430,7 @@ async function preflight(ctx) {
   ctx.preflightNotes = [`commit ${ctx.head}`];
   if (ctx.expired()) return ["the authorization expired before preflight"];
   if (item.needs.desktop) {
-    const id = await identity(ctx.sys, { signal: ctx.signal });
+    const id = await identity(ctx.sys, { signal: ctx.signal, timeoutMs: callLimit(ctx, ctx.signal, IDENTITY_TIMEOUT_MS) });
     const wrong = identityRefusals(id, scope);
     if (wrong.length) return wrong;
     ctx.home = id.passwdHome;
@@ -416,9 +450,9 @@ async function preflight(ctx) {
   return [];
 }
 
-async function identity(sys, { signal } = {}) {
+async function identity(sys, { signal, timeoutMs = IDENTITY_TIMEOUT_MS } = {}) {
   const info = sys.userInfo();
-  const owner = await sys.exec("stat", ["-f", "%Su", "/dev/console"], { timeoutMs: 15000, signal });
+  const owner = timeoutMs > 0 ? await sys.exec("stat", ["-f", "%Su", "/dev/console"], { timeoutMs, signal }) : { code: 1, stdout: "" };
   return {
     username: info.username,
     uid: info.uid,
@@ -433,6 +467,7 @@ async function preflightDesktop(ctx) {
   const { sys, scope } = ctx;
   const lockPath = `${ctx.home}/${LOCK_FILE}`;
   const content = `run=${ctx.runId}\nitem=${ctx.item.id}\n`;
+  if (ctx.expired()) return ["the authorization expired during preflight"];
   try {
     await sys.fs.writeFileExclusive(lockPath, content);
   } catch {
@@ -447,6 +482,7 @@ async function preflightDesktop(ctx) {
     [probeApp, (p) => appRefusals(p, scope)],
   ];
   for (const [run, refusals] of stages) {
+    if (ctx.expired() || ctx.signal.aborted) return ["the authorization expired or the run was interrupted during preflight"];
     Object.assign(probe, await run(ctx));
     const problems = refusals(probe);
     if (problems.length) return problems;
@@ -457,9 +493,22 @@ async function preflightDesktop(ctx) {
 
 const unquote = (line) => line.trim().replace(/^"|"$/g, "");
 
+/**
+ * Limit for a child started with `signal`: work calls (the run's signal) get 0 once the grant
+ * has expired and never more than what is left of it; cleanup calls keep their own limit.
+ */
+function callLimit(ctx, signal, timeoutMs = EXEC_TIMEOUT_MS) {
+  if (signal !== ctx.signal) return timeoutMs;
+  if (ctx.expired?.()) return 0;
+  return Math.max(0, Math.min(timeoutMs, ctx.remaining?.() ?? timeoutMs));
+}
+
+const EXPIRED_CALL = { code: 1, stdout: "", stderr: "the authorization expired" };
+
 function run(ctx, cmd, args, { signal = ctx.signal, timeoutMs } = {}) {
-  if (signal === ctx.signal && ctx.expired?.()) return Promise.resolve({ code: 1, stdout: "", stderr: "the authorization expired" });
-  return ctx.sys.exec(cmd, args, { env: toolEnv(ctx), signal, timeoutMs });
+  const limit = callLimit(ctx, signal, timeoutMs);
+  if (!limit) return Promise.resolve(EXPIRED_CALL);
+  return ctx.sys.exec(cmd, args, { env: toolEnv(ctx), signal, timeoutMs: limit });
 }
 
 /** Exit 44 is the only "not found"; anything else is an error, never "absent". Only the named keychain is searched. */
@@ -656,6 +705,20 @@ async function appStateRefusals(ctx) {
       problems.push(`${tilde(ctx, e.path)}: ${drift}`);
     }
   }
+  // Before the first launch only the data directory is registered: every other expected
+  // path must be absent, and each of its parents that exists must be provably the account's.
+  if (!ctx.appStateRegistered) {
+    for (const rel of APP_STATE_PATHS.slice(1)) {
+      const path = `${home}/${rel}`;
+      if (await presentChainProblem(sys, parentOf(path), ctx.uid, home)) {
+        problems.push(`~/${rel}: a parent is not a plain directory owned by the account`);
+        continue;
+      }
+      const stat = await sys.fs.lstat(path).catch(() => "error");
+      if (stat === "error") problems.push(`~/${rel}: could not be checked`);
+      else if (stat) problems.push(`app state appeared before launch: ~/${rel}`);
+    }
+  }
   if (problems.length) return problems;
   const dir = dirEntry.path;
   for (const name of [RUN_MARKER, "connections.json"]) {
@@ -677,14 +740,16 @@ async function appStateRefusals(ctx) {
 
 async function appStateDrift(ctx, e) {
   if (e.drifted) return "drifted earlier";
-  if (await chainProblem(ctx.sys, parentOf(e.path), ctx.uid, ctx.home)) return "a parent is no longer a plain directory owned by the account";
+  const pinned = e.marker ? { dev: e.dev, ino: e.ino } : e.identity;
+  // A pinned object needs its whole parent chain; a still-absent path only the parents that exist.
+  const chain = pinned ? chainProblem(ctx.sys, parentOf(e.path), ctx.uid, ctx.home) : presentChainProblem(ctx.sys, parentOf(e.path), ctx.uid, ctx.home);
+  if (await chain) return "a parent is no longer a plain directory owned by the account";
   let stat;
   try {
     stat = await ctx.sys.fs.lstat(e.path);
   } catch {
     return "could not be checked";
   }
-  const pinned = e.marker ? { dev: e.dev, ino: e.ino } : e.identity;
   if (pinned) return stat && !stat.symlink && stat.uid === ctx.uid && stat.dev === pinned.dev && stat.ino === pinned.ino ? null : "replaced since it was recorded";
   return stat ? "appeared while the app was stopped" : null;
 }
@@ -743,7 +808,9 @@ async function preflightDocker(ctx) {
   const env = dockerEnvRefusals(sys.env, cli);
   if (env.length) return env;
   const base = { PATH: `${cli.slice(0, cli.lastIndexOf("/"))}:/usr/bin:/bin:/usr/sbin:/sbin`, HOME: sys.env.HOME };
-  const context = await sys.exec(cli, ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], { env: base, timeoutMs: 15000 });
+  const limit = callLimit(ctx, ctx.signal, DOCKER_CONTEXT_TIMEOUT_MS);
+  if (!limit) return ["the authorization expired during preflight"];
+  const context = await sys.exec(cli, ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], { env: base, timeoutMs: limit, signal: ctx.signal });
   const endpoint = context.code === 0 ? context.stdout.trim() : "";
   let socket = null;
   if (endpoint.startsWith("unix:///")) socket = await sys.fs.lstat(endpoint.slice("unix://".length)).catch(() => null);
@@ -826,24 +893,27 @@ function toolEnv(ctx, extra = {}) {
 function docker(ctx, args, { env, input, timeoutMs, signal = ctx.signal } = {}) {
   if (!ctx.dockerCli) return Promise.resolve({ code: 127, stdout: "", stderr: "docker endpoint was not verified" });
   // Step calls stop at the deadline; cleanup passes its own signal and is exempt.
-  if (signal === ctx.signal && ctx.expired?.()) return Promise.resolve({ code: 1, stdout: "", stderr: "the authorization expired" });
-  return ctx.sys.exec(ctx.dockerCli, args, { env: { ...ctx.dockerEnv, ...env }, input, timeoutMs, signal });
+  const limit = callLimit(ctx, signal, timeoutMs);
+  if (!limit) return Promise.resolve(EXPIRED_CALL);
+  return ctx.sys.exec(ctx.dockerCli, args, { env: { ...ctx.dockerEnv, ...env }, input, timeoutMs: limit, signal });
 }
 
 /** Steps use the step signal; the ledger passes the cleanup signal explicitly. */
 function helper(ctx, name, args, input, { signal = ctx.signal, timeoutMs = 30000 } = {}) {
   if (!ctx.bin[name]) return Promise.resolve({ code: 127, stdout: "", stderr: `${name} helper was not built` });
-  if (signal === ctx.signal && ctx.expired?.()) return Promise.resolve({ code: 1, stdout: "", stderr: "the authorization expired" });
+  const limit = callLimit(ctx, signal, timeoutMs);
+  if (!limit) return Promise.resolve(EXPIRED_CALL);
   // The keychain helper refuses to open a file other than the one pinned at preflight.
   const pin = name === "keychain" && ctx.keychainFile ? { DBDOCK_KEYCHAIN_DEV: String(ctx.keychainFile.dev), DBDOCK_KEYCHAIN_INO: String(ctx.keychainFile.ino) } : {};
-  return ctx.sys.exec(ctx.bin[name], args, { env: toolEnv(ctx, pin), input, timeoutMs, signal });
+  return ctx.sys.exec(ctx.bin[name], args, { env: toolEnv(ctx, pin), input, timeoutMs: limit, signal });
 }
 
 /** "none" | "running" | "error"; pgrep exits 1 only when nothing matched. */
 async function pgrepState(ctx, name, { signal = ctx.signal, timeoutMs } = {}) {
   if (!name) return "error";
-  if (signal === ctx.signal && ctx.expired?.()) return "error";
-  const r = await ctx.sys.exec("pgrep", ["-U", String(ctx.uid ?? ctx.sys.userInfo().uid), "-x", name], { env: toolEnv(ctx), signal, timeoutMs });
+  const limit = callLimit(ctx, signal, timeoutMs);
+  if (!limit) return "error";
+  const r = await ctx.sys.exec("pgrep", ["-U", String(ctx.uid ?? ctx.sys.userInfo().uid), "-x", name], { env: toolEnv(ctx), signal, timeoutMs: limit });
   return r.code === 0 ? "running" : r.code === 1 ? "none" : "error";
 }
 
@@ -1260,7 +1330,7 @@ const HANDLERS = {
     if (instances !== "none") return fail(`instance check before launch: ${instances}`);
     if (ctx.ledger.closing) return notRun("cleanup already started");
     const refused = await launchRefusals(ctx);
-    if (refused.length) return fail("refused to launch:", ...refused);
+    if (refused.length) return ctx.signal.aborted ? notRun("interrupted during the launch checks") : fail("refused to launch:", ...refused);
     const after = sys.now() - 1000;
     if (!ctx.appStateRegistered) {
       // Paths the app creates itself: absent now, so whatever appears after this launch is this run's.

@@ -13,7 +13,7 @@ import { PassThrough } from "node:stream";
 
 import { main } from "../scripts/native/cli.mjs";
 import {
-  APP_STATE_PATHS, AUTH_BOUNDARIES, CLAIMS_DIR, GROUPS, ITEMS, ITEM_IDS, LEGACY_STATE_PATHS, LOCK_FILE, OWNER_CLAIMS_DIR, SESSION_FILE, getItem,
+  APP_STATE_PATHS, AUTH_BOUNDARIES, CLAIMS_DIR, GROUPS, ITEMS, ITEM_IDS, LEGACY_STATE_PATHS, LOCK_FILE, OWNER_CLAIMS_DIR, RUN_MARKER, SESSION_FILE, getItem,
 } from "../scripts/native/lib/items.mjs";
 import {
   AUTH_FIELDS, GRANT_ENV, ambientRefusals, authorizationRecord, checkAuthorization, confirmPhrase, desktopRefusals, digest, dockerEndpointRefusals,
@@ -1390,15 +1390,23 @@ test("ledger: clipboard, keychain, VoiceOver, app state, processes, session and 
   assert.equal(first[0].kind, "session", "the session is invalidated first");
   assert.equal(by("mine"), "removed");
   assert.equal(by("changed"), "kept-unverified", "someone else's clipboard content is left alone");
-  assert.deepEqual(["a", "b", "c"].map(by), ["removed", "absent", "error: keychain helper error:-25308"]);
+  const heldByInstance = "held: another DBDock instance is running; manual recovery";
+  assert.deepEqual(["a", "b", "c"].map(by), [heldByInstance, heldByInstance, heldByInstance], "keychain items wait for no instance at all");
   assert.equal(by("VoiceOver"), "kept-unverified");
-  assert.equal(by(`${QA_HOME}/Library/Preferences/xyz.phpz.app.dbdock.plist`), "kept-unverified", "never while an instance runs");
+  assert.equal(by(`${QA_HOME}/Library/Preferences/xyz.phpz.app.dbdock.plist`), heldByInstance, "never while an instance runs");
   assert.ok(sys.store.has(`${QA_HOME}/Library/Preferences/xyz.phpz.app.dbdock.plist`));
   assert.ok(!sys.calls.some((c) => c.cmd === "defaults"));
-  assert.equal(by("/lock2"), "kept-unverified");
+  assert.equal(by("/lock2"), heldByInstance);
   assert.equal(first.at(-1).kind, "lock", "the lock is released last");
 
   appState = "none";
+  ledger = make();
+  for (const account of ["a", "b", "c"]) ledger.add({ kind: "keychain-item", keychain: "k", service: "s", account, label: account });
+  ledger.add({ kind: "lock", path: "/lock2", content: "run=R1\n" });
+  const items = Object.fromEntries((await ledger.cleanup()).map((c) => [c.name, c.status]));
+  assert.deepEqual(["a", "b", "c"].map((n) => items[n]), ["removed", "absent", "error: keychain helper error:-25308"]);
+  assert.equal(items["/lock2"], "kept-unverified", "another run's lock is left alone");
+
   ledger = make();
   ledger.add({ kind: "app-state", path: `${QA_HOME}/Library/Preferences/xyz.phpz.app.dbdock.plist`, ...created });
   ledger.add({ kind: "app-state", path: `${QA_HOME}/Library/Caches/xyz.phpz.app.dbdock`, ...created });
@@ -1416,7 +1424,7 @@ test("ledger: clipboard, keychain, VoiceOver, app state, processes, session and 
   appState = "error";
   ledger = make();
   ledger.add({ kind: "app-state", path: `${QA_HOME}/Library/WebKit/xyz.phpz.app.dbdock`, ...created });
-  assert.match((await ledger.cleanup())[0].status, /^error/);
+  assert.match((await ledger.cleanup())[0].status, /^held: the DBDock instance check failed/);
 
   const procSys = fakeSys();
   procSys.alive.add(77);
@@ -2702,7 +2710,7 @@ test("P0-4: keychain identity, list and contents are re-verified before every ac
 
   // Cleanup keeps an item in a keychain it cannot confirm.
   const calls = [];
-  const ledger = createLedger({ sys: fakeSys(), runId: "R1", nonce: NONCE, runDir: "/run", home: QA_HOME, ops: { keychainReady: async () => false, keychain: async (a) => (calls.push(a), ok("deleted")) } });
+  const ledger = createLedger({ sys: fakeSys(), runId: "R1", nonce: NONCE, runDir: "/run", home: QA_HOME, ops: { appCheck: async () => "none", keychainReady: async () => false, keychain: async (a) => (calls.push(a), ok("deleted")) } });
   ledger.add({ kind: "keychain-item", keychain: "k", service: "s", account: "a", label: "l" });
   assert.equal((await ledger.cleanup())[0].status, "kept-unverified");
   assert.deepEqual(calls, []);
@@ -2884,6 +2892,247 @@ test("P0-2 / P1-10 static: Rust checks the session before each write and connect
       assert.ok(!m[1], `${name}: assert_eq!/assert_ne! on a password prints both sides: ${text.slice(0, 80)}`);
       assert.ok(!/"[^"]*\{[^}]*(password|secret)[^}]*\}[^"]*"/.test(text), `${name}: message formats a password: ${text.slice(0, 80)}`);
     }
+  }
+});
+
+// ---------------------------------------------------------------- QA round 4 counterexamples
+
+/** Resolves on abort, or after a short real wait when nothing aborts (so a regression fails instead of hanging). */
+const untilAborted = (signal) => (signal?.aborted ? Promise.resolve() : Promise.race([
+  new Promise((r) => signal?.addEventListener("abort", r, { once: true })),
+  new Promise((r) => setTimeout(r, 200)),
+]));
+
+/** A full run whose `blocking` query hangs until the deadline passes; only the watchdog can end it. */
+async function blockedAcrossDeadline(sys, item, isBlocking) {
+  let fire = null;
+  let blocked = null;
+  const exec = sys.exec;
+  sys.exec = async (cmd, args = [], opts = {}) => {
+    if (!blocked && isBlocking(cmd, args)) {
+      blocked = { cmd, args, signal: opts.signal, timeoutMs: opts.timeoutMs };
+      sys.setClock(Date.parse(grant(item).expiresAt) + 1000);
+      fire?.();
+      await untilAborted(opts.signal);
+    }
+    return exec(cmd, args, opts);
+  };
+  const sleep = sys.sleep;
+  // Only the deadline timer is longer than the cleanup budget; it fires when the query blocks.
+  sys.sleep = (ms, signal) => (ms > CLEANUP_BUDGET_MS ? new Promise((r) => (fire = r)) : sleep(ms, signal));
+  const result = await run(item, sys);
+  return { result, blocked };
+}
+
+test("P0-2 preflight: a security query blocked across the deadline is cancelled; no later probe starts; cleanup and reports finish, not green", async () => {
+  const item = getItem("N1");
+  const scope = grant(item).scope;
+  const sys = fakeSys({
+    user: { username: QA, uid: 502, homedir: QA_HOME }, env: { ...runEnv(item), HOME: QA_HOME }, prompts: [phrase(item)], respond: desktopResponder(),
+    files: { ...authFile(item), [`${QA_HOME}/.dbdock-native-test-account`]: `${QA}\n`, [`${scope.app}/Contents/MacOS/DBDock`]: "bin", [scope.testKeychain]: "kc" },
+  });
+  sys.state.executables.add(`${scope.app}/Contents/MacOS/DBDock`);
+  const { result, blocked } = await blockedAcrossDeadline(sys, item, (cmd, args) => cmd === "security" && args[0] === "list-keychains");
+  assert.ok(blocked, "the query ran");
+  assert.ok(blocked.signal?.aborted, "the blocked security query was cancelled at the deadline");
+  assert.ok(blocked.timeoutMs > 0 && blocked.timeoutMs <= Date.parse(grant(item).expiresAt) - NOW, "capped by the grant");
+  assert.equal(result.status, "refused");
+  const after = sys.calls.slice(sys.calls.findIndex((c) => c.cmd === "security" && c.args[0] === "list-keychains") + 1);
+  assert.ok(!after.some((c) => ["security", "plutil", "pgrep", "spawnApp"].includes(c.cmd)), after.map((c) => `${c.cmd} ${c.args[0]}`).join(", "));
+  const steps = stepsOf(sys, result);
+  assert.equal(steps.preflight.status, "failed");
+  assert.match(steps.preflight.evidence.join(" "), /expired/);
+  assert.equal(steps.cleanup.status, "passed", "cleanup ran on its own signal");
+  assert.ok(!sys.store.has(`${QA_HOME}/${LOCK_FILE}`), "the account lock was released");
+  assert.ok(sys.store.has(`${result.runDir}/summary.md`) && sys.store.has(`${result.runDir}/log.txt`));
+  assert.deepEqual(sys.proc.exitCodes, [], "an expiry is not an interrupt");
+});
+
+test("P0-2 preflight: a Docker context inspect blocked across the deadline is cancelled; no image or container query follows", async () => {
+  const { item, sys } = unattended("N4");
+  const { result, blocked } = await blockedAcrossDeadline(sys, item, (cmd, args) => cmd === DOCKER && args[0] === "context");
+  assert.ok(blocked.signal?.aborted, "context inspect follows the run's signal");
+  assert.ok(blocked.timeoutMs > 0 && blocked.timeoutMs <= 15000);
+  assert.equal(result.status, "refused");
+  assert.deepEqual(sys.calls.filter((c) => c.cmd === DOCKER).map((c) => c.args[0]), ["context"], "no image, ps or run after it");
+  assert.ok(!sys.calls.some((c) => c.cmd === "cargo" && !c.args.includes("--no-run")));
+  const steps = stepsOf(sys, result);
+  assert.equal(steps.preflight.status, "failed");
+  assert.match(steps.preflight.evidence.join(" "), /expired/);
+  assert.equal(steps.cleanup.status, "passed");
+  assert.ok(sys.store.has(`${result.runDir}/summary.md`));
+});
+
+test("P0-2 preflight: every probe shares the run's signal and is capped by what is left of the grant; nothing starts at zero", async () => {
+  const desk = desktopCtx();
+  desk.remaining = () => 5000;
+  assert.deepEqual(await _internal.preflight(desk), []);
+  const probes = desk.sys.calls.filter((c) => c.cmd !== "prompt");
+  assert.ok(probes.length > 5);
+  for (const c of probes) {
+    assert.equal(c.signal, desk.signal, `${c.cmd} ${c.args[0]}: the run's signal`);
+    assert.ok(c.timeoutMs > 0 && c.timeoutMs <= 5000, `${c.cmd} ${c.args[0]}: ${c.timeoutMs}`);
+  }
+
+  const { sys } = unattended("N4");
+  const ctx = {
+    item: getItem("N4"), sys, scope: {}, probe: {}, preflightNotes: [], signal: new AbortController().signal, expired: () => false, remaining: () => 4000,
+  };
+  ctx.ledger = createLedger({ sys, runId: "R1", nonce: NONCE, runDir: "/run", home: "/Users/tester", ops: {} });
+  assert.deepEqual(await _internal.preflight(ctx), []);
+  const docker = sys.calls.filter((c) => c.cmd === DOCKER);
+  assert.deepEqual(docker.map((c) => c.args[0]), ["context", "image", "image", "ps"]);
+  for (const c of docker) assert.ok(c.signal === ctx.signal && c.timeoutMs > 0 && c.timeoutMs <= 4000, `${c.args[0]}: ${c.timeoutMs}`);
+
+  // No time left: the context query never starts.
+  const { sys: late } = unattended("N4");
+  const none = { ...ctx, sys: late, probe: {}, preflightNotes: [], remaining: () => 0 };
+  none.ledger = createLedger({ sys: late, runId: "R1", nonce: NONCE, runDir: "/run", home: "/Users/tester", ops: {} });
+  assert.match((await _internal.preflight(none)).join(" "), /expired/);
+  assert.deepEqual(late.calls.filter((c) => c.cmd === DOCKER), []);
+
+  // The real exec refuses a zero limit before spawning anything: a missing binary would
+  // otherwise report its spawn error.
+  const real = createSystem({ stdin: new PassThrough(), stdout: new PassThrough() });
+  const r = await real.exec("/nonexistent/dbdock-native-probe", [], { timeoutMs: 0 });
+  assert.equal(r.code, 124);
+  assert.equal(r.stderr, "no time left", "spawn was never attempted");
+});
+
+test("P0-3 first launch: every expected state path's existing parents are checked before registration; a linked Caches or WebKit means no launch", async () => {
+  const cases = [
+    ["Library/Caches links outside", "Library/Caches", (ctx) => {
+      ctx.sys.state.symlinks.add(`${QA_HOME}/Library/Caches`);
+      ctx.sys.state.links.set(`${QA_HOME}/Library/Caches`, "/Volumes/ext/Caches");
+    }],
+    ["Library/WebKit resolves outside", "Library/WebKit", (ctx) => ctx.sys.state.links.set(`${QA_HOME}/Library/WebKit`, "/Volumes/ext/WebKit")],
+    ["Library/WebKit belongs to another uid", "Library/WebKit", (ctx) => ctx.sys.state.meta.set(`${QA_HOME}/Library/WebKit`, { ino: 9001, birthtimeMs: 0, uid: 999 })],
+    ["Library/Caches cannot be read", "Library/Caches", (ctx) => ctx.sys.state.broken.add(`${QA_HOME}/Library/Caches`)],
+  ];
+  for (const [label, parent, patch] of cases) {
+    const ctx = await launchFixture((c) => {
+      for (const dir of ["/Volumes", "/Volumes/ext", "/Volumes/ext/Caches", "/Volumes/ext/WebKit"]) c.sys.dirs.add(dir);
+      patch(c);
+    });
+    const outside = [...ctx.sys.dirs, ...ctx.sys.store.keys()].filter((p) => p.startsWith("/Volumes/")).sort();
+    const r = await launchApp(ctx);
+    assert.equal(r.status, "failed", label);
+    assert.match(r.evidence.join(" "), new RegExp(`~/${parent}/xyz\\.phpz\\.app\\.dbdock.*a parent is not a plain directory`), label);
+    assert.equal(ctx.sys.calls.filter((c) => c.cmd === "spawnApp").length, 0, `${label}: zero spawn`);
+    assert.ok(!ctx.ledger.entries.some((e) => e.kind === "app-state" && !e.marker), `${label}: nothing registered`);
+    assert.ok(!ctx.sys.calls.some((c) => c.cmd === "security"), `${label}: the keychain stage never ran`);
+    assert.deepEqual([...ctx.sys.dirs, ...ctx.sys.store.keys()].filter((p) => p.startsWith("/Volumes/")).sort(), outside, `${label}: the outside target is untouched`);
+    assert.ok(!ctx.sys.writes.some((w) => w.startsWith("/Volumes/")));
+  }
+
+  // Parents that do not exist yet are fine (the app creates them); existing ones are still checked.
+  const fresh = await launchFixture((c) => {
+    c.sys.dirs.delete(`${QA_HOME}/Library/HTTPStorages`);
+    c.sys.dirs.delete(`${QA_HOME}/Library/Saved Application State`);
+  });
+  assert.equal((await launchApp(fresh)).status, "passed");
+  assert.equal(fresh.ledger.entries.filter((e) => e.kind === "app-state" && !e.marker).length, APP_STATE_PATHS.length - 1);
+  fresh.sys.alive.delete(fresh.appPid);
+  assert.equal((await launchApp(fresh)).status, "passed", "a relaunch accepts parents the app never created");
+});
+
+test("P0-2 preflight: the deadline timer starts before preflight and is cancelled on every exit path", async () => {
+  const watched = (sys) => {
+    const seen = { signal: null, beforePreflight: null };
+    const sleep = sys.sleep;
+    sys.sleep = (ms, signal) => {
+      if (ms <= CLEANUP_BUDGET_MS) return sleep(ms, signal);
+      seen.signal = signal;
+      seen.beforePreflight = !sys.calls.some((c) => c.cmd === DOCKER);
+      return new Promise(() => {});
+    };
+    return seen;
+  };
+  const passing = unattended("N4");
+  const w1 = watched(passing.sys);
+  assert.equal((await run(passing.item, passing.sys)).status, "passed");
+  assert.ok(w1.beforePreflight && w1.signal.aborted, "armed before preflight, cancelled after a pass");
+
+  const refused = unattended("N4", { world: { endpoint: "tcp://10.0.0.5:2376" } });
+  const w2 = watched(refused.sys);
+  assert.equal((await run(refused.item, refused.sys)).status, "refused");
+  assert.ok(w2.beforePreflight && w2.signal.aborted, "cancelled after a refused preflight");
+
+  const thrown = unattended("N4", { respond: (world) => (cmd, args, opts, s) => {
+    if (cmd === DOCKER && args[0] === "context") throw new Error("boom");
+    return world.respond(cmd, args, opts, s);
+  } });
+  const w3 = watched(thrown.sys);
+  assert.notEqual((await run(thrown.item, thrown.sys)).status, "passed");
+  assert.ok(w3.signal.aborted, "cancelled when preflight throws");
+});
+
+/** An N3/N5-shaped ledger: lock, work dir, seeded app data and a keychain item, optionally a launched process. */
+async function dependentsLedger(answers, { pid = false } = {}) {
+  const dataDir = `${QA_HOME}/${APP_STATE_PATHS[0]}`;
+  const sys = fakeSys({
+    files: {
+      [`/run/${RUN_MARKER}`]: "run=R1\n", "/run/work/x": "w", [`${dataDir}/${RUN_MARKER}`]: "run=R1\n", [`${dataDir}/connections.json`]: "[]",
+      [`${QA_HOME}/${LOCK_FILE}`]: "run=R1\n",
+    },
+  });
+  const checks = [];
+  const keychain = [];
+  const ledger = createLedger({
+    sys, runId: "R1", nonce: NONCE, runDir: "/run", home: QA_HOME,
+    ops: {
+      appCheck: async () => {
+        const a = answers[Math.min(checks.length, answers.length - 1)];
+        checks.push(a);
+        if (a === "throw") throw new Error("pgrep failed");
+        return a;
+      },
+      keychainReady: async () => true,
+      keychain: async (args) => (keychain.push(args[0]), ok(args[0] === "exists" ? "absent" : "deleted")),
+    },
+  });
+  ledger.add({ kind: "lock", path: `${QA_HOME}/${LOCK_FILE}`, content: "run=R1\n" });
+  ledger.add({ kind: "dir", path: "/run/work" });
+  const dir = await sys.fs.lstat(dataDir);
+  ledger.add({ kind: "app-state", path: dataDir, marker: true, dev: dir.dev, ino: dir.ino });
+  ledger.add({ kind: "keychain-item", keychain: "k", service: "s", account: "a", label: "l" });
+  if (pid) {
+    sys.alive.add(4242);
+    sys.processPath = async () => "/x/DBDock";
+    ledger.add({ kind: "process", pid: 4242, exe: "/x/DBDock" });
+  }
+  const statuses = Object.fromEntries((await ledger.cleanup()).map((c) => [c.kind, c.status]));
+  return { sys, statuses, checks, keychain, dataDir };
+}
+
+test("P1-2 cleanup: app dependencies without a PID (N3/N5 seeded, launch blocked) still need no instance at all", async () => {
+  const control = await dependentsLedger(["none"]);
+  assert.deepEqual(control.statuses, { "keychain-item": "removed", "app-state": "removed", dir: "removed", lock: "removed" }, "no instance: normal cleanup");
+
+  for (const [answer, reason] of [["running", /another DBDock instance is running/], ["error", /instance check failed/], ["throw", /instance check failed/]]) {
+    const { sys, statuses, keychain, dataDir } = await dependentsLedger([answer]);
+    for (const kind of ["keychain-item", "app-state", "dir", "lock"]) {
+      assert.match(statuses[kind], /^held: /, `${answer}: ${kind} is held`);
+      assert.match(statuses[kind], reason, `${answer}: ${kind}`);
+    }
+    assert.deepEqual(keychain, [], `${answer}: no keychain call`);
+    assert.ok(sys.store.has(`${dataDir}/connections.json`) && sys.store.has("/run/work/x") && sys.store.has(`${QA_HOME}/${LOCK_FILE}`), `${answer}: data, work and lock stay`);
+  }
+});
+
+test("P1-2 cleanup: with a PID, a later instance or query failure keeps every later dependent; a later 'none' never releases them", async () => {
+  const control = await dependentsLedger(["none"], { pid: true });
+  assert.equal(control.statuses.process, "removed");
+  assert.deepEqual([control.statuses["keychain-item"], control.statuses["app-state"], control.statuses.dir, control.statuses.lock], ["removed", "removed", "removed", "removed"]);
+
+  for (const [answer, reason] of [["running", /another DBDock instance is running/], ["error", /instance check failed/]]) {
+    // First check empty, then the state changes, then empty again.
+    const { sys, statuses, dataDir } = await dependentsLedger(["none", answer, "none"], { pid: true });
+    assert.equal(statuses.process, "removed");
+    assert.equal(statuses["keychain-item"], "removed", `${answer}: removed while the first check was empty`);
+    assert.match(statuses["app-state"], reason, answer);
+    for (const kind of ["dir", "lock"]) assert.match(statuses[kind], reason, `${answer}: ${kind} stays held after a later empty answer`);
+    assert.ok(sys.store.has(`${dataDir}/connections.json`) && sys.store.has("/run/work/x") && sys.store.has(`${QA_HOME}/${LOCK_FILE}`), answer);
   }
 });
 
