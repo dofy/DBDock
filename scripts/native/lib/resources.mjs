@@ -157,6 +157,16 @@ export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, 
       await e.close();
       return "removed";
     },
+    /** The run's private Docker config: only the directory created at preflight, after every Docker removal. */
+    async "docker-config"(e) {
+      if (e.path !== `${runDir}/docker`) return "kept-unverified";
+      const stat = await sys.fs.lstat(e.path);
+      if (!stat) return "absent";
+      if (stat.symlink || !stat.dir || stat.dev !== e.dev || stat.ino !== e.ino) return "kept-unverified";
+      if (!(await markerOwned())) return "kept-unverified";
+      await sys.fs.rm(e.path, { recursive: true, force: true });
+      return (await sys.fs.lstat(e.path)) ? "error: still present" : "removed";
+    },
     async session(e) {
       if (!e.path.startsWith(`${runDir}/`)) return "kept-unverified";
       if (!(await sys.fs.lstat(e.path))) return "absent";
@@ -176,8 +186,9 @@ export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, 
     },
   };
 
-  // Session first (no test can start), then processes, then the rest, the lock last.
-  const order = (e) => ({ session: 0, process: 1, lock: 3 })[e.kind] ?? 2;
+  // Session first (no test can start), then processes, then the rest, then the Docker config
+  // (no docker call follows it), the lock last.
+  const order = (e) => ({ session: 0, process: 1, "docker-config": 2.5, lock: 3 })[e.kind] ?? 2;
   const label = (e) => e.name ?? e.path ?? e.id ?? (e.pid ? String(e.pid) : e.label ?? e.kind);
 
   return {

@@ -10,8 +10,8 @@ import {
   RUN_MARKER, SESSION_FILE, TEST_ACCOUNT_MARKER, VAULT_ACCOUNT,
 } from "./items.mjs";
 import {
-  GRANT_ENV, accountRefusals, ambientRefusals, appRefusals, authorizationRecord, checkAuthorization, confirmPhrase, digest,
-  dockerEndpointRefusals, dockerEnvRefusals, dockerRefusals, identityRefusals, keychainContentRefusals, keychainListRefusals,
+  DOCKER_CLI_PATHS, DOCKER_SOCKET, GRANT_ENV, accountRefusals, ambientRefusals, appRefusals, authorizationRecord, checkAuthorization, confirmPhrase, digest,
+  dockerCliRefusals, dockerEnvRefusals, dockerRefusals, dockerSocketRefusals, identityRefusals, keychainContentRefusals, keychainListRefusals,
 } from "./guard.mjs";
 import { imageFor } from "./plan.mjs";
 import { cargoPassed, createReport, renderSummary, verdict } from "./report.mjs";
@@ -30,7 +30,7 @@ export const CARGO_TIMEOUT_MS = 20 * 60 * 1000;
 export const VOICEOVER_OFF_MS = 120000;
 const EXEC_TIMEOUT_MS = 120000;
 const IDENTITY_TIMEOUT_MS = 15000;
-const DOCKER_CONTEXT_TIMEOUT_MS = 15000;
+export const ANONYMOUS_DOCKER_CONFIG = "{}\n";
 // Only these names under <work>/files are copied as evidence; anything else is counted.
 const EVIDENCE_FILES = new Set(["selection.csv", "selection.json", "filtered.json"]);
 const EXIT_CODES = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
@@ -794,31 +794,97 @@ async function keychainLaunchRefusals(ctx) {
   return verify.stdout.trim() === "match" ? [] : [`the synthetic vault item did not verify (${verify.stdout.trim() || verify.code})`];
 }
 
-async function findOnPath(sys, name) {
-  for (const dir of String(sys.env.PATH ?? "").split(":")) {
-    if (!dir.startsWith("/")) continue;
-    if (await sys.fs.isExecutable(`${dir}/${name}`)) return `${dir}/${name}`;
+/** The first trusted location that exists decides; a bad one is refused, never skipped. */
+async function trustedDockerCli(sys) {
+  for (const path of DOCKER_CLI_PATHS) {
+    if (!(await sys.fs.lstat(path).catch(() => null))) continue;
+    const real = await sys.fs.realpath(path).catch(() => null);
+    const stat = real ? await sys.fs.lstat(real).catch(() => null) : null;
+    return { path, real, stat, executable: Boolean(real) && (await sys.fs.isExecutable(real)) };
   }
-  return "";
+  return null;
+}
+
+async function dockerSocketProbe(sys) {
+  const link = await sys.fs.lstat(DOCKER_SOCKET).catch(() => null);
+  const real = link ? await sys.fs.realpath(DOCKER_SOCKET).catch(() => null) : null;
+  const target = real ? await sys.fs.lstat(real).catch(() => null) : null;
+  return { link, real, target };
+}
+
+const fileId = (stat) => ({ dev: stat?.dev, ino: stat?.ino });
+
+/**
+ * <run>/docker: anonymous config.json, a private HOME and an empty directory as the whole
+ * PATH, so the CLI can neither read user configuration nor discover a credential helper.
+ * Registered right after mkdir, so a partial creation is still removed.
+ */
+async function createDockerConfig(ctx) {
+  const { sys } = ctx;
+  const dir = `${ctx.runDir}/docker`;
+  try {
+    await sys.fs.mkdirExclusive(dir);
+  } catch (error) {
+    return { problem: `cannot create the private Docker config: ${error.code ?? error.message}` };
+  }
+  const stat = await sys.fs.lstat(dir).catch(() => null);
+  ctx.ledger.add({ kind: "docker-config", path: dir, ...fileId(stat) });
+  const paths = { dir, home: `${dir}/home`, bin: `${dir}/bin`, config: `${dir}/config.json` };
+  try {
+    await sys.fs.mkdirExclusive(paths.home);
+    await sys.fs.mkdirExclusive(paths.bin);
+    await sys.fs.writeFileExclusive(paths.config, ANONYMOUS_DOCKER_CONFIG);
+  } catch (error) {
+    return { problem: `cannot write the private Docker config: ${error.code ?? error.message}` };
+  }
+  const ids = {};
+  for (const [key, path] of Object.entries(paths)) {
+    const s = await sys.fs.lstat(path).catch(() => null);
+    if (!s || s.symlink || s.uid !== ctx.uid || (key === "config" ? !s.file : !s.dir)) return { problem: "the private Docker config changed right after creation" };
+    ids[key] = fileId(s);
+  }
+  return { paths, ids };
+}
+
+/** Before every docker call, cleanup included: CLI, socket and private config are still what preflight pinned. */
+async function dockerPinProblem(ctx) {
+  const { sys } = ctx;
+  const d = ctx.docker;
+  const same = async (path, id, kind) => {
+    const s = await sys.fs.lstat(path).catch(() => null);
+    return Boolean(s?.[kind] && !s.symlink && s.dev === id.dev && s.ino === id.ino) && (await realpathOrNull(ctx, path)) === path;
+  };
+  if (!(await same(d.cli, d.ids.cli, "file"))) return "the docker CLI changed since preflight";
+  if (!(await same(d.socket, d.ids.socket, "socket"))) return "the Docker socket changed since preflight";
+  for (const key of ["dir", "home", "bin"]) if (!(await same(d.paths[key], d.ids[key], "dir"))) return "the private Docker config changed since preflight";
+  if (!(await same(d.paths.config, d.ids.config, "file"))) return "the private Docker config changed since preflight";
+  if ((await sys.fs.readFile(d.paths.config).catch(() => null)) !== ANONYMOUS_DOCKER_CONFIG) return "the private Docker config is no longer anonymous";
+  if ((await sys.fs.readdir(d.paths.bin).catch(() => null))?.length !== 0) return "the private Docker PATH is no longer empty";
+  return null;
 }
 
 async function preflightDocker(ctx) {
   const { sys, item } = ctx;
-  const cli = await findOnPath(sys, "docker");
-  const env = dockerEnvRefusals(sys.env, cli);
+  const env = dockerEnvRefusals(sys.env);
   if (env.length) return env;
-  const base = { PATH: `${cli.slice(0, cli.lastIndexOf("/"))}:/usr/bin:/bin:/usr/sbin:/sbin`, HOME: sys.env.HOME };
-  const limit = callLimit(ctx, ctx.signal, DOCKER_CONTEXT_TIMEOUT_MS);
-  if (!limit) return ["the authorization expired during preflight"];
-  const context = await sys.exec(cli, ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], { env: base, timeoutMs: limit, signal: ctx.signal });
-  const endpoint = context.code === 0 ? context.stdout.trim() : "";
-  let socket = null;
-  if (endpoint.startsWith("unix:///")) socket = await sys.fs.lstat(endpoint.slice("unix://".length)).catch(() => null);
-  const remote = dockerEndpointRefusals(endpoint, socket);
-  if (remote.length) return remote;
-  // Every later docker call, including cleanup, uses this CLI and endpoint only.
-  ctx.dockerCli = cli;
-  ctx.dockerEnv = { ...base, DOCKER_HOST: endpoint };
+  const cli = await trustedDockerCli(sys);
+  const badCli = dockerCliRefusals(cli, ctx.uid);
+  if (badCli.length) return badCli;
+  const socket = await dockerSocketProbe(sys);
+  const badSocket = dockerSocketRefusals(socket, { home: ctx.home, uid: ctx.uid });
+  if (badSocket.length) return badSocket;
+  if (ctx.signal.aborted || !callLimit(ctx, ctx.signal)) return ["the authorization expired or the run was interrupted during preflight"];
+  const config = await createDockerConfig(ctx);
+  if (config.problem) return [config.problem];
+  // Every later docker call, including cleanup, uses exactly this CLI, socket and config.
+  ctx.docker = {
+    cli: cli.real,
+    socket: socket.real,
+    paths: config.paths,
+    ids: { ...config.ids, cli: fileId(cli.stat), socket: fileId(socket.target) },
+    args: ["--config", config.paths.dir, "--host", `unix://${socket.real}`],
+    env: { PATH: config.paths.bin, HOME: config.paths.home, DOCKER_CONFIG: config.paths.dir },
+  };
   const images = [...new Set(item.steps.filter((s) => s.action.type === "container").map((s) => imageFor(s.action.spec)))];
   const probe = { images: {}, imageIds: {} };
   for (const image of images) {
@@ -830,7 +896,7 @@ async function preflightDocker(ctx) {
   probe.leftovers = leftovers.code === 0 ? leftovers.stdout.split("\n").filter(Boolean) : null;
   Object.assign(ctx.probe, probe);
   const problems = dockerRefusals(probe, images);
-  if (!problems.length) ctx.preflightNotes.push("docker endpoint: local unix socket", ...Object.entries(probe.imageIds).map(([i, id]) => `${i} ${id.slice(0, 19)}`));
+  if (!problems.length) ctx.preflightNotes.push("docker endpoint: local unix socket", "docker config: private and anonymous", ...Object.entries(probe.imageIds).map(([i, id]) => `${i} ${id.slice(0, 19)}`));
   return problems;
 }
 
@@ -889,13 +955,18 @@ function toolEnv(ctx, extra = {}) {
   return { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: ctx.home, USER: ctx.user ?? ctx.sys.userInfo().username, LANG: "en_US.UTF-8", ...extra };
 }
 
-/** Same CLI, endpoint and environment for steps and cleanup; only the cancellation differs. */
-function docker(ctx, args, { env, input, timeoutMs, signal = ctx.signal } = {}) {
-  if (!ctx.dockerCli) return Promise.resolve({ code: 127, stdout: "", stderr: "docker endpoint was not verified" });
+/** Same CLI, socket, config and environment for steps and cleanup; only the cancellation differs. */
+async function docker(ctx, args, { env = {}, input, timeoutMs, signal = ctx.signal } = {}) {
+  const d = ctx.docker;
+  if (!d) return { code: 127, stdout: "", stderr: "docker endpoint was not verified" };
   // Step calls stop at the deadline; cleanup passes its own signal and is exempt.
   const limit = callLimit(ctx, signal, timeoutMs);
-  if (!limit) return Promise.resolve(EXPIRED_CALL);
-  return ctx.sys.exec(ctx.dockerCli, args, { env: { ...ctx.dockerEnv, ...env }, input, timeoutMs: limit, signal });
+  if (!limit) return EXPIRED_CALL;
+  const drift = await dockerPinProblem(ctx);
+  if (drift) return { code: 1, stdout: "", stderr: drift };
+  // Extra variables only carry container values for `-e NAME`; they never override the pinned ones.
+  const extra = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith("DOCKER_") && !(key in d.env)));
+  return ctx.sys.exec(d.cli, [...d.args, ...args], { env: { ...extra, ...d.env }, input, timeoutMs: limit, signal });
 }
 
 /** Steps use the step signal; the ledger passes the cleanup signal explicitly. */
@@ -1678,4 +1749,4 @@ function cargoEnv(ctx, extra) {
   return out;
 }
 
-export const _internal = { HANDLERS, CHECKS, LIVE, askVoiceOverOff, cargoEnv, cargoVars, containerSpec, claimToken, preflight, preserveEvidence, tokenFor };
+export const _internal = { HANDLERS, CHECKS, LIVE, askVoiceOverOff, cargoEnv, cargoVars, containerSpec, claimToken, docker, preflight, preflightDocker, preserveEvidence, tokenFor };
