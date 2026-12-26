@@ -205,27 +205,62 @@ export function desktopRefusals(probe, scope) {
   ];
 }
 
+// The docker CLI is taken from the first of these that exists, never from PATH.
+export const DOCKER_CLI_PATHS = [
+  "/usr/local/bin/docker",
+  "/opt/homebrew/bin/docker",
+  "/Applications/Docker.app/Contents/Resources/bin/docker",
+  "/Applications/OrbStack.app/Contents/MacOS/xbin/docker",
+];
+export const DOCKER_SOCKET = "/var/run/docker.sock";
+
+/** Where the default socket may resolve: itself, or the Docker Desktop, OrbStack or Colima default socket in the account home. */
+export const dockerSocketTargets = (home) => [
+  DOCKER_SOCKET, `/private${DOCKER_SOCKET}`, `${home}/.docker/run/docker.sock`, `${home}/.orbstack/run/docker.sock`, `${home}/.colima/default/docker.sock`,
+];
+
+const ownedBy = (stat, uid) => stat?.uid === 0 || stat?.uid === uid;
+
 /** Checked before any docker command: no remote override may be in effect. */
-export function dockerEnvRefusals(env, cli) {
+export function dockerEnvRefusals(env) {
   const problems = [];
-  if (env.DOCKER_HOST) problems.push("DOCKER_HOST is set; unset it so the local context is used");
-  if (env.DOCKER_CONTEXT) problems.push("DOCKER_CONTEXT is set; unset it so the local default context is used");
-  if (!cli) problems.push("docker CLI not found on PATH");
+  if (env.DOCKER_HOST) problems.push("DOCKER_HOST is set; unset it so the local default socket is used");
+  if (env.DOCKER_CONTEXT) problems.push("DOCKER_CONTEXT is set; unset it so the local default socket is used");
   return problems;
 }
 
-/** The resolved endpoint must be a local unix socket; every later call pins it. */
-export function dockerEndpointRefusals(endpoint, socket) {
+/** `cli` is { path, real, stat, executable } for the first trusted location that exists, or null. */
+export function dockerCliRefusals(cli, uid) {
+  if (!cli) return [`no docker CLI at a trusted location (${DOCKER_CLI_PATHS.join(", ")}); PATH is not searched`];
   const problems = [];
-  if (typeof endpoint !== "string" || !/^unix:\/\/\/\S+$/.test(endpoint)) problems.push("the Docker context is not a local unix socket");
-  else if (!socket?.socket) problems.push("the Docker socket path is not a local socket");
+  if (!cli.real || !cli.stat?.file || cli.stat.symlink) problems.push(`${cli.path} does not resolve to a regular file`);
+  else {
+    if (!ownedBy(cli.stat, uid)) problems.push(`the docker CLI behind ${cli.path} belongs to another account`);
+    if (cli.stat.mode & 0o022) problems.push(`the docker CLI behind ${cli.path} is writable by group or others`);
+    if (!cli.executable) problems.push(`the docker CLI behind ${cli.path} is not executable`);
+  }
   return problems;
+}
+
+/**
+ * `link` is lstat of DOCKER_SOCKET, `real` its canonical path and `target` lstat of that.
+ * Nothing else is looked up: no Docker context and no file under ~/.docker is read.
+ */
+export function dockerSocketRefusals({ link, real, target }, { home, uid }) {
+  if (!link) return [`${DOCKER_SOCKET} does not exist; enable the default Docker socket (Docker contexts are not read)`];
+  if (link.symlink ? !ownedBy(link, uid) : !link.socket) return [`${DOCKER_SOCKET} is neither a socket nor a link owned by root or this account`];
+  if (!real || !dockerSocketTargets(home).includes(real)) return [`${DOCKER_SOCKET} resolves outside the allowed local daemon sockets`];
+  if (!target?.socket || target.symlink) return [`${DOCKER_SOCKET} does not resolve to a unix socket`];
+  if (!ownedBy(target, uid)) return ["the Docker socket belongs to another account"];
+  return [];
 }
 
 export function dockerRefusals(probe, images) {
   const problems = [];
   for (const image of images) {
-    if (probe.images?.[image] !== "present") problems.push(`image ${image} is ${probe.images?.[image] ?? "unchecked"} (runs never pull)`);
+    const state = probe.images?.[image];
+    if (state === "missing") problems.push(`image ${image} is not present locally; runs use --pull=never and never pull or build, so the owner pre-provisions it`);
+    else if (state !== "present") problems.push(`image ${image} could not be inspected (${state ?? "unchecked"}); nothing is pulled`);
   }
   if (probe.leftovers === null) problems.push("could not list containers from earlier native runs");
   else if (probe.leftovers?.length) problems.push(`containers from an earlier native run still exist: ${probe.leftovers.join(", ")}`);

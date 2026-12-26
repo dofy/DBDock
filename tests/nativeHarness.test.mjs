@@ -16,13 +16,13 @@ import {
   APP_STATE_PATHS, AUTH_BOUNDARIES, CLAIMS_DIR, GROUPS, ITEMS, ITEM_IDS, LEGACY_STATE_PATHS, LOCK_FILE, OWNER_CLAIMS_DIR, RUN_MARKER, SESSION_FILE, getItem,
 } from "../scripts/native/lib/items.mjs";
 import {
-  AUTH_FIELDS, GRANT_ENV, ambientRefusals, authorizationRecord, checkAuthorization, confirmPhrase, desktopRefusals, digest, dockerEndpointRefusals,
-  dockerEnvRefusals, dockerRefusals, identityRefusals, requiredAcks,
+  AUTH_FIELDS, DOCKER_CLI_PATHS, DOCKER_SOCKET, GRANT_ENV, ambientRefusals, authorizationRecord, checkAuthorization, confirmPhrase, desktopRefusals, digest,
+  dockerCliRefusals, dockerEnvRefusals, dockerRefusals, dockerSocketRefusals, identityRefusals, requiredAcks,
 } from "../scripts/native/lib/guard.mjs";
 import { createRedactor } from "../scripts/native/lib/redact.mjs";
 import { cargoPassed, createReport, renderSummary, verdict } from "../scripts/native/lib/report.mjs";
 import { createLedger } from "../scripts/native/lib/resources.mjs";
-import { CLEANUP_BUDGET_MS, CLEANUP_CALL_MS, LOOP_GRACE_MS, runItem, _internal } from "../scripts/native/lib/runner.mjs";
+import { ANONYMOUS_DOCKER_CONFIG, CLEANUP_BUDGET_MS, CLEANUP_CALL_MS, LOOP_GRACE_MS, runItem, _internal } from "../scripts/native/lib/runner.mjs";
 import { COLUMNS, challengeWord, csv, expectedOutputs, filterThreshold, sqliteSeedStatements, stagedValues, syntheticRows, syntheticVault, tsv } from "../scripts/native/lib/fixtures.mjs";
 import { pgFixtureFeed } from "../scripts/native/lib/pgfixture.mjs";
 import { ask } from "../scripts/native/lib/prompt.mjs";
@@ -129,13 +129,14 @@ function fakeSys({
     // Like sys.exec: an aborted signal never starts the command, and an abort mid-run yields 130.
     async exec(cmd, args = [], opts = {}) {
       const aborted = { code: 130, stdout: "", stderr: "aborted before start", timedOut: false, aborted: true };
-      const call = { cmd, args, env: opts.env, input: opts.input, signal: opts.signal, timeoutMs: opts.timeoutMs };
+      // `argv` is what was spawned; for the CLI, `args` is the subcommand after the pinned global flags.
+      const call = { cmd, args: isCli(cmd) ? dockerSubcommand(args) : args, argv: args, env: opts.env, input: opts.input, signal: opts.signal, timeoutMs: opts.timeoutMs };
       if (opts.signal?.aborted) {
         calls.push({ ...call, aborted: true });
         return aborted;
       }
       calls.push(call);
-      const r = await respond(cmd, args, opts, sys);
+      const r = await respond(cmd, call.args, opts, sys);
       if (opts.signal?.aborted) return { ...aborted, stderr: "" };
       return { timedOut: false, aborted: false, ...(r ?? { code: 1, stdout: "", stderr: `no fake for ${cmd}` }) };
     },
@@ -160,19 +161,19 @@ function fakeSys({
     fs: {
       async lstat(p) {
         if (state.broken.has(p)) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
-        const kind = store.has(p) ? "file" : state.sockets.has(p) ? "socket" : dirs.has(p) ? "dir" : null;
+        const kind = store.has(p) || state.executables.has(p) ? "file" : state.sockets.has(p) ? "socket" : dirs.has(p) ? "dir" : null;
         if (!kind) return null;
         touch(p, 0);
         const { ino, birthtimeMs, uid } = state.meta.get(p);
         return {
           file: kind === "file", dir: kind === "dir", socket: kind === "socket", symlink: state.symlinks.has(p),
-          mode: kind === "dir" ? 0o700 : 0o600, uid, dev: 1, ino, birthtimeMs,
+          mode: state.modes?.get(p) ?? (kind === "dir" ? 0o700 : 0o600), uid, dev: 1, ino, birthtimeMs,
         };
       },
       async realpath(p) {
         let out = p;
         for (const [from, to] of state.links) if (out === from || out.startsWith(`${from}/`)) out = to + out.slice(from.length);
-        return store.has(out) || dirs.has(out) || state.sockets.has(out) ? out : null;
+        return store.has(out) || dirs.has(out) || state.sockets.has(out) || state.executables.has(out) ? out : null;
       },
       exists: async (p) => store.has(p) || dirs.has(p),
       isExecutable: async (p) => state.executables.has(p),
@@ -227,6 +228,15 @@ function fakeSys({
   return sys;
 }
 
+const isCli = (cmd) => typeof cmd === "string" && cmd.endsWith("/docker");
+
+/** Drops the leading `--config <dir>` and `--host <url>` pairs every pinned call starts with. */
+function dockerSubcommand(args) {
+  let i = 0;
+  while (args[i] === "--config" || args[i] === "--host") i += 2;
+  return args.slice(i);
+}
+
 const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" });
 const noSuch = (what) => ({ code: 1, stdout: "", stderr: `Error: No such object: ${what}` });
 const hex64 = (text) => createHash("sha256").update(text).digest("hex");
@@ -240,7 +250,7 @@ function gitResponder(cmd, args) {
 }
 
 /** A local Docker daemon with state, plus cargo; every answer depends on what ran before. */
-function dockerWorld({ cargo, failRun, inspectError, endpoint = `unix://${SOCKET}` } = {}) {
+function dockerWorld({ cargo, failRun, inspectError } = {}) {
   const containers = new Map();
   const networks = new Map();
   const removed = [];
@@ -259,9 +269,8 @@ function dockerWorld({ cargo, failRun, inspectError, endpoint = `unix://${SOCKET
       sys.store.set(`${path}.pub`, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherOtherOtherOtherOther dbdock-native");
       return ok();
     }
-    if (cmd !== DOCKER) return null;
+    if (!isCli(cmd)) return null;
     const [sub] = args;
-    if (sub === "context") return ok(`${endpoint}\n`);
     if (sub === "image") return ok(`sha256:${"1".repeat(64)}\n`);
     if (sub === "ps") return ok("");
     if (sub === "run") {
@@ -321,6 +330,18 @@ function dockerWorld({ cargo, failRun, inspectError, endpoint = `unix://${SOCKET
     return null;
   };
   return { respond, removed, containers, networks };
+}
+
+/** Pins Docker for a hand-built ctx through the real preflight path; with no image, only the leftover query runs. */
+async function withPinnedDocker(ctx) {
+  const pin = {
+    ...ctx, item: { steps: [] }, home: ctx.home ?? "/Users/tester", uid: ctx.uid ?? 502, runDir: "/run", probe: {}, preflightNotes: [],
+    expired: () => false, signal: ctx.signal ?? new AbortController().signal, ledger: { add: (e) => e },
+  };
+  await _internal.preflightDocker(pin);
+  assert.ok(pin.docker, "docker pinned");
+  ctx.docker = pin.docker;
+  return ctx;
 }
 
 const runEnv = (item) => ({ [GRANT_ENV]: `${item.id}:${TOKEN}` });
@@ -916,41 +937,295 @@ test("P0-1: N5 refuses a remote Docker endpoint before any desktop probe", async
   assert.ok(!sys.writes.includes(`${QA_HOME}/${LOCK_FILE}`), "the account lock is not even taken");
 });
 
-test("docker: remote overrides are refused before any docker call; the endpoint is pinned afterwards", async () => {
+const CONFIG_KEYS = new Set(["PATH", "HOME", "DOCKER_CONFIG"]);
+// Container values forwarded with `-e NAME`; nothing else may reach the CLI besides the pinned three.
+const FORWARDED = new Set(["POSTGRES_PASSWORD", "MYSQL_ROOT_PASSWORD", "MYSQL_DATABASE", "MYSQL_PWD", "TUNNEL_PASSWORD", "TUNNEL_PUBLIC_KEY"]);
+const USER_DOCKER = "/Users/tester/.docker";
+
+/** Records every filesystem access by path, and the private config's removal in the call order. */
+function watchFs(sys) {
+  const seen = [];
+  for (const op of ["lstat", "realpath", "readFile", "readdir", "isExecutable", "hashFile", "writeFile", "writeFileExclusive", "mkdir", "mkdirExclusive", "rm"]) {
+    const original = sys.fs[op];
+    sys.fs[op] = (p, ...rest) => {
+      seen.push([op, p]);
+      if (op === "rm") sys.calls.push({ cmd: "fs.rm", args: [p] });
+      return original(p, ...rest);
+    };
+  }
+  return seen;
+}
+
+/** A host that would leak if anything fell back to it: user config with a keychain store, helpers on PATH, polluted env. */
+function pollutedHost(sys) {
+  sys.store.set(`${USER_DOCKER}/config.json`, JSON.stringify({ auths: { "https://index.docker.io/v1/": {} }, credsStore: "osxkeychain", currentContext: "remote" }));
+  sys.store.set(`${USER_DOCKER}/contexts/meta/x/meta.json`, JSON.stringify({ Endpoints: { docker: { Host: "ssh://build@10.0.0.9" } } }));
+  for (const dir of ["/usr/local/bin", "/opt/homebrew/bin", "/tmp/evil"]) sys.state.executables.add(`${dir}/docker-credential-osxkeychain`);
+  sys.state.executables.add("/tmp/evil/docker");
+  sys.dirs.add("/tmp/evil");
+}
+
+const POLLUTED_ENV = {
+  PATH: "/tmp/evil:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin", DOCKER_CONFIG: USER_DOCKER, DOCKER_AUTH_CONFIG: '{"auths":{"x":{"auth":"c2VjcmV0"}}}',
+  DOCKER_TLS_VERIFY: "1", DOCKER_CERT_PATH: `${USER_DOCKER}/certs`, DOCKER_TLS: "1", DOCKER_API_VERSION: "1.12", DOCKER_CLI_PLUGIN_EXTRA_DIRS: "/tmp/evil", SSH_AUTH_SOCK: "/tmp/agent",
+};
+
+/** Every CLI call: the trusted binary, the exact pinned prefix, and only the private environment. */
+function assertPinnedCalls(sys, result, { socket = SOCKET, cli = DOCKER } = {}) {
+  const cfg = `${result.runDir}/docker`;
+  const calls = sys.calls.filter((c) => isCli(c.cmd) || c.cmd === "docker");
+  assert.ok(calls.length > 0);
+  for (const c of calls) {
+    const what = c.args.join(" ");
+    assert.equal(c.cmd, cli, what);
+    assert.deepEqual(c.argv.slice(0, 4), ["--config", cfg, "--host", `unix://${socket}`], what);
+    assert.ok(!c.argv.slice(4).some((a) => a === "--config" || a === "--host" || a === "-H" || a === "--context" || a.startsWith("--config=") || a.startsWith("--host=")), what);
+    assert.deepEqual({ PATH: c.env.PATH, HOME: c.env.HOME, DOCKER_CONFIG: c.env.DOCKER_CONFIG }, { PATH: `${cfg}/bin`, HOME: `${cfg}/home`, DOCKER_CONFIG: cfg }, what);
+    for (const key of Object.keys(c.env)) assert.ok(CONFIG_KEYS.has(key) || FORWARDED.has(key), `${what}: ${key} reached the CLI`);
+    assert.ok(!JSON.stringify(c.env).includes(USER_DOCKER) && !JSON.stringify(c.env).includes("/Users/tester\""), `${what}: no user path in the environment`);
+  }
+  return calls;
+}
+
+test("docker: overrides are refused before anything is created; the CLI never comes from PATH", async () => {
   for (const env of [{ DOCKER_HOST: "tcp://10.0.0.5:2376" }, { DOCKER_HOST: `unix://${SOCKET}` }, { DOCKER_CONTEXT: "remote" }]) {
     const { item, sys } = unattended("N4", { env });
     const result = await run(item, sys);
     assert.equal(result.status, "refused");
-    assert.ok(!sys.calls.some((c) => c.cmd === DOCKER), JSON.stringify(env));
-    assert.ok(!sys.calls.some((c) => c.cmd === "cargo"));
+    assert.ok(!sys.calls.some((c) => c.cmd === DOCKER || c.cmd === "cargo"), JSON.stringify(env));
+    assert.ok(!sys.writes.some((w) => w.endsWith("/docker") || w.includes("/docker/")), "no private config before the checks pass");
   }
-  for (const endpoint of ["ssh://build@10.0.0.9", "tcp://127.0.0.1:2375", "unix:///tmp/not-a-socket"]) {
-    const { item, sys } = unattended("N4", { world: { endpoint } });
+  // No trusted CLI: refused even with one on PATH.
+  const bare = unattended("N4", { env: { PATH: "/tmp/evil:/usr/bin" } });
+  bare.sys.state.executables.clear();
+  bare.sys.state.executables.add("/tmp/evil/docker");
+  bare.sys.dirs.add("/tmp/evil");
+  const bareResult = await run(bare.item, bare.sys);
+  assert.equal(bareResult.status, "refused");
+  assert.match(stepsOf(bare.sys, bareResult).preflight.evidence.join(" "), /no docker CLI at a trusted location.*PATH is not searched/);
+  assert.ok(!bare.sys.calls.some((c) => String(c.cmd).endsWith("docker")));
+
+  // The first trusted location that exists decides; a bad one is refused, not skipped.
+  const cases = [
+    ["group-writable", (s) => (s.state.modes = new Map([[DOCKER, 0o775]])), /writable by group or others/],
+    ["foreign owner", (s) => s.state.meta.set(DOCKER, { ino: 9001, birthtimeMs: 0, uid: 777 }), /belongs to another account/],
+    ["dangling link", (s) => { s.state.symlinks.add(DOCKER); s.state.links.set(DOCKER, "/nowhere/docker"); }, /does not resolve to a regular file/],
+  ];
+  for (const [name, patch, message] of cases) {
+    const { item, sys } = unattended("N4");
+    sys.state.executables.add("/opt/homebrew/bin/docker");
+    patch(sys);
     const result = await run(item, sys);
-    assert.equal(result.status, "refused", endpoint);
-    assert.deepEqual(sys.calls.filter((c) => c.cmd === DOCKER).map((c) => c.args[0]), ["context"], `${endpoint}: only the local context is read`);
+    assert.equal(result.status, "refused", name);
+    assert.match(stepsOf(sys, result).preflight.evidence.join(" "), message, name);
+    assert.ok(!sys.calls.some((c) => String(c.cmd).endsWith("docker")), `${name}: no fallback to /opt/homebrew/bin/docker`);
+    assert.ok(!sys.dirs.has(`${result.runDir}/docker`), `${name}: no private config`);
   }
-  const { item, sys } = unattended("N4");
-  const result = await run(item, sys);
-  assert.equal(result.status, "passed");
-  const dockerCalls = sys.calls.filter((c) => c.cmd === DOCKER);
-  assert.ok(!sys.calls.some((c) => c.cmd === "docker"), "never resolved through PATH at call time");
-  for (const c of dockerCalls.slice(1)) assert.equal(c.env.DOCKER_HOST, `unix://${SOCKET}`, c.args.join(" "));
-  assert.ok(dockerCalls.some((c) => c.args[0] === "rm"), "cleanup uses the pinned endpoint too");
+  // A later trusted location is used when the earlier ones do not exist; it is executed by its canonical path.
+  const brew = unattended("N4");
+  brew.sys.state.executables.delete(DOCKER);
+  brew.sys.state.executables.add("/opt/homebrew/Cellar/docker/27.0/bin/docker");
+  brew.sys.state.symlinks.add("/opt/homebrew/bin/docker");
+  brew.sys.state.links.set("/opt/homebrew/bin/docker", "/opt/homebrew/Cellar/docker/27.0/bin/docker");
+  brew.sys.state.executables.add("/opt/homebrew/bin/docker");
+  const brewed = await run(brew.item, brew.sys);
+  assert.equal(brewed.status, "passed");
+  assertPinnedCalls(brew.sys, brewed, { cli: "/opt/homebrew/Cellar/docker/27.0/bin/docker" });
 });
 
-test("docker isolation refuses missing images, query errors and leftovers", () => {
-  assert.deepEqual(dockerEnvRefusals({}, DOCKER), []);
-  assert.ok(dockerEnvRefusals({}, "").length);
-  assert.deepEqual(dockerEndpointRefusals(`unix://${SOCKET}`, { socket: true }), []);
-  assert.ok(dockerEndpointRefusals(`unix://${SOCKET}`, { socket: false }).length);
-  assert.ok(dockerEndpointRefusals("npipe:////./pipe/docker", { socket: true }).length);
+test("docker: the default socket is pinned by its canonical path; missing, foreign, replaced or unexpected endpoints are refused first", async () => {
+  const refusedWith = async (patch, message) => {
+    const { item, sys } = unattended("N4");
+    const seen = watchFs(sys);
+    patch(sys);
+    const result = await run(item, sys);
+    assert.equal(result.status, "refused", String(message));
+    assert.match(stepsOf(sys, result).preflight.evidence.join(" "), message);
+    assert.ok(!sys.calls.some((c) => c.cmd === DOCKER), `${message}: no docker call`);
+    assert.ok(!sys.dirs.has(`${result.runDir}/docker`), `${message}: no private config`);
+    assert.ok(!seen.some(([op, p]) => p.startsWith(USER_DOCKER) && p !== `${USER_DOCKER}/run/docker.sock`), `${message}: ~/.docker is not browsed`);
+    return sys;
+  };
+  await refusedWith((s) => s.state.sockets.delete(SOCKET), /does not exist; enable the default Docker socket/);
+  await refusedWith((s) => { s.state.sockets.delete(SOCKET); s.store.set(SOCKET, "not a socket"); }, /neither a socket nor a link/);
+  await refusedWith((s) => { s.state.symlinks.add(SOCKET); s.state.links.set(SOCKET, "/tmp/evil.sock"); s.state.sockets.add("/tmp/evil.sock"); }, /resolves outside the allowed local daemon sockets/);
+  await refusedWith((s) => { s.state.symlinks.add(SOCKET); s.state.links.set(SOCKET, "/Users/other/.docker/run/docker.sock"); s.state.sockets.add("/Users/other/.docker/run/docker.sock"); }, /resolves outside/);
+  await refusedWith((s) => { s.state.symlinks.add(SOCKET); s.state.meta.set(SOCKET, { ino: 9002, birthtimeMs: 0, uid: 777 }); }, /neither a socket nor a link owned by root or this account/);
+  await refusedWith((s) => { s.state.symlinks.add(SOCKET); s.state.links.set(SOCKET, `${USER_DOCKER}/run/docker.sock`); s.store.set(`${USER_DOCKER}/run/docker.sock`, "file"); }, /does not resolve to a unix socket/);
+  await refusedWith((s) => s.state.meta.set(SOCKET, { ino: 9003, birthtimeMs: 0, uid: 777 }), /belongs to another account/);
+
+  // Docker Desktop's link into the account home: only that socket's inode is checked, and calls go to the target.
+  const desktop = `${USER_DOCKER}/run/docker.sock`;
+  const { item, sys } = unattended("N7");
+  const seen = watchFs(sys);
+  pollutedHost(sys);
+  sys.state.symlinks.add(SOCKET);
+  sys.state.meta.set(SOCKET, { ino: 9004, birthtimeMs: 0, uid: 0 });
+  sys.state.links.set(SOCKET, desktop);
+  sys.state.sockets.add(desktop);
+  const result = await run(item, sys);
+  assert.equal(result.status, "passed");
+  assertPinnedCalls(sys, result, { socket: desktop });
+  const userTouches = seen.filter(([, p]) => p.startsWith(USER_DOCKER));
+  assert.ok(userTouches.length > 0 && userTouches.every(([op, p]) => p === desktop && (op === "lstat" || op === "realpath")), JSON.stringify(userTouches));
+});
+
+test("docker: every call of N7, N4 and N6 uses the private anonymous config, private HOME and empty PATH; nothing falls back to the host", async () => {
+  for (const id of ["N7", "N4", "N6", "N4W"]) {
+    const configs = [];
+    const { item, sys } = unattended(id, {
+      env: POLLUTED_ENV,
+      respond: (world) => (cmd, args, opts, s) => {
+        if (cmd === DOCKER) {
+          const cfg = opts.env.DOCKER_CONFIG;
+          configs.push({ text: s.store.get(`${cfg}/config.json`), bin: [...s.store.keys(), ...s.dirs].filter((p) => p.startsWith(`${cfg}/bin/`)), home: s.dirs.has(`${cfg}/home`) });
+        }
+        return world.respond(cmd, args, opts, s);
+      },
+    });
+    const seen = watchFs(sys);
+    pollutedHost(sys);
+    const result = await run(item, sys);
+    assert.equal(result.status, "passed", id);
+    const calls = assertPinnedCalls(sys, result);
+    assert.equal(configs.length, calls.length);
+    for (const c of configs) {
+      assert.equal(c.text, "{}\n", `${id}: anonymous config at every call`);
+      const parsed = JSON.parse(c.text);
+      for (const key of ["auths", "credsStore", "credHelpers", "currentContext"]) assert.equal(parsed[key], undefined, key);
+      assert.deepEqual(c.bin, [], `${id}: PATH directory is empty, so no docker-credential-* can be discovered`);
+      assert.ok(c.home, `${id}: private HOME exists`);
+    }
+    assert.equal(calls[0].args[0], "image", `${id}: the first call is an image query, not a context lookup`);
+    assert.ok(!calls.some((c) => ["context", "login", "pull", "build", "info", "version"].includes(c.args[0])), id);
+    assert.ok(calls.filter((c) => c.args[0] === "run").every((c) => c.args.includes("--pull=never")), `${id}: no implicit pull`);
+    assert.ok(!sys.calls.some((c) => /docker-credential|^security$|^\/tmp\/evil/.test(String(c.cmd))), `${id}: no helper, keychain or PATH binary`);
+    assert.ok(!seen.some(([, p]) => p.startsWith(USER_DOCKER)), `${id}: ~/.docker is never touched`);
+    const pg = calls.find((c) => c.args[0] === "run" && c.args.includes("POSTGRES_PASSWORD"));
+    if (pg) assert.equal(pg.env.POSTGRES_PASSWORD, "ab".repeat(12), "container values still reach `-e`");
+    // The config is created after the claim and removed after the last docker call.
+    const cfg = `${result.runDir}/docker`;
+    const created = sys.writes.indexOf(`${cfg}/config.json`);
+    assert.ok(created > sys.writes.indexOf(`${result.runDir}/authorization.json`), `${id}: created inside the claimed run`);
+    const order = sys.calls.map((c) => (c.cmd === "fs.rm" ? `rm ${c.args[0]}` : c.cmd));
+    assert.ok(order.lastIndexOf(`rm ${cfg}`) > order.lastIndexOf(DOCKER), `${id}: removed after the last docker call`);
+    assert.ok(!sys.dirs.has(cfg) && !sys.store.has(`${cfg}/config.json`), `${id}: gone after the run`);
+    assert.match(stepsOf(sys, result).cleanup.evidence.join("\n"), /docker-config .*\/docker: removed/);
+  }
+});
+
+test("docker: a preflight refusal, a failed creation or a replaced socket still removes the config after the last docker call", async () => {
+  // Missing image: refused clearly, nothing pulled, config removed.
+  const missing = unattended("N7", { respond: (world) => (cmd, args, opts, s) => (cmd === DOCKER && args[0] === "image" && args.includes("mysql:8.4") ? noSuch("mysql:8.4") : world.respond(cmd, args, opts, s)) });
+  const r1 = await run(missing.item, missing.sys);
+  assert.equal(r1.status, "refused");
+  assert.match(stepsOf(missing.sys, r1).preflight.evidence.join(" "), /mysql:8\.4 is not present locally; runs use --pull=never and never pull or build/);
+  assert.ok(!missing.sys.calls.some((c) => c.cmd === DOCKER && ["run", "pull"].includes(c.args[0])));
+  assert.ok(!missing.sys.dirs.has(`${r1.runDir}/docker`));
+  assert.equal(stepsOf(missing.sys, r1).cleanup.status, "passed");
+
+  // The config file cannot be written: no docker call, the partial directory is removed.
+  const partial = unattended("N4");
+  const write = partial.sys.fs.writeFileExclusive;
+  partial.sys.fs.writeFileExclusive = async (p, d) => (p.endsWith("/docker/config.json") ? Promise.reject(Object.assign(new Error("ENOSPC"), { code: "ENOSPC" })) : write(p, d));
+  const r2 = await run(partial.item, partial.sys);
+  assert.equal(r2.status, "refused");
+  assert.match(stepsOf(partial.sys, r2).preflight.evidence.join(" "), /cannot write the private Docker config: ENOSPC/);
+  assert.ok(!partial.sys.calls.some((c) => c.cmd === DOCKER));
+  assert.ok(!partial.sys.dirs.has(`${r2.runDir}/docker`), "partial creation is cleaned");
+
+  // The socket is replaced mid-run: no later docker call starts, cleanup reports errors (never "absent"), the config still goes.
+  let swapped = -1;
+  const swap = unattended("N4", { world: { cargo: (name, args, opts, s) => {
+    if (swapped < 0) {
+      swapped = s.calls.length;
+      s.state.meta.set(SOCKET, { ino: 9100, birthtimeMs: 0, uid: 502 });
+    }
+    return ok(passLine(name));
+  } } });
+  const r3 = await run(swap.item, swap.sys);
+  assert.notEqual(r3.status, "passed");
+  assert.ok(swapped > 0);
+  assert.ok(!swap.sys.calls.slice(swapped).some((c) => c.cmd === DOCKER), "no docker call after the socket changed");
+  const cleanup = stepsOf(swap.sys, r3).cleanup;
+  assert.equal(cleanup.status, "failed");
+  assert.ok(cleanup.evidence.filter((e) => e.startsWith("container")).every((e) => /: error/.test(e)), cleanup.evidence.join("; "));
+  assert.ok(!swap.sys.dirs.has(`${r3.runDir}/docker`));
+
+  // Config drift (a helper planted on PATH, or credentials added) stops every later call the same way.
+  for (const [name, tamper] of [
+    ["helper on PATH", (s, cfg) => s.store.set(`${cfg}/bin/docker-credential-osxkeychain`, "#!/bin/sh")],
+    ["credsStore added", (s, cfg) => s.store.set(`${cfg}/config.json`, '{"credsStore":"osxkeychain"}')],
+  ]) {
+    let at = -1;
+    const t = unattended("N4", { world: { cargo: (n, args, opts, s) => {
+      if (at < 0) {
+        at = s.calls.length;
+        tamper(s, `${opts.env.DBDOCK_NATIVE_RUN_DIR}/docker`);
+      }
+      return ok(passLine(n));
+    } } });
+    const r = await run(t.item, t.sys);
+    assert.notEqual(r.status, "passed", name);
+    assert.ok(!t.sys.calls.slice(at).some((c) => c.cmd === DOCKER), `${name}: no docker call after the drift`);
+  }
+});
+
+test("docker: extra variables never override the pinned environment, and nothing runs before the pin", async () => {
+  const unpinned = { sys: fakeSys(), signal: new AbortController().signal, expired: () => false };
+  assert.equal((await _internal.docker(unpinned, ["ps"])).code, 127);
+  assert.deepEqual(unpinned.sys.calls, []);
+  const ctx = await withPinnedDocker({ sys: fakeSys({ respond: (cmd) => (cmd === DOCKER ? ok() : null) }), signal: new AbortController().signal, expired: () => false });
+  await _internal.docker(ctx, ["exec", "-e", "MYSQL_PWD", "c", "true"], { env: { MYSQL_PWD: "p", DOCKER_HOST: "tcp://10.0.0.5:2376", DOCKER_CONFIG: USER_DOCKER, PATH: "/tmp/evil", HOME: "/Users/tester" } });
+  const call = ctx.sys.calls.at(-1);
+  assert.deepEqual(call.env, { MYSQL_PWD: "p", PATH: "/run/docker/bin", HOME: "/run/docker/home", DOCKER_CONFIG: "/run/docker" });
+  assert.deepEqual(call.argv, ["--config", "/run/docker", "--host", `unix://${SOCKET}`, "exec", "-e", "MYSQL_PWD", "c", "true"]);
+});
+
+test("docker isolation refusal tables: env, trusted CLI, socket and images", () => {
+  assert.deepEqual(dockerEnvRefusals({ DOCKER_CONFIG: "/x", DOCKER_TLS_VERIFY: "1" }), [], "ignored, never passed on");
+  assert.ok(dockerEnvRefusals({ DOCKER_HOST: "unix:///x" }).length);
+  const file = { file: true, symlink: false, uid: 502, mode: 0o755 };
+  const cli = { path: DOCKER, real: DOCKER, stat: file, executable: true };
+  assert.deepEqual(dockerCliRefusals(cli, 502), []);
+  assert.deepEqual(dockerCliRefusals({ ...cli, stat: { ...file, uid: 0 } }, 502), []);
+  for (const bad of [null, { ...cli, real: null }, { ...cli, stat: { ...file, mode: 0o757 } }, { ...cli, stat: { ...file, uid: 7 } }, { ...cli, executable: false }, { ...cli, stat: { ...file, file: false, dir: true } }]) {
+    assert.ok(dockerCliRefusals(bad, 502).length, JSON.stringify(bad));
+  }
+  const home = "/Users/tester";
+  const sock = { socket: true, symlink: false, uid: 0 };
+  const link = { socket: false, symlink: true, uid: 0 };
+  assert.deepEqual(dockerSocketRefusals({ link: sock, real: SOCKET, target: sock }, { home, uid: 502 }), []);
+  assert.deepEqual(dockerSocketRefusals({ link: sock, real: `/private${SOCKET}`, target: sock }, { home, uid: 502 }), []);
+  for (const target of [`${home}/.docker/run/docker.sock`, `${home}/.orbstack/run/docker.sock`, `${home}/.colima/default/docker.sock`]) {
+    assert.deepEqual(dockerSocketRefusals({ link, real: target, target: { ...sock, uid: 502 } }, { home, uid: 502 }), [], target);
+  }
+  for (const [name, probe] of [
+    ["missing", { link: null }], ["file", { link: { file: true }, real: SOCKET, target: { file: true } }],
+    ["foreign link", { link: { ...link, uid: 7 }, real: `${home}/.docker/run/docker.sock`, target: sock }],
+    ["other home", { link, real: "/Users/other/.docker/run/docker.sock", target: sock }], ["tmp", { link, real: "/tmp/docker.sock", target: sock }],
+    ["dangling", { link, real: null, target: null }], ["not a socket", { link, real: `${home}/.docker/run/docker.sock`, target: { file: true, uid: 502 } }],
+    ["foreign socket", { link: sock, real: SOCKET, target: { ...sock, uid: 7 } }], ["colima profile", { link, real: `${home}/.colima/work/docker.sock`, target: sock }],
+  ]) assert.ok(dockerSocketRefusals(probe, { home, uid: 502 }).length, name);
+  assert.equal(DOCKER_SOCKET, SOCKET);
+  assert.deepEqual(DOCKER_CLI_PATHS.slice(0, 2), ["/usr/local/bin/docker", "/opt/homebrew/bin/docker"]);
   const good = { images: { a: "present" }, leftovers: [] };
   assert.deepEqual(dockerRefusals(good, ["a"]), []);
-  assert.ok(dockerRefusals({ ...good, images: { a: "missing" } }, ["a"]).length);
-  assert.ok(dockerRefusals({ ...good, images: { a: "error" } }, ["a"]).length);
+  assert.match(dockerRefusals({ ...good, images: { a: "missing" } }, ["a"])[0], /not present locally.*--pull=never/);
+  assert.match(dockerRefusals({ ...good, images: { a: "error" } }, ["a"])[0], /could not be inspected.*nothing is pulled/);
   assert.ok(dockerRefusals({ ...good, leftovers: null }, ["a"]).length);
   assert.ok(dockerRefusals({ ...good, leftovers: ["dbdock-native-old-pg"] }, ["a"]).length);
+  assert.equal(ANONYMOUS_DOCKER_CONFIG, "{}\n");
+});
+
+test("docker: plan and template only print the isolation rules; nothing is created", async () => {
+  const lines = [];
+  const loadRuntime = () => {
+    throw new Error("runtime must not load for plan");
+  };
+  for (const args of [["plan", "N7", "N4", "N6"], ["plan", "N4", "--json"], ["template", "N6"]]) assert.equal(await main(args, { out: (l) => lines.push(l), loadRuntime }), 0);
+  const text = lines.join("\n");
+  for (const needle of ["<run>/docker", "credsStore", "--config", "/var/run/docker.sock", "不从 PATH 查找", "最后一次 Docker 清理后删除"]) assert.ok(text.includes(needle), needle);
 });
 
 test("identity and desktop refusal tables", () => {
@@ -1118,6 +1393,7 @@ async function interruptedRun(id, { respond, sleep } = {}) {
     respond,
   });
   if (sleep) sys.sleep = sleep;
+  watchFs(sys);
   const result = await run(item, sys);
   return { item, world, sys, result, at, steps: stepsOf(sys, result) };
 }
@@ -1140,14 +1416,19 @@ test("an interrupt never cancels cleanup: every Docker item removes its containe
     const after = sys.calls.slice(at);
     assert.ok(!after.some((c) => c.cmd === "cargo" || (c.cmd === DOCKER && ["run", "exec", "create"].includes(c.args[0] === "network" ? c.args[1] : c.args[0]))),
       `${id}: no step command runs after the interrupt`);
-    const pinned = sys.calls.find((c) => c.cmd === DOCKER && c.args[0] === "image").env;
-    assert.equal(pinned.DOCKER_HOST, `unix://${SOCKET}`);
+    const first = sys.calls.find((c) => c.cmd === DOCKER && c.args[0] === "image");
+    const pinned = first.env;
+    assert.deepEqual(Object.keys(pinned).sort(), ["DOCKER_CONFIG", "HOME", "PATH"]);
+    assert.equal(pinned.DOCKER_CONFIG, `${result.runDir}/docker`);
+    const order = sys.calls.map((c) => (c.cmd === "fs.rm" ? `rm ${c.args[0]}` : c.cmd));
+    assert.ok(order.lastIndexOf(`rm ${result.runDir}/docker`) > order.lastIndexOf(DOCKER), `${id}: config removed after the last cleanup call`);
     const cleanupCalls = after.filter((c) => c.cmd === DOCKER);
     assert.ok(cleanupCalls.length > 0);
     for (const c of cleanupCalls) {
       assert.ok(!c.aborted && c.signal && !c.signal.aborted, `${id}: cleanup ${c.args.join(" ")} is not cancelled`);
       assert.equal(c.timeoutMs, CLEANUP_CALL_MS, "cleanup calls stay time-bounded");
       assert.deepEqual(c.env, pinned, "same CLI, pinned endpoint and environment as the run");
+      assert.deepEqual(c.argv.slice(0, 4), first.argv.slice(0, 4), "same --config and --host as the run");
     }
     assert.notEqual(result.status, "passed");
   }
@@ -1216,6 +1497,7 @@ test("P1-2: a step that does not stop after SIGINT holds every resource but the 
   assert.ok(!sys.store.has(`${runDir}/${SESSION_FILE}`), "the session is invalidated, so the running test cannot continue");
   assert.deepEqual(world.removed, [], "no container is removed while the step may still use it");
   assert.ok(!sys.calls.some((c) => c.cmd === DOCKER && c.args[0] === "rm"));
+  assert.equal(sys.store.get(`${runDir}/docker/config.json`), "{}\n", "the private Docker config is held with the containers");
   const steps = Object.fromEntries(sys.store.get(`${runDir}/steps.jsonl`).trim().split("\n").map((l) => JSON.parse(l)).map((s) => [s.step, s]));
   assert.equal(steps.cleanup.status, "failed");
   assert.ok(steps.cleanup.evidence.filter((e) => e.startsWith("container")).every((e) => /held: the step loop did not stop; manual recovery/.test(e)));
@@ -1251,23 +1533,23 @@ test("P1-9: known_hosts files are read back before any test relies on them", asy
   const make = (patch) => {
     const sys = fakeSys({ files: { "/w/ssh/other_ed25519.pub": "ssh-ed25519 AAAAOther dbdock-native" } });
     patch?.(sys);
-    return {
-      sys, work: "/w", ports: { sshd: 50022 }, containers: { sshd: "c" }, dockerCli: DOCKER, dockerEnv: {}, signal: undefined,
-    };
+    return withPinnedDocker({
+      sys, work: "/w", ports: { sshd: 50022 }, containers: { sshd: "c" }, signal: undefined,
+    });
   };
   const host = (key) => (cmd) => (cmd === DOCKER ? ok(`ssh-ed25519 ${key} root@x\n`) : null);
-  const good = make((s) => (s.exec = async (cmd) => host("AAAAHost")(cmd) ?? { code: 1, stdout: "", stderr: "" }));
+  const good = await make((s) => (s.exec = async (cmd) => host("AAAAHost")(cmd) ?? { code: 1, stdout: "", stderr: "" }));
   assert.equal((await _internal.HANDLERS["known-hosts"](good)).status, "passed");
   assert.equal(good.sys.store.get("/w/ssh/known_hosts_pinned"), "[127.0.0.1]:50022 ssh-ed25519 AAAAHost\n");
   assert.equal(good.sys.store.get("/w/ssh/known_hosts_empty"), "");
 
-  const same = make((s) => (s.exec = async (cmd) => host("AAAAOther")(cmd)));
+  const same = await make((s) => (s.exec = async (cmd) => host("AAAAOther")(cmd)));
   assert.match((await _internal.HANDLERS["known-hosts"](same)).evidence[0], /mismatch key equals the host key/);
-  const loose = make((s) => (s.exec = async (cmd) => host("AAAAHost")(cmd)));
+  const loose = await make((s) => (s.exec = async (cmd) => host("AAAAHost")(cmd)));
   const lstat = loose.sys.fs.lstat;
   loose.sys.fs.lstat = async (p) => ({ ...(await lstat(p)), mode: 0o644 });
   assert.match((await _internal.HANDLERS["known-hosts"](loose)).evidence[0], /not a plain 0600 file/);
-  const tampered = make((s) => (s.exec = async (cmd) => host("AAAAHost")(cmd)));
+  const tampered = await make((s) => (s.exec = async (cmd) => host("AAAAHost")(cmd)));
   const readFile0 = tampered.sys.fs.readFile;
   tampered.sys.fs.readFile = async (p) => (p.endsWith("known_hosts_pinned") ? "tampered" : readFile0(p));
   assert.match((await _internal.HANDLERS["known-hosts"](tampered)).evidence[0], /did not read back/);
@@ -1294,6 +1576,41 @@ test("N6: isolated SSH environment, pinned control for the refusal tests", async
 });
 
 // ---------------------------------------------------------------- cleanup ownership
+
+test("ledger: the private Docker config goes after every Docker removal, whatever the registration order, and only if it is still ours", async () => {
+  const sys = fakeSys({ files: { "/run/.dbdock-native-owner": "run=R1\n", "/run/docker/config.json": "{}\n" } });
+  const order = [];
+  const docker = async (args) => {
+    order.push(`docker ${args[0]}`);
+    if (args[0] === "inspect" && args.includes("-f")) return args.some((a) => a.includes(".Mounts")) ? ok("") : ok(`${NONCE}\n`);
+    if (args[0] === "inspect") return noSuch(args.at(-1));
+    return ok();
+  };
+  const rm = sys.fs.rm;
+  sys.fs.rm = async (p, o) => (order.push(`rm ${p}`), rm(p, o));
+  const stat = await sys.fs.lstat("/run/docker");
+  const ledger = createLedger({ sys, runId: "R1", nonce: NONCE, runDir: "/run", home: "/Users/tester", ops: { docker } });
+  ledger.add({ kind: "docker-config", path: "/run/docker", dev: stat.dev, ino: stat.ino });
+  ledger.add({ kind: "container", name: "c1", id: "c1" });
+  const out = await ledger.cleanup();
+  assert.deepEqual(out.map((o) => `${o.kind}: ${o.status}`), ["container: removed", "docker-config: removed"]);
+  assert.ok(order.indexOf("rm /run/docker") > order.lastIndexOf("docker inspect"));
+  assert.ok(!sys.dirs.has("/run/docker"));
+
+  for (const [name, entry, patch] of [
+    ["outside the run", { path: "/elsewhere/docker" }, () => {}],
+    ["replaced", { path: "/run/docker", dev: 1, ino: -1 }, () => {}],
+    ["linked", { path: "/run/docker" }, (s) => s.state.symlinks.add("/run/docker")],
+    ["no run marker", { path: "/run/docker" }, (s) => s.store.delete("/run/.dbdock-native-owner")],
+  ]) {
+    const s2 = fakeSys({ files: { "/run/.dbdock-native-owner": "run=R1\n", "/run/docker/config.json": "{}\n", "/elsewhere/docker/config.json": "{}\n" } });
+    const st = await s2.fs.lstat("/run/docker");
+    patch(s2);
+    const l2 = createLedger({ sys: s2, runId: "R1", nonce: NONCE, runDir: "/run", home: "/Users/tester", ops: {} });
+    l2.add({ kind: "docker-config", dev: st.dev, ino: st.ino, ...entry });
+    assert.equal((await l2.cleanup())[0].status, "kept-unverified", name);
+  }
+});
 
 test("ledger: ownership, query errors, read-back of containers and volumes", async () => {
   const state = new Map([["mine", { owner: NONCE, vols: ["v1"] }], ["theirs", { owner: "other", vols: [] }], ["stuck", { owner: NONCE, vols: [], stays: true }], ["leaky", { owner: NONCE, vols: ["v2"], leaks: true }]]);
@@ -1924,18 +2241,19 @@ test("P1-8: VoiceOver evidence must be fresh; Redis stays unchanged; error and d
     if (args.includes("PEXPIRETIME")) return ok(`(integer) ${expireAt}\n`);
     return null;
   };
-  const rctx = (respond) => {
-    const ctx = manualCtx({ respond });
-    Object.assign(ctx, { dockerCli: DOCKER, dockerEnv: {}, containers: { redis: "r" }, redisBaseline: { value: '"synthetic value lomiva"', expireAt: 1766550000000 } });
+  const rctx = async (respond) => {
+    const ctx = await withPinnedDocker(manualCtx({ respond }));
+    Object.assign(ctx, { containers: { redis: "r" }, redisBaseline: { value: '"synthetic value lomiva"', expireAt: 1766550000000 } });
     return ctx;
   };
-  assert.equal((await _internal.CHECKS["redis-unchanged"](rctx(redis("synthetic value lomiva", 1766550000000)))).pass, true);
-  assert.equal((await _internal.CHECKS["redis-unchanged"](rctx(redis("synthetic value lomiva", 1766559999999)))).pass, false, "TTL rewritten");
-  assert.equal((await _internal.CHECKS["redis-unchanged"](rctx(redis("edited", 1766550000000)))).pass, false, "value edited");
-  assert.equal((await _internal.CHECKS["redis-unchanged"](rctx(() => ({ code: 1, stdout: "", stderr: "boom" })))).pass, false, "unreadable is not unchanged");
+  assert.equal((await _internal.CHECKS["redis-unchanged"](await rctx(redis("synthetic value lomiva", 1766550000000)))).pass, true);
+  assert.equal((await _internal.CHECKS["redis-unchanged"](await rctx(redis("synthetic value lomiva", 1766559999999)))).pass, false, "TTL rewritten");
+  assert.equal((await _internal.CHECKS["redis-unchanged"](await rctx(redis("edited", 1766550000000)))).pass, false, "value edited");
+  assert.equal((await _internal.CHECKS["redis-unchanged"](await rctx(() => ({ code: 1, stdout: "", stderr: "boom" })))).pass, false, "unreadable is not unchanged");
   const redisArgs = [];
-  await _internal.CHECKS["redis-unchanged"](rctx((cmd, args) => (redisArgs.push(args), redis("v", 1)(cmd, args))));
-  assert.ok(redisArgs.every((a) => a.includes("--no-raw")));
+  await _internal.CHECKS["redis-unchanged"](await rctx((cmd, args) => (redisArgs.push(args), redis("v", 1)(cmd, args))));
+  const redisCalls = redisArgs.filter((a) => a.includes("redis-cli"));
+  assert.ok(redisCalls.length && redisCalls.every((a) => a.includes("--no-raw")));
 
   const voError = getItem("N5").steps.find((s) => s.id === "vo-error");
   assert.match(voError.action.phases[0].instructions.join(""), /Esc 清除所有已选连接/);
@@ -2950,13 +3268,14 @@ test("P0-2 preflight: a security query blocked across the deadline is cancelled;
   assert.deepEqual(sys.proc.exitCodes, [], "an expiry is not an interrupt");
 });
 
-test("P0-2 preflight: a Docker context inspect blocked across the deadline is cancelled; no image or container query follows", async () => {
+test("P0-2 preflight: the first Docker query blocked across the deadline is cancelled; no later image or container query follows", async () => {
   const { item, sys } = unattended("N4");
-  const { result, blocked } = await blockedAcrossDeadline(sys, item, (cmd, args) => cmd === DOCKER && args[0] === "context");
-  assert.ok(blocked.signal?.aborted, "context inspect follows the run's signal");
-  assert.ok(blocked.timeoutMs > 0 && blocked.timeoutMs <= 15000);
+  const { result, blocked } = await blockedAcrossDeadline(sys, item, (cmd, args) => cmd === DOCKER && dockerSubcommand(args)[0] === "image");
+  assert.ok(blocked.signal?.aborted, "the image query follows the run's signal");
+  assert.ok(blocked.timeoutMs > 0 && blocked.timeoutMs <= 120000);
   assert.equal(result.status, "refused");
-  assert.deepEqual(sys.calls.filter((c) => c.cmd === DOCKER).map((c) => c.args[0]), ["context"], "no image, ps or run after it");
+  assert.deepEqual(sys.calls.filter((c) => c.cmd === DOCKER).map((c) => c.args[0]), ["image"], "only the blocked query; no ps or run after it");
+  assert.ok(!sys.dirs.has(`${result.runDir}/docker`), "the private config is removed");
   assert.ok(!sys.calls.some((c) => c.cmd === "cargo" && !c.args.includes("--no-run")));
   const steps = stepsOf(sys, result);
   assert.equal(steps.preflight.status, "failed");
@@ -2979,19 +3298,21 @@ test("P0-2 preflight: every probe shares the run's signal and is capped by what 
   const { sys } = unattended("N4");
   const ctx = {
     item: getItem("N4"), sys, scope: {}, probe: {}, preflightNotes: [], signal: new AbortController().signal, expired: () => false, remaining: () => 4000,
+    home: "/Users/tester", uid: 502, runDir: "/run",
   };
   ctx.ledger = createLedger({ sys, runId: "R1", nonce: NONCE, runDir: "/run", home: "/Users/tester", ops: {} });
   assert.deepEqual(await _internal.preflight(ctx), []);
   const docker = sys.calls.filter((c) => c.cmd === DOCKER);
-  assert.deepEqual(docker.map((c) => c.args[0]), ["context", "image", "image", "ps"]);
+  assert.deepEqual(docker.map((c) => c.args[0]), ["image", "image", "ps"]);
   for (const c of docker) assert.ok(c.signal === ctx.signal && c.timeoutMs > 0 && c.timeoutMs <= 4000, `${c.args[0]}: ${c.timeoutMs}`);
 
-  // No time left: the context query never starts.
+  // No time left: neither the private config nor any query is created.
   const { sys: late } = unattended("N4");
   const none = { ...ctx, sys: late, probe: {}, preflightNotes: [], remaining: () => 0 };
   none.ledger = createLedger({ sys: late, runId: "R1", nonce: NONCE, runDir: "/run", home: "/Users/tester", ops: {} });
   assert.match((await _internal.preflight(none)).join(" "), /expired/);
   assert.deepEqual(late.calls.filter((c) => c.cmd === DOCKER), []);
+  assert.ok(!late.dirs.has("/run/docker"));
 
   // The real exec refuses a zero limit before spawning anything: a missing binary would
   // otherwise report its spawn error.
@@ -3055,13 +3376,13 @@ test("P0-2 preflight: the deadline timer starts before preflight and is cancelle
   assert.equal((await run(passing.item, passing.sys)).status, "passed");
   assert.ok(w1.beforePreflight && w1.signal.aborted, "armed before preflight, cancelled after a pass");
 
-  const refused = unattended("N4", { world: { endpoint: "tcp://10.0.0.5:2376" } });
+  const refused = unattended("N4", { env: { DOCKER_HOST: "tcp://10.0.0.5:2376" } });
   const w2 = watched(refused.sys);
   assert.equal((await run(refused.item, refused.sys)).status, "refused");
   assert.ok(w2.beforePreflight && w2.signal.aborted, "cancelled after a refused preflight");
 
   const thrown = unattended("N4", { respond: (world) => (cmd, args, opts, s) => {
-    if (cmd === DOCKER && args[0] === "context") throw new Error("boom");
+    if (cmd === DOCKER && args[0] === "image") throw new Error("boom");
     return world.respond(cmd, args, opts, s);
   } });
   const w3 = watched(thrown.sys);
