@@ -30,12 +30,17 @@ export function scopeFields(item) {
 export const requiredAcks = (item) => [...REQUIRED_ACKS, ...(ITEM_ACKS[item.id] ?? [])];
 
 /** Conditions under which nothing may start, regardless of any grant. */
-export function ambientRefusals({ env, isTTY, platform }) {
+export function runtimeRefusals({ env, platform }) {
   const problems = [];
   for (const name of CI_VARS) if (env[name] !== undefined && env[name] !== "") problems.push(`${name} is set; native items never run under CI`);
   if (env.npm_lifecycle_event || env.npm_lifecycle_script) problems.push("started from a package script; run node scripts/native/cli.mjs directly");
-  if (!isTTY) problems.push("stdin/stdout is not an interactive terminal");
   if (platform !== "darwin") problems.push(`platform ${platform} is not macOS`);
+  return problems;
+}
+
+export function ambientRefusals(runtime) {
+  const problems = runtimeRefusals(runtime);
+  if (!runtime.isTTY) problems.push("stdin/stdout is not an interactive terminal");
   return problems;
 }
 

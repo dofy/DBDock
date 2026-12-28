@@ -1,7 +1,5 @@
 // Offline checks for scripts/native: guards, ordering, isolation, cleanup, reports and redaction.
-// System calls go to in-memory fakes. The only real processes are /bin/sh and sleep in the
-// process-group test and a node child that receives its own SIGINT; the readline tests use
-// in-memory streams posing as a TTY.
+// System calls go to in-memory fakes except for the process-group, SIGINT and argv0 fixtures.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -12,6 +10,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 
 import { main } from "../scripts/native/cli.mjs";
+import { main as prepareMain } from "../scripts/native/prepare-docker.mjs";
 import {
   APP_STATE_PATHS, AUTH_BOUNDARIES, CLAIMS_DIR, GROUPS, ITEMS, ITEM_IDS, LEGACY_STATE_PATHS, LOCK_FILE, OWNER_CLAIMS_DIR, RUN_MARKER, SESSION_FILE, getItem,
 } from "../scripts/native/lib/items.mjs";
@@ -22,7 +21,7 @@ import {
 import { createRedactor } from "../scripts/native/lib/redact.mjs";
 import { cargoPassed, createReport, renderSummary, verdict } from "../scripts/native/lib/report.mjs";
 import { createLedger } from "../scripts/native/lib/resources.mjs";
-import { ANONYMOUS_DOCKER_CONFIG, CLEANUP_BUDGET_MS, CLEANUP_CALL_MS, LOOP_GRACE_MS, runItem, _internal } from "../scripts/native/lib/runner.mjs";
+import { ANONYMOUS_DOCKER_CONFIG, CLEANUP_BUDGET_MS, CLEANUP_CALL_MS, LOOP_GRACE_MS, prepareDocker, runItem, _internal } from "../scripts/native/lib/runner.mjs";
 import { COLUMNS, challengeWord, csv, expectedOutputs, filterThreshold, sqliteSeedStatements, stagedValues, syntheticRows, syntheticVault, tsv } from "../scripts/native/lib/fixtures.mjs";
 import { pgFixtureFeed } from "../scripts/native/lib/pgfixture.mjs";
 import { ask } from "../scripts/native/lib/prompt.mjs";
@@ -34,6 +33,7 @@ const NOW = Date.parse("2026-12-24T02:00:00Z");
 const TOKEN = "0123456789abcdef0123456789abcdef";
 const HEAD = "c".repeat(40);
 const DOCKER = "/usr/local/bin/docker";
+const MULTICALL = "/Applications/OrbStack.app/Contents/MacOS/docker-tools";
 const SOCKET = "/var/run/docker.sock";
 const QA = "dbdock-native-qa";
 const QA_HOME = `/Users/${QA}`;
@@ -130,7 +130,7 @@ function fakeSys({
     async exec(cmd, args = [], opts = {}) {
       const aborted = { code: 130, stdout: "", stderr: "aborted before start", timedOut: false, aborted: true };
       // `argv` is what was spawned; for the CLI, `args` is the subcommand after the pinned global flags.
-      const call = { cmd, args: isCli(cmd) ? dockerSubcommand(args) : args, argv: args, env: opts.env, input: opts.input, signal: opts.signal, timeoutMs: opts.timeoutMs };
+      const call = { cmd, args: isCli(cmd) ? dockerSubcommand(args) : args, argv: args, argv0: opts.argv0, env: opts.env, input: opts.input, signal: opts.signal, timeoutMs: opts.timeoutMs };
       if (opts.signal?.aborted) {
         calls.push({ ...call, aborted: true });
         return aborted;
@@ -228,7 +228,7 @@ function fakeSys({
   return sys;
 }
 
-const isCli = (cmd) => typeof cmd === "string" && cmd.endsWith("/docker");
+const isCli = (cmd) => typeof cmd === "string" && (cmd.endsWith("/docker") || cmd === MULTICALL);
 
 /** Drops the leading `--config <dir>` and `--host <url>` pairs every pinned call starts with. */
 function dockerSubcommand(args) {
@@ -399,7 +399,7 @@ test("§8 table cells equal each item's section8 and carry 1.6 scenarios and a g
   }
   assert.match(section, /建议分组/);
   const dev = await readFile(join(ROOT, "docs/development.md"), "utf8");
-  for (const needle of ["dbdock-native-sshd:1", "docker build -t dbdock-native-sshd:1", "postgres:16-alpine", "mysql:8.4", "mongo:7.0", "redis:7.4-alpine", "separate owner approval", "--pull=never", "synthetic-write-target", LOCK_FILE, CLAIMS_DIR, "swiftc",
+  for (const needle of ["dbdock-native-sshd:1", "prepare-docker.mjs --approved build-sshd", "prepare-docker.mjs --approved version", "prepare-docker.mjs --approved pull", "postgres:16-alpine", "mysql:8.4", "mongo:7.0", "redis:7.4-alpine", "separate owner approval", "--pull=never", "synthetic-write-target", LOCK_FILE, CLAIMS_DIR, "swiftc",
     "scope.appSha256", "prebuilt", "~/.dbdock-native/claims", "Session binding", "holds every other resource", "never reported as passed", "net.yahaha.dbdock", "scope.clipboard=true", "scope.voiceOverCapture=true"]) {
     assert.ok(dev.includes(needle), `development.md mentions ${needle}`);
   }
@@ -975,6 +975,7 @@ function assertPinnedCalls(sys, result, { socket = SOCKET, cli = DOCKER } = {}) 
   const cfg = `${result.runDir}/docker`;
   const calls = sys.calls.filter((c) => isCli(c.cmd) || c.cmd === "docker");
   assert.ok(calls.length > 0);
+  for (const c of sys.calls) assert.equal(c.argv0, isCli(c.cmd) ? "docker" : undefined, c.cmd);
   for (const c of calls) {
     const what = c.args.join(" ");
     assert.equal(c.cmd, cli, what);
@@ -986,6 +987,150 @@ function assertPinnedCalls(sys, result, { socket = SOCKET, cli = DOCKER } = {}) 
   }
   return calls;
 }
+
+const fakeVersion = "Client:\n Version: 27\nServer:\n Engine:\n  Version: 28\nprivate";
+
+function multicall(sys, target = MULTICALL) {
+  sys.state.symlinks.add(DOCKER);
+  sys.state.links.set(DOCKER, target);
+  sys.state.executables.add(target);
+}
+
+test("docker: a real multicall child rejects the default argv0; only the dispatch name changes", async () => {
+  const sys = fakeSys({ env: POLLUTED_ENV, respond: () => ok(fakeVersion) });
+  multicall(sys, process.execPath);
+  assert.equal(await prepareDocker(sys, ["--approved", "version"]), 0);
+  assert.equal(sys.calls.length, 1);
+  const { cmd, argv, argv0, env } = sys.calls[0];
+  assert.equal(cmd, process.execPath);
+  assert.deepEqual(argv, ["--config", env.DOCKER_CONFIG, "--host", `unix://${SOCKET}`, "version"]);
+  assert.deepEqual(env, { HOME: `${env.DOCKER_CONFIG}/home`, PATH: `${env.DOCKER_CONFIG}/bin`, DOCKER_CONFIG: env.DOCKER_CONFIG });
+
+  // Node rewrites process.argv[0]; process.argv0 is what the OS actually passed.
+  const fixture = `
+    console.log(JSON.stringify({ name: process.argv0, exe: process.execPath, args: process.argv.slice(1), env: process.env }));
+    if (process.argv0 !== "docker") process.exitCode = 127;
+  `;
+  const real = createSystem();
+  const args = ["-e", fixture, "--", ...argv];
+  const old = await real.exec(cmd, args, { env });
+  const fixed = await real.exec(cmd, args, { env, argv0 });
+  assert.equal(old.code, 127);
+  assert.equal(fixed.code, 0);
+  const before = JSON.parse(old.stdout);
+  assert.deepEqual(JSON.parse(fixed.stdout), { ...before, name: "docker" });
+  // CoreFoundation may add this in the Node child on macOS.
+  if (process.platform === "darwin") delete before.env.__CF_USER_TEXT_ENCODING;
+  assert.deepEqual(before, { name: cmd, exe: cmd, args: argv, env });
+});
+
+const SSHD = join(NATIVE, "fixtures/sshd");
+const sshdFiles = Object.fromEntries(["Dockerfile", "sshd_config", "entrypoint.sh"].map((file) => [`${SSHD}/${file}`, "fixture"]));
+
+test("docker: explicit preparation runs just one pinned version, approved image pull or fixed sshd build", async () => {
+  const socket = "/Users/tester/.orbstack/run/docker.sock";
+  for (const [request, args] of [
+    [["version"], ["version"]],
+    ...["postgres:16-alpine", "mysql:8.4", "mongo:7.0", "redis:7.4-alpine"].map((tag) => [["pull", tag], ["pull", tag]]),
+    [["build-sshd"], ["build", "-t", "dbdock-native-sshd:1", SSHD]],
+  ]) {
+    const lines = [];
+    const sys = fakeSys({ env: POLLUTED_ENV, files: sshdFiles, isTTY: false, respond: () => ok(fakeVersion) });
+    sys.out = (line) => lines.push(line);
+    multicall(sys);
+    sys.state.symlinks.add(SOCKET);
+    sys.state.links.set(SOCKET, socket);
+    sys.state.sockets.add(socket);
+    pollutedHost(sys);
+    const seen = watchFs(sys);
+    const code = await prepareMain(["--approved", ...request], { loadRuntime: () => ({ sys, prepareDocker }), out: sys.out });
+    assert.equal(code, 0);
+    assert.deepEqual(sys.calls.map((c) => c.cmd), [MULTICALL, "fs.rm"]);
+    const [call] = sys.calls;
+    const dir = call.env.DOCKER_CONFIG;
+    assert.match(dir, /^\/private\/tmp\/dbdock-docker-[a-f0-9]{32}$/);
+    assert.equal(call.argv0, "docker");
+    assert.deepEqual(call.argv, ["--config", dir, "--host", `unix://${socket}`, ...args]);
+    assert.deepEqual(call.env, { DOCKER_CONFIG: dir, HOME: `${dir}/home`, PATH: `${dir}/bin` });
+    assert.ok(call.signal && !call.signal.aborted && call.timeoutMs > 0);
+    assert.ok(seen.some(([op, p]) => op === "readFile" && p === `${dir}/config.json`));
+    assert.ok(seen.some(([op, p]) => op === "readdir" && p === `${dir}/bin`));
+    assert.ok(!seen.some(([, p]) => p.startsWith(USER_DOCKER)));
+    assert.ok(!sys.dirs.has(dir) && !sys.store.has(`${dir}/config.json`));
+    assert.ok(lines.includes("anonymous config removed=true") && !lines.join(" ").includes("private"));
+    if (request[0] === "version") assert.ok(lines.includes("client=true server=true"));
+  }
+});
+
+test("docker: preparation defaults to help and rejects extra args, other images, ambient overrides and foreign build inputs", async () => {
+  for (const argv of [[], ["--help"]]) {
+    assert.equal(await prepareMain(argv, { loadRuntime: () => assert.fail("should only print"), out: () => {} }), 0);
+  }
+  for (const argv of [
+    ["version"], ["pull", "mysql:8.4"], ["build-sshd"], ["--approved"], ["--approved", "ps"], ["--approved", "run", "N4W"],
+    ["--approved", "version", "--context", "x"], ["--approved", "pull", "postgres:latest"], ["--approved", "pull", "dbdock-native-sshd:1"],
+    ["--approved", "pull", "mysql:8.4", "--host", "x"], ["--approved", "build-sshd", "/elsewhere"], ["--approved", "build", "-t", "x", "."],
+  ]) {
+    const sys = fakeSys();
+    assert.equal(await prepareDocker(sys, argv), 2);
+    assert.deepEqual([sys.calls, sys.writes], [[], []]);
+  }
+  for (const env of [{ CI: "1" }, { npm_lifecycle_event: "test" }, { [GRANT_ENV]: "active" }, { DBDOCK_NATIVE_SESSION: "active" }, { DOCKER_HOST: "tcp://remote" }, { DOCKER_CONTEXT: "other" }, { HOME: "/other" }]) {
+    const sys = fakeSys({ env });
+    assert.equal(await prepareDocker(sys, ["--approved", "version"]), 3);
+    assert.deepEqual([sys.calls, sys.writes], [[], []]);
+  }
+  for (const change of [
+    (s) => s.state.links.set(SSHD, "/other"), (s) => s.state.symlinks.add(`${SSHD}/Dockerfile`),
+    (s) => s.store.set(`${SSHD}/extra`, "extra"), (s) => s.store.delete(`${SSHD}/entrypoint.sh`),
+  ]) {
+    const sys = fakeSys({ files: sshdFiles });
+    change(sys);
+    assert.equal(await prepareDocker(sys, ["--approved", "build-sshd"]), 3);
+    assert.deepEqual([sys.calls, sys.writes], [[], []]);
+  }
+});
+
+test("docker: preparation fails closed on drift, interruption, timeout or partial creation and never retries", async () => {
+  for (const which of ["cli", "socket", "config", "helper", "partial", "signal", "timeout", "exit", "incomplete", "replacement", "rm"]) {
+    const sys = fakeSys({ respond: (cmd, args, opts, s) => {
+      if (which === "signal") s.proc.emit("SIGTERM");
+      if (which === "timeout") return { code: 124, timedOut: true, stdout: "", stderr: "private" };
+      if (which === "incomplete") return ok("Client:\n Version: 27\n");
+      if (which === "replacement") s.state.meta.get(opts.env.DOCKER_CONFIG).ino++;
+      return which === "exit" ? { code: 127, stdout: "", stderr: "private" } : ok(fakeVersion);
+    } });
+    multicall(sys);
+    if (which === "rm") sys.fs.rm = async () => { throw new Error("busy"); };
+    const write = sys.fs.writeFileExclusive;
+    sys.fs.writeFileExclusive = async (path, data) => {
+      assert.equal(data, "{}\n");
+      if (which === "partial") throw new Error("partial");
+      await write(path, which === "config" ? "changed" : data);
+      if (which === "helper") sys.store.set(`${sys.writes[0]}/bin/helper`, "file");
+      if (which === "cli" || which === "socket") sys.state.meta.set(which === "cli" ? MULTICALL : SOCKET, { ino: 888, uid: 502 });
+    };
+    const code = await prepareDocker(sys, ["--approved", "version"]);
+    const expected = { signal: 130, timeout: 124, exit: 127, incomplete: 1, replacement: 1, rm: 1 };
+    assert.equal(code, expected[which] ?? (which === "partial" ? 3 : 1), which);
+    assert.equal(sys.calls.length, which in expected ? 1 : 0, which);
+    assert.equal(sys.dirs.has(sys.writes[0]), which === "replacement" || which === "rm", which);
+    assert.equal(sys.proc.listenerCount("SIGTERM"), 0);
+  }
+});
+
+test("docker: multicall N7, read-only N4 and N6 use the same argv0 for preflight, containers and cleanup", async () => {
+  for (const id of ["N7", "N4", "N6"]) {
+    const { item, sys } = unattended(id, { env: POLLUTED_ENV });
+    multicall(sys);
+    const result = await run(item, sys);
+    assert.equal(result.status, "passed", id);
+    const calls = assertPinnedCalls(sys, result, { cli: MULTICALL });
+    for (const sub of ["image", "ps", "run", "exec", "inspect", "port", "rm", "volume"]) assert.ok(calls.some((c) => c.args[0] === sub), `${id}: ${sub}`);
+    if (id === "N6") assert.ok(calls.some((c) => c.args[0] === "network" && c.args[1] === "rm"));
+    assert.ok(!calls.some((c) => ["version", "pull", "build"].includes(c.args[0])));
+  }
+});
 
 test("docker: overrides are refused before anything is created; the CLI never comes from PATH", async () => {
   for (const env of [{ DOCKER_HOST: "tcp://10.0.0.5:2376" }, { DOCKER_HOST: `unix://${SOCKET}` }, { DOCKER_CONTEXT: "remote" }]) {
@@ -1414,6 +1559,7 @@ test("an interrupt never cancels cleanup: every Docker item removes its containe
     assert.ok(steps.cleanup.evidence.every((e) => /: (removed|absent)$/.test(e)), id);
 
     const after = sys.calls.slice(at);
+    assertPinnedCalls(sys, result);
     assert.ok(!after.some((c) => c.cmd === "cargo" || (c.cmd === DOCKER && ["run", "exec", "create"].includes(c.args[0] === "network" ? c.args[1] : c.args[0]))),
       `${id}: no step command runs after the interrupt`);
     const first = sys.calls.find((c) => c.cmd === DOCKER && c.args[0] === "image");
