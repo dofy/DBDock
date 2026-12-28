@@ -132,8 +132,9 @@ export async function runItem({ item, authorizationPath, sys, repoRoot }) {
   const cleanupCall = { signal: ctx.cleanupSignal, timeoutMs: CLEANUP_CALL_MS };
   const ledger = createLedger({
     sys, runId, nonce, runDir, home: ctx.home, log,
+    dockerLog: (line) => report.log(line.replace(/\/Users\/[^/\s]+/g, "~")),
     ops: {
-      docker: (args) => docker(ctx, args, cleanupCall),
+      docker: (args, { deadline }) => docker(ctx, args, { ...cleanupCall, deadline }),
       keychain: (args) => helper(ctx, "keychain", args, undefined, cleanupCall),
       keychainReady: async () => !(await keychainGuard(ctx, cleanupCall)).length,
       pasteboard: (args) => helper(ctx, "pasteboard", args, undefined, cleanupCall),
@@ -169,12 +170,13 @@ export async function runItem({ item, authorizationPath, sys, repoRoot }) {
     if (!stepsPassed) await preserveEvidence(ctx).catch((e) => log(`evidence: ${e.message}`));
     await askVoiceOverOff(ctx, cleanupCall).catch((e) => log(`VoiceOver reminder: ${e.message}`));
     const budget = new AbortController();
+    const deadline = sys.now() + CLEANUP_BUDGET_MS;
     sys.sleep(CLEANUP_BUDGET_MS, budget.signal).then(() => {
       if (budget.signal.aborted) return;
       log(`cleanup exceeded ${CLEANUP_BUDGET_MS / 1000} s; remaining removals are reported as errors`);
       cleanupController.abort();
     });
-    const cleanup = await ledger.cleanup({ hold });
+    const cleanup = await ledger.cleanup({ hold, signal: ctx.cleanupSignal, deadline });
     budget.abort();
     report.record("cleanup", cleanup.every((c) => isClean(c.status)) ? "passed" : "failed", cleanup.map((c) => `${c.kind} ${c.name}: ${c.status}`));
     const writeReports = async () => {
@@ -1105,14 +1107,20 @@ function toolEnv(ctx, extra = {}) {
 }
 
 /** Same CLI, socket, config and environment for steps and cleanup; only the cancellation differs. */
-async function docker(ctx, args, { env = {}, input, timeoutMs, signal = ctx.signal } = {}) {
+async function docker(ctx, args, { env = {}, input, timeoutMs, signal = ctx.signal, deadline } = {}) {
   const d = ctx.docker;
   if (!d) return { code: 127, stdout: "", stderr: "docker endpoint was not verified" };
   // Step calls stop at the deadline; cleanup passes its own signal and is exempt.
-  const limit = callLimit(ctx, signal, timeoutMs);
+  let limit = callLimit(ctx, signal, timeoutMs);
   if (!limit) return EXPIRED_CALL;
   const drift = await dockerPinProblem(ctx);
   if (drift) return { code: 1, stdout: "", stderr: drift };
+  // Pin checks also consume the cleanup/read-back budget. Recheck just before spawn.
+  if (deadline !== undefined) {
+    if (signal.aborted) return { code: 130, stdout: "", stderr: "cleanup cancelled", aborted: true };
+    limit = Math.min(limit, deadline - ctx.sys.now());
+    if (limit <= 0) return { code: 124, stdout: "", stderr: "cleanup deadline reached", timedOut: true };
+  }
   // Extra variables only carry container values for `-e NAME`; they never override the pinned ones.
   const extra = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith("DOCKER_") && !(key in d.env)));
   // OrbStack dispatches its canonical docker-tools binary by argv[0].

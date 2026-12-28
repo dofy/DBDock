@@ -253,6 +253,11 @@ function dockerSubcommand(args) {
 
 const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" });
 const noSuch = (what) => ({ code: 1, stdout: "", stderr: `Error: No such object: ${what}` });
+const listed = (args, names) => {
+  const filter = args[args.indexOf("--filter") + 1];
+  const match = new RegExp(filter.slice(filter.indexOf("=") + 1));
+  return ok(names.filter((name) => match.test(name)).map((name) => `${name}\n`).join(""));
+};
 const hex64 = (text) => createHash("sha256").update(text).digest("hex");
 const passLine = (name) => `test ${name} ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 400 filtered out; finished in 1.2s\n`;
 
@@ -286,7 +291,11 @@ function dockerWorld({ cargo, failRun, inspectError } = {}) {
     if (!isCli(cmd)) return null;
     const [sub] = args;
     if (sub === "image") return ok(`sha256:${"1".repeat(64)}\n`);
-    if (sub === "ps") return ok("");
+    if (sub === "ps") {
+      if (args.some((a) => a.startsWith("label="))) return ok("");
+      const live = [...containers.values()].filter((c) => !c.removed);
+      return listed(args, live.map((c) => args.includes("{{.ID}}") ? c.id : c.name));
+    }
     if (sub === "run") {
       if (failRun?.(args)) return { code: 125, stdout: "", stderr: "boom" };
       const name = args[args.indexOf("--name") + 1];
@@ -302,7 +311,7 @@ function dockerWorld({ cargo, failRun, inspectError } = {}) {
       if (args.some((a) => a.includes(".Mounts"))) return ok(`${c.volumes.join(" ")} \n`);
       return ok(`${c.owner}\n`);
     }
-    if (sub === "volume") return containers.size && [...containers.values()].some((c) => !c.removed && c.volumes.includes(args.at(-1))) ? ok("{}") : noSuch(args.at(-1));
+    if (sub === "volume" && args[1] === "ls") return listed(args, [...containers.values()].flatMap((c) => c.removed ? [] : c.volumes));
     if (sub === "port") {
       const c = find(args[1]);
       if (!c.publish) return ok("");
@@ -318,6 +327,7 @@ function dockerWorld({ cargo, failRun, inspectError } = {}) {
       return ok();
     }
     if (sub === "network") {
+      if (args[1] === "ls") return listed(args, [...networks.keys()].filter((n) => !networks.get(n).removed));
       const name = args.at(-1);
       if (args[1] === "create") {
         networks.set(name, { owner: args.find((a) => a.startsWith("dbdock.native.owner=")).split("=")[1] });
@@ -1742,7 +1752,9 @@ test("an interrupt never cancels cleanup: every Docker item removes its containe
     assert.ok(cleanupCalls.length > 0);
     for (const c of cleanupCalls) {
       assert.ok(!c.aborted && c.signal && !c.signal.aborted, `${id}: cleanup ${c.args.join(" ")} is not cancelled`);
-      assert.equal(c.timeoutMs, CLEANUP_CALL_MS, "cleanup calls stay time-bounded");
+      const readBack = c.args[0] === "ps" || c.args[1] === "ls";
+      if (readBack) assert.ok(c.timeoutMs > 0 && c.timeoutMs <= 10000);
+      else assert.equal(c.timeoutMs, CLEANUP_CALL_MS, "cleanup calls stay time-bounded");
       assert.deepEqual(c.env, pinned, "same CLI, pinned endpoint and environment as the run");
       assert.deepEqual(c.argv.slice(0, 4), first.argv.slice(0, 4), "same --config and --host as the run");
     }
@@ -1754,14 +1766,15 @@ test("an interrupted run still reports real cleanup failures and a spent cleanup
   const stuck = await interruptedRun("N6", {
     respond: (w) => (cmd, args, opts, fake) => {
       if (cmd === DOCKER && args[0] === "rm" && args.at(-1) === [...w.containers.values()].find((c) => c.name.endsWith("-sshd"))?.id) return ok();
-      if (cmd === DOCKER && args[0] === "network" && args[1] === "inspect" && w.networks.get(args.at(-1))?.removed) return { code: 1, stdout: "", stderr: "Cannot connect to the Docker daemon" };
+      if (cmd === DOCKER && args[0] === "network" && args[1] === "ls") return { code: 1, stdout: "", stderr: "Cannot connect to the Docker daemon" };
       return w.respond(cmd, args, opts, fake);
     },
   });
   assert.equal(stuck.steps.cleanup.status, "failed");
   const evidence = stuck.steps.cleanup.evidence.join("\n");
   assert.match(evidence, /container dbdock-native-.*-sshd: error: container still listed/);
-  assert.match(evidence, /network dbdock-native-.*: error: network still listed/);
+  assert.match(evidence, /network dbdock-native-.*: error: network query failed/);
+  assert.match(stuck.sys.store.get(`${stuck.result.runDir}/log.txt`), /Cannot connect to the Docker daemon/);
   assert.equal(stuck.result.status, "failed");
   assert.equal(stuck.world.removed.filter((n) => n.endsWith("-sshd")).length, 0);
 
@@ -1893,6 +1906,285 @@ test("N6: isolated SSH environment, pinned control for the refusal tests", async
 
 // ---------------------------------------------------------------- cleanup ownership
 
+async function networkCleanup(check, { remove, cancelOnSleep = false, pinDelay = 0, sleepElapsed = (ms) => ms } = {}) {
+  let elapsed = 0;
+  let cancel;
+  const waits = [];
+  const reads = [];
+  const advance = (ms) => (elapsed += ms);
+  const { item, sys, world } = unattended("N6", {
+    respond: (w) => (cmd, args, opts, s) => {
+      if (cmd === DOCKER && args[0] === "network") {
+        const [name] = w.networks.keys();
+        if (args[1] === "rm") {
+          const result = w.respond(cmd, args, opts, s);
+          return remove ? remove(name, advance) : result;
+        }
+        if (w.networks.get(name)?.removed) {
+          reads.push({ args, at: elapsed, limit: opts.timeoutMs, signal: opts.signal });
+          return check(name, reads.length, advance);
+        }
+      }
+      return w.respond(cmd, args, opts, s);
+    },
+  });
+  sys.now = () => NOW + elapsed;
+  const readdir = sys.fs.readdir;
+  sys.fs.readdir = async (path) => {
+    if (path.endsWith("/docker/bin") && [...world.networks.values()].some((n) => n.removed)) advance(pinDelay);
+    return readdir(path);
+  };
+  const sleep = sys.sleep;
+  sys.sleep = async (ms, signal) => {
+    if (ms === CLEANUP_BUDGET_MS) return new Promise((resolve) => (cancel = resolve));
+    if (ms >= LOOP_GRACE_MS) return sleep(ms, signal);
+    waits.push({ ms, signal });
+    advance(sleepElapsed(ms));
+    if (cancelOnSleep) {
+      cancel();
+      await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+    }
+  };
+  const result = await run(item, sys);
+  const [name] = world.networks.keys();
+  const cleanup = stepsOf(sys, result).cleanup;
+  const log = sys.store.get(`${result.runDir}/log.txt`);
+  assert.equal(sys.calls.filter((c) => c.cmd === DOCKER && c.args[0] === "network" && c.args[1] === "rm").length, 1);
+  assert.ok(!sys.calls.some((c) => c.cmd === DOCKER && c.aborted));
+  assert.equal(cleanup.status, result.status, cleanup.evidence.join("; "));
+  return { name, status: result.status, evidence: cleanup.evidence.join("\n"), log, elapsed, waits, reads };
+}
+
+test("docker cleanup: immediate absence or disappearance on the second read succeeds without a second rm", async () => {
+  const late = await networkCleanup((name, n) => ok(n === 1 ? `${name}\n` : ""));
+  assert.equal(late.status, "passed", late.evidence);
+  assert.equal(late.reads.length, 2);
+  assert.equal(late.waits.length, 1);
+  assert.ok(late.elapsed > 0 && late.elapsed <= 1000);
+  for (const read of late.reads) {
+    assert.deepEqual(read.args, ["network", "ls", "--filter", `name=^${late.name}$`, "--format", "{{.Name}}"]);
+    assert.equal(read.signal, late.waits[0].signal);
+    assert.equal(read.limit, 10000 - read.at);
+  }
+  const gone = await networkCleanup(() => ok());
+  assert.equal(gone.status, "passed", gone.evidence);
+  assert.equal(gone.reads.length, 1);
+  assert.deepEqual(gone.waits, []);
+});
+
+test("docker cleanup: continuous visibility fails only at the bounded deadline", async () => {
+  const stuck = await networkCleanup((name) => ok(`${name}\n`));
+  assert.equal(stuck.status, "failed");
+  assert.match(stuck.evidence, /error: network still listed/);
+  assert.equal(stuck.elapsed, 10000);
+  assert.ok(stuck.reads.length > 1);
+  assert.ok(stuck.waits.every(({ ms }) => ms > 0 && ms <= 1000));
+  assert.ok(stuck.reads.every(({ at, limit }) => limit > 0 && at + limit <= 10000));
+  assert.equal(stuck.log.match(/docker cleanup network .* query #/g).length, stuck.reads.length);
+});
+
+function assertNetworkFailure(result, reason) {
+  const entry = `network ${result.name}: error: network ${reason}`;
+  assert.equal(result.status, "failed");
+  assert.ok(result.evidence.split("\n").includes(entry), result.evidence);
+  assert.ok(result.log.includes(`cleanup ${entry}\n`));
+}
+
+test("docker cleanup: a successful read seeing the target at the deadline is not a timeout", async () => {
+  const result = await networkCleanup((name, _n, advance) => {
+    advance(10000);
+    return ok(`${name}\n`);
+  });
+  assert.equal(result.elapsed, 10000);
+  assert.equal(result.reads.length, 1);
+  assert.deepEqual(result.waits, []);
+  assert.ok(result.log.includes(`network ${result.name} query #1 exit=0\nstdout: ${result.name}\n\nstderr: `));
+  assertNetworkFailure(result, "still listed");
+});
+
+test("docker cleanup: the deadline preserves command failures, invalid results and actual timeouts", async () => {
+  for (const [reply, reason, trace] of [
+    [{ code: 7, stdout: "partial", stderr: "daemon offline" }, "query failed", "exit=7\nstdout: partial\nstderr: daemon offline"],
+    [{ ...ok(), error: "read failed" }, "query failed", "exit=0 exception: read failed"],
+    [{ ...ok(), stderr: "invalid response" }, "query indeterminate", "exit=0\nstdout: \nstderr: invalid response"],
+    [ok("other"), "query indeterminate", "exit=0\nstdout: <unexpected name>"],
+    [{ ...ok(), timedOut: true }, "query timed out", "exit=0 timedOut"],
+    [{ ...ok(), code: 124 }, "query timed out", "exit=124"],
+    [ok(), "query timed out", "exit=0\nstdout: \nstderr: "],
+  ]) {
+    const result = await networkCleanup((_name, _n, advance) => {
+      advance(10000);
+      return reply;
+    });
+    assertNetworkFailure(result, reason);
+    assert.ok(result.log.includes(`query #1 ${trace}`));
+    assert.equal(result.reads.length, 1);
+  }
+});
+
+test("docker cleanup: the last wait waking 1 ms early cannot start a last-millisecond query", async () => {
+  for (const remaining of [500, 125]) {
+    const result = await networkCleanup((name, n, advance) => {
+      if (n > 1) return { ...ok(), code: 124, timedOut: true };
+      advance(10000 - remaining);
+      return ok(name);
+    }, { sleepElapsed: (ms) => ms - 1 });
+    assert.equal(result.elapsed, 9999);
+    assert.deepEqual(result.waits.map((w) => w.ms), [remaining]);
+    assert.equal(result.reads.length, 1);
+    assertNetworkFailure(result, "still listed");
+    assert.doesNotMatch(result.log, /network .* query #2/);
+  }
+});
+
+test("docker cleanup: visibility respects the cleanup budget and cancellation even on the last wait", async () => {
+  const exhausted = await networkCleanup((name, _n, advance) => {
+    advance(125);
+    return ok(name);
+  }, { remove: (name, advance) => {
+    advance(CLEANUP_BUDGET_MS - 125);
+    return ok(name);
+  } });
+  assertNetworkFailure(exhausted, "cleanup budget exhausted");
+  assert.equal(exhausted.reads[0].limit, 125);
+  assert.deepEqual(exhausted.waits, []);
+  const cancelled = await networkCleanup((name, _n, advance) => {
+    advance(9900);
+    return ok(name);
+  }, { cancelOnSleep: true });
+  assertNetworkFailure(cancelled, "query cancelled");
+  assert.equal(cancelled.reads.length, 1);
+});
+
+test("docker cleanup: a stalled or reversing clock bounds reads without inventing a timeout", async () => {
+  for (const delta of [0, -1]) {
+    const result = await networkCleanup((name) => ok(name), { sleepElapsed: () => delta });
+    assertNetworkFailure(result, "still listed");
+    assert.ok(result.reads.length > 1 && result.reads.length <= 21);
+    assert.equal(result.log.match(/docker cleanup network .* query #\d+ exit=0/g).length, result.reads.length);
+  }
+});
+
+test("docker cleanup: successful list logs keep only verbatim target lines and empty lines", async () => {
+  const other = ["other-db,other-app/db", "/foreign", "first second", "service:port", "unrelated\r"];
+  const result = await networkCleanup((name) => ok([name, "", ...other, ` ${name}`, `${name} `, `${name}\r`, name, ""].join("\n")));
+  assertNetworkFailure(result, "query indeterminate");
+  const masked = Array(other.length + 3).fill("<unexpected name>");
+  const expected = [result.name, "", ...masked, result.name, ""].join("\n");
+  assert.ok(result.log.includes(`network ${result.name} query #1 exit=0\nstdout: ${expected}\nstderr: `));
+  assert.doesNotMatch(result.log, /other-db|other-app|foreign|first second|service:port|unrelated|\r/);
+});
+
+test("docker cleanup: query failure after visibility is not a lingering network", async () => {
+  const unreachable = await networkCleanup(() => ({ code: 1, stdout: "", stderr: "daemon unreachable" }));
+  assert.match(unreachable.evidence, /error: network query failed/);
+  const failed = await networkCleanup((name, n) => n === 1 ? ok(name) : { code: 7, stdout: "partial reply", stderr: "daemon unreachable" });
+  assert.equal(failed.status, "failed");
+  assert.match(failed.evidence, /error: network query failed/);
+  assert.doesNotMatch(failed.evidence, /still listed/);
+  assert.equal(failed.reads.length, 2);
+  assert.match(failed.log, /query #1 exit=0.*\nstdout: dbdock-native-.*\nstderr: [\s\S]*query #2 exit=7.*\nstdout: partial reply\nstderr: daemon unreachable/);
+});
+
+test("docker cleanup: only a clean, empty result proves absence; errors and timeouts stop the reads", async () => {
+  for (const [answer, reason] of [
+    [noSuch("network"), /query failed/],
+    [{ code: 0, stderr: "" }, /indeterminate/],
+    [{ ...ok(), stderr: "incomplete result" }, /indeterminate/],
+    [ok("\n"), /indeterminate/],
+    [ok("unrelated-network\nsecond-network\n"), /indeterminate/],
+    [{ code: 124, timedOut: true, stdout: "partial", stderr: "no response" }, /query timed out/],
+  ]) {
+    const result = await networkCleanup(() => answer);
+    assert.equal(result.status, "failed");
+    assert.match(result.evidence, reason);
+    assert.doesNotMatch(result.log, /unrelated-network|second-network/);
+    assert.equal(result.reads.length, 1);
+    assert.equal(result.elapsed, 0);
+    if (answer.timedOut) assert.match(result.log, /exit=124 timedOut\nstdout: partial\nstderr: no response/);
+  }
+  const late = await networkCleanup((_name, _n, advance) => {
+    advance(10001);
+    return ok();
+  });
+  assertNetworkFailure(late, "query timed out");
+  assert.ok(late.log.includes(`network ${late.name} query #1 exit=0\nstdout: \nstderr: `));
+});
+
+test("docker cleanup: the cleanup deadline caps both the child and sleep; cancellation stops retries", async () => {
+  const capped = await networkCleanup((name) => ok(name), { remove: (name, advance) => {
+    advance(CLEANUP_BUDGET_MS - 125);
+    return ok(name);
+  } });
+  assert.equal(capped.reads.length, 1);
+  assert.equal(capped.reads[0].limit, 125);
+  assert.deepEqual(capped.waits.map((w) => w.ms), [125]);
+  assert.match(capped.evidence, /cleanup budget exhausted/);
+
+  const cancelled = await networkCleanup((name) => ok(name), { cancelOnSleep: true });
+  assert.equal(cancelled.reads.length, 1);
+  assert.ok(cancelled.reads[0].signal.aborted);
+  assert.match(cancelled.evidence, /query cancelled/);
+});
+
+test("docker cleanup: pin checks consume the read-back deadline before a child can start", async () => {
+  const slow = await networkCleanup(() => ok(), { pinDelay: 800 });
+  assert.equal(slow.reads[0].limit, 9200);
+  const expired = await networkCleanup(() => ok(), { pinDelay: 10000 });
+  assert.equal(expired.status, "failed");
+  assert.equal(expired.reads.length, 0);
+  assert.match(expired.log, /exit=124 timedOut\nstdout: \nstderr: cleanup deadline reached/);
+});
+
+test("docker cleanup: redacted log keeps rm and read-back streams, including exceptions and failed rm", async () => {
+  const remove = () => ({
+    code: 0, stdout: `rm reply ${TOKEN} /Users/tester/private`,
+    stderr: "rm warning password=\"secret with spaces\"\n-----BEGIN OPENSSH PRIVATE KEY-----\nkey-body\n-----END OPENSSH PRIVATE KEY-----",
+  });
+  const success = await networkCleanup((name, n) => ok(n === 1 ? name : ""), { remove });
+  assert.equal(success.status, "passed");
+  assert.match(success.log, /rm exit=0.*\nstdout: rm reply «redacted» ~\/private\nstderr: rm warning password=«redacted»\n«private key»/);
+  assert.match(success.log, /query #1 exit=0.*\nstdout: dbdock-native-[\s\S]*query #2 exit=0.*\nstdout: \nstderr: /);
+  const thrown = await networkCleanup(() => {
+    throw Object.assign(new Error("read broke token=literal-secret"), { code: "EPIPE", stdout: "partial stdout", stderr: "partial stderr ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 /Users/foreign/key" });
+  }, { remove });
+  assert.equal(thrown.status, "failed");
+  assert.match(thrown.log, /exit=EPIPE exception: read broke token=«redacted»\nstdout: partial stdout\nstderr: partial stderr ssh-ed25519 «key»/);
+  const refused = await networkCleanup(() => ok(), { remove: () => ({ code: 9, stdout: "rm out", stderr: "rm denied" }) });
+  assert.match(refused.evidence, /docker network rm failed/);
+  assert.equal(refused.reads.length, 0);
+  assert.match(refused.log, /rm exit=9.*\nstdout: rm out\nstderr: rm denied/);
+  for (const { log } of [success, thrown, refused]) {
+    for (const secret of [TOKEN, "/Users/", "key-body", "secret with spaces", "literal-secret", "AAAAC3Nza", "DOCKER_CONFIG", "TUNNEL_PASSWORD"]) {
+      assert.ok(!log.includes(secret), secret);
+    }
+  }
+});
+
+test("docker cleanup: one rm -v shares its window across exact container and volume reads", async () => {
+  const id = "f".repeat(64);
+  const calls = [];
+  const sys = fakeSys();
+  let now = NOW;
+  sys.now = () => now;
+  sys.sleep = async (ms) => { now += ms; };
+  const docker = async (args, { deadline }) => {
+    calls.push({ args, deadline });
+    if (args[0] === "inspect") return ok(args.some((a) => a.includes(".Mounts")) ? "vol.1" : NONCE);
+    if (args[0] === "rm") return ok(id);
+    const target = args[0] === "ps" ? id : "vol.1";
+    return ok(calls.filter((c) => c.args[0] === args[0]).length === 1 ? target : "");
+  };
+  const ledger = createLedger({ sys, nonce: NONCE, ops: { docker } });
+  ledger.add({ kind: "container", id });
+  assert.equal((await ledger.cleanup())[0].status, "removed");
+  const ps = ["ps", "-a", "--no-trunc", "--filter", `id=${id}`, "--format", "{{.ID}}"];
+  const vol = ["volume", "ls", "--filter", "name=^vol\\.1$", "--format", "{{.Name}}"];
+  assert.deepEqual(calls.slice(2).map((c) => c.args), [["rm", "-f", "-v", id], ps, ps, vol, vol]);
+  assert.ok(calls.slice(3).every((c) => c.deadline === NOW + 10000));
+  assert.ok(now > NOW);
+});
+
 test("ledger: the private Docker config goes after every Docker removal, whatever the registration order, and only if it is still ours", async () => {
   const sys = fakeSys({ files: { "/run/.dbdock-native-owner": "run=R1\n", "/run/docker/config.json": "{}\n" } });
   const order = [];
@@ -1910,7 +2202,7 @@ test("ledger: the private Docker config goes after every Docker removal, whateve
   ledger.add({ kind: "container", name: "c1", id: "c1" });
   const out = await ledger.cleanup();
   assert.deepEqual(out.map((o) => `${o.kind}: ${o.status}`), ["container: removed", "docker-config: removed"]);
-  assert.ok(order.indexOf("rm /run/docker") > order.lastIndexOf("docker inspect"));
+  assert.ok(order.includes("docker ps") && order.indexOf("rm /run/docker") > order.lastIndexOf("docker ps"));
   assert.ok(!sys.dirs.has("/run/docker"));
 
   for (const [name, entry, patch] of [
@@ -1932,7 +2224,8 @@ test("ledger: ownership, query errors, read-back of containers and volumes", asy
   const state = new Map([["mine", { owner: NONCE, vols: ["v1"] }], ["theirs", { owner: "other", vols: [] }], ["stuck", { owner: NONCE, vols: [], stays: true }], ["leaky", { owner: NONCE, vols: ["v2"], leaks: true }]]);
   const docker = async (args) => {
     const name = args.at(-1);
-    if (args[0] === "volume") return [...state.values()].some((c) => c.leaks && c.vols.includes(name)) ? ok("{}") : noSuch(name);
+    if (args[0] === "volume") return listed(args, [...state.values()].flatMap((c) => c.leaks ? c.vols : []));
+    if (args[0] === "ps") return listed(args, [...state.keys()].filter((id) => !state.get(id).removed));
     if (name === "flaky") return { code: 1, stdout: "", stderr: "Cannot connect to the Docker daemon" };
     const c = state.get(name);
     if (args[0] === "rm") {
@@ -1941,9 +2234,12 @@ test("ledger: ownership, query errors, read-back of containers and volumes", asy
     }
     if (!c || c.removed) return noSuch(name);
     if (args.some((a) => a.includes(".Mounts"))) return ok(c.vols.join(" "));
-    return ok(args.length === 2 ? "{}" : `${c.owner}\n`);
+    return ok(`${c.owner}\n`);
   };
   const sys = fakeSys({ files: { "/run/.dbdock-native-owner": "item=N4\nrun=R1\n", "/run/work/a": "1", "/elsewhere/b": "2" } });
+  let now = NOW;
+  sys.now = () => now;
+  sys.sleep = async (ms) => { now += ms; };
   const ledger = createLedger({ sys, runId: "R1", nonce: NONCE, runDir: "/run", home: QA_HOME, ops: { docker } });
   for (const id of ["mine", "theirs", "gone", "flaky", "stuck", "leaky"]) ledger.add({ kind: "container", name: id, id });
   ledger.add({ kind: "dir", path: "/run/work" });
