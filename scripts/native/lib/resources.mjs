@@ -6,8 +6,19 @@ export const OWNER_LABEL = "dbdock.native.owner";
 export const RUN_LABEL = "dbdock.native.run";
 
 const NO_SUCH = /No such (object|container|network|volume)/i;
+const VERIFY_MS = 10000;
+const RETRY_MS = 500;
 const CLEAN = new Set(["removed", "absent"]);
 export const isClean = (status) => CLEAN.has(status);
+
+// A successful, empty filtered list proves absence without interpreting daemon errors.
+function readBackArgs(kind, target) {
+  const name = target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (kind !== "container") return [kind, "ls", "--filter", `name=^${name}$`, "--format", "{{.Name}}"];
+  // An interrupted run can leave just the registered name instead of the full ID.
+  const byId = /^[a-f0-9]{64}$/.test(target);
+  return ["ps", "-a", "--no-trunc", "--filter", byId ? `id=${target}` : `name=^/?${name}$`, "--format", byId ? "{{.ID}}" : "{{.Names}}"];
+}
 
 // Removed only once every registered app process is confirmed gone.
 const NEEDS_STOPPED_APP = new Set(["app-state", "keychain-item", "dir", "lock"]);
@@ -17,12 +28,12 @@ const APP_DEPENDENCIES = new Set(["process", "app-state", "keychain-item"]);
 const NOT_FOUND_PREF = /does not exist/i;
 
 /**
- * `ops` carries the run's pinned tools: docker(args) uses the verified endpoint,
+ * `ops` carries the run's pinned tools: docker(args, call) uses the verified endpoint,
  * keychain(args) and pasteboard(args) are the compiled helpers, defaults(args) runs
  * /usr/bin/defaults in the test account, appCheck() and voiceOverCheck() return
  * "none" | "running" | "error".
  */
-export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, ops = {} }) {
+export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, dockerLog = log, ops = {} }) {
   const entries = [];
   const late = [];
   let closing = false;
@@ -37,15 +48,70 @@ export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, 
     return state;
   }
 
-  async function dockerOwner(args) {
-    const r = await ops.docker(args);
+  async function dockerOwner(args, call) {
+    const r = await ops.docker(args, call);
     if (r.code !== 0) return NO_SUCH.test(r.stderr) ? "absent" : "error";
     return r.stdout.trim() === nonce ? "owned" : "foreign";
   }
 
-  async function dockerGone(args) {
-    const r = await ops.docker(args);
-    return r.code !== 0 && NO_SUCH.test(r.stderr);
+  async function cleanupCommand(args, call, kind, target, attempt) {
+    let r;
+    try {
+      r = (await ops.docker(args, call)) ?? {};
+    } catch (error) {
+      const { code, stdout, stderr, timedOut, aborted } = error ?? {};
+      r = { code, stdout, stderr, timedOut, aborted, error: String(error?.message ?? error) };
+    }
+    const action = attempt ? `query #${attempt}` : "rm";
+    const details = [`exit=${r.code ?? "unknown"}`, r.timedOut && "timedOut", r.aborted && "aborted", r.error != null && `exception: ${r.error}`];
+    // Only the requested identity belongs in a successful list response.
+    const stdout = attempt && r.code === 0 && typeof r.stdout === "string"
+      ? r.stdout.replace(/^[\w.-]+$/gm, (name) => name === target ? name : "<unexpected name>")
+      : r.stdout;
+    dockerLog(`docker cleanup ${kind} ${target} ${action} ${details.filter(Boolean).join(" ")}\nstdout: ${stdout ?? "<unavailable>"}\nstderr: ${r.stderr ?? "<unavailable>"}`);
+    return r;
+  }
+
+  async function verifyGone(kind, target, { signal, deadline }, until) {
+    const args = readBackArgs(kind, target);
+    const label = kind === "volume" ? `volume ${target}` : kind;
+    const timedOut = `error: ${label} query timed out`;
+    // Also bound the number of reads in case the wall clock stalls or moves back.
+    for (let attempt = 1; attempt <= Math.ceil(VERIFY_MS / RETRY_MS) + 1; attempt++) {
+      if (signal?.aborted) return `error: ${label} query cancelled`;
+      const now = sys.now();
+      if (now >= deadline) return `error: ${label} cleanup budget exhausted`;
+      if (now >= until) {
+        if (attempt === 1) return timedOut;
+        return kind === "volume" ? `error: ${label} remains` : `error: ${label} still listed`;
+      }
+      const r = await cleanupCommand(args, { signal, deadline: until }, kind, target, attempt);
+      if (signal?.aborted || r.aborted) return `error: ${label} query cancelled`;
+      const remaining = until - sys.now();
+      if (remaining <= 0 || r.timedOut || r.code === 124) return timedOut;
+      if (r.error != null || r.code !== 0) return `error: ${label} query failed`;
+      if (r.stdout === "" && r.stderr === "") return null;
+      if (r.stderr !== "" || (r.stdout !== target && r.stdout !== `${target}\n`)) return `error: ${label} query indeterminate`;
+      await sys.sleep(Math.min(RETRY_MS, remaining), signal);
+    }
+    return timedOut;
+  }
+
+  async function removeDocker(kind, target, call, volumes = []) {
+    const args = kind === "container" ? ["rm", "-f", "-v", target] : ["network", "rm", target];
+    const r = await cleanupCommand(args, call, kind, target);
+    if (r.code !== 0 || r.error != null || r.timedOut || r.aborted) {
+      return kind === "network" ? "error: docker network rm failed" : "error: docker rm failed";
+    }
+    // The container and all volumes removed by the same rm share one window.
+    const until = Math.min(call.deadline, sys.now() + VERIFY_MS);
+    const failure = await verifyGone(kind, target, call, until);
+    if (failure) return failure;
+    for (const volume of volumes) {
+      const volumeFailure = await verifyGone("volume", volume, call, until);
+      if (volumeFailure) return volumeFailure;
+    }
+    return "removed";
   }
 
   async function markerOwned() {
@@ -54,22 +120,18 @@ export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, 
   }
 
   const removers = {
-    async container(e) {
-      const owner = await dockerOwner(["inspect", "-f", `{{index .Config.Labels "${OWNER_LABEL}"}}`, e.id]);
+    async container(e, call) {
+      const owner = await dockerOwner(["inspect", "-f", `{{index .Config.Labels "${OWNER_LABEL}"}}`, e.id], call);
       if (owner !== "owned") return owner === "foreign" ? "kept-unverified" : owner;
-      const mounts = await ops.docker(["inspect", "-f", '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{end}}{{end}}', e.id]);
+      const mounts = await ops.docker(["inspect", "-f", '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{end}}{{end}}', e.id], call);
       if (mounts.code !== 0) return "error: could not list volumes";
       const volumes = mounts.stdout.trim().split(/\s+/).filter(Boolean);
-      if ((await ops.docker(["rm", "-f", "-v", e.id])).code !== 0) return "error: docker rm failed";
-      if (!(await dockerGone(["inspect", e.id]))) return "error: container still listed";
-      for (const v of volumes) if (!(await dockerGone(["volume", "inspect", v]))) return `error: volume ${v} remains`;
-      return "removed";
+      return removeDocker("container", e.id, call, volumes);
     },
-    async network(e) {
-      const owner = await dockerOwner(["network", "inspect", "-f", `{{index .Labels "${OWNER_LABEL}"}}`, e.name]);
+    async network(e, call) {
+      const owner = await dockerOwner(["network", "inspect", "-f", `{{index .Labels "${OWNER_LABEL}"}}`, e.name], call);
       if (owner !== "owned") return owner === "foreign" ? "kept-unverified" : owner;
-      if ((await ops.docker(["network", "rm", e.name])).code !== 0) return "error: docker network rm failed";
-      return (await dockerGone(["network", "inspect", e.name])) ? "removed" : "error: network still listed";
+      return removeDocker("network", e.name, call);
     },
     async dir(e) {
       if (!e.path.startsWith(`${runDir}/`)) return "kept-unverified";
@@ -212,7 +274,7 @@ export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, 
      * used when the steps may still be running. An app process that is not confirmed
      * stopped likewise holds its dependents, including the account lock.
      */
-    cleanup({ hold = null } = {}) {
+    cleanup({ hold = null, signal, deadline = Infinity } = {}) {
       cleaned ??= (async () => {
         closing = true;
         const out = [];
@@ -230,7 +292,7 @@ export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, 
             try {
               if (hold && e.kind !== "session" && e.kind !== "listener") status = `held: ${hold}; manual recovery`;
               else if (appNotStopped && NEEDS_STOPPED_APP.has(e.kind)) status = `held: ${appNotStopped}; manual recovery`;
-              else status = await removers[e.kind](e);
+              else status = await removers[e.kind](e, { signal, deadline });
             } catch (error) {
               status = `error: ${error.message}`;
             }
