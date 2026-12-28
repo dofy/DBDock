@@ -1906,7 +1906,7 @@ test("N6: isolated SSH environment, pinned control for the refusal tests", async
 
 // ---------------------------------------------------------------- cleanup ownership
 
-async function networkCleanup(check, { remove, cancelOnSleep = false, pinDelay = 0 } = {}) {
+async function networkCleanup(check, { remove, cancelOnSleep = false, pinDelay = 0, sleepElapsed = (ms) => ms } = {}) {
   let elapsed = 0;
   let cancel;
   const waits = [];
@@ -1939,7 +1939,7 @@ async function networkCleanup(check, { remove, cancelOnSleep = false, pinDelay =
     if (ms === CLEANUP_BUDGET_MS) return new Promise((resolve) => (cancel = resolve));
     if (ms >= LOOP_GRACE_MS) return sleep(ms, signal);
     waits.push({ ms, signal });
-    advance(ms);
+    advance(sleepElapsed(ms));
     if (cancelOnSleep) {
       cancel();
       await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
@@ -1983,6 +1983,98 @@ test("docker cleanup: continuous visibility fails only at the bounded deadline",
   assert.equal(stuck.log.match(/docker cleanup network .* query #/g).length, stuck.reads.length);
 });
 
+function assertNetworkFailure(result, reason) {
+  const entry = `network ${result.name}: error: network ${reason}`;
+  assert.equal(result.status, "failed");
+  assert.ok(result.evidence.split("\n").includes(entry), result.evidence);
+  assert.ok(result.log.includes(`cleanup ${entry}\n`));
+}
+
+test("docker cleanup: a successful read seeing the target at the deadline is not a timeout", async () => {
+  const result = await networkCleanup((name, _n, advance) => {
+    advance(10000);
+    return ok(`${name}\n`);
+  });
+  assert.equal(result.elapsed, 10000);
+  assert.equal(result.reads.length, 1);
+  assert.deepEqual(result.waits, []);
+  assert.ok(result.log.includes(`network ${result.name} query #1 exit=0\nstdout: ${result.name}\n\nstderr: `));
+  assertNetworkFailure(result, "still listed");
+});
+
+test("docker cleanup: the deadline preserves command failures, invalid results and actual timeouts", async () => {
+  for (const [reply, reason, trace] of [
+    [{ code: 7, stdout: "partial", stderr: "daemon offline" }, "query failed", "exit=7\nstdout: partial\nstderr: daemon offline"],
+    [{ ...ok(), error: "read failed" }, "query failed", "exit=0 exception: read failed"],
+    [{ ...ok(), stderr: "invalid response" }, "query indeterminate", "exit=0\nstdout: \nstderr: invalid response"],
+    [ok("other"), "query indeterminate", "exit=0\nstdout: <unexpected name>"],
+    [{ ...ok(), timedOut: true }, "query timed out", "exit=0 timedOut"],
+    [{ ...ok(), code: 124 }, "query timed out", "exit=124"],
+    [ok(), "query timed out", "exit=0\nstdout: \nstderr: "],
+  ]) {
+    const result = await networkCleanup((_name, _n, advance) => {
+      advance(10000);
+      return reply;
+    });
+    assertNetworkFailure(result, reason);
+    assert.ok(result.log.includes(`query #1 ${trace}`));
+    assert.equal(result.reads.length, 1);
+  }
+});
+
+test("docker cleanup: the last wait waking 1 ms early cannot start a last-millisecond query", async () => {
+  for (const remaining of [500, 125]) {
+    const result = await networkCleanup((name, n, advance) => {
+      if (n > 1) return { ...ok(), code: 124, timedOut: true };
+      advance(10000 - remaining);
+      return ok(name);
+    }, { sleepElapsed: (ms) => ms - 1 });
+    assert.equal(result.elapsed, 9999);
+    assert.deepEqual(result.waits.map((w) => w.ms), [remaining]);
+    assert.equal(result.reads.length, 1);
+    assertNetworkFailure(result, "still listed");
+    assert.doesNotMatch(result.log, /network .* query #2/);
+  }
+});
+
+test("docker cleanup: visibility respects the cleanup budget and cancellation even on the last wait", async () => {
+  const exhausted = await networkCleanup((name, _n, advance) => {
+    advance(125);
+    return ok(name);
+  }, { remove: (name, advance) => {
+    advance(CLEANUP_BUDGET_MS - 125);
+    return ok(name);
+  } });
+  assertNetworkFailure(exhausted, "cleanup budget exhausted");
+  assert.equal(exhausted.reads[0].limit, 125);
+  assert.deepEqual(exhausted.waits, []);
+  const cancelled = await networkCleanup((name, _n, advance) => {
+    advance(9900);
+    return ok(name);
+  }, { cancelOnSleep: true });
+  assertNetworkFailure(cancelled, "query cancelled");
+  assert.equal(cancelled.reads.length, 1);
+});
+
+test("docker cleanup: a stalled or reversing clock bounds reads without inventing a timeout", async () => {
+  for (const delta of [0, -1]) {
+    const result = await networkCleanup((name) => ok(name), { sleepElapsed: () => delta });
+    assertNetworkFailure(result, "still listed");
+    assert.ok(result.reads.length > 1 && result.reads.length <= 21);
+    assert.equal(result.log.match(/docker cleanup network .* query #\d+ exit=0/g).length, result.reads.length);
+  }
+});
+
+test("docker cleanup: successful list logs keep only verbatim target lines and empty lines", async () => {
+  const other = ["other-db,other-app/db", "/foreign", "first second", "service:port", "unrelated\r"];
+  const result = await networkCleanup((name) => ok([name, "", ...other, ` ${name}`, `${name} `, `${name}\r`, name, ""].join("\n")));
+  assertNetworkFailure(result, "query indeterminate");
+  const masked = Array(other.length + 3).fill("<unexpected name>");
+  const expected = [result.name, "", ...masked, result.name, ""].join("\n");
+  assert.ok(result.log.includes(`network ${result.name} query #1 exit=0\nstdout: ${expected}\nstderr: `));
+  assert.doesNotMatch(result.log, /other-db|other-app|foreign|first second|service:port|unrelated|\r/);
+});
+
 test("docker cleanup: query failure after visibility is not a lingering network", async () => {
   const unreachable = await networkCleanup(() => ({ code: 1, stdout: "", stderr: "daemon unreachable" }));
   assert.match(unreachable.evidence, /error: network query failed/);
@@ -2015,7 +2107,8 @@ test("docker cleanup: only a clean, empty result proves absence; errors and time
     advance(10001);
     return ok();
   });
-  assert.match(late.evidence, /query timed out/);
+  assertNetworkFailure(late, "query timed out");
+  assert.ok(late.log.includes(`network ${late.name} query #1 exit=0\nstdout: \nstderr: `));
 });
 
 test("docker cleanup: the cleanup deadline caps both the child and sleep; cancellation stops retries", async () => {

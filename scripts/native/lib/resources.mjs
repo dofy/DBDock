@@ -66,7 +66,7 @@ export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, 
     const details = [`exit=${r.code ?? "unknown"}`, r.timedOut && "timedOut", r.aborted && "aborted", r.error != null && `exception: ${r.error}`];
     // Only the requested identity belongs in a successful list response.
     const stdout = attempt && r.code === 0 && typeof r.stdout === "string"
-      ? r.stdout.replace(/^[\w.-]+$/gm, (name) => name === target ? name : "<unexpected name>")
+      ? r.stdout.split("\n").map((line) => line === "" || line === target ? line : "<unexpected name>").join("\n")
       : r.stdout;
     dockerLog(`docker cleanup ${kind} ${target} ${action} ${details.filter(Boolean).join(" ")}\nstdout: ${stdout ?? "<unavailable>"}\nstderr: ${r.stderr ?? "<unavailable>"}`);
     return r;
@@ -76,25 +76,33 @@ export function createLedger({ sys, runId, nonce, runDir, home, log = () => {}, 
     const args = readBackArgs(kind, target);
     const label = kind === "volume" ? `volume ${target}` : kind;
     const timedOut = `error: ${label} query timed out`;
+    const cancelled = `error: ${label} query cancelled`;
+    const exhausted = `error: ${label} cleanup budget exhausted`;
+    const visible = kind === "volume" ? `error: ${label} remains` : `error: ${label} still listed`;
     // Also bound the number of reads in case the wall clock stalls or moves back.
-    for (let attempt = 1; attempt <= Math.ceil(VERIFY_MS / RETRY_MS) + 1; attempt++) {
-      if (signal?.aborted) return `error: ${label} query cancelled`;
+    const maxReads = Math.ceil(VERIFY_MS / RETRY_MS) + 1;
+    for (let attempt = 1; attempt <= maxReads; attempt++) {
+      if (signal?.aborted) return cancelled;
       const now = sys.now();
-      if (now >= deadline) return `error: ${label} cleanup budget exhausted`;
-      if (now >= until) {
-        if (attempt === 1) return timedOut;
-        return kind === "volume" ? `error: ${label} remains` : `error: ${label} still listed`;
-      }
+      if (now >= deadline) return exhausted;
+      if (now >= until) return attempt === 1 ? timedOut : visible;
       const r = await cleanupCommand(args, { signal, deadline: until }, kind, target, attempt);
-      if (signal?.aborted || r.aborted) return `error: ${label} query cancelled`;
-      const remaining = until - sys.now();
-      if (remaining <= 0 || r.timedOut || r.code === 124) return timedOut;
+      if (signal?.aborted || r.aborted) return cancelled;
+      if (r.timedOut || r.code === 124) return timedOut;
       if (r.error != null || r.code !== 0) return `error: ${label} query failed`;
-      if (r.stdout === "" && r.stderr === "") return null;
+      if (r.stdout === "" && r.stderr === "") return sys.now() < until ? null : timedOut;
       if (r.stderr !== "" || (r.stdout !== target && r.stdout !== `${target}\n`)) return `error: ${label} query indeterminate`;
+
+      const finished = sys.now();
+      if (finished >= deadline) return exhausted;
+      const remaining = until - finished;
+      if (remaining <= 0 || attempt === maxReads) return visible;
       await sys.sleep(Math.min(RETRY_MS, remaining), signal);
+      // A slightly early timer must not turn the last wait into another query.
+      if (remaining <= RETRY_MS) break;
     }
-    return timedOut;
+    if (signal?.aborted) return cancelled;
+    return sys.now() >= deadline ? exhausted : visible;
   }
 
   async function removeDocker(kind, target, call, volumes = []) {
