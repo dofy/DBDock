@@ -3,11 +3,12 @@
 import { createInterface } from "node:readline";
 
 /** Resolves with the typed line, or null on timeout, abort, EOF or Ctrl+C. */
-export function ask({ input, output, question, signal, timeoutMs, onInterrupt }) {
+export function ask({ input, output, question, signal, timeoutMs, onInterrupt, literal = false }) {
   return new Promise((resolve) => {
     let settled = false;
     let timer = null;
-    const rl = createInterface({ input, output, terminal: Boolean(input.isTTY && output.isTTY) });
+    // A literal confirmation uses the cooked TTY, without readline's persistent keypress decoder.
+    const rl = createInterface({ input, output, terminal: !literal && Boolean(input.isTTY && output.isTTY) });
     const finish = (value) => {
       if (settled) return;
       settled = true;
@@ -25,6 +26,6 @@ export function ask({ input, output, question, signal, timeoutMs, onInterrupt })
       onInterrupt?.("SIGINT");
     });
     rl.on("close", () => finish(null));
-    rl.question(question, (answer) => finish(answer));
+    rl.question(question, (answer) => finish(literal && input.readableEnded ? null : answer));
   });
 }

@@ -45,18 +45,18 @@ export function createSystem({ stdin = process.stdin, stdout = process.stdout } 
       }, { once: true });
     }),
     out: (line) => stdout.write(`${line}\n`),
-    prompt: (question, { signal, timeoutMs } = {}) => ask({
-      input: stdin, output: stdout, question, signal, timeoutMs,
+    prompt: (question, { signal, timeoutMs, literal } = {}) => ask({
+      input: stdin, output: stdout, question, signal, timeoutMs, literal,
       onInterrupt: (name) => process.kill(process.pid, name),
     }),
 
-    exec(cmd, args, { env, input, timeoutMs = 120000, signal } = {}) {
+    exec(cmd, args, { argv0, env, input, timeoutMs = 120000, signal } = {}) {
       return new Promise((resolve) => {
         if (signal?.aborted) return resolve({ code: 130, stdout: "", stderr: "aborted before start", aborted: true });
         // No time left (the caller capped the limit at the grant's deadline): nothing starts.
         if (!(timeoutMs > 0)) return resolve({ code: 124, stdout: "", stderr: "no time left", timedOut: true });
         const child = spawn(cmd, args, {
-          env: env ?? minimalEnv(), shell: false, detached: true,
+          argv0, env: env ?? minimalEnv(), shell: false, detached: true,
           stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
         });
         let stdout = "";
@@ -134,7 +134,7 @@ export function createSystem({ stdin = process.stdin, stdout = process.stdout } 
           const s = await fsp.lstat(p);
           return {
             symlink: s.isSymbolicLink(), dir: s.isDirectory(), file: s.isFile(), socket: s.isSocket(), mode: s.mode & 0o777,
-            uid: s.uid, dev: s.dev, ino: s.ino, birthtimeMs: s.birthtimeMs,
+            uid: s.uid, dev: s.dev, ino: s.ino, birthtimeMs: s.birthtimeMs, nlink: s.nlink, size: s.size, ctimeMs: s.ctimeMs,
           };
         } catch (error) {
           if (error.code === "ENOENT") return null;
@@ -160,6 +160,7 @@ export function createSystem({ stdin = process.stdin, stdout = process.stdout } 
         }
       },
       readFile: (p) => fsp.readFile(p, "utf8"),
+      openNoFollow: (p) => fsp.open(p, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK),
       async hashFile(p) {
         return createHash("sha256").update(await fsp.readFile(p)).digest("hex");
       },

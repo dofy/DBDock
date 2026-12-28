@@ -4,14 +4,16 @@
 // typed phrase (with deadline) → re-check commit, tree and grant → passwd home and
 // directory chains → identity → atomic claims → remote Docker refusal → account lock →
 // staged desktop probes → steps (bounded by the grant deadline) → cleanup → report.
+import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { fileURLToPath } from "node:url";
 import {
   AI_KEYRING_SERVICE, APP_STATE_PATHS, BUNDLE_ID, CLAIMS_DIR, IMAGES, KEYRING_SERVICE, LEGACY_STATE_PATHS, LOCK_FILE, OWNER_CLAIMS_DIR,
   RUN_MARKER, SESSION_FILE, TEST_ACCOUNT_MARKER, VAULT_ACCOUNT,
 } from "./items.mjs";
 import {
   DOCKER_CLI_PATHS, DOCKER_SOCKET, GRANT_ENV, accountRefusals, ambientRefusals, appRefusals, authorizationRecord, checkAuthorization, confirmPhrase, digest,
-  dockerCliRefusals, dockerEnvRefusals, dockerRefusals, dockerSocketRefusals, identityRefusals, keychainContentRefusals, keychainListRefusals,
+  dockerCliRefusals, dockerEnvRefusals, dockerRefusals, dockerSocketRefusals, identityRefusals, keychainContentRefusals, keychainListRefusals, runtimeRefusals,
 } from "./guard.mjs";
 import { imageFor } from "./plan.mjs";
 import { cargoPassed, createReport, renderSummary, verdict } from "./report.mjs";
@@ -815,20 +817,22 @@ async function dockerSocketProbe(sys) {
 const fileId = (stat) => ({ dev: stat?.dev, ino: stat?.ino });
 
 /**
- * <run>/docker: anonymous config.json, a private HOME and an empty directory as the whole
+ * Anonymous config.json, a private HOME and an empty directory as the whole
  * PATH, so the CLI can neither read user configuration nor discover a credential helper.
  * Registered right after mkdir, so a partial creation is still removed.
  */
-async function createDockerConfig(ctx) {
+async function createDockerConfig(ctx, dir, register) {
   const { sys } = ctx;
-  const dir = `${ctx.runDir}/docker`;
   try {
     await sys.fs.mkdirExclusive(dir);
   } catch (error) {
     return { problem: `cannot create the private Docker config: ${error.code ?? error.message}` };
   }
   const stat = await sys.fs.lstat(dir).catch(() => null);
-  ctx.ledger.add({ kind: "docker-config", path: dir, ...fileId(stat) });
+  register({ kind: "docker-config", path: dir, ...fileId(stat) });
+  if (!stat?.dir || stat.symlink || stat.uid !== ctx.uid || (stat.mode & 0o077) || (await realpathOrNull(ctx, dir)) !== dir) {
+    return { problem: "the private Docker directory is not safe" };
+  }
   const paths = { dir, home: `${dir}/home`, bin: `${dir}/bin`, config: `${dir}/config.json` };
   try {
     await sys.fs.mkdirExclusive(paths.home);
@@ -841,6 +845,7 @@ async function createDockerConfig(ctx) {
   for (const [key, path] of Object.entries(paths)) {
     const s = await sys.fs.lstat(path).catch(() => null);
     if (!s || s.symlink || s.uid !== ctx.uid || (key === "config" ? !s.file : !s.dir)) return { problem: "the private Docker config changed right after creation" };
+    if (key === "dir" && (s.dev !== stat.dev || s.ino !== stat.ino)) return { problem: "the private Docker directory was replaced" };
     ids[key] = fileId(s);
   }
   return { paths, ids };
@@ -860,11 +865,12 @@ async function dockerPinProblem(ctx) {
   if (!(await same(d.paths.config, d.ids.config, "file"))) return "the private Docker config changed since preflight";
   if ((await sys.fs.readFile(d.paths.config).catch(() => null)) !== ANONYMOUS_DOCKER_CONFIG) return "the private Docker config is no longer anonymous";
   if ((await sys.fs.readdir(d.paths.bin).catch(() => null))?.length !== 0) return "the private Docker PATH is no longer empty";
+  if (d.snapshot && !(await readSshdContext(sys.fs, d.snapshot.path, d.snapshot))) return "the private sshd snapshot changed";
   return null;
 }
 
-async function preflightDocker(ctx) {
-  const { sys, item } = ctx;
+async function pinDocker(ctx, dir, register) {
+  const { sys } = ctx;
   const env = dockerEnvRefusals(sys.env);
   if (env.length) return env;
   const cli = await trustedDockerCli(sys);
@@ -874,7 +880,7 @@ async function preflightDocker(ctx) {
   const badSocket = dockerSocketRefusals(socket, { home: ctx.home, uid: ctx.uid });
   if (badSocket.length) return badSocket;
   if (ctx.signal.aborted || !callLimit(ctx, ctx.signal)) return ["the authorization expired or the run was interrupted during preflight"];
-  const config = await createDockerConfig(ctx);
+  const config = await createDockerConfig(ctx, dir, register);
   if (config.problem) return [config.problem];
   // Every later docker call, including cleanup, uses exactly this CLI, socket and config.
   ctx.docker = {
@@ -885,6 +891,13 @@ async function preflightDocker(ctx) {
     args: ["--config", config.paths.dir, "--host", `unix://${socket.real}`],
     env: { PATH: config.paths.bin, HOME: config.paths.home, DOCKER_CONFIG: config.paths.dir },
   };
+  return [];
+}
+
+async function preflightDocker(ctx) {
+  const { item } = ctx;
+  const refused = await pinDocker(ctx, `${ctx.runDir}/docker`, (entry) => ctx.ledger.add(entry));
+  if (refused.length) return refused;
   const images = [...new Set(item.steps.filter((s) => s.action.type === "container").map((s) => imageFor(s.action.spec)))];
   const probe = { images: {}, imageIds: {} };
   for (const image of images) {
@@ -898,6 +911,142 @@ async function preflightDocker(ctx) {
   const problems = dockerRefusals(probe, images);
   if (!problems.length) ctx.preflightNotes.push("docker endpoint: local unix socket", "docker config: private and anonymous", ...Object.entries(probe.imageIds).map(([i, id]) => `${i} ${id.slice(0, 19)}`));
   return problems;
+}
+
+const SSHD_CONTEXT = fileURLToPath(new URL("../fixtures/sshd", import.meta.url));
+// SHA-256 of the reviewed Git blobs at f98feb3f8047385b8e2a26ee1927d59b219d9c99.
+const SSHD_HASHES = {
+  Dockerfile: "d4531f3f56309546bd5f7f1f51ec2184f5c960ff941a6600fe8882c2513dbae3",
+  "entrypoint.sh": "89a088c8183fe67ae6e5db2cdb2e6b52ad480d197789e86719359037ef1748db",
+  sshd_config: "dde48497e8f8fa78a9f8fc5570eed121bd23384a4af389c14a22d5fd3e1671b7",
+};
+
+async function readSshdContext(fs, dir, snapshot) {
+  const root = await fs.lstat(dir);
+  if (!root?.dir || root.symlink || (await fs.realpath(dir)) !== dir) return null;
+  if (snapshot && (root.uid !== snapshot.uid || (root.mode & 0o077) || root.dev !== snapshot.dev || root.ino !== snapshot.ino)) return null;
+  const names = Object.keys(SSHD_HASHES);
+  if (!isDeepStrictEqual((await fs.readdir(dir)).sort(), names)) return null;
+  const files = {};
+  for (const name of names) {
+    const path = `${dir}/${name}`;
+    const before = await fs.lstat(path);
+    if (!before?.file || before.symlink || before.nlink !== 1 || !(before.size > 0 && before.size <= 4096)) return null;
+    if (snapshot && (before.uid !== snapshot.uid || (before.mode & 0o077))) return null;
+    const handle = await fs.openNoFollow(path);
+    try {
+      const same = (s) => s.nlink === 1 && s.dev === before.dev && s.ino === before.ino && s.size === before.size && s.ctimeMs === before.ctimeMs;
+      const pinned = async () => {
+        const current = await fs.lstat(path);
+        if (!current?.file || current.symlink || !same(current) || (await fs.realpath(path)) !== path) return false;
+        const opened = await handle.stat();
+        return opened.isFile() && same(opened);
+      };
+      if (!(await pinned())) return null;
+      const bytes = Buffer.alloc(before.size);
+      const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
+      if (bytesRead !== bytes.length || !(await pinned()) || createHash("sha256").update(bytes).digest("hex") !== SSHD_HASHES[name]) return null;
+      files[name] = bytes;
+    } finally {
+      await handle.close();
+    }
+  }
+  const after = await fs.lstat(dir);
+  if (!after?.dir || after.symlink || after.dev !== root.dev || after.ino !== root.ino || after.ctimeMs !== root.ctimeMs || (await fs.realpath(dir)) !== dir) return null;
+  return isDeepStrictEqual((await fs.readdir(dir)).sort(), names) ? files : null;
+}
+
+async function stageSshdContext(ctx, files) {
+  const { docker, signal, uid } = ctx;
+  const { fs } = ctx.sys;
+  const checkDir = async (dir, id) => {
+    const stat = await fs.lstat(dir);
+    if (!stat?.dir || stat.symlink || stat.uid !== uid || (stat.mode & 0o077) ||
+        stat.dev !== id.dev || stat.ino !== id.ino || (await fs.realpath(dir)) !== dir) throw new Error("unsafe sshd snapshot");
+    signal.throwIfAborted();
+  };
+  const path = `${docker.paths.dir}/sshd`;
+  await checkDir(docker.paths.dir, docker.ids.dir);
+  await fs.mkdirExclusive(path);
+  docker.snapshot = { path, uid, ...fileId(await fs.lstat(path)) };
+  for (const [name, bytes] of Object.entries(files)) {
+    await checkDir(path, docker.snapshot);
+    await fs.writeFileExclusive(`${path}/${name}`, bytes);
+  }
+  return path;
+}
+
+async function removePreparationConfig(ctx, entry) {
+  const { fs } = ctx.sys;
+  const stat = await fs.lstat(entry.path);
+  if (!stat) return true;
+  if (!stat.dir || stat.symlink || stat.uid !== ctx.uid || stat.dev !== entry.dev || stat.ino !== entry.ino) return false;
+  if ((await realpathOrNull(ctx, entry.path)) !== entry.path) return false;
+  await fs.rm(entry.path, { recursive: true });
+  return !(await fs.lstat(entry.path));
+}
+
+/** One separately approved provisioning action. Never called by runItem or preflight. */
+export async function prepareDocker(sys, argv) {
+  const [approval, action, image] = argv;
+  const images = [IMAGES.pg, IMAGES.mysql, IMAGES.mongo, IMAGES.redis];
+  let args;
+  if (approval !== "--approved") return 2;
+  if (action === "version" && argv.length === 2) args = ["version"];
+  else if (action === "pull" && argv.length === 3 && images.includes(image)) args = ["pull", image];
+  else if (action === "build-sshd" && argv.length === 2) args = ["build", "-t", IMAGES.sshd];
+  else return 2;
+
+  if (runtimeRefusals(sys).length || sys.env[GRANT_ENV] || sys.env.DBDOCK_NATIVE_SESSION || dockerEnvRefusals(sys.env).length) return 3;
+  if (action !== "version" && !sys.isTTY) return 3;
+  const controller = new AbortController();
+  const ctx = { sys, signal: controller.signal };
+  const interrupt = () => controller.abort();
+  let created;
+  let code = 3;
+  let cleaned = false;
+  let evidence;
+  for (const name of Object.keys(EXIT_CODES)) sys.proc.on(name, interrupt);
+  try {
+    if (action !== "version") {
+      const phrase = `${args[0]} ${args.at(-1)}`;
+      const deadline = sys.now() + PHRASE_TIMEOUT_MS;
+      const typed = await sys.prompt(`After separate owner approval, type "${phrase}" within ${PHRASE_TIMEOUT_MS / 1000} s: `, {
+        signal: ctx.signal, timeoutMs: PHRASE_TIMEOUT_MS, literal: true,
+      });
+      if (ctx.signal.aborted || typed !== phrase || sys.now() >= deadline) return 3;
+    }
+    const { uid, homedir: home } = sys.userInfo();
+    if (!home?.startsWith("/") || home === "/" || home !== sys.env.HOME || (await chainProblem(sys, home, uid))) return 3;
+    Object.assign(ctx, { uid, home });
+    const files = action === "build-sshd" ? await readSshdContext(sys.fs, SSHD_CONTEXT) : null;
+    if (ctx.signal.aborted || (action === "build-sshd" && !files)) return 3;
+    const dir = `/private/tmp/dbdock-docker-${sys.random(16)}`;
+    const problems = await pinDocker(ctx, dir, (entry) => { created = entry; });
+    if (!problems.length) {
+      if (files) args.push(await stageSshdContext(ctx, files));
+      ctx.signal.throwIfAborted();
+      const result = await docker(ctx, args, { timeoutMs: action === "version" ? 30000 : 600000 });
+      code = result.code;
+      if (action === "version") {
+        const [client, server] = result.stdout.split(/^Server:/m);
+        const version = /^\s*Version:\s+\S+/m;
+        const hasClient = /^Client:/m.test(client) && version.test(client);
+        const hasServer = version.test(server ?? "");
+        evidence = `client=${hasClient} server=${hasServer}`;
+        if (!hasClient || !hasServer) code ||= 1;
+      }
+    }
+  } catch {
+    code = 1;
+  } finally {
+    if (created) cleaned = await removePreparationConfig(ctx, created).catch(() => false);
+    for (const name of Object.keys(EXIT_CODES)) sys.proc.off(name, interrupt);
+  }
+  if (evidence) sys.out(evidence);
+  if (created) sys.out(`anonymous config removed=${cleaned}`);
+  if (controller.signal.aborted) return 130;
+  return created && !cleaned ? 1 : code;
 }
 
 /**
@@ -966,7 +1115,8 @@ async function docker(ctx, args, { env = {}, input, timeoutMs, signal = ctx.sign
   if (drift) return { code: 1, stdout: "", stderr: drift };
   // Extra variables only carry container values for `-e NAME`; they never override the pinned ones.
   const extra = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith("DOCKER_") && !(key in d.env)));
-  return ctx.sys.exec(d.cli, [...d.args, ...args], { env: { ...extra, ...d.env }, input, timeoutMs: limit, signal });
+  // OrbStack dispatches its canonical docker-tools binary by argv[0].
+  return ctx.sys.exec(d.cli, [...d.args, ...args], { argv0: "docker", env: { ...extra, ...d.env }, input, timeoutMs: limit, signal });
 }
 
 /** Steps use the step signal; the ledger passes the cleanup signal explicitly. */
@@ -1749,4 +1899,4 @@ function cargoEnv(ctx, extra) {
   return out;
 }
 
-export const _internal = { HANDLERS, CHECKS, LIVE, askVoiceOverOff, cargoEnv, cargoVars, containerSpec, claimToken, docker, preflight, preflightDocker, preserveEvidence, tokenFor };
+export const _internal = { HANDLERS, CHECKS, LIVE, askVoiceOverOff, cargoEnv, cargoVars, containerSpec, claimToken, docker, preflight, preflightDocker, preserveEvidence, readSshdContext, tokenFor };
