@@ -2,10 +2,10 @@
 
 <h1 align="center">DBDock</h1>
 
-<p align="center"><strong>A desktop home for your databases.</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.6.0</p>
+<p align="center"><strong>A desktop home for your databases.</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.7.0</p>
 
 <p align="center">English · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a><br />
-<a href="https://dbdock.phpz.org/">Website</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/releases/download/v1.6.0/DBDock-1.6.0-macos-arm64.dmg">Download DMG (Apple Silicon)</a> · <a href="https://github.com/dofy/DBDock/releases/tag/v1.6.0">Release notes</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
+<a href="https://dbdock.phpz.org/">Website</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/releases/download/v1.7.0/DBDock-1.7.0-macos-arm64.dmg">Download DMG (Apple Silicon)</a> · <a href="https://github.com/dofy/DBDock/releases/tag/v1.7.0">Release notes</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Mac-Apple%20Silicon-536b83?style=flat-square" alt="Mac: Apple Silicon" />
@@ -83,13 +83,16 @@ A desktop database client for **MySQL, PostgreSQL, SQLite, Redis, MongoDB and Cl
   ⌘↵ runs the selection
   or the full statement under the cursor. ⇧⌘↵ runs the whole script. The toolbar saves and loads
   SQL files. Search, preview and load submitted SQL from query history, which stays in memory
-  per connection and session database until the app exits. Tab accepts a suggestion. Cancel stops
+  per connection and session database until the app exits. Cancel stops
   a running MySQL or PostgreSQL query except on Supabase transaction poolers. ⌃1–9 select top-level tabs and ⌘1–9 select database tabs. Hold
   the modifier to show their numbers. ⌥⌘←/→ and ⌃⇧Tab / ⌃Tab cycle tabs.
 - **Context-aware SQL completion** suggests tables and columns for CTEs,
   subqueries and other schemas, and follows the editor session’s current database or
   search path. After `JOIN … ON`, it suggests conditions from declared foreign keys,
   including composite keys. PostgreSQL and MySQL also suggest declared `ENUM` values.
+  At the start of a statement, `se` selects `SELECT` first. After `UPDATE users`, it selects `SET`.
+  Press Tab to accept a suggestion. In query templates, Tab and Shift+Tab move between placeholders.
+  For common functions, the editor highlights the current argument.
 - **Visual execution plans** show the plan for the selection or the statement
   under the cursor. Expand nodes to inspect indexes, conditions and row estimates, or view
   the raw output. **Explain** runs `EXPLAIN` by default, using `EXPLAIN QUERY PLAN` for

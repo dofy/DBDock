@@ -2,10 +2,10 @@
 
 <h1 align="center">DBDock</h1>
 
-<p align="center"><strong>给数据库找个顺手的家。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.6.0</p>
+<p align="center"><strong>给数据库找个顺手的家。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.7.0</p>
 
 <p align="center"><a href="README.md">English</a> · 简体中文 · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a><br />
-<a href="https://dbdock.phpz.org/zh-Hans/">官网</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/releases/download/v1.6.0/DBDock-1.6.0-macos-arm64.dmg">下载 DMG（Apple Silicon）</a> · <a href="https://github.com/dofy/DBDock/releases/tag/v1.6.0">更新说明</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
+<a href="https://dbdock.phpz.org/zh-Hans/">官网</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/releases/download/v1.7.0/DBDock-1.7.0-macos-arm64.dmg">下载 DMG（Apple Silicon）</a> · <a href="https://github.com/dofy/DBDock/releases/tag/v1.7.0">更新说明</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Mac-Apple%20Silicon-536b83?style=flat-square" alt="Mac: Apple Silicon" />
@@ -53,6 +53,7 @@ DBDock 是一款桌面数据库客户端，支持 **MySQL、PostgreSQL、SQLite�
   ⌘↵ 执行选区或光标所在的完整语句，⇧⌘↵ 执行全部脚本。工具栏可保存和载入 SQL 文件，也可搜索、预览和载入查询历史。查询历史按连接及会话的数据库保存在内存中，退出后清除。⌃1–9 切换顶部标签，⌘1–9 切换数据库标签，按住对应按键可显示数字。
 
   **上下文 SQL 补全**支持 CTE、子查询和跨 schema 的表名与字段名，并跟随编辑器会话的当前数据库或搜索路径。在 `JOIN … ON` 后提示已声明的外键连接条件，支持复合外键。PostgreSQL 和 MySQL 也会提示已声明的 `ENUM` 值。
+  在语句开头输入 `se`，首选 `SELECT`。在 `UPDATE users` 后输入 `se`，首选 `SET`。按 Tab 接受补全，在查询模板中用 Tab 和 Shift+Tab 切换占位符。输入常用函数时，编辑器会突出显示当前参数。
 
   **可视化执行计划**可查看选区或光标所在语句的执行计划。展开节点可检查索引、条件和预估行数，也可查看原始输出。「执行计划」默认运行 `EXPLAIN`，SQLite 和 D1 使用 `EXPLAIN QUERY PLAN`。PostgreSQL 和 MySQL 8.0.21 或更新版本提供独立的「分析查询…」，确认后实际执行语句并显示实际行数和耗时。
 - **Redis**：通过 SCAN 浏览键、查看类型与 TTL、切换数据库、删除键和运行命令。

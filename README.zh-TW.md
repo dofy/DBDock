@@ -2,10 +2,10 @@
 
 <h1 align="center">DBDock</h1>
 
-<p align="center"><strong>為資料庫打造順手的工作空間。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.6.0</p>
+<p align="center"><strong>為資料庫打造順手的工作空間。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.7.0</p>
 
 <p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · 繁體中文 · <a href="README.ja.md">日本語</a><br />
-<a href="https://dbdock.phpz.org/zh-Hant/">官網</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/releases/download/v1.6.0/DBDock-1.6.0-macos-arm64.dmg">下載 DMG（Apple Silicon）</a> · <a href="https://github.com/dofy/DBDock/releases/tag/v1.6.0">版本說明</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
+<a href="https://dbdock.phpz.org/zh-Hant/">官網</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/releases/download/v1.7.0/DBDock-1.7.0-macos-arm64.dmg">下載 DMG（Apple Silicon）</a> · <a href="https://github.com/dofy/DBDock/releases/tag/v1.7.0">版本說明</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Mac-Apple%20Silicon-536b83?style=flat-square" alt="Mac: Apple Silicon" />
@@ -53,6 +53,7 @@ DBDock 是桌面資料庫用戶端，支援 **MySQL、PostgreSQL、SQLite、Redi
   ⌘↵ 執行選取內容或游標所在的完整陳述式，⇧⌘↵ 執行全部腳本。工具列可儲存和載入 SQL 檔案，也可搜尋、預覽及載入查詢記錄。查詢記錄依連線及工作階段的資料庫保存在記憶體中，結束後清除。⌃1–9 切換頂部分頁，⌘1–9 切換資料庫分頁，按住對應按鍵可顯示數字。
 
   **依上下文補全 SQL**支援 CTE、子查詢與跨結構描述的資料表名稱和欄位名稱，並依編輯器工作階段的目前資料庫或搜尋路徑提供建議。在 `JOIN … ON` 後會提示已宣告的外鍵聯結條件，支援複合外鍵。PostgreSQL 和 MySQL 也會提示已宣告的 `ENUM` 值。
+  在陳述式開頭輸入 `se`，會優先選取 `SELECT`。在 `UPDATE users` 後輸入 `se`，則會優先選取 `SET`。按 Tab 接受補全，在查詢範本中用 Tab 和 Shift+Tab 切換預留位置。輸入常用函式時，編輯器會醒目顯示目前的參數。
 
   **視覺化執行計畫**可查看選取內容或游標所在陳述式的執行計畫。展開節點可檢查索引、條件和預估列數，也可查看原始輸出。「執行計畫」預設執行 `EXPLAIN`，SQLite 和 D1 使用 `EXPLAIN QUERY PLAN`。PostgreSQL 和 MySQL 8.0.21 或更新版本提供獨立的「分析查詢…」，確認後會實際執行陳述式並顯示實際列數和耗時。
 - **Redis**：透過 SCAN 瀏覽鍵、檢視類型與 TTL、切換資料庫、刪除鍵及執行命令。

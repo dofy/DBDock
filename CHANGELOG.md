@@ -1,5 +1,21 @@
 # DBDock changelog
 
+## 1.7.0
+
+### SQL editor
+
+- Type `se` at the start of a statement to select `SELECT` first. After `UPDATE users`, the same prefix selects `SET`. After `FROM`, it matches tables and views. Lowercase, uppercase and mixed-case prefixes work consistently, and completed keywords use uppercase.
+- Press Tab as soon as the menu opens to accept the selected suggestion. Continuing to type updates the selection immediately, so typing `set` and pressing Tab inserts `SET`.
+- Choose a query template and move between placeholders with Tab and Shift+Tab. Common functions include argument hints that highlight the current argument. Choosing `COUNT` puts the cursor inside the parentheses.
+- The focus border now surrounds the entire editor, including the line numbers.
+
+### 简体中文
+
+- 在语句开头输入 `se`，首选 `SELECT`。在 `UPDATE users` 后输入相同前缀，首选 `SET`。在 `FROM` 后则匹配表名和视图名。输入前缀不区分大小写，补全的关键字统一大写。
+- 菜单出现后即可按 Tab 接受选中项。继续输入时，首选项会立即更新，例如输入 `set` 后直接按 Tab 即可补成 `SET`。
+- 选择查询模板后，可用 Tab 和 Shift+Tab 在占位符之间切换。常用函数会提示参数并突出显示当前参数。补全 `COUNT` 后，光标会停在括号内。
+- 编辑器获得焦点时，四周边框完整显示，覆盖左侧行号区。
+
 ## 1.6.1
 
 ### Filtered export (MySQL, PostgreSQL, SQLite)

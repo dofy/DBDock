@@ -2,10 +2,10 @@
 
 <h1 align="center">DBDock</h1>
 
-<p align="center"><strong>データベースのための使いやすい作業空間。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.6.0</p>
+<p align="center"><strong>データベースのための使いやすい作業空間。</strong><br />MySQL · PostgreSQL · SQLite · Redis · MongoDB · Cloudflare D1<br />macOS · Tauri 2 · Rust · React · v1.7.0</p>
 
 <p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · 日本語<br />
-<a href="https://dbdock.phpz.org/">公式サイト</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/releases/download/v1.6.0/DBDock-1.6.0-macos-arm64.dmg">DMG をダウンロード（Apple Silicon）</a> · <a href="https://github.com/dofy/DBDock/releases/tag/v1.6.0">リリースノート</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
+<a href="https://dbdock.phpz.org/">公式サイト</a> · <a href="https://github.com/dofy/DBDock">GitHub</a> · <a href="https://github.com/dofy/DBDock/releases/download/v1.7.0/DBDock-1.7.0-macos-arm64.dmg">DMG をダウンロード（Apple Silicon）</a> · <a href="https://github.com/dofy/DBDock/releases/tag/v1.7.0">リリースノート</a> · <a href="https://github.com/dofy/DBDock/issues">Issues</a></p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Mac-Apple%20Silicon-536b83?style=flat-square" alt="Mac: Apple Silicon" />
@@ -53,6 +53,7 @@ DBDock は **MySQL、PostgreSQL、SQLite、Redis、MongoDB、Cloudflare D1** に
   ⌘↵ で選択範囲またはカーソル位置にある文全体、⇧⌘↵ でスクリプト全体を実行します。ツールバーで SQL ファイルの保存・読み込みと、クエリ履歴の検索・プレビュー・読み込みができます。履歴は接続とセッションのデータベースごとにメモリに保持され、終了時に消去されます。⌃1–9 は上部タブ、⌘1–9 はデータベースタブを切り替え、修飾キーを押すと番号が表示されます。
 
   **SQL のコンテキスト補完**は、CTE、サブクエリ、別スキーマのテーブル名や列名に対応し、エディターのセッションで使われているデータベースや検索パスに従います。`JOIN … ON` の後では定義済みの外部キーから結合条件を提示し、複合外部キーにも対応します。PostgreSQL と MySQL では定義済みの `ENUM` 値も補完します。
+  文の先頭で `se` と入力すると `SELECT` が、`UPDATE users` の後では `SET` が最初に選択されます。Tab で候補を確定し、クエリのテンプレート内では Tab と Shift+Tab で入力欄を移動できます。よく使う関数では入力中の引数が強調表示されます。
 
   **実行計画の可視化**では、選択範囲またはカーソル位置の文の実行計画を確認できます。ノードを展開するとインデックス、条件、推定行数を確認でき、元の出力も表示できます。「実行計画」は既定で `EXPLAIN` を実行し、SQLite と D1 では `EXPLAIN QUERY PLAN` を使います。PostgreSQL と MySQL 8.0.21 以降では、別操作の「クエリを分析…」を確認すると文を実行し、実際の行数と所要時間を表示します。
 - **Redis**：SCAN によるキーの参照、型と TTL の確認、データベースの切り替え、キーの削除、コマンド実行に対応。
