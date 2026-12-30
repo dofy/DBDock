@@ -154,7 +154,7 @@ export function groupTokens(tokens: Token[], end: number): Token[] {
   return root;
 }
 
-function within(group: Token, pos: number) {
+export function within(group: Token, pos: number) {
   return !!group.children && group.from < pos && (group.closed ? pos < group.to : pos <= group.to);
 }
 

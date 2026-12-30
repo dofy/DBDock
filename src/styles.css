@@ -502,6 +502,17 @@ pre.error { margin: 8px; padding: 8px 10px; border-radius: var(--radius-sm); ove
 /* CodeMirror copies its editor theme classes to the tooltip container. */
 .query-tooltip-host > div { height: 0; background: transparent; }
 .query-tooltip-host .cm-tooltip { pointer-events: auto; }
+.query-tooltip-host .cm-tooltip.cm-sql-signature {
+  padding: 5px 9px;
+  font: var(--text-base)/1.5 var(--font-mono);
+  max-width: min(48ch, 90vw);
+  pointer-events: none;
+}
+.cm-sql-signature strong {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
 .query-splitter {
   display: grid; place-items: center; height: 10px; cursor: row-resize;
   background: var(--bg2); border-bottom: 1px solid var(--line); touch-action: none; user-select: none;
@@ -1301,7 +1312,6 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 .sql-workspace .editor .cm-content { padding-block: 12px; }
 .sql-workspace .editor :is(.cm-activeLineGutter, .cm-activeLine) { background-color: color-mix(in srgb, var(--accent) 6%, transparent); }
 .sql-workspace .editor .cm-cursor { border-color: var(--accent); }
-.sql-workspace .editor .cm-focused { outline: 1px solid var(--sel); outline-offset: -1px; }
 .sql-workspace .grid th, .sql-workspace .grid td { border-color: var(--grid-line); }
 .sql-workspace .grid:not(.grid-windowed) :is(th, td):not(.editing) { height: 28px; }
 .sql-workspace .grid th { color: var(--muted); font-weight: 500; }
@@ -3547,9 +3557,18 @@ h1, h2, h3, b { letter-spacing: -0.01em; }
 .sql-workspace .editor .cm-editor.cm-focused :is(.cm-activeLineGutter, .cm-activeLine) {
   background-color: var(--editor-active-line);
 }
-.sql-workspace .editor .cm-focused {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: -2px;
+.sql-workspace .editor .cm-editor.cm-focused {
+  outline: none;
+}
+/* Paint above the scroller's stacking context, including the sticky line numbers. */
+.sql-workspace .editor .cm-editor.cm-focused::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: var(--z-sticky);
+  border: 2px solid var(--focus-ring);
+  border-radius: 0;
+  pointer-events: none;
 }
 .editor .cm-sql-statement-line,
 .editor .cm-sql-statement-part {

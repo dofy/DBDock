@@ -4,7 +4,7 @@ import type { Text } from "@codemirror/state";
 import type { CompletionColumn, CompletionSchema, CompletionSession, Kind } from "./api";
 import {
   actualName, catalogName, clauseWords, currentStatement, groupTokens, isName, lexerTokens,
-  pathEndingAt, qualifiedSources, queryScope, quote, quoted, resolveField, resolves, sameReference, tableIntroducers, word,
+  pathEndingAt, qualifiedSources, queryScope, quote, quoted, resolveField, resolves, sameReference, tableIntroducers, within, word,
   type CatalogLookup, type Token,
 } from "./sqlCompletionScope.ts";
 import { joinOptions, type ReadForeignKeys } from "./sqlCompletionJoin.ts";
@@ -13,6 +13,27 @@ const prefix = /^[\p{L}\p{M}\p{N}_$]*$/u;
 const predicateClauses = new Set(["WHERE", "HAVING", "ON"]);
 const fieldClauses = new Set([...predicateClauses, "SELECT", "GROUP", "ORDER", "SET", "RETURNING"]);
 const compare = new Set(["=", "!=", "<>", "<", "<=", ">", ">="]);
+
+export type KeywordSlot = "statement" | "insert" | "delete" | "update" | "projectionEnd" | "tableEnd" | "join" | "by" | "values";
+
+// Only these slots may mix SQL expressions into metadata candidates. A missing
+// field, quoted name, comment, or enum with no matches must still stay empty.
+export type SqlContextResult = CompletionResult & {
+  expression?: "select" | "projection" | "scalar" | "count" | "wildcard";
+  keywordSlot?: KeywordSlot;
+};
+
+function callArguments(tokens: Token[], pos: number) {
+  let call = "";
+  for (;;) {
+    const index = tokens.findIndex((t) => within(t, pos));
+    if (index < 0) break;
+    call = word(tokens[index - 1]);
+    tokens = tokens[index].children!;
+  }
+  if (!call || clauseWords.has(call) || ["IN", "EXISTS", "AND", "OR", "NOT", "OVER"].includes(call)) return;
+  return { call, args: tokens.filter((t) => t.to <= pos) };
+}
 
 function fieldOptions(
   levels: ReturnType<typeof queryScope>["sources"][],
@@ -95,7 +116,7 @@ export function sqlContextSource(dialect: SQLDialect, kind: Kind) {
   let lastDoc: Text | undefined;
   let tokens: Token[] = [];
   return (ctx: CompletionContext, session: CompletionSession, readSchema: (name: string) => CompletionSchema | undefined,
-    readForeignKeys: ReadForeignKeys = () => []): CompletionResult | null => {
+    readForeignKeys: ReadForeignKeys = () => []): SqlContextResult | null => {
     const { state, pos } = ctx;
     if (lastDoc !== state.doc) {
       tokens = lexerTokens(state.doc, dialect, kind);
@@ -120,7 +141,7 @@ export function sqlContextSource(dialect: SQLDialect, kind: Kind) {
       if (clauseWords.has(word(left[i]))) { clause = left[i]; break; }
     }
     const slot = word(clause);
-    const result = (options: Completion[]): CompletionResult => {
+    const result = (options: Completion[], expression?: SqlContextResult["expression"]): SqlContextResult => {
       if (literal) {
         const typed = stringPrefix(state.sliceDoc(from, pos), kind)?.toLowerCase();
         return { from, to, filter: false, options: typed === undefined ? [] :
@@ -130,7 +151,7 @@ export function sqlContextSource(dialect: SQLDialect, kind: Kind) {
         ? { from, to, filter: false, options: options.filter((item) => item.label.toLowerCase().startsWith(
         ctx.state.sliceDoc(from + 1, pos).toLowerCase().replace(/["\]`]$/, ""),
         )) }
-        : { from, to, options, validFor: prefix };
+        : { from, to, options, validFor: prefix, expression };
     };
 
     const path = last?.text === "." ? pathEndingAt(left, left.length - 1) : undefined;
@@ -172,6 +193,21 @@ export function sqlContextSource(dialect: SQLDialect, kind: Kind) {
       return result(options);
     }
 
+    // Use the same statement, CTE and UNION scope as field completion. Only
+    // classify keyword positions after resolving table/qualified-name slots.
+    const keywords = (keywordSlot: KeywordSlot): SqlContextResult => ({ from, to, options: [], keywordSlot });
+    if (!literal && !opening && !path) {
+      // An unfinished WITH definition also has an empty body, but is not a new statement.
+      const definingCte = word(tree[0]) === "WITH" && tree[0].from < from && !scope.tokens.length && !scope.ctes.length;
+      if (!last && !definingCte) return keywords("statement");
+      if (left.length === 1 && word(last) === "INSERT") return keywords("insert");
+      if (left.length === 1 && word(last) === "DELETE") return keywords("delete");
+      if (slot === "UPDATE" && last !== clause) return keywords("update");
+      if (last === clause && (slot === "ORDER" || slot === "GROUP")) return keywords("by");
+      if (slot === "INTO" && word(left[0]) === "INSERT") return keywords("values");
+      if (slot === "JOIN") return keywords("join");
+      if (slot === "FROM") return keywords("tableEnd");
+    }
     const assignment = slot === "SET" && word(scope.tokens[0]) === "UPDATE";
     if (slot === "SET" && !assignment) return literal ? result([]) : null;
     if (!fieldClauses.has(slot) || !last) return literal ? result([]) : null;
@@ -179,8 +215,7 @@ export function sqlContextSource(dialect: SQLDialect, kind: Kind) {
     if (path) return result(fieldOptions(levels, kind, path, opening));
 
     if (predicateClauses.has(slot)) {
-      const listIndex = scope.tokens.findIndex((token, index) => token.children && token.from < pos &&
-        (token.closed ? pos < token.to : pos <= token.to) && word(scope.tokens[index - 1]) === "IN");
+      const listIndex = scope.tokens.findIndex((token, index) => within(token, pos) && word(scope.tokens[index - 1]) === "IN");
       if (listIndex >= 0) {
         const list = scope.tokens[listIndex].children!.filter((token) => token.to <= from);
         if (!list.length || list[list.length - 1].text === ",") {
@@ -189,6 +224,21 @@ export function sqlContextSource(dialect: SQLDialect, kind: Kind) {
           const column = operand && resolveField(operand, levels, kind);
           if (column?.enumValues) return result(enumOptions(column));
         }
+      }
+    }
+
+    // queryScope already chose the innermost SELECT. Within a call, resolve
+    // qualified arguments against that SELECT, not the surrounding expression.
+    const argument = callArguments(scope.tokens, from);
+    if (argument) {
+      const { call, args } = argument;
+      const prev = args[args.length - 1];
+      if (prev?.text === ".") {
+        const qualifier = pathEndingAt(args, args.length - 1);
+        return result(qualifier ? fieldOptions(levels, kind, qualifier, opening) : []);
+      }
+      if (!prev || prev.text === "," || word(prev) === "DISTINCT" || prev.type === "Operator") {
+        return result(fieldOptions(levels, kind, undefined, opening), !prev && call === "COUNT" ? "count" : "scalar");
       }
     }
 
@@ -208,11 +258,18 @@ export function sqlContextSource(dialect: SQLDialect, kind: Kind) {
     }
 
     if (literal) return result([]);
+    if (slot === "SELECT" && last.text === "*" && (previous === clause || previous?.text === "." ||
+        previous?.text === "," || ["ALL", "DISTINCT"].includes(word(previous)))) {
+      return result([], "wildcard");
+    }
     if (last === clause || last.text === "," || last.type === "Operator" ||
         ["ALL", "DISTINCT", "AND", "OR", "BY", "NOT"].includes(word(last))) {
       const joins = slot === "ON" && last === clause && !opening ? joinOptions(scope.sources, clause.from, kind, readForeignKeys) : [];
-      return result([...joins, ...fieldOptions(levels, kind, undefined, opening)]);
+      const expression = assignment ? undefined : slot === "SELECT" && last === clause ? "select"
+        : ["SELECT", "HAVING", "ORDER"].includes(slot) ? "projection" : "scalar";
+      return result([...joins, ...fieldOptions(levels, kind, undefined, opening)], expression);
     }
+    if (!opening && !argument && slot === "SELECT") return keywords("projectionEnd");
     return null;
   };
 }

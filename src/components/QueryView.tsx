@@ -10,7 +10,7 @@ import { createEditorTheme } from "../editorTheme";
 import { parseSqlErrorLocation, resolveDocumentErrorLocation } from "../sqlErrorLocation";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import CodeMirror, { type ReactCodeMirrorRef } from "@uiw/react-codemirror";
-import { EditorView, keymap, tooltips } from "@codemirror/view";
+import { EditorView, keymap, tooltips, type ViewUpdate } from "@codemirror/view";
 import { getCM, Vim } from "@replit/codemirror-vim";
 import { EditorSelection, Prec } from "@codemirror/state";
 import { api, errorDiagnostic, errText, type ExecutionPlan, type Kind, type PlanMode, type QueryResult, type SqlProtection } from "../api";
@@ -30,6 +30,8 @@ import { SqlAssistant, type AssistProps } from "./AiSupport";
 import { useToast } from "./Toast";
 
 import { type EditorQueue, QueueCancelled, type QueryJob } from "../editorQueue";
+
+const editorSetup = { foldGutter: false };
 
 interface Props {
   queue: EditorQueue;
@@ -191,6 +193,18 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
   });
   const assistFocus = assistant?.focusRequest != null;
   const [hasSelection, setHasSelection] = useState(false);
+  // @uiw reconfigures CodeMirror when these props change identity. Reconfiguring
+  // on every keystroke discards the snippet tab stops installed by CodeMirror.
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+  const changeEditor = useCallback((text: string) => onChangeRef.current(text), []);
+  const updateEditor = useCallback((update: ViewUpdate) => {
+    if (update.selectionSet || update.docChanged) setHasSelection(!update.state.selection.main.empty);
+    if (update.docChanged) {
+      docRevRef.current += 1;
+      if (activeExecutionRef.current) setDocRev(docRevRef.current);
+    }
+  }, []);
   const [showRunOptions, setShowRunOptions] = useState(false);
   const [runMenuBelow, setRunMenuBelow] = useState(false);
   const runMenuRef = useRef<HTMLDivElement>(null);
@@ -702,13 +716,8 @@ export function QueryView({ queue, onBusy, sessionId, canCancelQuery, protection
     {editor && assistant && <SqlAssistant {...assistant} editor={editor} />}
     <div className="query" ref={queryPane} style={{ gridTemplateRows: `minmax(0, ${share}fr) auto auto minmax(0, ${100 - share}fr)` }}>
       <div className={`editor${vimOn ? " vim-on" : ""}`} id={editorId}>
-        <CodeMirror ref={ref} onCreateEditor={setEditor} value={value} onChange={onChange} onUpdate={(update) => {
-          if (update.selectionSet || update.docChanged) setHasSelection(!update.state.selection.main.empty);
-          if (update.docChanged) {
-            docRevRef.current += 1;
-            if (activeExecutionRef.current) setDocRev(docRevRef.current);
-          }
-        }} extensions={extensions} theme={createEditorTheme(dark)} height="100%" indentWithTab={false} basicSetup={{ foldGutter: false }} />
+        <CodeMirror ref={ref} onCreateEditor={setEditor} value={value} onChange={changeEditor} onUpdate={updateEditor}
+          extensions={extensions} theme={createEditorTheme(dark)} height="100%" indentWithTab={false} basicSetup={editorSetup} />
         {vimOn && <span className="vim-badge">VIM</span>}
       </div>
       <div className="query-tooltip-host" ref={setTooltipHost} />

@@ -6,7 +6,7 @@
   <style>
     html, body, #root { width: 100%; height: 100%; margin: 0; }
     .harness { display: grid; grid-template-rows: 260px auto 140px; gap: 8px; height: 100%; padding: 8px; box-sizing: border-box; background: var(--surface-0); }
-    .harness-query { display: flex; min-height: 0; border: 1px solid var(--border-default); border-radius: var(--radius-sm); overflow: hidden; }
+    .harness-query { display: flex; min-height: 0; overflow: hidden; }
     .harness-query .sql-workspace { flex: 1; display: flex; min-width: 0; min-height: 0; }
     .harness-inline { display: flex; align-items: center; gap: 8px; }
     .harness-code { min-height: 0; border: 1px solid var(--border-default); border-radius: var(--radius-sm); overflow: hidden; }
@@ -40,7 +40,7 @@
   import { createElement, useState } from "react";
   import { flushSync } from "react-dom";
   import { createRoot } from "react-dom/client";
-  import { closeCompletion, completionStatus, startCompletion } from "@codemirror/autocomplete";
+  import { closeCompletion, completionStatus, currentCompletions, selectedCompletion, setSelectedCompletion, startCompletion } from "@codemirror/autocomplete";
   import { EditorSelection } from "@codemirror/state";
   import { EditorView } from "@codemirror/view";
   import { getCM, Vim } from "@replit/codemirror-vim";
@@ -158,6 +158,8 @@
   function makeCatalog() {
     return createCompletionCatalog(
       async () => ({
+        sessions: [],
+        settings: [],
         users: [
           { name: "id", dataType: "integer", nullable: false },
           { name: "email", dataType: "text", nullable: false },
@@ -222,14 +224,14 @@
                   connectionName: "local-pg",
                   database: "app",
                   env: "local",
-                  kind: "postgres",
+                  kind: new URLSearchParams(location.search).get("dialect") || "postgres",
                   history: [],
                   visible: true,
                   focusRequest: 0,
                   assistant: null,
                   onExecuted() {},
                   value: sql,
-                  onChange: setSql,
+                  onChange: (text) => setSql(text),
                   completionCatalog,
                   completionRevision: 1,
                   onCompletionChanged() {},
@@ -290,6 +292,11 @@
     const findTokenSpan = (container, text) =>
       [...container.querySelectorAll(".cm-line span")].find(el => el.textContent.trim() === text);
 
+    if (testCase === "sql-suggestions" || testCase.startsWith("sql-ranking-")) {
+      focusView(queryView);
+      return verifySuggestions(queryView, () => blurView(queryView));
+    }
+
     async function verifyTheme(mode) {
       const dark = mode === "dark";
       stage = `${mode}:theme-switch`;
@@ -349,6 +356,17 @@
         },
         `${mode}: focused active line should paint --editor-active-line`,
       );
+
+      const ring = getComputedStyle(queryEditorEl, "::after");
+      assert(ring.position === "absolute" && ring.pointerEvents === "none" &&
+        Number(ring.zIndex) > Number(getComputedStyle(queryView.scrollDOM).zIndex),
+        `${mode}: focus ring must overlay the scroller without intercepting input`);
+      for (const edge of ["Top", "Right", "Bottom", "Left"]) {
+        assert(ring[edge.toLowerCase()] === "0px" && ring[`border${edge}Width`] === "2px" &&
+          sameRgb(ring[`border${edge}Color`], expectedFocusRing), `${mode}: broken ${edge} focus edge`);
+      }
+      assert(ring.borderRadius === "0px" && getComputedStyle(queryEditorEl).outlineStyle === "none",
+        `${mode}: SQL focus must have a single square ring`);
 
       // 4. Statement highlight consumes --editor-statement-tint
       const docStr = queryView.state.doc.toString();
@@ -414,6 +432,7 @@
       // Blurred (unfocused) selection contrast
       blurView(queryView);
       await waitFor(() => !queryEditorEl.classList.contains("cm-focused"), `${mode}: editor did not blur`);
+      assert(getComputedStyle(queryEditorEl, "::after").borderLeftWidth === "0px", `${mode}: focus ring remained after blur`);
       for (const el of queryEditorEl.querySelectorAll(".cm-selection-text")) {
         const leaf = el.querySelector("span") ?? el;
         const ratio = contrastOver(getComputedStyle(leaf).color, unfocusedCompositeBg);
@@ -533,6 +552,135 @@
     assert(sameRgb(getComputedStyle(fatCursor).color, resolveTokenColor("--accent-fg")), "Vim fat cursor text should use --accent-fg");
     flushSync(() => setShowCode(false));
     assert(!hasActiveVimWriteHandler(), "Unmounting Vim CodeEditor leaked writeHandler");
+  }
+
+  async function verifySuggestions(view, blur) {
+    const items = () => currentCompletions(view.state);
+    const labels = () => items().map(item => item.label);
+    const menuReady = () => waitFor(() => completionStatus(view.state) === "active" && items().length, "missing SQL menu");
+    const hint = () => document.querySelector(".query-tooltip-host .cm-sql-signature strong")?.textContent;
+    const query = async (input, typing = false) => {
+      stage = input;
+      closeCompletion(view);
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: input.replace("|", "") },
+        selection: { anchor: input.indexOf("|") }, userEvent: typing ? "input.type" : undefined });
+      if (!typing) startCompletion(view);
+      await menuReady();
+    };
+    const tab = (shiftKey = false) => view.contentDOM.dispatchEvent(new KeyboardEvent("keydown",
+      { key: "Tab", code: "Tab", shiftKey, bubbles: true, cancelable: true }));
+    const choose = (label) => {
+      const index = labels().indexOf(label);
+      assert(index >= 0, `${stage}: missing ${label}, got ${labels().slice(0, 12)}`);
+      view.dispatch({ effects: setSelectedCompletion(index) });
+      assert(!tab(), `Tab did not accept ${label}`);
+    };
+    const expectText = (sql) => assert(view.state.doc.toString() === sql, `${stage}: expected ${sql}, got ${view.state.doc}`);
+    const selected = () => view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to);
+
+    // No navigation or delay: a Tab as soon as the menu opens should insert the first option.
+    const acceptFirst = (label, sql) => {
+      assert(labels()[0] === label && selectedCompletion(view.state)?.label === label,
+        `${stage}: expected ${label} first and selected, got ${labels().slice(0, 8)}`);
+      assert(!tab(), `${stage}: Tab did not accept ${label}`);
+      expectText(sql);
+    };
+    if (testCase === "sql-ranking-start") {
+      for (const input of ["s", "se", "SE", "sE", "sel", "SeL"]) {
+        await query(input + "|", true);
+        acceptFirst("SELECT", "SELECT ");
+      }
+      await query("SELECT 1; -- next\nse|", true);
+      acceptFirst("SELECT", "SELECT 1; -- next\nSELECT ");
+      await query("se|", true);
+      // Continue typing while the menu is open. Tab in the same turn must
+      // use the new top item, without waiting for another catalog lookup.
+      view.dispatch(view.state.replaceSelection("t"), { userEvent: "input.type" });
+      acceptFirst("SET", "SET");
+      return;
+    }
+    if (testCase === "sql-ranking-dialect") {
+      for (const input of ["se", "SE", "sEl"]) {
+        await query(input + "|", true);
+        acceptFirst("SELECT", "SELECT ");
+      }
+      await query("IN|", true);
+      acceptFirst("INSERT", "INSERT ");
+      await query("UPDATE users sE|", true);
+      acceptFirst("SET", "UPDATE users SET ");
+      return;
+    }
+    const rankingCases = {
+      "sql-ranking-context": [
+        ["in", "INSERT", "INSERT "],
+        ["U", "UPDATE", "UPDATE "],
+        ["INSERT In", "INTO", "INSERT INTO "],
+        ["UPDATE users se", "SET", "UPDATE users SET "],
+        ['update "users" AS u SE', "SET", 'update "users" AS u SET '],
+      ],
+      "sql-ranking-clauses": [
+        ["SELECT * fr", "FROM", "SELECT * FROM "],
+        ["SELECT * FROM users wh", "WHERE", "SELECT * FROM users WHERE "],
+        ["SELECT * FROM users or", "ORDER", "SELECT * FROM users ORDER "],
+        ["SELECT * FROM se", "sessions", 'SELECT * FROM "sessions"'],
+        ["SELECT CoU", "COUNT", "SELECT COUNT()"],
+        ["SELECT DIS", "DISTINCT", "SELECT DISTINCT "],
+      ],
+    };
+    if (rankingCases[testCase]) {
+      for (const [input, label, sql] of rankingCases[testCase]) {
+        await query(input + "|", true);
+        acceptFirst(label, sql);
+      }
+      if (testCase === "sql-ranking-clauses") {
+        await query("SELECT COUNT(*) FROM s|", true);
+        view.dispatch(view.state.replaceSelection("e"), { userEvent: "input.type" });
+        acceptFirst("sessions", 'SELECT COUNT(*) FROM "sessions"');
+      }
+      return;
+    }
+
+    await query("sel|", true);
+    acceptFirst("SELECT", "SELECT ");
+    await waitFor(() => labels().includes("COUNT") && labels().includes("DISTINCT"), "SELECT did not chain");
+    choose("DISTINCT");
+    expectText("SELECT DISTINCT ");
+    await waitFor(() => labels().includes("COUNT") && !labels().includes("DISTINCT"), "DISTINCT did not chain");
+    await query("SELECT cou|", true);
+    acceptFirst("COUNT", "SELECT COUNT()");
+    await waitFor(() => labels().length, "COUNT did not chain");
+    assert(labels()[0] === "*", `COUNT candidates: ${labels().slice(0, 8)} at ${view.state.selection.main.head}`);
+    await waitFor(() => hint() === "* | expression", "COUNT signature missing");
+    choose("*");
+    expectText("SELECT COUNT(*)");
+    view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+    await waitFor(() => !hint(), "Escape did not dismiss argument help");
+    await query("SELECT *|");
+    choose("FROM");
+    expectText("SELECT * FROM ");
+    await query("SELECT dis| FROM users", true);
+    acceptFirst("DISTINCT", "SELECT DISTINCT FROM users");
+    await waitFor(() => labels().includes("email") && labels().includes("COUNT"), "fields and functions should coexist");
+    await query("SELECT cou|nt(id) FROM users");
+    choose("COUNT");
+    expectText("SELECT COUNT(id) FROM users");
+    await query("SELECT lower(u.|) FROM users u");
+    assert(labels().length === 6 && labels().includes("email"), "qualified arguments should only show fields");
+    await query("sel|");
+    choose("SELECT * FROM");
+    expectText("SELECT * FROM ");
+    await waitFor(() => labels().includes("users") && !labels().includes("COUNT"), "FROM should offer tables");
+    await query("sel|");
+    choose("SELECT … FROM … WHERE");
+    assert(selected() === "*", "snippet lost its first placeholder");
+    tab();
+    assert(selected() === "table_name", "Tab did not reach the next placeholder");
+    tab(true);
+    assert(selected() === "*", "Shift+Tab did not return to the first placeholder");
+    await query("SELECT COALESCE(LOWER(email), |) FROM users");
+    await waitFor(() => hint() === "fallback", "wrong active argument");
+    blur();
+    await waitFor(() => !hint(), "signature stayed open after blur");
   }
 
   async function runSqlInputPending() {
